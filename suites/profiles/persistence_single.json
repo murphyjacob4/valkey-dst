@@ -1,0 +1,34 @@
+{
+  "profile_id": "persistence_single",
+  "description": "Full Series-1 single-node persistence swarm sweep across all five persistence modes, all fourteen fault classes, and all io-threads configurations.",
+  "plugins": [],
+  "persistence_modes": [
+    "aof_always",
+    "aof_everysec",
+    "rdb_only",
+    "hybrid_aof_rdb",
+    "dynamic_toggle"
+  ],
+  "fault_classes": [
+    "disk_stall",
+    "disk_delay",
+    "disk_errno",
+    "crash_drop",
+    "crash_land",
+    "crash_unsynced_prefix",
+    "process_pause",
+    "clock_jump",
+    "clock_skew",
+    "admin_reconfig",
+    "background_save",
+    "background_rewrite",
+    "client_churn",
+    "recovery_io_error"
+  ],
+  "io_threads_choices": [1, 2, 4],
+  "server_conf_overrides": {},
+  "extra_info_sections": [],
+  "extra_command_templates": [],
+  "extra_director_actions": [],
+  "allow_fsync_dir_eio_during_bgrewrite": false
+}

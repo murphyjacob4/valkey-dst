@@ -1,0 +1,9 @@
+{"seq":1,"t_us":1000000,"event":"atom_armed","atom_id":1,"action_kind":"clock_jump"}
+{"seq":2,"t_us":1000000,"event":"atom_armed","atom_id":2,"action_kind":"crash"}
+{"seq":3,"t_us":3006000,"event":"atom_triggered","atom_id":1,"action_kind":"clock_jump"}
+{"seq":4,"t_us":3006000,"event":"atom_fired","atom_id":1,"action_kind":"clock_jump","resolved_target":"n1"}
+{"seq":5,"t_us":3502000,"event":"atom_triggered","atom_id":2,"action_kind":"crash"}
+{"seq":6,"t_us":3502000,"event":"atom_fired","atom_id":2,"action_kind":"crash","resolved_target":"n1"}
+{"seq":7,"t_us":3802000,"event":"atom_ended","atom_id":2,"action_kind":"crash","resolved_target":"n1"}
+{"seq":8,"t_us":4200000,"event":"quiesce_start"}
+{"seq":9,"t_us":4200000,"event":"quiesce_complete"}

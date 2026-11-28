@@ -1,0 +1,264 @@
+{
+  "schema_version": 1,
+  "id": "stock_bug9_bgiteration_update_ptr_assert",
+  "description": "Regression for upstream Valkey 9.2.0 Bugs #9 and #10: (Bug #9, src/bgiteration.c:2739-2757) bgIteration_updateDbEntryPtr() is the only allIterators loop missing 'if (it->completed || it->terminated) continue;'. After a forkless BGSAVE finishes queuing items (it->completed = true) while its background processor thread is still draining items_for_iterator to disk before closing the iterator, bgIteration_keyDelete() skips removing deleted entries from it->early_iterate_entries; a subsequent SET that reallocates a surviving early-iterated key onto a freed jemalloc address collides in hashtableAdd() and trips serverAssert(wasAdded) at bgiteration.c:2754. (Bug #10, src/debug.c:2231-2235) Because the crashing SET value '0' was converted to OBJ_ENCODING_INT (objectGetVal == NULL) by tryObjectEncoding(), logCurrentClient() calls sdslen(NULL) under default hide-user-data-from-log=yes and triggers a recursive SIGSEGV at 0xffffffffffffffff inside the crash reporter.",
+  "plugins": [],
+  "required_violations": [
+    "ProcessCrash"
+  ],
+  "allowed_extra_violations": [
+    "RecoveryLiveness"
+  ],
+  "workload": {
+    "schema_version": 1,
+    "seed": 81009,
+    "suite": "stock_bug9_bgiteration_update_ptr_assert",
+    "timing": {
+      "start_ms": 1000,
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4800,
+      "stop_time_ms": 7000,
+      "drain_lead_ms": 300,
+      "op_timeout_ms": 1500,
+      "no_quiesce": false
+    },
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.1",
+        "port": 6379,
+        "role_hint": "primary"
+      }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 4000,
+      "wait_repl_connected": false,
+      "wait_cluster_ok": false,
+      "init_commands": []
+    },
+    "preload": {
+      "enabled": true,
+      "target_node": "n1",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 200,
+      "hash_tag_mode": {
+        "mode": "none"
+      },
+      "value_bytes": 128,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "none",
+      "max_hops": 0,
+      "update_slot_table_on_moved": false,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING",
+        "READONLY",
+        "MASTERDOWN",
+        "MOVED",
+        "ASK",
+        "TRYAGAIN",
+        "CROSSSLOT",
+        "CLUSTERDOWN",
+        "NOREPLICAS",
+        "MISCONF",
+        "BUSY",
+        "EXECABORT",
+        "NOSCRIPT",
+        "NOPERM",
+        "NOAUTH",
+        "WRONGPASS",
+        "UNBLOCKED"
+      ],
+      "single_command_codes": [
+        "OOM"
+      ]
+    },
+    "keyspaces": [],
+    "value_generators": {},
+    "command_templates": [],
+    "worker_pools": [],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": {
+          "kind": "all_nodes"
+        },
+        "interval_ms": 100,
+        "sections": ["server", "persistence", "replication", "stats"]
+      }
+    ],
+    "explicit_worker_ops": [
+      {
+        "worker_id": 0,
+        "target_node": "n1",
+        "protocol": "resp2",
+        "tracking": "off",
+        "steps": [
+          {
+            "step": "wait_until_us",
+            "t_us": 1500000
+          },
+          {
+            "step": "select_db",
+            "db": 1
+          },
+          {
+            "step": "pipeline",
+            "commands": [
+              ["SET", "s:0", "init_00000000000000000000"],
+              ["SET", "s:1", "init_00000000000000000001"],
+              ["SET", "s:2", "init_00000000000000000002"],
+              ["SET", "s:3", "init_00000000000000000003"],
+              ["SET", "s:4", "init_00000000000000000004"],
+              ["SET", "s:5", "init_00000000000000000005"],
+              ["SET", "s:6", "init_00000000000000000006"],
+              ["SET", "s:7", "init_00000000000000000007"],
+              ["SET", "s:8", "init_00000000000000000008"],
+              ["SET", "s:9", "init_00000000000000000009"],
+              ["SET", "s:10", "init_00000000000000000010"],
+              ["SET", "s:11", "init_00000000000000000011"],
+              ["SET", "s:12", "init_00000000000000000012"],
+              ["SET", "s:13", "init_00000000000000000013"],
+              ["SET", "s:14", "init_00000000000000000014"],
+              ["SET", "s:15", "init_00000000000000000015"]
+            ],
+            "mutates_hints": [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 2714000
+          },
+          {
+            "step": "pipeline",
+            "commands": [
+              ["SET", "s:0", "100"],
+              ["SET", "s:1", "101"],
+              ["SET", "s:2", "102"],
+              ["SET", "s:3", "103"],
+              ["SET", "s:4", "104"],
+              ["SET", "s:5", "105"],
+              ["SET", "s:6", "106"],
+              ["SET", "s:7", "107"],
+              ["SET", "s:8", "early_00000000000000000008"],
+              ["SET", "s:9", "early_00000000000000000009"],
+              ["SET", "s:10", "early_00000000000000000010"],
+              ["SET", "s:11", "early_00000000000000000011"],
+              ["SET", "s:12", "early_00000000000000000012"],
+              ["SET", "s:13", "early_00000000000000000013"],
+              ["SET", "s:14", "early_00000000000000000014"],
+              ["SET", "s:15", "early_00000000000000000015"]
+            ],
+            "mutates_hints": [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 2722000
+          },
+          {
+            "step": "pipeline",
+            "commands": [
+              ["DEL", "s:0"],
+              ["DEL", "s:1"],
+              ["DEL", "s:2"],
+              ["DEL", "s:3"],
+              ["DEL", "s:4"],
+              ["DEL", "s:5"],
+              ["DEL", "s:6"],
+              ["DEL", "s:7"],
+              ["SET", "s:8", "0"],
+              ["SET", "s:9", "0"],
+              ["SET", "s:10", "0"],
+              ["SET", "s:11", "0"],
+              ["SET", "s:12", "0"],
+              ["SET", "s:13", "0"],
+              ["SET", "s:14", "0"],
+              ["SET", "s:15", "0"]
+            ],
+            "mutates_hints": [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]
+          }
+        ]
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 81009,
+    "scenario": "stock_bug9_bgiteration_update_ptr_assert",
+    "topology": {
+      "mode": "standalone",
+      "switch_latency_us": 1000,
+      "simdisk": {
+        "ip": "11.0.0.100",
+        "data_port": 19001,
+        "ctrl_port": 19002
+      },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 300,
+          "valkey_config": {
+            "appendonly": ["no"],
+            "databases": ["4"],
+            "forkless-infrastructure-enabled": ["yes"],
+            "forkless-policy": ["prefer-forkless"],
+            "io-threads": ["2"],
+            "rdb-save-incremental-fsync": ["no"],
+            "rdbcompression": ["no"],
+            "save": [""]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4800,
+      "settle_ms": 400,
+      "quiesce_lead_ms": 300,
+      "liveness_bound_ms": 800,
+      "liveness_sustain_ms": 300,
+      "stop_time_ms": 7000,
+      "no_quiesce": false
+    },
+    "expected_violations": [
+      "ProcessCrash"
+    ],
+    "sometimes_assertions": [],
+    "atoms": [
+      {
+        "id": 1,
+        "rng_seed": 8110,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 2700
+        },
+        "window": {
+          "after_ms": 2600,
+          "until_ms": 3000,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "valkey_admin",
+          "target": {
+            "select": "node",
+            "node_id": "n1"
+          },
+          "settle_sensitive": false,
+          "bind_to_current_run_id": false,
+          "pipeline": [["BGSAVE"]]
+        }
+      }
+    ]
+  }
+}

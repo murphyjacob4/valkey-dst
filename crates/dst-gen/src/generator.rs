@@ -1,0 +1,3466 @@
+// Copyright (c) Valkey Contributors
+// All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+#![forbid(unsafe_code)]
+
+//! Deterministic swarm workload and fault-schedule generator (`dst-gen`).
+//!
+//! Derives three domain-separated `ChaCha8Rng` streams via SHA-256 (`"topology_and_valkey_conf"`,
+//! `"workload_spec"`, `"fault_atoms"`) and uses strictly integer arithmetic for all decisions so
+//! identical `(seed, profile, overrides)` inputs produce byte-identical `workload.json` and
+//! `fault_schedule.json` across platforms.
+
+use crate::profile::{
+    effective_fault_classes, effective_io_threads, effective_node_counts,
+    effective_persistence_modes, validate_profile,
+};
+use crate::{
+    FaultClass, FeatureWorkloadProfile, GenOptions, GeneratedRun, PersistenceMode,
+    SwarmCoverageDims,
+};
+use dst_schema::{
+    validate_pair, AbruptDisconnectSpec, ArgExpr, AtomTrigger, AtomWindow, BootstrapSpec,
+    ChainPoint, ClientDirectiveSpec, ClientNodeEndpoint, ClientTrackingMode, ClockTarget,
+    CommandTemplate, CrashPolicy, DisconnectMechanism, DiskEventPhase, DiskOpKind,
+    EndpointSelector, ErrorDirtyBehavior, FaultAction, FaultAtom, FaultNodeRef, FaultSchedule,
+    InitCmdSpec, InitialRole, InjectedErrno, KeyDataType, KeySlotSpec, KeyspaceSpec,
+    LifecycleTransition, LinkDirection, NodeRoleHint, ObserverPoolSpec, PartitionDropMode,
+    PartitionEndpoint, PartitionLinkRule, PipelineSpec, PortFilter, PreExecErrorRules,
+    PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy,
+    ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec, SometimesAssertion,
+    TemplateMode, TemplateWeight, TopologyMode, TopologySpec, ValueGenSpec, WorkerPoolSpec,
+    WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, SCHEMA_VERSION_V1,
+};
+use rand_chacha::rand_core::{RngCore, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+const DOMAIN_TOPO: &str = "topology_and_valkey_conf";
+const DOMAIN_WORKLOAD: &str = "workload_spec";
+const DOMAIN_FAULTS: &str = "fault_atoms";
+
+const NODE_ID: &str = "n1";
+const NODE_IP: &str = "11.0.0.1";
+const NODE_PORT: u16 = 6379;
+const SIMDISK_IP: &str = "11.0.0.100";
+const SIMDISK_DATA_PORT: u16 = 19001;
+const SIMDISK_CTRL_PORT: u16 = 19002;
+const CLIENT_IP: &str = "11.0.0.10";
+const AUTO_RESTART_MS: u64 = 600;
+const WRITER_POOL_ID: &str = "pool_writers_r2";
+
+/// All eviction modes explored by the swarm generator.
+pub(crate) const EVICTION_MODES: &[&str] = &["none", "allkeys-lru", "volatile-lru"];
+
+/// Derives an independent 256-bit `ChaCha8Rng` stream from `(seed, domain_tag)`.
+pub(crate) fn derive_domain_rng(seed: u64, domain_tag: &str) -> ChaCha8Rng {
+    let mut hasher = Sha256::new();
+    hasher.update(seed.to_le_bytes());
+    hasher.update(domain_tag.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    ChaCha8Rng::from_seed(digest)
+}
+
+/// Unbiased uniform integer in `[0, upper_exclusive)` using rejection sampling.
+fn rng_below(rng: &mut ChaCha8Rng, upper_exclusive: u64) -> u64 {
+    if upper_exclusive <= 1 {
+        return 0;
+    }
+    let zone = u64::MAX - (u64::MAX % upper_exclusive);
+    loop {
+        let v = rng.next_u64();
+        if v < zone {
+            return v % upper_exclusive;
+        }
+    }
+}
+
+fn rng_usize(rng: &mut ChaCha8Rng, upper_exclusive: usize) -> usize {
+    rng_below(rng, upper_exclusive as u64) as usize
+}
+
+fn rng_range_u64(rng: &mut ChaCha8Rng, lo: u64, hi: u64) -> u64 {
+    if lo >= hi {
+        return lo;
+    }
+    let span = hi - lo;
+    if span == u64::MAX {
+        return rng.next_u64();
+    }
+    lo + rng_below(rng, span + 1)
+}
+
+fn rng_pct(rng: &mut ChaCha8Rng, pct: u8) -> bool {
+    rng_below(rng, 100) < pct as u64
+}
+
+fn rng_choose<'a, T>(rng: &mut ChaCha8Rng, slice: &'a [T]) -> &'a T {
+    &slice[rng_usize(rng, slice.len())]
+}
+
+fn rng_shuffle<T>(rng: &mut ChaCha8Rng, slice: &mut [T]) {
+    if slice.len() <= 1 {
+        return;
+    }
+    for i in (1..slice.len()).rev() {
+        let j = rng_usize(rng, i + 1);
+        slice.swap(i, j);
+    }
+}
+
+fn rng_nonzero_u64(rng: &mut ChaCha8Rng) -> u64 {
+    loop {
+        let v = rng.next_u64();
+        if v != 0 {
+            return v;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TimingParams {
+    start_ms: u64,
+    fault_start_ms: u64,
+    fault_stop_ms: u64,
+    stop_time_ms: u64,
+    settle_ms: u64,
+    quiesce_lead_ms: u64,
+    liveness_bound_ms: u64,
+    liveness_sustain_ms: u64,
+    drain_lead_ms: u64,
+    op_timeout_ms: u64,
+}
+
+fn compute_timing(
+    is_smoke: bool,
+    duration_ms_override: Option<u64>,
+) -> Result<TimingParams, String> {
+    let base = if is_smoke {
+        TimingParams {
+            start_ms: 1000,
+            fault_start_ms: 2500,
+            fault_stop_ms: 5200,
+            stop_time_ms: 8500,
+            settle_ms: 600,
+            quiesce_lead_ms: 400,
+            liveness_bound_ms: 1200,
+            liveness_sustain_ms: 500,
+            drain_lead_ms: 300,
+            op_timeout_ms: 1500,
+        }
+    } else {
+        TimingParams {
+            start_ms: 1200,
+            fault_start_ms: 3000,
+            fault_stop_ms: 8200,
+            stop_time_ms: 13500,
+            settle_ms: 1000,
+            quiesce_lead_ms: 500,
+            liveness_bound_ms: 2200,
+            liveness_sustain_ms: 1000,
+            drain_lead_ms: 400,
+            op_timeout_ms: 2000,
+        }
+    };
+
+    let Some(target_stop) = duration_ms_override else {
+        return Ok(base);
+    };
+    if target_stop < 6000 {
+        return Err(format!(
+            "duration_ms_override={target_stop} is too small (minimum 6000ms for quiesce + liveness)"
+        ));
+    }
+
+    let scale =
+        |v: u64| -> u64 { ((v as u128 * target_stop as u128) / base.stop_time_ms as u128) as u64 };
+    let fault_start_ms = scale(base.fault_start_ms).max(2500);
+    let start_ms = scale(base.start_ms).clamp(500, fault_start_ms.saturating_sub(500));
+    let liveness_bound_ms = scale(base.liveness_bound_ms).clamp(800, 5000);
+    let liveness_sustain_ms = scale(base.liveness_sustain_ms).clamp(300, 2000);
+    let min_tail = liveness_bound_ms
+        .saturating_add(liveness_sustain_ms)
+        .saturating_add(800);
+    if target_stop <= fault_start_ms.saturating_add(min_tail).saturating_add(800) {
+        return Err(format!(
+            "duration_ms_override={target_stop} cannot fit fault_start_ms ({fault_start_ms}) + fault window + tail ({min_tail})"
+        ));
+    }
+    let fault_stop_ms = scale(base.fault_stop_ms)
+        .min(target_stop - min_tail)
+        .max(fault_start_ms + 800);
+    let fault_span = fault_stop_ms - fault_start_ms;
+    let settle_ms = scale(base.settle_ms).clamp(300, (fault_span / 3).max(300));
+    let quiesce_lead_ms = scale(base.quiesce_lead_ms).clamp(200, (fault_span / 4).max(200));
+    let drain_lead_ms = scale(base.drain_lead_ms).clamp(200, 1000);
+    let op_timeout_ms = scale(base.op_timeout_ms).clamp(1000, 4000);
+
+    Ok(TimingParams {
+        start_ms,
+        fault_start_ms,
+        fault_stop_ms,
+        stop_time_ms: target_stop,
+        settle_ms,
+        quiesce_lead_ms,
+        liveness_bound_ms,
+        liveness_sustain_ms,
+        drain_lead_ms,
+        op_timeout_ms,
+    })
+}
+
+fn node_id_for_index(idx: u32) -> String {
+    format!("n{}", idx + 1)
+}
+
+fn node_ip_for_index(idx: u32) -> String {
+    format!("11.0.0.{}", idx + 1)
+}
+
+struct TopoChoice {
+    topology_mode: TopologyMode,
+    node_count: u32,
+    persistence_mode: PersistenceMode,
+    io_threads: u32,
+    eviction_mode: String,
+    initial_appendonly: bool,
+    initial_appendfsync: String,
+    valkey_config: BTreeMap<String, Vec<String>>,
+}
+
+fn build_topology_choice(opts: &GenOptions, rng: &mut ChaCha8Rng) -> Result<TopoChoice, String> {
+    let modes = effective_persistence_modes(&opts.profile);
+    let mut persistence_mode = *rng_choose(rng, &modes);
+    let allow_mt_always = opts.profile.allow_io_threads_fsync_always_bug;
+
+    let mut io_threads = match opts.io_threads_override {
+        Some(n) if (1..=64).contains(&n) => n,
+        Some(n) => {
+            return Err(format!("invalid io_threads_override={n} (expected 1..=64)"));
+        }
+        None => {
+            let choices = effective_io_threads(&opts.profile);
+            *rng_choose(rng, &choices)
+        }
+    };
+
+    // Guard clean sweeps against upstream Valkey 9.2.0 Stock Bug 3 (`src/networking.c:3729-3766`:
+    // `processClientIOWriteDone` offloads replies to IO threads before `flushAppendOnlyFile`
+    // under `appendfsync always`).
+    if !allow_mt_always && io_threads > 1 && persistence_mode == PersistenceMode::AofAlways {
+        if opts.io_threads_override.is_none() {
+            io_threads = 1;
+        } else {
+            let non_always: Vec<PersistenceMode> = modes
+                .iter()
+                .copied()
+                .filter(|&m| m != PersistenceMode::AofAlways)
+                .collect();
+            if !non_always.is_empty() {
+                persistence_mode = *rng_choose(rng, &non_always);
+            }
+        }
+    }
+
+    let eviction_mode = (*rng_choose(rng, EVICTION_MODES)).to_owned();
+    let preamble_yes = match persistence_mode {
+        PersistenceMode::HybridAofRdb => true,
+        _ => rng_pct(rng, 50),
+    };
+
+    let mut cfg: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    cfg.insert("io-threads".to_owned(), vec![io_threads.to_string()]);
+    cfg.insert("notify-keyspace-events".to_owned(), vec!["KEA".to_owned()]);
+    cfg.insert("crash-memcheck-enabled".to_owned(), vec!["no".to_owned()]);
+    cfg.insert("save".to_owned(), vec![String::new()]);
+    cfg.insert(
+        "auto-aof-rewrite-percentage".to_owned(),
+        vec!["0".to_owned()],
+    );
+    cfg.insert(
+        "aof-rewrite-incremental-fsync".to_owned(),
+        vec![if rng_pct(rng, 50) { "yes" } else { "no" }.to_owned()],
+    );
+    cfg.insert(
+        "rdb-save-incremental-fsync".to_owned(),
+        vec![if rng_pct(rng, 50) { "yes" } else { "no" }.to_owned()],
+    );
+
+    let (initial_appendonly, initial_appendfsync) = match persistence_mode {
+        PersistenceMode::AofAlways => {
+            let fsync = if !allow_mt_always && io_threads > 1 {
+                "everysec"
+            } else {
+                "always"
+            };
+            cfg.insert("appendonly".to_owned(), vec!["yes".to_owned()]);
+            cfg.insert("appendfsync".to_owned(), vec![fsync.to_owned()]);
+            cfg.insert(
+                "aof-use-rdb-preamble".to_owned(),
+                vec![if preamble_yes { "yes" } else { "no" }.to_owned()],
+            );
+            (true, fsync.to_owned())
+        }
+        PersistenceMode::AofEverysec => {
+            cfg.insert("appendonly".to_owned(), vec!["yes".to_owned()]);
+            cfg.insert("appendfsync".to_owned(), vec!["everysec".to_owned()]);
+            cfg.insert(
+                "aof-use-rdb-preamble".to_owned(),
+                vec![if preamble_yes { "yes" } else { "no" }.to_owned()],
+            );
+            (true, "everysec".to_owned())
+        }
+        PersistenceMode::RdbOnly => {
+            cfg.insert("appendonly".to_owned(), vec!["no".to_owned()]);
+            (false, "everysec".to_owned())
+        }
+        PersistenceMode::HybridAofRdb => {
+            let fsync = if (allow_mt_always || io_threads == 1) && rng_pct(rng, 50) {
+                "always"
+            } else {
+                "everysec"
+            };
+            cfg.insert("appendonly".to_owned(), vec!["yes".to_owned()]);
+            cfg.insert("appendfsync".to_owned(), vec![fsync.to_owned()]);
+            cfg.insert("aof-use-rdb-preamble".to_owned(), vec!["yes".to_owned()]);
+            (true, fsync.to_owned())
+        }
+        PersistenceMode::DynamicToggle => {
+            let fsync = if (allow_mt_always || io_threads == 1) && rng_pct(rng, 50) {
+                "always"
+            } else {
+                "everysec"
+            };
+            cfg.insert("appendonly".to_owned(), vec!["yes".to_owned()]);
+            cfg.insert("appendfsync".to_owned(), vec![fsync.to_owned()]);
+            cfg.insert(
+                "aof-use-rdb-preamble".to_owned(),
+                vec![if preamble_yes { "yes" } else { "no" }.to_owned()],
+            );
+            (true, fsync.to_owned())
+        }
+    };
+
+    match eviction_mode.as_str() {
+        "none" => {
+            cfg.insert("maxmemory".to_owned(), vec!["0".to_owned()]);
+        }
+        "allkeys-lru" => {
+            cfg.insert("maxmemory".to_owned(), vec!["4mb".to_owned()]);
+            cfg.insert(
+                "maxmemory-policy".to_owned(),
+                vec!["allkeys-lru".to_owned()],
+            );
+        }
+        "volatile-lru" => {
+            cfg.insert("maxmemory".to_owned(), vec!["4mb".to_owned()]);
+            cfg.insert(
+                "maxmemory-policy".to_owned(),
+                vec!["volatile-lru".to_owned()],
+            );
+        }
+        _ => {}
+    }
+
+    let node_count = if opts.profile.topology_mode == TopologyMode::Replication {
+        let counts = effective_node_counts(&opts.profile);
+        let n = *rng_choose(rng, &counts);
+        // Configure fast deterministic replication heartbeats/timeouts and explore
+        // disk, diskless, and forkless FULLRESYNC transfer paths.
+        cfg.insert("repl-ping-replica-period".to_owned(), vec!["1".to_owned()]);
+        cfg.insert("repl-timeout".to_owned(), vec!["2".to_owned()]);
+        cfg.insert("replica-read-only".to_owned(), vec!["yes".to_owned()]);
+        cfg.insert(
+            "replica-serve-stale-data".to_owned(),
+            vec!["yes".to_owned()],
+        );
+        cfg.insert(
+            "repl-backlog-size".to_owned(),
+            vec![if rng_pct(rng, 70) { "1mb" } else { "64kb" }.to_owned()],
+        );
+        cfg.insert("repl-diskless-sync-delay".to_owned(), vec!["0".to_owned()]);
+
+        let sync_mode_roll = rng_below(rng, 100);
+        if sync_mode_roll < 40 {
+            // Disk-backed FULLRESYNC (forked RDB -> dump.rdb -> restartAOFWithSyncRdb).
+            cfg.insert("repl-diskless-sync".to_owned(), vec!["no".to_owned()]);
+            cfg.insert("repl-diskless-load".to_owned(), vec!["disabled".to_owned()]);
+        } else if sync_mode_roll < 80 {
+            // Diskless socket FULLRESYNC (forked streaming RDB).
+            cfg.insert("repl-diskless-sync".to_owned(), vec!["yes".to_owned()]);
+            cfg.insert(
+                "repl-diskless-load".to_owned(),
+                vec![if rng_pct(rng, 60) {
+                    "disabled"
+                } else {
+                    "on-empty-db"
+                }
+                .to_owned()],
+            );
+        } else {
+            // Forkless RDB save path (`forkless-policy prefer-forkless`).
+            // Guard diskless socket forkless behind `allow_forkless_socket_close_assert_bug`
+            // until Stock Bug #8 (`src/valkey-check-rdb.c` missing `RDB_OPCODE_UPDATE` 242)
+            // is fixed upstream (and Stock Bug 1 on pre-PR-#5365 trees).
+            cfg.insert(
+                "forkless-infrastructure-enabled".to_owned(),
+                vec!["yes".to_owned()],
+            );
+            cfg.insert(
+                "forkless-policy".to_owned(),
+                vec!["prefer-forkless".to_owned()],
+            );
+            let use_diskless =
+                opts.profile.allow_forkless_socket_close_assert_bug && rng_pct(rng, 75);
+            cfg.insert(
+                "repl-diskless-sync".to_owned(),
+                vec![if use_diskless { "yes" } else { "no" }.to_owned()],
+            );
+            cfg.insert("repl-diskless-load".to_owned(), vec!["disabled".to_owned()]);
+        }
+        n
+    } else {
+        1
+    };
+
+    for (k, vals) in &opts.profile.server_conf_overrides {
+        cfg.insert(k.clone(), vals.clone());
+    }
+
+    // Recompute effective appendonly / appendfsync after profile overrides.
+    let eff_appendonly = cfg
+        .get("appendonly")
+        .and_then(|v| v.last())
+        .map(|s| s.eq_ignore_ascii_case("yes"))
+        .unwrap_or(initial_appendonly);
+    let eff_appendfsync = cfg
+        .get("appendfsync")
+        .and_then(|v| v.last())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or(initial_appendfsync);
+
+    Ok(TopoChoice {
+        topology_mode: opts.profile.topology_mode,
+        node_count,
+        persistence_mode,
+        io_threads,
+        eviction_mode,
+        initial_appendonly: eff_appendonly,
+        initial_appendfsync: eff_appendfsync,
+        valkey_config: cfg,
+    })
+}
+
+struct FaultPlan {
+    bg_op: String,
+    active_fault_classes: Vec<FaultClass>,
+    atoms: Vec<FaultAtom>,
+    may_toggle_fsync_non_always: bool,
+    may_set_preamble_no: bool,
+    may_trigger_aof_rewrite: bool,
+}
+
+fn is_crash_class(fc: FaultClass) -> bool {
+    matches!(
+        fc,
+        FaultClass::CrashDrop | FaultClass::CrashLand | FaultClass::CrashUnsyncedPrefix
+    )
+}
+
+fn is_disk_class(fc: FaultClass) -> bool {
+    matches!(
+        fc,
+        FaultClass::DiskStall | FaultClass::DiskDelay | FaultClass::DiskErrno
+    )
+}
+
+fn is_replication_only_class(fc: FaultClass) -> bool {
+    matches!(
+        fc,
+        FaultClass::PartitionSym
+            | FaultClass::PartitionAsym
+            | FaultClass::ForceFullresync
+            | FaultClass::RolePromotion
+    )
+}
+
+fn build_fault_plan(
+    profile: &FeatureWorkloadProfile,
+    topo: &TopoChoice,
+    timing: &TimingParams,
+    is_smoke: bool,
+    rng: &mut ChaCha8Rng,
+) -> FaultPlan {
+    let is_repl = topo.topology_mode == TopologyMode::Replication && topo.node_count >= 2;
+    let raw_classes = effective_fault_classes(profile);
+    let mut allowed: BTreeSet<FaultClass> = BTreeSet::new();
+    for fc in raw_classes {
+        // Never run BGREWRITEAOF when appendonly is disabled (RdbOnly).
+        if fc == FaultClass::BackgroundRewrite && !topo.initial_appendonly {
+            continue;
+        }
+        if !is_repl && is_replication_only_class(fc) {
+            continue;
+        }
+        allowed.insert(fc);
+    }
+    // RecoveryIoError chains onto a Crash atom; omit it if the profile enables no crash classes.
+    if !allowed.iter().any(|&fc| is_crash_class(fc)) {
+        allowed.remove(&FaultClass::RecoveryIoError);
+    }
+
+    // 1. Choose background operation mode consistently with allowed classes and persistence mode.
+    let mut bg_choices: Vec<&str> = vec!["none"];
+    if allowed.contains(&FaultClass::BackgroundSave) {
+        bg_choices.push("bgsave");
+    }
+    if allowed.contains(&FaultClass::BackgroundRewrite) && topo.initial_appendonly {
+        bg_choices.push("bgrewriteaof");
+    }
+    let bg_op = (*rng_choose(rng, &bg_choices)).to_owned();
+
+    // 2. Select 2..=5 distinct fault classes to instantiate as DAG-valid fault atoms.
+    let target_count: usize = if is_smoke {
+        rng_range_u64(rng, 2, 4) as usize
+    } else {
+        rng_range_u64(rng, 3, 5) as usize
+    };
+
+    let mut chosen: Vec<FaultClass> = Vec::new();
+    let mut chosen_set: BTreeSet<FaultClass> = BTreeSet::new();
+
+    if bg_op == "bgsave" && allowed.contains(&FaultClass::BackgroundSave) {
+        chosen.push(FaultClass::BackgroundSave);
+        chosen_set.insert(FaultClass::BackgroundSave);
+    } else if bg_op == "bgrewriteaof" && allowed.contains(&FaultClass::BackgroundRewrite) {
+        chosen.push(FaultClass::BackgroundRewrite);
+        chosen_set.insert(FaultClass::BackgroundRewrite);
+    }
+
+    // Encourage AdminReconfig on DynamicToggle seeds while still allowing non-reconfig combinations.
+    if topo.persistence_mode == PersistenceMode::DynamicToggle
+        && allowed.contains(&FaultClass::AdminReconfig)
+        && rng_pct(rng, 65)
+        && chosen.len() < target_count
+    {
+        chosen.push(FaultClass::AdminReconfig);
+        chosen_set.insert(FaultClass::AdminReconfig);
+    }
+
+    // Guarantee healthy hit rates for `disk_fault_injected` and `crash_executed` sometimes assertions.
+    let disk_pool: Vec<FaultClass> = allowed
+        .iter()
+        .copied()
+        .filter(|&fc| is_disk_class(fc) && !chosen_set.contains(&fc))
+        .collect();
+    if !disk_pool.is_empty() && chosen.len() < target_count && rng_pct(rng, 65) {
+        let pick = *rng_choose(rng, &disk_pool);
+        chosen.push(pick);
+        chosen_set.insert(pick);
+    }
+
+    let crash_pool: Vec<FaultClass> = allowed
+        .iter()
+        .copied()
+        .filter(|&fc| is_crash_class(fc) && !chosen_set.contains(&fc))
+        .collect();
+    if !crash_pool.is_empty() && chosen.len() < target_count && rng_pct(rng, 65) {
+        let pick = *rng_choose(rng, &crash_pool);
+        chosen.push(pick);
+        chosen_set.insert(pick);
+    }
+
+    if is_repl {
+        let part_pool: Vec<FaultClass> = allowed
+            .iter()
+            .copied()
+            .filter(|&fc| {
+                matches!(fc, FaultClass::PartitionSym | FaultClass::PartitionAsym)
+                    && !chosen_set.contains(&fc)
+            })
+            .collect();
+        if !part_pool.is_empty() && chosen.len() < target_count && rng_pct(rng, 65) {
+            let pick = *rng_choose(rng, &part_pool);
+            chosen.push(pick);
+            chosen_set.insert(pick);
+        }
+    }
+
+    // Fill remaining slots uniformly from all remaining non-bg allowed fault classes.
+    let mut remaining: Vec<FaultClass> = allowed
+        .iter()
+        .copied()
+        .filter(|&fc| {
+            fc != FaultClass::BackgroundSave
+                && fc != FaultClass::BackgroundRewrite
+                && !chosen_set.contains(&fc)
+        })
+        .collect();
+    rng_shuffle(rng, &mut remaining);
+
+    // Allow at most 1 crash class per seed in smoke mode, up to 2 in full profiles.
+    let max_crashes = if is_smoke { 1 } else { 2 };
+    let mut crash_count = chosen.iter().filter(|&&fc| is_crash_class(fc)).count();
+
+    for fc in remaining {
+        if chosen.len() >= target_count {
+            break;
+        }
+        if is_crash_class(fc) {
+            if crash_count >= max_crashes {
+                continue;
+            }
+            crash_count += 1;
+        }
+        chosen.push(fc);
+        chosen_set.insert(fc);
+    }
+
+    // Ensure at least 2 atoms if the profile allows >= 2 classes.
+    if chosen.len() < 2 {
+        for &fc in &allowed {
+            if fc == FaultClass::BackgroundSave
+                || fc == FaultClass::BackgroundRewrite
+                || (fc == FaultClass::RecoveryIoError && crash_count == 0)
+            {
+                continue;
+            }
+            if !chosen_set.contains(&fc) {
+                if is_crash_class(fc) {
+                    crash_count += 1;
+                }
+                chosen.push(fc);
+                chosen_set.insert(fc);
+                if chosen.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // RecoveryIoError requires at least one preceding Crash atom; add/swap one in while keeping <= 5 atoms.
+    if chosen_set.contains(&FaultClass::RecoveryIoError) && crash_count == 0 {
+        let allowed_crashes: Vec<FaultClass> = allowed
+            .iter()
+            .copied()
+            .filter(|&fc| is_crash_class(fc))
+            .collect();
+        if let Some(&crash_fc) =
+            (!allowed_crashes.is_empty()).then(|| rng_choose(rng, &allowed_crashes))
+        {
+            if chosen.len() >= 5 {
+                if let Some(pos) = chosen.iter().rposition(|&fc| {
+                    fc != FaultClass::BackgroundSave
+                        && fc != FaultClass::BackgroundRewrite
+                        && fc != FaultClass::RecoveryIoError
+                }) {
+                    let removed = chosen.swap_remove(pos);
+                    chosen_set.remove(&removed);
+                }
+            }
+            chosen.push(crash_fc);
+            chosen_set.insert(crash_fc);
+        }
+    }
+
+    // Guard clean sweeps against upstream Valkey 9.2.0 Bug #6 (`src/aof.c:810-829,2027-2031`):
+    // `openNewIncrAofForAppend()` persists the new manifest listing `appendonly.aof.2.incr.aof`
+    // before `BIO_CLOSE_AOF` fsyncs `1.incr.aof` under non-`always` `appendfsync`. Keep BOTH
+    // `CrashUnsyncedPrefix` and `BackgroundRewrite` active (preserving 100% pairwise coverage),
+    // but run `CrashUnsyncedPrefix` strictly BEFORE `BackgroundRewrite` so `1.incr.aof` is always
+    // the final incr file during the torn-tail crash unless `allow_everysec_bgrewrite_torn_incr_bug`
+    // is explicitly enabled.
+    let may_be_non_always =
+        topo.initial_appendfsync != "always" || chosen_set.contains(&FaultClass::AdminReconfig);
+    let block_everysec_bgrewrite_torn_incr = !profile.allow_everysec_bgrewrite_torn_incr_bug
+        && topo.initial_appendonly
+        && chosen_set.contains(&FaultClass::BackgroundRewrite)
+        && chosen_set.contains(&FaultClass::CrashUnsyncedPrefix)
+        && may_be_non_always;
+
+    // Order atoms cleanly for causal chaining. Randomly place AdminReconfig before Background*
+    // ~40% of the time so dynamic reconfiguration can precede BGSAVE / BGREWRITEAOF.
+    let admin_before_bg = rng_pct(rng, 40);
+    chosen.sort_by_key(|fc| match fc {
+        FaultClass::AdminReconfig if admin_before_bg => 0u8,
+        FaultClass::CrashUnsyncedPrefix if block_everysec_bgrewrite_torn_incr => 1u8,
+        FaultClass::BackgroundSave
+        | FaultClass::BackgroundRewrite
+        | FaultClass::ForceFullresync => 2u8,
+        FaultClass::DiskStall
+        | FaultClass::DiskDelay
+        | FaultClass::DiskErrno
+        | FaultClass::AdminReconfig => 3u8,
+        FaultClass::CrashDrop | FaultClass::CrashLand | FaultClass::CrashUnsyncedPrefix => 4u8,
+        FaultClass::RecoveryIoError | FaultClass::RolePromotion => 5u8,
+        FaultClass::ProcessPause
+        | FaultClass::ClockJump
+        | FaultClass::ClockSkew
+        | FaultClass::ClientChurn
+        | FaultClass::PartitionSym
+        | FaultClass::PartitionAsym => 6u8,
+    });
+
+    let settle_deadline = timing.fault_stop_ms - timing.settle_ms;
+    let non_settle_deadline = timing.fault_stop_ms - timing.quiesce_lead_ms - 100;
+    let safe_span_end = settle_deadline.min(non_settle_deadline);
+    let fault_start = timing.fault_start_ms;
+    let slot_count = chosen.len().max(1) as u64;
+    let total_span = safe_span_end.saturating_sub(fault_start).max(1);
+
+    let mut atoms: Vec<FaultAtom> = Vec::with_capacity(chosen.len());
+    let mut may_toggle_fsync_non_always = false;
+    let mut may_set_preamble_no = false;
+    let mut may_trigger_aof_rewrite = false;
+    let mut bg_atom_id: Option<u32> = None;
+    let mut unsynced_crash_before_bg_id: Option<u32> = None;
+    let mut disk_stall_id: Option<u32> = None;
+    let mut disk_stall_fdatasync = false;
+    let mut prev_crash_id: Option<u32> = None;
+    let mut used_extra_action = false;
+
+    for (idx, &fc) in chosen.iter().enumerate() {
+        let atom_id = (idx + 1) as u32;
+        let rng_seed = rng_nonzero_u64(rng);
+
+        // Allocate ordered time slices inside [fault_start, safe_span_end].
+        let slice_lo = fault_start + (total_span * idx as u64) / slot_count;
+        let slice_hi = fault_start + (total_span * (idx as u64 + 1)) / slot_count;
+        let default_at = rng_range_u64(rng, slice_lo, slice_hi.max(slice_lo).min(safe_span_end));
+
+        let action_is_settle_sensitive =
+            is_crash_class(fc) || fc == FaultClass::DiskErrno || fc == FaultClass::RolePromotion;
+        let cutoff = if action_is_settle_sensitive {
+            settle_deadline
+        } else {
+            non_settle_deadline
+        };
+
+        let mut trigger = AtomTrigger::Time {
+            at_ms: default_at.min(cutoff),
+        };
+        let mut delay_ms: u64 = 0;
+
+        // Build trigger & target according to causal structure and DAG validity.
+        let picked_node_id = if is_repl {
+            let idx = rng_usize(rng, topo.node_count as usize) as u32;
+            node_id_for_index(idx)
+        } else {
+            NODE_ID.to_owned()
+        };
+        let mut target_ref = FaultNodeRef::Node {
+            node_id: picked_node_id.clone(),
+        };
+
+        match fc {
+            FaultClass::BackgroundSave | FaultClass::BackgroundRewrite => {
+                if fc == FaultClass::BackgroundRewrite {
+                    if let Some(cid) = unsynced_crash_before_bg_id {
+                        trigger = AtomTrigger::AtomChain {
+                            ref_id: cid,
+                            on: ChainPoint::End,
+                        };
+                        target_ref = FaultNodeRef::SameAsAtom { ref_id: cid };
+                        delay_ms = rng_range_u64(rng, 120, 300);
+                    } else if admin_before_bg && !atoms.is_empty() {
+                        let parent_id = atoms[0].id;
+                        trigger = AtomTrigger::AtomChain {
+                            ref_id: parent_id,
+                            on: ChainPoint::Fire,
+                        };
+                        target_ref = FaultNodeRef::SameAsAtom { ref_id: parent_id };
+                        delay_ms = rng_range_u64(rng, 100, 350);
+                    } else {
+                        let at_ms = rng_range_u64(
+                            rng,
+                            fault_start,
+                            fault_start.saturating_add(450).min(cutoff),
+                        );
+                        trigger = AtomTrigger::Time { at_ms };
+                    }
+                } else if admin_before_bg && !atoms.is_empty() {
+                    let parent_id = atoms[0].id;
+                    trigger = AtomTrigger::AtomChain {
+                        ref_id: parent_id,
+                        on: ChainPoint::Fire,
+                    };
+                    target_ref = FaultNodeRef::SameAsAtom { ref_id: parent_id };
+                    delay_ms = rng_range_u64(rng, 100, 350);
+                } else {
+                    let at_ms = rng_range_u64(
+                        rng,
+                        fault_start,
+                        fault_start.saturating_add(450).min(cutoff),
+                    );
+                    trigger = AtomTrigger::Time { at_ms };
+                }
+                bg_atom_id = Some(atom_id);
+            }
+            FaultClass::DiskStall | FaultClass::DiskDelay | FaultClass::DiskErrno => {
+                // On replication topologies, Valkey replicas intentionally call
+                // `serverPanic("Replica was unable to write command to disk.")`
+                // (`src/server.c:4967`) upon AOF/RDB disk write errors when
+                // `replica-ignore-disk-write-errors` is `no`. Keep `DiskErrno` aimed at the
+                // current primary while replicas still receive `DiskStall`, `DiskDelay`,
+                // crashes, partitions, and `RecoveryIoError`.
+                let force_primary_disk_errno = is_repl && fc == FaultClass::DiskErrno;
+                if force_primary_disk_errno {
+                    target_ref = FaultNodeRef::CurrentRole {
+                        role: InitialRole::Primary,
+                    };
+                }
+                // Choose between Time, DiskEvent, or AtomChain(Fire) on a prior background op.
+                let mode = rng_below(rng, 100);
+                if mode < 35 {
+                    if let Some(parent_id) = bg_atom_id {
+                        let bg_node_ref = if force_primary_disk_errno {
+                            FaultNodeRef::CurrentRole {
+                                role: InitialRole::Primary,
+                            }
+                        } else if is_repl {
+                            FaultNodeRef::SameAsAtom { ref_id: parent_id }
+                        } else {
+                            FaultNodeRef::Node {
+                                node_id: NODE_ID.to_owned(),
+                            }
+                        };
+                        if bg_op == "bgsave" && rng_pct(rng, 50) {
+                            trigger = AtomTrigger::DiskEvent {
+                                node: bg_node_ref,
+                                ops: vec![DiskOpKind::Open],
+                                path_glob: "temp-*.rdb".to_owned(),
+                                phase: DiskEventPhase::Completed,
+                            };
+                            target_ref = if force_primary_disk_errno {
+                                FaultNodeRef::CurrentRole {
+                                    role: InitialRole::Primary,
+                                }
+                            } else {
+                                FaultNodeRef::SameAsTrigger
+                            };
+                        } else if bg_op == "bgrewriteaof" && rng_pct(rng, 50) {
+                            trigger = AtomTrigger::DiskEvent {
+                                node: bg_node_ref,
+                                ops: vec![DiskOpKind::Open],
+                                path_glob: "temp-rewriteaof*".to_owned(),
+                                phase: DiskEventPhase::Completed,
+                            };
+                            target_ref = if force_primary_disk_errno {
+                                FaultNodeRef::CurrentRole {
+                                    role: InitialRole::Primary,
+                                }
+                            } else {
+                                FaultNodeRef::SameAsTrigger
+                            };
+                        } else {
+                            trigger = AtomTrigger::AtomChain {
+                                ref_id: parent_id,
+                                on: ChainPoint::Fire,
+                            };
+                            target_ref = if force_primary_disk_errno {
+                                FaultNodeRef::CurrentRole {
+                                    role: InitialRole::Primary,
+                                }
+                            } else {
+                                FaultNodeRef::SameAsAtom { ref_id: parent_id }
+                            };
+                            delay_ms = rng_range_u64(rng, 0, 120);
+                        }
+                    }
+                } else if mode < 65 && topo.initial_appendonly {
+                    trigger = AtomTrigger::DiskEvent {
+                        node: if force_primary_disk_errno {
+                            FaultNodeRef::CurrentRole {
+                                role: InitialRole::Primary,
+                            }
+                        } else {
+                            FaultNodeRef::Node {
+                                node_id: picked_node_id.clone(),
+                            }
+                        },
+                        ops: vec![DiskOpKind::Write],
+                        path_glob: "appendonlydir/*.incr.aof".to_owned(),
+                        phase: DiskEventPhase::Completed,
+                    };
+                    target_ref = if force_primary_disk_errno {
+                        FaultNodeRef::CurrentRole {
+                            role: InitialRole::Primary,
+                        }
+                    } else {
+                        FaultNodeRef::SameAsTrigger
+                    };
+                }
+            }
+            FaultClass::CrashDrop | FaultClass::CrashLand | FaultClass::CrashUnsyncedPrefix => {
+                if fc == FaultClass::CrashUnsyncedPrefix && block_everysec_bgrewrite_torn_incr {
+                    // Schedule torn-tail crash strictly before BGREWRITEAOF (which chains on this
+                    // atom's End) so `1.incr.aof` is always the final incr file during the crash.
+                    let at_ms = rng_range_u64(
+                        rng,
+                        fault_start,
+                        fault_start.saturating_add(450).min(cutoff),
+                    );
+                    trigger = AtomTrigger::Time { at_ms };
+                    unsynced_crash_before_bg_id = Some(atom_id);
+                } else if fc == FaultClass::CrashUnsyncedPrefix
+                    && profile.allow_everysec_bgrewrite_torn_incr_bug
+                    && bg_op == "bgrewriteaof"
+                    && bg_atom_id.is_some()
+                    && rng_pct(rng, 70)
+                {
+                    let parent_id = bg_atom_id.unwrap();
+                    trigger = AtomTrigger::AtomChain {
+                        ref_id: parent_id,
+                        on: ChainPoint::Fire,
+                    };
+                    target_ref = FaultNodeRef::SameAsAtom { ref_id: parent_id };
+                    delay_ms = rng_range_u64(rng, 40, 180);
+                } else {
+                    let mode = rng_below(rng, 100);
+                    if let (true, Some(stall_id)) =
+                        (mode < 30 && disk_stall_fdatasync, disk_stall_id)
+                    {
+                        // Reactive crash while fsync/fdatasync is actively held.
+                        let stall_node_ref = if is_repl {
+                            FaultNodeRef::SameAsAtom { ref_id: stall_id }
+                        } else {
+                            FaultNodeRef::Node {
+                                node_id: NODE_ID.to_owned(),
+                            }
+                        };
+                        trigger = AtomTrigger::DiskEvent {
+                            node: stall_node_ref,
+                            ops: vec![DiskOpKind::Fdatasync, DiskOpKind::Fsync],
+                            path_glob: if topo.initial_appendonly {
+                                "appendonlydir/*.incr.aof".to_owned()
+                            } else {
+                                "temp-*.rdb".to_owned()
+                            },
+                            phase: DiskEventPhase::Held,
+                        };
+                        target_ref = FaultNodeRef::SameAsTrigger;
+                        delay_ms = rng_range_u64(rng, 0, 80);
+                    } else if mode < 55 && !atoms.is_empty() {
+                        let parent = &atoms[rng_usize(rng, atoms.len())];
+                        let chain_end = parent.action.has_bounded_lifecycle() && rng_pct(rng, 40);
+                        trigger = AtomTrigger::AtomChain {
+                            ref_id: parent.id,
+                            on: if chain_end {
+                                ChainPoint::End
+                            } else {
+                                ChainPoint::Fire
+                            },
+                        };
+                        if parent.action.target_node_ref().is_some() {
+                            target_ref = FaultNodeRef::SameAsAtom { ref_id: parent.id };
+                        }
+                        delay_ms = rng_range_u64(rng, 40, 220);
+                    } else if let (true, Some(bg_id)) = (mode < 70 && bg_op == "bgsave", bg_atom_id)
+                    {
+                        let bg_node_ref = if is_repl {
+                            FaultNodeRef::SameAsAtom { ref_id: bg_id }
+                        } else {
+                            FaultNodeRef::Node {
+                                node_id: NODE_ID.to_owned(),
+                            }
+                        };
+                        trigger = AtomTrigger::InfoEdge {
+                            node: bg_node_ref,
+                            field: "rdb_bgsave_in_progress".to_owned(),
+                            equals: "1".to_owned(),
+                        };
+                        target_ref = FaultNodeRef::SameAsTrigger;
+                    }
+                }
+                prev_crash_id = Some(atom_id);
+            }
+            FaultClass::ProcessPause
+            | FaultClass::ClockJump
+            | FaultClass::ClockSkew
+            | FaultClass::AdminReconfig => {
+                let mode = rng_below(rng, 100);
+                if mode < 30 {
+                    if let Some(cid) = prev_crash_id {
+                        if rng_pct(rng, 50) {
+                            let crash_node_ref = if is_repl {
+                                FaultNodeRef::SameAsAtom { ref_id: cid }
+                            } else {
+                                FaultNodeRef::Node {
+                                    node_id: NODE_ID.to_owned(),
+                                }
+                            };
+                            trigger = AtomTrigger::NodeLifecycle {
+                                node: crash_node_ref,
+                                transition: LifecycleTransition::Up,
+                            };
+                            target_ref = FaultNodeRef::SameAsTrigger;
+                        } else {
+                            trigger = AtomTrigger::AtomChain {
+                                ref_id: cid,
+                                on: ChainPoint::End,
+                            };
+                            target_ref = FaultNodeRef::SameAsAtom { ref_id: cid };
+                        }
+                        delay_ms = rng_range_u64(rng, 30, 150);
+                    }
+                } else if mode < 50 && !atoms.is_empty() {
+                    let parent = &atoms[rng_usize(rng, atoms.len())];
+                    trigger = AtomTrigger::AtomChain {
+                        ref_id: parent.id,
+                        on: ChainPoint::Fire,
+                    };
+                    if parent.action.target_node_ref().is_some() {
+                        target_ref = FaultNodeRef::SameAsAtom { ref_id: parent.id };
+                    }
+                    delay_ms = rng_range_u64(rng, 20, 150);
+                }
+            }
+            FaultClass::ClientChurn => {
+                if !atoms.is_empty() && rng_pct(rng, 40) {
+                    let parent = &atoms[rng_usize(rng, atoms.len())];
+                    trigger = AtomTrigger::AtomChain {
+                        ref_id: parent.id,
+                        on: ChainPoint::Fire,
+                    };
+                    delay_ms = rng_range_u64(rng, 0, 120);
+                }
+            }
+            FaultClass::RecoveryIoError => {
+                let cid = prev_crash_id.expect("RecoveryIoError requires prior Crash atom");
+                trigger = AtomTrigger::AtomChain {
+                    ref_id: cid,
+                    on: ChainPoint::Fire,
+                };
+                target_ref = FaultNodeRef::SameAsAtom { ref_id: cid };
+                // Arm after supervisor kills the pre-crash process (~10ms poll) but well before
+                // restart_after_ms (250..=650ms) spawns the recovering Valkey instance.
+                delay_ms = 80;
+            }
+            FaultClass::PartitionSym | FaultClass::PartitionAsym => {
+                if !atoms.is_empty() && rng_pct(rng, 35) {
+                    let parent = &atoms[rng_usize(rng, atoms.len())];
+                    trigger = AtomTrigger::AtomChain {
+                        ref_id: parent.id,
+                        on: ChainPoint::Fire,
+                    };
+                    delay_ms = rng_range_u64(rng, 20, 150);
+                }
+            }
+            FaultClass::ForceFullresync => {
+                let replica_idx = 1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32);
+                target_ref = FaultNodeRef::Node {
+                    node_id: node_id_for_index(replica_idx),
+                };
+                let at_ms = rng_range_u64(
+                    rng,
+                    fault_start,
+                    fault_start.saturating_add(650).min(cutoff),
+                );
+                trigger = AtomTrigger::Time { at_ms };
+            }
+            FaultClass::RolePromotion => {
+                target_ref = FaultNodeRef::CurrentRole {
+                    role: InitialRole::Primary,
+                };
+                if !atoms.is_empty() && rng_pct(rng, 40) {
+                    let parent = &atoms[rng_usize(rng, atoms.len())];
+                    let chain_end = parent.action.has_bounded_lifecycle() && rng_pct(rng, 50);
+                    trigger = AtomTrigger::AtomChain {
+                        ref_id: parent.id,
+                        on: if chain_end {
+                            ChainPoint::End
+                        } else {
+                            ChainPoint::Fire
+                        },
+                    };
+                    delay_ms = rng_range_u64(rng, 60, 200);
+                }
+            }
+        }
+
+        // Build concrete FaultAction for this FaultClass.
+        let action = match fc {
+            FaultClass::BackgroundSave => FaultAction::ValkeyAdmin {
+                target: target_ref,
+                settle_sensitive: false,
+                bind_to_current_run_id: false,
+                pipeline: vec![vec!["BGSAVE".to_owned()]],
+                undo_after_ms: None,
+                quiesce_undo: None,
+            },
+            FaultClass::BackgroundRewrite => FaultAction::ValkeyAdmin {
+                target: target_ref,
+                settle_sensitive: false,
+                bind_to_current_run_id: false,
+                pipeline: vec![vec!["BGREWRITEAOF".to_owned()]],
+                undo_after_ms: None,
+                quiesce_undo: None,
+            },
+            FaultClass::DiskStall => {
+                let (ops, path_glob, holds_sync) = if topo.initial_appendonly {
+                    if rng_pct(rng, 70) {
+                        (
+                            vec![DiskOpKind::Fdatasync, DiskOpKind::Fsync],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                            true,
+                        )
+                    } else {
+                        (
+                            vec![DiskOpKind::Write, DiskOpKind::Fdatasync],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                            true,
+                        )
+                    }
+                } else {
+                    (
+                        vec![DiskOpKind::Write, DiskOpKind::Fsync],
+                        "temp-*.rdb".to_owned(),
+                        true,
+                    )
+                };
+                let release_order = *rng_choose(
+                    rng,
+                    &[
+                        ReleaseOrder::Fifo,
+                        ReleaseOrder::Lifo,
+                        ReleaseOrder::SeededShuffle,
+                    ],
+                );
+                let release_ms = rng_range_u64(rng, 180, 550);
+                disk_stall_id = Some(atom_id);
+                disk_stall_fdatasync = holds_sync;
+                FaultAction::DiskStall {
+                    target: target_ref,
+                    ops,
+                    path_glob,
+                    release_ms,
+                    release_order,
+                    permanent: false,
+                }
+            }
+            FaultClass::DiskDelay => {
+                let (ops, path_glob) = if topo.initial_appendonly {
+                    (
+                        vec![DiskOpKind::Write, DiskOpKind::Fdatasync],
+                        "appendonlydir/*".to_owned(),
+                    )
+                } else {
+                    (
+                        vec![DiskOpKind::Write, DiskOpKind::Fsync],
+                        "*.rdb".to_owned(),
+                    )
+                };
+                let min_us = rng_range_u64(rng, 2_000, 12_000);
+                let max_us = rng_range_u64(rng, min_us, 45_000);
+                let duration_ms = rng_range_u64(rng, 400, 1200);
+                FaultAction::DiskDelay {
+                    target: target_ref,
+                    ops,
+                    path_glob,
+                    min_us,
+                    max_us,
+                    duration_ms,
+                }
+            }
+            FaultClass::DiskErrno => {
+                let errno = if rng_pct(rng, 50) {
+                    InjectedErrno::Eio
+                } else {
+                    InjectedErrno::Enospc
+                };
+                // Respect Stock Bug 2 caveat: never inject FsyncDir EIO on appendonlydir during
+                // BGREWRITEAOF unless explicitly requested by profile.allow_fsync_dir_eio_during_bgrewrite.
+                let (ops, path_glob) = if bg_op == "bgrewriteaof"
+                    && profile.allow_fsync_dir_eio_during_bgrewrite
+                    && rng_pct(rng, 50)
+                {
+                    (vec![DiskOpKind::FsyncDir], "appendonlydir".to_owned())
+                } else if !topo.initial_appendonly || bg_op == "bgsave" {
+                    let roll = rng_below(rng, 100);
+                    if roll < 35 {
+                        (vec![DiskOpKind::Write], "temp-*.rdb".to_owned())
+                    } else if roll < 60 {
+                        (vec![DiskOpKind::Fsync], "temp-*.rdb".to_owned())
+                    } else if roll < 75 {
+                        (vec![DiskOpKind::Open], "temp-*.rdb".to_owned())
+                    } else if roll < 90 {
+                        (vec![DiskOpKind::Rename], "dump.rdb".to_owned())
+                    } else {
+                        (vec![DiskOpKind::Read], "dump.rdb".to_owned())
+                    }
+                } else {
+                    // Guard clean sweeps against upstream Valkey 9.2.0 Bug #7
+                    // (`src/aof.c:1199-1219,1401-1402`, `src/bio.c:300-304`, `src/server.c:5428-5432`):
+                    // a single failed `fdatasync` on `appendonlydir/*.incr.aof` under non-`always`
+                    // (`everysec`) persistence leaves `aof_last_incr_fsync_offset == aof_last_incr_size`
+                    // and `aof_bio_fsync_status = C_ERR`, deadlocking all writes into `-MISCONF`
+                    // forever (and with `DiscardDirtyPages`, hits Bug #5). Keep `Fdatasync` on
+                    // strict `appendfsync=always` (which fails closed with `exit(1)` and recovers
+                    // cleanly) or when either Bug #7 or Bug #5 opt-in flag is enabled.
+                    let allow_aof_incr_fsync_errno = !may_be_non_always
+                        || profile.allow_everysec_fsync_misconf_deadlock_bug
+                        || profile.allow_everysec_fsync_discard_dirty_bug;
+                    let roll = rng_below(rng, 100);
+                    if roll < 30 {
+                        (
+                            vec![DiskOpKind::Write],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                        )
+                    } else if roll < 55 && allow_aof_incr_fsync_errno {
+                        (
+                            vec![DiskOpKind::Fdatasync],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                        )
+                    } else if roll < 55 {
+                        (
+                            vec![DiskOpKind::Write],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                        )
+                    } else if roll < 70 {
+                        let glob = if rng_pct(rng, 50) {
+                            "appendonlydir/*.incr.aof"
+                        } else {
+                            "appendonlydir/*.base.*"
+                        };
+                        (vec![DiskOpKind::Unlink], glob.to_owned())
+                    } else if roll < 85 {
+                        let glob = if rng_pct(rng, 50) {
+                            "appendonlydir/*.base.*"
+                        } else {
+                            "appendonlydir/appendonly.aof.manifest"
+                        };
+                        (vec![DiskOpKind::Rename], glob.to_owned())
+                    } else {
+                        let glob = if rng_pct(rng, 50) {
+                            "temp-rewriteaof*"
+                        } else {
+                            "appendonlydir/temp-*"
+                        };
+                        (vec![DiskOpKind::Open], glob.to_owned())
+                    }
+                };
+                let short_write_bytes = if ops.as_slice() == [DiskOpKind::Write] && rng_pct(rng, 25)
+                {
+                    Some(rng_range_u64(rng, 1, 64) as u32)
+                } else {
+                    None
+                };
+                let supports_discard_dirty = ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        DiskOpKind::Write | DiskOpKind::Fsync | DiskOpKind::Fdatasync
+                    )
+                });
+                // Guard clean sweeps against upstream Valkey 9.2.0 Bug #5 (`src/bio.c:296-311`,
+                // `src/server.c:5420-5436`): discarding dirty pages on a failed `everysec`
+                // `BIO_AOF_FSYNC` lets the next `fdatasync()` succeed and reset
+                // `aof_bio_fsync_status = C_OK`, excising a silent mid-AOF hole.
+                let is_aof_incr_fsync = topo.initial_appendonly
+                    && path_glob.contains(".incr.aof")
+                    && ops
+                        .iter()
+                        .any(|op| matches!(op, DiskOpKind::Fdatasync | DiskOpKind::Fsync));
+                let block_everysec_fsync_discard_dirty = !profile
+                    .allow_everysec_fsync_discard_dirty_bug
+                    && is_aof_incr_fsync
+                    && may_be_non_always;
+                let discard_pct = if profile.allow_everysec_fsync_discard_dirty_bug
+                    && is_aof_incr_fsync
+                    && may_be_non_always
+                {
+                    70
+                } else {
+                    40
+                };
+                let error_dirty_behavior = if short_write_bytes.is_none()
+                    && supports_discard_dirty
+                    && !block_everysec_fsync_discard_dirty
+                    && rng_pct(rng, discard_pct)
+                {
+                    ErrorDirtyBehavior::DiscardDirtyPages
+                } else {
+                    ErrorDirtyBehavior::RetainDirty
+                };
+                FaultAction::DiskErrno {
+                    target: target_ref,
+                    ops,
+                    path_glob,
+                    errno,
+                    count: 1,
+                    error_dirty_behavior,
+                    short_write_bytes,
+                }
+            }
+            FaultClass::RecoveryIoError => {
+                let mut errno = if rng_pct(rng, 75) {
+                    InjectedErrno::Eio
+                } else {
+                    InjectedErrno::Enospc
+                };
+                let (ops, path_glob, count) = if !topo.initial_appendonly {
+                    if rng_pct(rng, 50) {
+                        (vec![DiskOpKind::Open], "dump.rdb".to_owned(), 1)
+                    } else {
+                        (vec![DiskOpKind::Read], "dump.rdb".to_owned(), 1)
+                    }
+                } else if profile.allow_manifest_stat_eio_bug && rng_pct(rng, 50) {
+                    errno = InjectedErrno::Eio;
+                    let glob = if rng_pct(rng, 50) {
+                        "appendonlydir/appendonly.aof.manifest"
+                    } else {
+                        "appendonlydir"
+                    };
+                    (vec![DiskOpKind::Stat], glob.to_owned(), 1)
+                } else {
+                    match rng_below(rng, 5) {
+                        0 => (
+                            vec![DiskOpKind::Open],
+                            "appendonlydir/appendonly.aof.manifest".to_owned(),
+                            1,
+                        ),
+                        1 => (
+                            vec![DiskOpKind::Read],
+                            "appendonlydir/appendonly.aof.manifest".to_owned(),
+                            1,
+                        ),
+                        2 => (
+                            vec![DiskOpKind::Open],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                            1,
+                        ),
+                        3 => (
+                            vec![DiskOpKind::Read],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                            2,
+                        ),
+                        _ => (
+                            vec![DiskOpKind::Open],
+                            "appendonlydir/*.base.*".to_owned(),
+                            1,
+                        ),
+                    }
+                };
+                FaultAction::DiskErrno {
+                    target: target_ref,
+                    ops,
+                    path_glob,
+                    errno,
+                    count,
+                    error_dirty_behavior: ErrorDirtyBehavior::RetainDirty,
+                    short_write_bytes: None,
+                }
+            }
+            FaultClass::CrashDrop => FaultAction::Crash {
+                target: target_ref,
+                crash_policy: CrashPolicy::Drop,
+                restart_after_ms: Some(rng_range_u64(rng, 250, 650)),
+            },
+            FaultClass::CrashLand => FaultAction::Crash {
+                target: target_ref,
+                crash_policy: CrashPolicy::Land,
+                restart_after_ms: Some(rng_range_u64(rng, 250, 650)),
+            },
+            FaultClass::CrashUnsyncedPrefix => FaultAction::Crash {
+                target: target_ref,
+                crash_policy: CrashPolicy::UnsyncedPrefix,
+                restart_after_ms: Some(rng_range_u64(rng, 250, 650)),
+            },
+            FaultClass::ProcessPause => FaultAction::ProcessPause {
+                target: target_ref,
+                duration_ms: rng_range_u64(rng, 150, 550),
+                freeze_monotonic: rng_pct(rng, 50),
+            },
+            FaultClass::ClockJump => {
+                let clock = *rng_choose(
+                    rng,
+                    &[
+                        ClockTarget::Realtime,
+                        ClockTarget::Monotonic,
+                        ClockTarget::Both,
+                    ],
+                );
+                // Strictly non-negative delta_us for Monotonic / Both per validate_schedule!
+                let delta_us: i64 = match clock {
+                    ClockTarget::Realtime => {
+                        let mag = rng_range_u64(rng, 100_000, 2_000_000) as i64;
+                        if rng_pct(rng, 60) {
+                            mag
+                        } else {
+                            -mag
+                        }
+                    }
+                    ClockTarget::Monotonic | ClockTarget::Both => {
+                        rng_range_u64(rng, 100_000, 2_000_000) as i64
+                    }
+                };
+                FaultAction::ClockJump {
+                    target: target_ref,
+                    clock,
+                    delta_us,
+                }
+            }
+            FaultClass::ClockSkew => {
+                // Strictly Realtime or Both (never Monotonic) and ppm >= -500_000 per validate_schedule!
+                let clock = if rng_pct(rng, 60) {
+                    ClockTarget::Realtime
+                } else {
+                    ClockTarget::Both
+                };
+                let ppm_choices: &[i32] = &[-250_000, -100_000, -50_000, 50_000, 150_000, 300_000];
+                let ppm = *rng_choose(rng, ppm_choices);
+                FaultAction::ClockSkew {
+                    target: target_ref,
+                    clock,
+                    ppm,
+                    duration_ms: rng_range_u64(rng, 500, 1400),
+                }
+            }
+            FaultClass::AdminReconfig => {
+                if !used_extra_action
+                    && !profile.extra_director_actions.is_empty()
+                    && rng_pct(rng, 50)
+                {
+                    used_extra_action = true;
+                    let extra = rng_choose(rng, &profile.extra_director_actions);
+                    if pipeline_may_set_fsync_non_always(&extra.pipeline) {
+                        may_toggle_fsync_non_always = true;
+                    }
+                    if pipeline_may_set_preamble_no(&extra.pipeline)
+                        || extra
+                            .quiesce_undo
+                            .as_deref()
+                            .is_some_and(pipeline_may_set_preamble_no)
+                    {
+                        may_set_preamble_no = true;
+                    }
+                    if pipeline_may_trigger_aof_rewrite(&extra.pipeline)
+                        || extra
+                            .quiesce_undo
+                            .as_deref()
+                            .is_some_and(pipeline_may_trigger_aof_rewrite)
+                    {
+                        may_trigger_aof_rewrite = true;
+                    }
+                    FaultAction::ValkeyAdmin {
+                        target: target_ref,
+                        settle_sensitive: extra.settle_sensitive,
+                        bind_to_current_run_id: extra.bind_to_current_run_id,
+                        pipeline: extra.pipeline.clone(),
+                        undo_after_ms: extra.undo_after_ms,
+                        quiesce_undo: extra.quiesce_undo.clone(),
+                    }
+                } else if !topo.initial_appendonly {
+                    match rng_below(rng, 3) {
+                        0 => FaultAction::ValkeyAdmin {
+                            target: target_ref,
+                            settle_sensitive: false,
+                            bind_to_current_run_id: false,
+                            pipeline: vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "rdbcompression".to_owned(),
+                                "no".to_owned(),
+                            ]],
+                            undo_after_ms: Some(rng_range_u64(rng, 600, 1400)),
+                            quiesce_undo: Some(vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "rdbcompression".to_owned(),
+                                "yes".to_owned(),
+                            ]]),
+                        },
+                        1 => FaultAction::ValkeyAdmin {
+                            target: target_ref,
+                            settle_sensitive: false,
+                            bind_to_current_run_id: false,
+                            pipeline: vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "save".to_owned(),
+                                "1 1".to_owned(),
+                            ]],
+                            undo_after_ms: Some(rng_range_u64(rng, 700, 1500)),
+                            quiesce_undo: Some(vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "save".to_owned(),
+                                String::new(),
+                            ]]),
+                        },
+                        _ => FaultAction::ValkeyAdmin {
+                            target: target_ref,
+                            settle_sensitive: false,
+                            bind_to_current_run_id: false,
+                            pipeline: vec![vec!["SAVE".to_owned()]],
+                            undo_after_ms: None,
+                            quiesce_undo: None,
+                        },
+                    }
+                } else {
+                    // Guard clean sweeps against upstream Valkey 9.2.0 U3 (`CONFIG SET appendonly no`
+                    // combined with `BGREWRITEAOF` leaves stale/doomed `1.incr.aof` across restart).
+                    let can_toggle_aof_off =
+                        bg_op != "bgrewriteaof" || profile.allow_aof_off_rewrite_stale_incr_bug;
+                    let force_u3 = profile.allow_aof_off_rewrite_stale_incr_bug
+                        && bg_op == "bgrewriteaof"
+                        && rng_pct(rng, 55);
+                    let roll = rng_below(rng, 100);
+                    let aof_off_threshold =
+                        if topo.persistence_mode == PersistenceMode::DynamicToggle {
+                            35
+                        } else {
+                            15
+                        };
+                    if force_u3 || (can_toggle_aof_off && roll < aof_off_threshold) {
+                        may_toggle_fsync_non_always = true;
+                        may_trigger_aof_rewrite = true;
+                        let undo_after_ms = if rng_pct(rng, 55) {
+                            Some(rng_range_u64(rng, 700, 1500))
+                        } else {
+                            None
+                        };
+                        FaultAction::ValkeyAdmin {
+                            target: target_ref,
+                            settle_sensitive: false,
+                            bind_to_current_run_id: false,
+                            pipeline: vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "appendonly".to_owned(),
+                                "no".to_owned(),
+                            ]],
+                            undo_after_ms,
+                            quiesce_undo: Some(vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "appendonly".to_owned(),
+                                "yes".to_owned(),
+                            ]]),
+                        }
+                    } else if roll < aof_off_threshold + 15 {
+                        FaultAction::ValkeyAdmin {
+                            target: target_ref,
+                            settle_sensitive: false,
+                            bind_to_current_run_id: false,
+                            pipeline: vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "aof-disable-auto-gc".to_owned(),
+                                "yes".to_owned(),
+                            ]],
+                            undo_after_ms: if rng_pct(rng, 50) {
+                                Some(rng_range_u64(rng, 700, 1500))
+                            } else {
+                                None
+                            },
+                            quiesce_undo: Some(vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "aof-disable-auto-gc".to_owned(),
+                                "no".to_owned(),
+                            ]]),
+                        }
+                    } else if roll < aof_off_threshold + 30 {
+                        let initial_preamble = topo
+                            .valkey_config
+                            .get("aof-use-rdb-preamble")
+                            .and_then(|v| v.last())
+                            .map(|s| s.as_str())
+                            .unwrap_or("yes");
+                        let next_preamble = if initial_preamble == "yes" {
+                            "no"
+                        } else {
+                            "yes"
+                        };
+                        if next_preamble == "no" {
+                            may_set_preamble_no = true;
+                        }
+                        FaultAction::ValkeyAdmin {
+                            target: target_ref,
+                            settle_sensitive: false,
+                            bind_to_current_run_id: false,
+                            pipeline: vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "aof-use-rdb-preamble".to_owned(),
+                                next_preamble.to_owned(),
+                            ]],
+                            undo_after_ms: Some(rng_range_u64(rng, 700, 1500)),
+                            quiesce_undo: Some(vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "aof-use-rdb-preamble".to_owned(),
+                                initial_preamble.to_owned(),
+                            ]]),
+                        }
+                    } else {
+                        let base = topo.initial_appendfsync.as_str();
+                        let can_set_always =
+                            profile.allow_io_threads_fsync_always_bug || topo.io_threads == 1;
+                        let next_mode = if base == "always" {
+                            may_toggle_fsync_non_always = true;
+                            if rng_pct(rng, 70) {
+                                "everysec"
+                            } else {
+                                "no"
+                            }
+                        } else if can_set_always && rng_pct(rng, 65) {
+                            "always"
+                        } else {
+                            may_toggle_fsync_non_always = true;
+                            "no"
+                        };
+                        let undo_after_ms = if rng_pct(rng, 50) {
+                            Some(rng_range_u64(rng, 700, 1500))
+                        } else {
+                            None
+                        };
+                        FaultAction::ValkeyAdmin {
+                            target: target_ref,
+                            settle_sensitive: false,
+                            bind_to_current_run_id: false,
+                            pipeline: vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "appendfsync".to_owned(),
+                                next_mode.to_owned(),
+                            ]],
+                            undo_after_ms,
+                            quiesce_undo: Some(vec![vec![
+                                "CONFIG".to_owned(),
+                                "SET".to_owned(),
+                                "appendfsync".to_owned(),
+                                base.to_owned(),
+                            ]]),
+                        }
+                    }
+                }
+            }
+            FaultClass::ClientChurn => {
+                let directive = match rng_below(rng, 3) {
+                    0 => ClientDirectiveSpec::LoadBurst {
+                        pool_id: Some(WRITER_POOL_ID.to_owned()),
+                        duration_ms: rng_range_u64(rng, 400, 900),
+                    },
+                    1 => ClientDirectiveSpec::ForcePipeline {
+                        pool_id: Some(WRITER_POOL_ID.to_owned()),
+                        depth: rng_range_u64(rng, 3, 6) as u8,
+                        count: rng_range_u64(rng, 4, 10) as u32,
+                    },
+                    _ => ClientDirectiveSpec::AbruptDisconnect {
+                        pool_id: Some(WRITER_POOL_ID.to_owned()),
+                        mechanism: DisconnectMechanism::CloseFin,
+                        count: rng_range_u64(rng, 1, 3) as u32,
+                    },
+                };
+                FaultAction::ClientDirective { directive }
+            }
+            FaultClass::PartitionSym => {
+                let replica_idx = 1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32);
+                let replica_id = node_id_for_index(replica_idx);
+                let mode = if rng_pct(rng, 70) {
+                    PartitionDropMode::Blackhole
+                } else {
+                    PartitionDropMode::RejectEconnreset
+                };
+                let port_filter = if rng_pct(rng, 70) {
+                    PortFilter::DataPort
+                } else {
+                    PortFilter::All
+                };
+                let links = match rng_below(rng, 3) {
+                    0 => vec![PartitionLinkRule {
+                        src: PartitionEndpoint::Node {
+                            node_id: NODE_ID.to_owned(),
+                        },
+                        dst: PartitionEndpoint::Node {
+                            node_id: replica_id,
+                        },
+                        direction: LinkDirection::Symmetric,
+                        mode,
+                        port_filter,
+                    }],
+                    1 => vec![
+                        PartitionLinkRule {
+                            src: PartitionEndpoint::Node {
+                                node_id: NODE_ID.to_owned(),
+                            },
+                            dst: PartitionEndpoint::Node {
+                                node_id: replica_id.clone(),
+                            },
+                            direction: LinkDirection::Symmetric,
+                            mode,
+                            port_filter: port_filter.clone(),
+                        },
+                        PartitionLinkRule {
+                            src: PartitionEndpoint::ClientHost,
+                            dst: PartitionEndpoint::Node {
+                                node_id: replica_id,
+                            },
+                            direction: LinkDirection::Symmetric,
+                            mode,
+                            port_filter,
+                        },
+                    ],
+                    _ => vec![PartitionLinkRule {
+                        src: PartitionEndpoint::ClientHost,
+                        dst: PartitionEndpoint::Node {
+                            node_id: if rng_pct(rng, 50) {
+                                NODE_ID.to_owned()
+                            } else {
+                                replica_id
+                            },
+                        },
+                        direction: LinkDirection::Symmetric,
+                        mode,
+                        port_filter,
+                    }],
+                };
+                FaultAction::NetworkPartition {
+                    links,
+                    duration_ms: rng_range_u64(rng, 450, 1200),
+                }
+            }
+            FaultClass::PartitionAsym => {
+                let replica_idx = 1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32);
+                let replica_id = node_id_for_index(replica_idx);
+                let mode = if rng_pct(rng, 70) {
+                    PartitionDropMode::Blackhole
+                } else {
+                    PartitionDropMode::RejectEconnreset
+                };
+                let port_filter = if rng_pct(rng, 70) {
+                    PortFilter::DataPort
+                } else {
+                    PortFilter::All
+                };
+                let (src, dst) = match rng_below(rng, 3) {
+                    0 => (
+                        PartitionEndpoint::Node {
+                            node_id: NODE_ID.to_owned(),
+                        },
+                        PartitionEndpoint::Node {
+                            node_id: replica_id,
+                        },
+                    ),
+                    1 => (
+                        PartitionEndpoint::Node {
+                            node_id: replica_id,
+                        },
+                        PartitionEndpoint::Node {
+                            node_id: NODE_ID.to_owned(),
+                        },
+                    ),
+                    _ => (
+                        PartitionEndpoint::ClientHost,
+                        PartitionEndpoint::Node {
+                            node_id: replica_id,
+                        },
+                    ),
+                };
+                FaultAction::NetworkPartition {
+                    links: vec![PartitionLinkRule {
+                        src,
+                        dst,
+                        direction: LinkDirection::OutboundOnly,
+                        mode,
+                        port_filter,
+                    }],
+                    duration_ms: rng_range_u64(rng, 400, 1000),
+                }
+            }
+            FaultClass::ForceFullresync => FaultAction::ValkeyAdmin {
+                target: target_ref,
+                settle_sensitive: false,
+                bind_to_current_run_id: false,
+                pipeline: vec![
+                    vec!["REPLICAOF".to_owned(), "NO".to_owned(), "ONE".to_owned()],
+                    vec![
+                        "REPLICAOF".to_owned(),
+                        NODE_IP.to_owned(),
+                        NODE_PORT.to_string(),
+                    ],
+                ],
+                undo_after_ms: None,
+                quiesce_undo: None,
+            },
+            FaultClass::RolePromotion => {
+                let promote_idx = 1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32);
+                let promote_ip = node_ip_for_index(promote_idx);
+                FaultAction::ValkeyAdmin {
+                    target: target_ref,
+                    settle_sensitive: true,
+                    bind_to_current_run_id: false,
+                    pipeline: vec![vec![
+                        "FAILOVER".to_owned(),
+                        "TO".to_owned(),
+                        promote_ip,
+                        NODE_PORT.to_string(),
+                        "TIMEOUT".to_owned(),
+                        "600".to_owned(),
+                    ]],
+                    undo_after_ms: None,
+                    quiesce_undo: None,
+                }
+            }
+        };
+
+        // Recompute exact cutoff based on the realized action's settle sensitivity.
+        let eff_cutoff = if action.is_settle_sensitive() || fc == FaultClass::DiskErrno {
+            settle_deadline.min(non_settle_deadline)
+        } else {
+            non_settle_deadline
+        };
+        let max_until = eff_cutoff.saturating_sub(delay_ms).max(fault_start);
+        if max_until == fault_start {
+            delay_ms = 0;
+        }
+        let max_until = eff_cutoff.saturating_sub(delay_ms).max(fault_start);
+
+        let window = match &mut trigger {
+            AtomTrigger::Time { at_ms } => {
+                *at_ms = (*at_ms).clamp(fault_start, max_until);
+                let after_ms = (*at_ms).saturating_sub(100).max(fault_start);
+                let until_ms = (*at_ms).saturating_add(200).min(max_until);
+                AtomWindow {
+                    after_ms,
+                    until_ms: until_ms.max(*at_ms),
+                    delay_ms,
+                }
+            }
+            _ => AtomWindow {
+                after_ms: fault_start,
+                until_ms: max_until,
+                delay_ms,
+            },
+        };
+
+        atoms.push(FaultAtom {
+            id: atom_id,
+            rng_seed,
+            trigger,
+            window,
+            action,
+        });
+    }
+
+    let mut active_fault_classes: Vec<FaultClass> = chosen_set.into_iter().collect();
+    active_fault_classes.sort();
+
+    FaultPlan {
+        bg_op,
+        active_fault_classes,
+        atoms,
+        may_toggle_fsync_non_always,
+        may_set_preamble_no,
+        may_trigger_aof_rewrite,
+    }
+}
+
+fn pipeline_may_set_fsync_non_always(pipeline: &[Vec<String>]) -> bool {
+    for cmd in pipeline {
+        if cmd.len() >= 4
+            && cmd[0].eq_ignore_ascii_case("CONFIG")
+            && cmd[1].eq_ignore_ascii_case("SET")
+        {
+            let mut i = 2;
+            while i + 1 < cmd.len() {
+                if (cmd[i].eq_ignore_ascii_case("appendfsync")
+                    && !cmd[i + 1].eq_ignore_ascii_case("always"))
+                    || (cmd[i].eq_ignore_ascii_case("appendonly")
+                        && cmd[i + 1].eq_ignore_ascii_case("no"))
+                {
+                    return true;
+                }
+                i += 2;
+            }
+        }
+    }
+    false
+}
+
+fn pipeline_may_set_preamble_no(pipeline: &[Vec<String>]) -> bool {
+    for cmd in pipeline {
+        if cmd.len() >= 4
+            && cmd[0].eq_ignore_ascii_case("CONFIG")
+            && cmd[1].eq_ignore_ascii_case("SET")
+        {
+            let mut i = 2;
+            while i + 1 < cmd.len() {
+                if cmd[i].eq_ignore_ascii_case("aof-use-rdb-preamble")
+                    && cmd[i + 1].eq_ignore_ascii_case("no")
+                {
+                    return true;
+                }
+                i += 2;
+            }
+        }
+    }
+    false
+}
+
+fn pipeline_may_trigger_aof_rewrite(pipeline: &[Vec<String>]) -> bool {
+    for cmd in pipeline {
+        if cmd
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case("BGREWRITEAOF"))
+        {
+            return true;
+        }
+        if cmd.len() >= 4
+            && cmd[0].eq_ignore_ascii_case("CONFIG")
+            && cmd[1].eq_ignore_ascii_case("SET")
+        {
+            let mut i = 2;
+            while i + 1 < cmd.len() {
+                if cmd[i].eq_ignore_ascii_case("appendonly") {
+                    return true;
+                }
+                i += 2;
+            }
+        }
+    }
+    false
+}
+
+fn lit(val: &str) -> ArgExpr {
+    ArgExpr::Lit {
+        val: val.to_owned(),
+    }
+}
+
+fn key_expr(ks: &str) -> ArgExpr {
+    ArgExpr::Key {
+        keyspace: ks.to_owned(),
+        bind: None,
+        same_slot_as: None,
+        distinct_from: None,
+    }
+}
+
+fn key_bind(ks: &str, bind: &str) -> ArgExpr {
+    ArgExpr::Key {
+        keyspace: ks.to_owned(),
+        bind: Some(bind.to_owned()),
+        same_slot_as: None,
+        distinct_from: None,
+    }
+}
+
+fn key_distinct(ks: &str, distinct_from: &str) -> ArgExpr {
+    ArgExpr::Key {
+        keyspace: ks.to_owned(),
+        bind: None,
+        same_slot_as: None,
+        distinct_from: Some(distinct_from.to_owned()),
+    }
+}
+
+fn val_expr(gen: &str) -> ArgExpr {
+    ArgExpr::Val {
+        gen: gen.to_owned(),
+    }
+}
+
+fn single_tpl(
+    id: &str,
+    mutates_state_hint: bool,
+    pipeline_eligible: bool,
+    argv: Vec<ArgExpr>,
+) -> CommandTemplate {
+    CommandTemplate {
+        id: id.to_owned(),
+        mode: TemplateMode::Single,
+        mutates_state_hint,
+        pipeline_eligible,
+        argv,
+        watch_keys: Vec::new(),
+        sub_commands: Vec::new(),
+    }
+}
+
+fn build_workload_spec(
+    opts: &GenOptions,
+    topo: &TopoChoice,
+    faults: &FaultPlan,
+    timing: &TimingParams,
+    is_smoke: bool,
+    rng: &mut ChaCha8Rng,
+) -> WorkloadSpec {
+    // 1. Swarm-select 2..=6 active data types, always including String.
+    let mut optional_types = vec![
+        KeyDataType::IntCounter,
+        KeyDataType::List,
+        KeyDataType::Hash,
+        KeyDataType::Set,
+        KeyDataType::ZSet,
+        KeyDataType::Stream,
+    ];
+    rng_shuffle(rng, &mut optional_types);
+    let extra_type_count = if is_smoke {
+        rng_range_u64(rng, 1, 3) as usize
+    } else {
+        rng_range_u64(rng, 1, 5) as usize
+    };
+    let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
+    active_types.extend(optional_types.into_iter().take(extra_type_count));
+
+    // 2. Build disjoint keyspaces (all count >= 2 for distinct_from validity, disjoint from preload `p:`).
+    let mut keyspaces: Vec<KeyspaceSpec> = Vec::new();
+    let has_type = |ty: KeyDataType| active_types.contains(&ty);
+
+    keyspaces.push(KeyspaceSpec {
+        id: "ks_str".to_owned(),
+        data_type: KeyDataType::String,
+        prefix: "s:".to_owned(),
+        count: rng_range_u64(rng, 8, 20) as u32,
+        hot_key_bias_pct: rng_range_u64(rng, 20, 45) as u8,
+        slot_spec: KeySlotSpec::Untagged,
+    });
+    if has_type(KeyDataType::IntCounter) {
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_cnt".to_owned(),
+            data_type: KeyDataType::IntCounter,
+            prefix: "c:".to_owned(),
+            count: rng_range_u64(rng, 4, 12) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 20, 45) as u8,
+            slot_spec: KeySlotSpec::Untagged,
+        });
+    }
+    if has_type(KeyDataType::List) {
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_list".to_owned(),
+            data_type: KeyDataType::List,
+            prefix: "l:".to_owned(),
+            count: rng_range_u64(rng, 4, 10) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 15, 40) as u8,
+            slot_spec: KeySlotSpec::Untagged,
+        });
+    }
+    if has_type(KeyDataType::Hash) {
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_hash".to_owned(),
+            data_type: KeyDataType::Hash,
+            prefix: "h:".to_owned(),
+            count: rng_range_u64(rng, 4, 10) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 15, 40) as u8,
+            slot_spec: KeySlotSpec::Untagged,
+        });
+    }
+    if has_type(KeyDataType::Set) {
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_set".to_owned(),
+            data_type: KeyDataType::Set,
+            prefix: "set:".to_owned(),
+            count: rng_range_u64(rng, 4, 10) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 15, 40) as u8,
+            slot_spec: KeySlotSpec::Untagged,
+        });
+    }
+    if has_type(KeyDataType::ZSet) {
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_zset".to_owned(),
+            data_type: KeyDataType::ZSet,
+            prefix: "z:".to_owned(),
+            count: rng_range_u64(rng, 4, 10) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 15, 40) as u8,
+            slot_spec: KeySlotSpec::Untagged,
+        });
+    }
+    if has_type(KeyDataType::Stream) {
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_stream".to_owned(),
+            data_type: KeyDataType::Stream,
+            prefix: "st:".to_owned(),
+            count: rng_range_u64(rng, 2, 6) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 15, 35) as u8,
+            slot_spec: KeySlotSpec::Untagged,
+        });
+    }
+
+    // 3. Value generators (strictly deterministic integer / fixed-decimal / tagged ASCII).
+    let mut value_generators: BTreeMap<String, ValueGenSpec> = BTreeMap::new();
+    value_generators.insert(
+        "v_small".to_owned(),
+        ValueGenSpec::TaggedAscii {
+            min_bytes: 16,
+            max_bytes: 48,
+        },
+    );
+    value_generators.insert(
+        "v_medium".to_owned(),
+        ValueGenSpec::TaggedAscii {
+            min_bytes: 48,
+            max_bytes: 192,
+        },
+    );
+    value_generators.insert(
+        "v_int".to_owned(),
+        ValueGenSpec::IntRange { min: -25, max: 25 },
+    );
+    value_generators.insert(
+        "v_score".to_owned(),
+        ValueGenSpec::FixedDecimal {
+            min_scaled: -5000,
+            max_scaled: 5000,
+            scale: 2,
+        },
+    );
+    value_generators.insert(
+        "v_zincr".to_owned(),
+        ValueGenSpec::EnumSet {
+            values: vec![
+                "-2.5".to_owned(),
+                "-1.25".to_owned(),
+                "-0.5".to_owned(),
+                "0.25".to_owned(),
+                "0.5".to_owned(),
+                "1.25".to_owned(),
+                "2.5".to_owned(),
+            ],
+        },
+    );
+    value_generators.insert(
+        "v_member".to_owned(),
+        ValueGenSpec::EnumSet {
+            values: (0..8).map(|i| format!("m{i}")).collect(),
+        },
+    );
+    value_generators.insert(
+        "v_list_elem".to_owned(),
+        ValueGenSpec::EnumSet {
+            values: (0..6).map(|i| format!("e{i}")).collect(),
+        },
+    );
+    value_generators.insert(
+        "v_stream_val".to_owned(),
+        ValueGenSpec::TaggedAscii {
+            min_bytes: 12,
+            max_bytes: 32,
+        },
+    );
+
+    // 4. Command templates (100% supported by both sim-client and dst-oracle kv_model).
+    let mut templates: Vec<CommandTemplate> = Vec::new();
+    let mut writer_weights: Vec<TemplateWeight> = Vec::new();
+    let mut reader_weights: Vec<TemplateWeight> = Vec::new();
+
+    let mut add_tpl = |tpl: CommandTemplate, w_writer: u32, w_reader: u32| {
+        let id = tpl.id.clone();
+        templates.push(tpl);
+        if w_writer > 0 {
+            writer_weights.push(TemplateWeight {
+                template_id: id.clone(),
+                weight: w_writer,
+            });
+        }
+        if w_reader > 0 {
+            reader_weights.push(TemplateWeight {
+                template_id: id,
+                weight: w_reader,
+            });
+        }
+    };
+
+    // String + TTL + multi-key + multi-DB + MultiExec (always present).
+    add_tpl(
+        single_tpl(
+            "str_set",
+            true,
+            true,
+            vec![lit("SET"), key_expr("ks_str"), val_expr("v_small")],
+        ),
+        24,
+        0,
+    );
+    add_tpl(
+        single_tpl(
+            "str_set_px",
+            true,
+            true,
+            vec![
+                lit("SET"),
+                key_expr("ks_str"),
+                val_expr("v_medium"),
+                lit("PX"),
+                ArgExpr::Int {
+                    min: 1500,
+                    max: 5000,
+                },
+            ],
+        ),
+        14,
+        0,
+    );
+    add_tpl(
+        single_tpl(
+            "str_set_nx",
+            true,
+            true,
+            vec![
+                lit("SET"),
+                key_expr("ks_str"),
+                val_expr("v_small"),
+                lit("NX"),
+            ],
+        ),
+        6,
+        0,
+    );
+    add_tpl(
+        single_tpl(
+            "str_set_get",
+            true,
+            true,
+            vec![
+                lit("SET"),
+                key_expr("ks_str"),
+                val_expr("v_small"),
+                lit("GET"),
+            ],
+        ),
+        6,
+        0,
+    );
+    add_tpl(
+        single_tpl(
+            "str_mset",
+            true,
+            true,
+            vec![
+                lit("MSET"),
+                ArgExpr::PairList {
+                    first: Box::new(key_expr("ks_str")),
+                    second: Box::new(val_expr("v_small")),
+                    min_pairs: 2,
+                    max_pairs: 3,
+                },
+            ],
+        ),
+        8,
+        0,
+    );
+    add_tpl(
+        single_tpl("str_get", false, true, vec![lit("GET"), key_expr("ks_str")]),
+        12,
+        28,
+    );
+    add_tpl(
+        single_tpl(
+            "str_mget",
+            false,
+            true,
+            vec![
+                lit("MGET"),
+                ArgExpr::KeyList {
+                    keyspace: "ks_str".to_owned(),
+                    min_count: 2,
+                    max_count: 4,
+                    same_slot: false,
+                },
+            ],
+        ),
+        6,
+        16,
+    );
+    add_tpl(
+        single_tpl(
+            "str_strlen",
+            false,
+            true,
+            vec![lit("STRLEN"), key_expr("ks_str")],
+        ),
+        3,
+        6,
+    );
+    add_tpl(
+        single_tpl("str_del", true, true, vec![lit("DEL"), key_expr("ks_str")]),
+        8,
+        0,
+    );
+    add_tpl(
+        single_tpl(
+            "str_rename",
+            true,
+            true,
+            vec![
+                lit("RENAME"),
+                key_bind("ks_str", "src"),
+                key_distinct("ks_str", "src"),
+            ],
+        ),
+        4,
+        0,
+    );
+    add_tpl(
+        single_tpl(
+            "str_copy_other_db",
+            true,
+            true,
+            vec![
+                lit("COPY"),
+                key_bind("ks_str", "src"),
+                key_distinct("ks_str", "src"),
+                lit("DB"),
+                ArgExpr::OtherDb,
+                lit("REPLACE"),
+            ],
+        ),
+        4,
+        0,
+    );
+    add_tpl(
+        single_tpl(
+            "ttl_pexpire",
+            true,
+            true,
+            vec![
+                lit("PEXPIRE"),
+                key_expr("ks_str"),
+                ArgExpr::Int {
+                    min: 1200,
+                    max: 4500,
+                },
+            ],
+        ),
+        8,
+        0,
+    );
+    add_tpl(
+        single_tpl(
+            "ttl_pttl",
+            false,
+            true,
+            vec![lit("PTTL"), key_expr("ks_str")],
+        ),
+        5,
+        14,
+    );
+    add_tpl(
+        single_tpl(
+            "ttl_persist",
+            true,
+            true,
+            vec![lit("PERSIST"), key_expr("ks_str")],
+        ),
+        5,
+        0,
+    );
+    add_tpl(
+        single_tpl(
+            "ttl_exists",
+            false,
+            true,
+            vec![lit("EXISTS"), key_expr("ks_str")],
+        ),
+        3,
+        8,
+    );
+
+    // MULTI/EXEC without WATCH and with WATCH.
+    add_tpl(
+        CommandTemplate {
+            id: "tx_multi_set_get".to_owned(),
+            mode: TemplateMode::MultiExec,
+            mutates_state_hint: true,
+            pipeline_eligible: false,
+            argv: Vec::new(),
+            watch_keys: Vec::new(),
+            sub_commands: vec![
+                vec![lit("SET"), key_bind("ks_str", "k1"), val_expr("v_small")],
+                vec![
+                    lit("SET"),
+                    key_distinct("ks_str", "k1"),
+                    val_expr("v_small"),
+                ],
+                vec![lit("GET"), key_expr("ks_str")],
+            ],
+        },
+        8,
+        0,
+    );
+    add_tpl(
+        CommandTemplate {
+            id: "tx_watch_multi_set".to_owned(),
+            mode: TemplateMode::MultiExec,
+            mutates_state_hint: true,
+            pipeline_eligible: false,
+            argv: Vec::new(),
+            watch_keys: vec![key_bind("ks_str", "wk")],
+            sub_commands: vec![
+                vec![
+                    lit("SET"),
+                    key_distinct("ks_str", "wk"),
+                    val_expr("v_small"),
+                ],
+                vec![
+                    lit("PEXPIRE"),
+                    key_expr("ks_str"),
+                    ArgExpr::Int {
+                        min: 1500,
+                        max: 4500,
+                    },
+                ],
+            ],
+        },
+        6,
+        0,
+    );
+
+    // Emit WAITAOF strictly when persistence_mode == AofAlways, appendonly is yes, appendfsync
+    // is always, and no admin atom can toggle appendfsync away from always (upstream Valkey
+    // 9.2.0 src/aof.c:1212 updates fsynced_reploff_pending without fsyncing under everysec).
+    let waitaof_safe = topo.persistence_mode == PersistenceMode::AofAlways
+        && topo.initial_appendonly
+        && topo.initial_appendfsync == "always"
+        && !faults.may_toggle_fsync_non_always;
+    if waitaof_safe {
+        add_tpl(
+            single_tpl(
+                "waitaof_local",
+                false,
+                false,
+                vec![lit("WAITAOF"), lit("1"), lit("0"), lit("500")],
+            ),
+            8,
+            0,
+        );
+    }
+
+    if has_type(KeyDataType::IntCounter) {
+        add_tpl(
+            single_tpl(
+                "cnt_incr",
+                true,
+                true,
+                vec![lit("INCR"), key_expr("ks_cnt")],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "cnt_incrby",
+                true,
+                true,
+                vec![lit("INCRBY"), key_expr("ks_cnt"), val_expr("v_int")],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "cnt_decr",
+                true,
+                true,
+                vec![lit("DECR"), key_expr("ks_cnt")],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl("cnt_get", false, true, vec![lit("GET"), key_expr("ks_cnt")]),
+            6,
+            12,
+        );
+    }
+
+    if has_type(KeyDataType::List) {
+        add_tpl(
+            single_tpl(
+                "list_lpush",
+                true,
+                true,
+                vec![lit("LPUSH"), key_expr("ks_list"), val_expr("v_list_elem")],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "list_rpush",
+                true,
+                true,
+                vec![lit("RPUSH"), key_expr("ks_list"), val_expr("v_list_elem")],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "list_lpop",
+                true,
+                true,
+                vec![lit("LPOP"), key_expr("ks_list")],
+            ),
+            7,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "list_ltrim",
+                true,
+                true,
+                vec![lit("LTRIM"), key_expr("ks_list"), lit("0"), lit("15")],
+            ),
+            5,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "list_lmove",
+                true,
+                true,
+                vec![
+                    lit("LMOVE"),
+                    key_bind("ks_list", "src"),
+                    key_distinct("ks_list", "src"),
+                    lit("RIGHT"),
+                    lit("LEFT"),
+                ],
+            ),
+            4,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "list_lrange",
+                false,
+                true,
+                vec![lit("LRANGE"), key_expr("ks_list"), lit("0"), lit("10")],
+            ),
+            5,
+            12,
+        );
+        add_tpl(
+            single_tpl(
+                "list_llen",
+                false,
+                true,
+                vec![lit("LLEN"), key_expr("ks_list")],
+            ),
+            3,
+            8,
+        );
+    }
+
+    if has_type(KeyDataType::Hash) {
+        add_tpl(
+            single_tpl(
+                "hash_hset",
+                true,
+                true,
+                vec![
+                    lit("HSET"),
+                    key_expr("ks_hash"),
+                    ArgExpr::PairList {
+                        first: Box::new(ArgExpr::Field {
+                            prefix: "f".to_owned(),
+                            count: 8,
+                        }),
+                        second: Box::new(val_expr("v_small")),
+                        min_pairs: 1,
+                        max_pairs: 3,
+                    },
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "hash_hdel",
+                true,
+                true,
+                vec![
+                    lit("HDEL"),
+                    key_expr("ks_hash"),
+                    ArgExpr::Field {
+                        prefix: "f".to_owned(),
+                        count: 8,
+                    },
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "hash_hincrby",
+                true,
+                true,
+                vec![
+                    lit("HINCRBY"),
+                    key_expr("ks_hash"),
+                    ArgExpr::Field {
+                        prefix: "n".to_owned(),
+                        count: 4,
+                    },
+                    val_expr("v_int"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "hash_hget",
+                false,
+                true,
+                vec![
+                    lit("HGET"),
+                    key_expr("ks_hash"),
+                    ArgExpr::Field {
+                        prefix: "f".to_owned(),
+                        count: 8,
+                    },
+                ],
+            ),
+            5,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "hash_hgetall",
+                false,
+                true,
+                vec![lit("HGETALL"), key_expr("ks_hash")],
+            ),
+            4,
+            10,
+        );
+    }
+
+    if has_type(KeyDataType::Set) {
+        add_tpl(
+            single_tpl(
+                "set_sadd",
+                true,
+                true,
+                vec![lit("SADD"), key_expr("ks_set"), val_expr("v_member")],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "set_srem",
+                true,
+                true,
+                vec![lit("SREM"), key_expr("ks_set"), val_expr("v_member")],
+            ),
+            7,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "set_smove",
+                true,
+                true,
+                vec![
+                    lit("SMOVE"),
+                    key_bind("ks_set", "src"),
+                    key_distinct("ks_set", "src"),
+                    val_expr("v_member"),
+                ],
+            ),
+            4,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "set_smembers",
+                false,
+                true,
+                vec![lit("SMEMBERS"), key_expr("ks_set")],
+            ),
+            5,
+            12,
+        );
+        add_tpl(
+            single_tpl(
+                "set_scard",
+                false,
+                true,
+                vec![lit("SCARD"), key_expr("ks_set")],
+            ),
+            3,
+            8,
+        );
+    }
+
+    if has_type(KeyDataType::ZSet) {
+        add_tpl(
+            single_tpl(
+                "zset_zadd",
+                true,
+                true,
+                vec![
+                    lit("ZADD"),
+                    key_expr("ks_zset"),
+                    ArgExpr::PairList {
+                        first: Box::new(val_expr("v_score")),
+                        second: Box::new(val_expr("v_member")),
+                        min_pairs: 1,
+                        max_pairs: 3,
+                    },
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "zset_zincrby",
+                true,
+                true,
+                vec![
+                    lit("ZINCRBY"),
+                    key_expr("ks_zset"),
+                    val_expr("v_zincr"),
+                    val_expr("v_member"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "zset_zrem",
+                true,
+                true,
+                vec![lit("ZREM"), key_expr("ks_zset"), val_expr("v_member")],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "zset_zpopmin",
+                true,
+                true,
+                vec![lit("ZPOPMIN"), key_expr("ks_zset")],
+            ),
+            4,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "zset_zrange",
+                false,
+                true,
+                vec![
+                    lit("ZRANGE"),
+                    key_expr("ks_zset"),
+                    lit("0"),
+                    lit("10"),
+                    lit("WITHSCORES"),
+                ],
+            ),
+            5,
+            12,
+        );
+        add_tpl(
+            single_tpl(
+                "zset_zscore",
+                false,
+                true,
+                vec![lit("ZSCORE"), key_expr("ks_zset"), val_expr("v_member")],
+            ),
+            4,
+            8,
+        );
+    }
+
+    if has_type(KeyDataType::Stream) {
+        let initial_preamble_no = topo
+            .valkey_config
+            .get("aof-use-rdb-preamble")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s.eq_ignore_ascii_case("no"));
+        let auto_rewrite_enabled = topo
+            .valkey_config
+            .get("auto-aof-rewrite-percentage")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s != "0");
+        // On replication topologies, any replica `FULLRESYNC` under `aof-use-rdb-preamble no`
+        // (or `repl-diskless-load on-empty-db`) automatically invokes `rewriteAppendOnlyFileBackground()`
+        // in `src/replication.c`, so treat multi-node runs with RESP AOF as rewrite-capable.
+        let resp_aof_rewrite_possible = topo.initial_appendonly
+            && (initial_preamble_no || faults.may_set_preamble_no)
+            && (faults.bg_op == "bgrewriteaof"
+                || faults.may_trigger_aof_rewrite
+                || auto_rewrite_enabled
+                || topo.node_count > 1);
+        let avoid_stream_trim =
+            !opts.profile.allow_resp_aof_stream_pel_loss_bug && resp_aof_rewrite_possible;
+
+        if avoid_stream_trim {
+            // Guard clean sweeps against upstream Valkey 9.2.0 Bug #4 (`src/aof.c:2324-2348`,
+            // `src/t_stream.c:3381-3406`): RESP AOF rewrite emits `XCLAIM ... FORCE` for trimmed
+            // PEL entries, which `xclaimCommand` silently drops because `streamEntryExists` runs
+            // before `if (force && nack == NULL)`. Keep full Stream + XREADGROUP + XPENDING +
+            // RESP AOF rewrite coverage by omitting MAXLEN trimming on those seeds.
+            add_tpl(
+                single_tpl(
+                    "stream_xadd",
+                    true,
+                    true,
+                    vec![
+                        lit("XADD"),
+                        key_expr("ks_stream"),
+                        lit("*"),
+                        lit("f"),
+                        val_expr("v_stream_val"),
+                    ],
+                ),
+                10,
+                0,
+            );
+        } else {
+            // Exact `MAXLEN = 16` matches dst-oracle StreamModel::apply_trim identically.
+            add_tpl(
+                single_tpl(
+                    "stream_xadd",
+                    true,
+                    true,
+                    vec![
+                        lit("XADD"),
+                        key_expr("ks_stream"),
+                        lit("MAXLEN"),
+                        lit("="),
+                        lit("16"),
+                        lit("*"),
+                        lit("f"),
+                        val_expr("v_stream_val"),
+                    ],
+                ),
+                10,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "stream_xtrim",
+                    true,
+                    true,
+                    vec![
+                        lit("XTRIM"),
+                        key_expr("ks_stream"),
+                        lit("MAXLEN"),
+                        lit("="),
+                        lit("8"),
+                    ],
+                ),
+                4,
+                0,
+            );
+        }
+        add_tpl(
+            single_tpl(
+                "stream_xgroup_create",
+                true,
+                true,
+                vec![
+                    lit("XGROUP"),
+                    lit("CREATE"),
+                    key_expr("ks_stream"),
+                    lit("g0"),
+                    lit("0"),
+                    lit("MKSTREAM"),
+                ],
+            ),
+            4,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "stream_xreadgroup",
+                true,
+                true,
+                vec![
+                    lit("XREADGROUP"),
+                    lit("GROUP"),
+                    lit("g0"),
+                    lit("c0"),
+                    lit("COUNT"),
+                    lit("2"),
+                    lit("STREAMS"),
+                    key_expr("ks_stream"),
+                    lit(">"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "stream_xrange",
+                false,
+                true,
+                vec![
+                    lit("XRANGE"),
+                    key_expr("ks_stream"),
+                    lit("-"),
+                    lit("+"),
+                    lit("COUNT"),
+                    lit("8"),
+                ],
+            ),
+            5,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "stream_xlen",
+                false,
+                true,
+                vec![lit("XLEN"), key_expr("ks_stream")],
+            ),
+            3,
+            6,
+        );
+        add_tpl(
+            single_tpl(
+                "stream_xpending",
+                false,
+                true,
+                vec![lit("XPENDING"), key_expr("ks_stream"), lit("g0")],
+            ),
+            3,
+            6,
+        );
+    }
+
+    // Series 2: optional WAIT / WAITAOF replication quorum templates on primary writer pools.
+    if opts.profile.enable_wait_commands {
+        add_tpl(
+            single_tpl(
+                "wait_1",
+                false,
+                false,
+                vec![lit("WAIT"), lit("1"), lit("250")],
+            ),
+            10,
+            0,
+        );
+        if topo.node_count >= 3 {
+            add_tpl(
+                single_tpl(
+                    "wait_2",
+                    false,
+                    false,
+                    vec![lit("WAIT"), lit("2"), lit("250")],
+                ),
+                6,
+                0,
+            );
+        }
+        // Guard WAITAOF replica durability queries behind `appendonly yes` + `appendfsync always`
+        // (matching `waitaof_local` above for upstream Valkey 9.2.0 `src/aof.c:1212`).
+        let repl_waitaof_safe = topo.initial_appendonly
+            && topo.initial_appendfsync == "always"
+            && !faults.may_toggle_fsync_non_always;
+        if repl_waitaof_safe {
+            add_tpl(
+                single_tpl(
+                    "waitaof_both_1",
+                    false,
+                    false,
+                    vec![lit("WAITAOF"), lit("1"), lit("1"), lit("250")],
+                ),
+                12,
+                0,
+            );
+            if topo.node_count >= 3 {
+                add_tpl(
+                    single_tpl(
+                        "waitaof_both_2",
+                        false,
+                        false,
+                        vec![lit("WAITAOF"), lit("1"), lit("2"), lit("250")],
+                    ),
+                    8,
+                    0,
+                );
+            }
+        }
+    }
+
+    // Append any profile-declared extra command templates.
+    let mut existing_ids: BTreeSet<String> = templates.iter().map(|t| t.id.clone()).collect();
+    for extra in &opts.profile.extra_command_templates {
+        if existing_ids.insert(extra.id.clone()) {
+            let id = extra.id.clone();
+            templates.push(extra.clone());
+            writer_weights.push(TemplateWeight {
+                template_id: id,
+                weight: 10,
+            });
+        }
+    }
+
+    // 5. Worker pools: RESP2 writers + RESP3 tracked mixed pool + dedicated reader pool.
+    let churn_active = faults
+        .active_fault_classes
+        .contains(&FaultClass::ClientChurn);
+    let writer_pipeline = if rng_pct(rng, 70) {
+        PipelineSpec {
+            prob_pct: rng_range_u64(rng, 20, 45) as u8,
+            min_depth: 2,
+            max_depth: rng_range_u64(rng, 3, 5) as u8,
+        }
+    } else {
+        PipelineSpec {
+            prob_pct: 0,
+            min_depth: 2,
+            max_depth: 2,
+        }
+    };
+    let writer_disconnect = if churn_active {
+        AbruptDisconnectSpec {
+            prob_pct: rng_range_u64(rng, 2, 5) as u8,
+            mechanism: DisconnectMechanism::CloseFin,
+            delay_after_send_us: RangeU64 { min: 0, max: 2000 },
+        }
+    } else {
+        AbruptDisconnectSpec {
+            prob_pct: 0,
+            mechanism: DisconnectMechanism::CloseFin,
+            delay_after_send_us: RangeU64 { min: 0, max: 0 },
+        }
+    };
+
+    let resp3_tracking = *rng_choose(
+        rng,
+        &[
+            ClientTrackingMode::Off,
+            ClientTrackingMode::Standard,
+            ClientTrackingMode::Bcast,
+        ],
+    );
+    let reader_proto = if rng_pct(rng, 50) {
+        RespProtocolVersion::Resp3
+    } else {
+        RespProtocolVersion::Resp2
+    };
+    let reader_tracking = if reader_proto == RespProtocolVersion::Resp3 {
+        *rng_choose(
+            rng,
+            &[
+                ClientTrackingMode::Off,
+                ClientTrackingMode::Standard,
+                ClientTrackingMode::Bcast,
+            ],
+        )
+    } else {
+        ClientTrackingMode::Off
+    };
+
+    let is_repl = topo.topology_mode == TopologyMode::Replication && topo.node_count >= 2;
+    let primary_target = if is_repl {
+        WorkerTargetPolicy::Role {
+            role: NodeRoleHint::Primary,
+        }
+    } else {
+        WorkerTargetPolicy::FixedNode {
+            node_id: NODE_ID.to_owned(),
+        }
+    };
+
+    let mut worker_pools = vec![
+        WorkerPoolSpec {
+            pool_id: WRITER_POOL_ID.to_owned(),
+            count: if is_smoke {
+                2
+            } else {
+                rng_range_u64(rng, 2, 3) as u32
+            },
+            target: primary_target.clone(),
+            protocol: RespProtocolVersion::Resp2,
+            tracking: ClientTrackingMode::Off,
+            dbs: vec![0, 1],
+            db_switch_prob_pct: rng_range_u64(rng, 15, 30) as u8,
+            pacing_us: RangeU64 {
+                min: 15_000,
+                max: 45_000,
+            },
+            pipeline: writer_pipeline,
+            abrupt_disconnect: writer_disconnect,
+            weights: writer_weights.clone(),
+        },
+        WorkerPoolSpec {
+            pool_id: "pool_mixed_r3".to_owned(),
+            count: if is_smoke {
+                1
+            } else {
+                rng_range_u64(rng, 1, 2) as u32
+            },
+            target: primary_target.clone(),
+            protocol: RespProtocolVersion::Resp3,
+            tracking: resp3_tracking,
+            dbs: vec![0, 1],
+            db_switch_prob_pct: rng_range_u64(rng, 10, 25) as u8,
+            pacing_us: RangeU64 {
+                min: 20_000,
+                max: 55_000,
+            },
+            pipeline: PipelineSpec {
+                prob_pct: rng_range_u64(rng, 15, 35) as u8,
+                min_depth: 2,
+                max_depth: 4,
+            },
+            abrupt_disconnect: AbruptDisconnectSpec {
+                prob_pct: if churn_active { 2 } else { 0 },
+                mechanism: DisconnectMechanism::CloseFin,
+                delay_after_send_us: RangeU64 { min: 0, max: 1500 },
+            },
+            weights: writer_weights,
+        },
+        WorkerPoolSpec {
+            pool_id: "pool_readers".to_owned(),
+            count: 1,
+            target: primary_target,
+            protocol: reader_proto,
+            tracking: reader_tracking,
+            dbs: vec![0, 1],
+            db_switch_prob_pct: rng_range_u64(rng, 15, 25) as u8,
+            pacing_us: RangeU64 {
+                min: 18_000,
+                max: 42_000,
+            },
+            pipeline: PipelineSpec {
+                prob_pct: 25,
+                min_depth: 2,
+                max_depth: 4,
+            },
+            abrupt_disconnect: AbruptDisconnectSpec {
+                prob_pct: 0,
+                mechanism: DisconnectMechanism::CloseFin,
+                delay_after_send_us: RangeU64 { min: 0, max: 0 },
+            },
+            weights: reader_weights.clone(),
+        },
+    ];
+    if is_repl {
+        worker_pools.push(WorkerPoolSpec {
+            pool_id: "pool_replica_readers".to_owned(),
+            count: (topo.node_count - 1).min(2),
+            target: WorkerTargetPolicy::Role {
+                role: NodeRoleHint::Replica,
+            },
+            protocol: RespProtocolVersion::Resp2,
+            tracking: ClientTrackingMode::Off,
+            dbs: vec![0, 1],
+            db_switch_prob_pct: 20,
+            pacing_us: RangeU64 {
+                min: 20_000,
+                max: 50_000,
+            },
+            pipeline: PipelineSpec {
+                prob_pct: 25,
+                min_depth: 2,
+                max_depth: 4,
+            },
+            abrupt_disconnect: AbruptDisconnectSpec {
+                prob_pct: 0,
+                mechanism: DisconnectMechanism::CloseFin,
+                delay_after_send_us: RangeU64 { min: 0, max: 0 },
+            },
+            weights: reader_weights,
+        });
+    }
+
+    // 6. Observer pools: always InfoSampler + swarm-selected Monitor/PubSub/TrackingProbe/ScanPttlReader.
+    let mut info_sections: Vec<String> = vec![
+        "server".to_owned(),
+        "persistence".to_owned(),
+        "replication".to_owned(),
+        "stats".to_owned(),
+    ];
+    for extra_sec in &opts.profile.extra_info_sections {
+        if !extra_sec.trim().is_empty() && !info_sections.iter().any(|s| s == extra_sec) {
+            info_sections.push(extra_sec.clone());
+        }
+    }
+
+    let mut observer_pools = vec![ObserverPoolSpec::InfoSampler {
+        observer_id: "obs_info".to_owned(),
+        target: if is_repl {
+            EndpointSelector::AllNodes
+        } else {
+            EndpointSelector::Node {
+                node_id: NODE_ID.to_owned(),
+            }
+        },
+        interval_ms: 100,
+        sections: info_sections,
+    }];
+
+    if rng_pct(rng, 65) {
+        observer_pools.push(ObserverPoolSpec::Monitor {
+            observer_id: "obs_monitor".to_owned(),
+            target: EndpointSelector::Node {
+                node_id: NODE_ID.to_owned(),
+            },
+        });
+    }
+    if rng_pct(rng, 65) {
+        observer_pools.push(ObserverPoolSpec::PubSub {
+            observer_id: "obs_pubsub".to_owned(),
+            target: EndpointSelector::Node {
+                node_id: NODE_ID.to_owned(),
+            },
+            protocol: if rng_pct(rng, 50) {
+                RespProtocolVersion::Resp3
+            } else {
+                RespProtocolVersion::Resp2
+            },
+            patterns: vec!["__keyspace@*__:*".to_owned()],
+            channels: Vec::new(),
+            sharded_channels: Vec::new(),
+        });
+    }
+    if rng_pct(rng, 55) {
+        let mode = if rng_pct(rng, 55) {
+            ClientTrackingMode::Standard
+        } else {
+            ClientTrackingMode::Bcast
+        };
+        observer_pools.push(ObserverPoolSpec::TrackingProbe {
+            observer_id: "obs_tracking".to_owned(),
+            target: EndpointSelector::Node {
+                node_id: NODE_ID.to_owned(),
+            },
+            mode,
+            arm_interval_ms: 400,
+            probe_keyspaces: vec!["ks_str".to_owned()],
+        });
+    }
+    if rng_pct(rng, 55) {
+        observer_pools.push(ObserverPoolSpec::ScanPttlReader {
+            observer_id: "obs_scan_pttl".to_owned(),
+            target: if is_repl {
+                EndpointSelector::AllNodes
+            } else {
+                EndpointSelector::Node {
+                    node_id: NODE_ID.to_owned(),
+                }
+            },
+            dbs: vec![0, 1],
+            interval_ms: 500,
+            count_hint: 16,
+        });
+    }
+
+    // 7. Preload: disabled under allkeys-lru so eviction cannot evict preload keys;
+    // compatible with none and volatile-lru (preload keys have no TTL).
+    let preload_enabled = topo.eviction_mode != "allkeys-lru" && (is_smoke || rng_pct(rng, 75));
+    let preload = if preload_enabled {
+        let key_count = if is_smoke || topo.eviction_mode == "volatile-lru" {
+            rng_range_u64(rng, 6, 14) as u32
+        } else {
+            rng_range_u64(rng, 10, 28) as u32
+        };
+        PreloadSpec {
+            enabled: true,
+            target_node: NODE_ID.to_owned(),
+            db: 0,
+            key_prefix: "p:".to_owned(),
+            key_count,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: rng_range_u64(rng, 24, 64) as u32,
+            trigger_bgrewriteaof_min_bytes: None,
+            stop_on_oom: topo.eviction_mode != "none",
+        }
+    } else {
+        PreloadSpec {
+            enabled: false,
+            target_node: NODE_ID.to_owned(),
+            db: 0,
+            key_prefix: "p:".to_owned(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 32,
+            trigger_bgrewriteaof_min_bytes: None,
+            stop_on_oom: true,
+        }
+    };
+
+    let client_nodes: Vec<ClientNodeEndpoint> = (0..topo.node_count)
+        .map(|idx| ClientNodeEndpoint {
+            node_id: node_id_for_index(idx),
+            ip: node_ip_for_index(idx),
+            port: NODE_PORT,
+            role_hint: if idx == 0 {
+                NodeRoleHint::Primary
+            } else {
+                NodeRoleHint::Replica
+            },
+        })
+        .collect();
+
+    WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: opts.seed,
+        suite: opts.profile.profile_id.clone(),
+        timing: WorkloadTiming {
+            start_ms: timing.start_ms,
+            fault_start_ms: timing.fault_start_ms,
+            fault_stop_ms: timing.fault_stop_ms,
+            stop_time_ms: timing.stop_time_ms,
+            drain_lead_ms: timing.drain_lead_ms,
+            op_timeout_ms: timing.op_timeout_ms,
+            no_quiesce: false,
+        },
+        nodes: client_nodes,
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: if is_repl { 5000 } else { 4000 },
+            wait_repl_connected: is_repl,
+            wait_cluster_ok: false,
+            // Bootstrap SAVE fsyncs the root data directory so `appendonlydir/` and `dump.rdb`
+            // survive CrashPolicy::Drop on boot 1.
+            init_commands: vec![InitCmdSpec {
+                target: if is_repl {
+                    EndpointSelector::AllNodes
+                } else {
+                    EndpointSelector::Node {
+                        node_id: NODE_ID.to_owned(),
+                    }
+                },
+                argv: vec!["SAVE".to_owned()],
+                reapply_on_run_id_change: false,
+            }],
+        },
+        preload,
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces,
+        value_generators,
+        command_templates: templates,
+        worker_pools,
+        observer_pools,
+        explicit_worker_ops: None,
+    }
+}
+
+/// Generates a complete, schema-validated DST workload and fault schedule from `opts`
+/// (supporting both single-node `Standalone` and multi-node `Replication` topologies).
+pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
+    validate_profile(&opts.profile)?;
+    let is_smoke = opts.profile.profile_id == "smoke";
+    let timing = compute_timing(is_smoke, opts.duration_ms_override)?;
+
+    let mut topo_rng = derive_domain_rng(opts.seed, DOMAIN_TOPO);
+    let mut workload_rng = derive_domain_rng(opts.seed, DOMAIN_WORKLOAD);
+    let mut fault_rng = derive_domain_rng(opts.seed, DOMAIN_FAULTS);
+
+    let topo = build_topology_choice(opts, &mut topo_rng)?;
+    let faults = build_fault_plan(&opts.profile, &topo, &timing, is_smoke, &mut fault_rng);
+    let workload = build_workload_spec(opts, &topo, &faults, &timing, is_smoke, &mut workload_rng);
+
+    let is_repl = topo.topology_mode == TopologyMode::Replication && topo.node_count >= 2;
+    let server_nodes: Vec<ServerNodeSpec> = (0..topo.node_count)
+        .map(|idx| ServerNodeSpec {
+            node_id: node_id_for_index(idx),
+            ip: node_ip_for_index(idx),
+            port: NODE_PORT,
+            cluster_bus_port: None,
+            bandwidth_mbps: 1000,
+            initial_role: if idx == 0 {
+                InitialRole::Primary
+            } else {
+                InitialRole::Replica
+            },
+            initial_primary_node: if idx == 0 {
+                None
+            } else {
+                Some(NODE_ID.to_owned())
+            },
+            initial_slots: None,
+            simdisk_enabled: true,
+            auto_restart_ms: Some(AUTO_RESTART_MS),
+            valkey_config: topo.valkey_config.clone(),
+        })
+        .collect();
+
+    let mut sometimes_assertions = vec![
+        SometimesAssertion {
+            id: "crash_executed".to_owned(),
+            min_hits_per_100_seeds: 20,
+        },
+        SometimesAssertion {
+            id: "disk_fault_injected".to_owned(),
+            min_hits_per_100_seeds: 20,
+        },
+        SometimesAssertion {
+            id: "snapshot_verified".to_owned(),
+            min_hits_per_100_seeds: 80,
+        },
+    ];
+    if is_repl {
+        sometimes_assertions.push(SometimesAssertion {
+            id: "partition_applied".to_owned(),
+            min_hits_per_100_seeds: 20,
+        });
+        sometimes_assertions.push(SometimesAssertion {
+            id: "fullresync_executed".to_owned(),
+            min_hits_per_100_seeds: 50,
+        });
+    }
+
+    let schedule = FaultSchedule {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: opts.seed,
+        scenario: opts.profile.profile_id.clone(),
+        topology: TopologySpec {
+            mode: topo.topology_mode,
+            switch_latency_us: 1000,
+            simdisk: SimDiskEndpointSpec {
+                ip: SIMDISK_IP.to_owned(),
+                data_port: SIMDISK_DATA_PORT,
+                ctrl_port: SIMDISK_CTRL_PORT,
+            },
+            client_ip: CLIENT_IP.to_owned(),
+            nodes: server_nodes,
+        },
+        quiesce: QuiesceEnvelope {
+            fault_start_ms: timing.fault_start_ms,
+            fault_stop_ms: timing.fault_stop_ms,
+            settle_ms: timing.settle_ms,
+            quiesce_lead_ms: timing.quiesce_lead_ms,
+            liveness_bound_ms: timing.liveness_bound_ms,
+            liveness_sustain_ms: timing.liveness_sustain_ms,
+            stop_time_ms: timing.stop_time_ms,
+            no_quiesce: false,
+        },
+        expected_violations: Vec::new(),
+        sometimes_assertions,
+        atoms: faults.atoms,
+    };
+
+    validate_pair(&workload, &schedule)
+        .map_err(|err| format!("generated invalid run for seed {}: {err}", opts.seed))?;
+
+    let coverage = SwarmCoverageDims {
+        persistence_mode: topo.persistence_mode,
+        io_threads: topo.io_threads,
+        bg_op: faults.bg_op,
+        eviction_mode: topo.eviction_mode,
+        active_fault_classes: faults.active_fault_classes,
+    };
+
+    Ok(GeneratedRun {
+        workload,
+        schedule,
+        coverage,
+        plugins: opts.profile.plugins.clone(),
+        planted_bug: None,
+    })
+}

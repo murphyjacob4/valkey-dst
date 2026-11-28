@@ -1,0 +1,221 @@
+// Copyright (c) Valkey Contributors
+// All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+#![forbid(unsafe_code)]
+
+//! Deterministic swarm workload and fault-schedule generator (`dst-gen`) for Valkey DST.
+
+pub mod generator;
+pub mod matrix;
+pub mod profile;
+pub mod scenario;
+
+use dst_schema::{CommandTemplate, FaultSchedule, TopologyMode, WorkloadSpec};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub use crate::generator::generate_run;
+pub use crate::matrix::compute_pairwise_matrix;
+pub use crate::profile::{builtin_profile, load_profile_from_file};
+pub use crate::scenario::load_scenario_bundle;
+
+fn default_topology_mode() -> TopologyMode {
+    TopologyMode::Standalone
+}
+
+/// Persistence mode explored by the single-node swarm generator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistenceMode {
+    AofAlways,
+    AofEverysec,
+    RdbOnly,
+    HybridAofRdb,
+    DynamicToggle,
+}
+
+/// Fault class toggled by per-seed swarm selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultClass {
+    DiskStall,
+    DiskDelay,
+    DiskErrno,
+    CrashDrop,
+    CrashLand,
+    CrashUnsyncedPrefix,
+    ProcessPause,
+    ClockJump,
+    ClockSkew,
+    AdminReconfig,
+    BackgroundSave,
+    BackgroundRewrite,
+    ClientChurn,
+    RecoveryIoError,
+    /// Series 2: symmetric inter-node or client-node TCP partition (`Blackhole` / `RejectEconnreset`).
+    PartitionSym,
+    /// Series 2: asymmetric one-way (`OutboundOnly`) TCP partition.
+    PartitionAsym,
+    /// Series 2: explicit replica `FULLRESYNC` (`REPLICAOF NO ONE` -> `REPLICAOF <primary>`).
+    ForceFullresync,
+    /// Series 2: coordinated lossless failover (`FAILOVER TO <replica>`) exercising role change.
+    RolePromotion,
+}
+
+/// Declarative administrative action template attached to a [`FeatureWorkloadProfile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminActionTemplate {
+    pub id: String,
+    pub settle_sensitive: bool,
+    pub bind_to_current_run_id: bool,
+    pub pipeline: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiesce_undo: Option<Vec<Vec<String>>>,
+}
+
+/// Declarative workload and fault profile loaded from `suites/profiles/<name>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureWorkloadProfile {
+    pub profile_id: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_topology_mode")]
+    pub topology_mode: TopologyMode,
+    #[serde(default)]
+    pub node_count_choices: Vec<u32>,
+    #[serde(default)]
+    pub enable_wait_commands: bool,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default)]
+    pub persistence_modes: Vec<PersistenceMode>,
+    #[serde(default)]
+    pub fault_classes: Vec<FaultClass>,
+    #[serde(default)]
+    pub io_threads_choices: Vec<u32>,
+    #[serde(default)]
+    pub server_conf_overrides: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub extra_info_sections: Vec<String>,
+    #[serde(default)]
+    pub extra_command_templates: Vec<CommandTemplate>,
+    #[serde(default)]
+    pub extra_director_actions: Vec<AdminActionTemplate>,
+    #[serde(default)]
+    pub allow_fsync_dir_eio_during_bgrewrite: bool,
+    /// Opt-in flag allowing `io-threads > 1` combined with `appendfsync always`, which hits
+    /// upstream Valkey 9.2.0 Stock Bug 3 (`src/networking.c:3729-3766`: `processClientIOWriteDone`
+    /// offloads pending replies to IO threads inside `beforeSleep` before `flushAppendOnlyFile`).
+    #[serde(default)]
+    pub allow_io_threads_fsync_always_bug: bool,
+    /// Opt-in flag allowing recovery-time `Stat`/`Fstat` `EIO` on `appendonlydir/appendonly.aof.manifest`
+    /// or `appendonlydir`, which hits upstream Valkey 9.2.0 U1 (`src/aof.c:238,245`: `dirExists` /
+    /// `fileExist` treat any `stat() == -1` as `ENOENT`, booting with an empty database).
+    #[serde(default)]
+    pub allow_manifest_stat_eio_bug: bool,
+    /// Opt-in flag allowing `CONFIG SET appendonly no` combined with `BGREWRITEAOF`, which hits
+    /// upstream Valkey 9.2.0 U3 (`src/aof.c:741,1951`: rewriting AOF while disabled can leave
+    /// stale or doomed `1.incr.aof` files that resurrect deleted keys or fail startup on reboot).
+    #[serde(default)]
+    pub allow_aof_off_rewrite_stale_incr_bug: bool,
+    /// Opt-in flag allowing Stream `XTRIM`/`XADD MAXLEN` trimming combined with RESP AOF rewrite
+    /// (`aof-use-rdb-preamble no`), which hits upstream Valkey 9.2.0 Bug #4 (`src/aof.c:2324-2348`,
+    /// `src/t_stream.c:3381-3406`: `xclaimCommand` runs `streamEntryExists` before `if (force &&
+    /// nack == NULL)`, silently dropping trimmed Stream PEL entries emitted as `XCLAIM ... FORCE`).
+    #[serde(default)]
+    pub allow_resp_aof_stream_pel_loss_bug: bool,
+    /// Opt-in flag allowing `ErrorDirtyBehavior::DiscardDirtyPages` on `appendonlydir/*.incr.aof`
+    /// `fdatasync`/`fsync` under non-`always` (`everysec`) persistence, which hits upstream Valkey
+    /// 9.2.0 Bug #5 (`src/bio.c:296-311`, `src/server.c:5420-5436`: after a failed `BIO_AOF_FSYNC`
+    /// evicts dirty pages, the next `fdatasync` returns 0 and resets `aof_bio_fsync_status = C_OK`,
+    /// excising a silent mid-AOF hole while later commands append cleanly after it).
+    #[serde(default)]
+    pub allow_everysec_fsync_discard_dirty_bug: bool,
+    /// Opt-in flag allowing an `UnsyncedPrefix` crash to race after `BGREWRITEAOF` under
+    /// non-`always` (`everysec`) persistence, which hits upstream Valkey 9.2.0 Bug #6
+    /// (`src/aof.c:810-829,2027-2031`: `openNewIncrAofForAppend()` persists a manifest listing
+    /// `appendonly.aof.2.incr.aof` before `BIO_CLOSE_AOF` fsyncs `1.incr.aof`; power loss tears
+    /// the non-final `1.incr.aof`, causing `loadAppendOnlyFiles()` to abort with
+    /// `"the truncated file is not the last file"` or excise mid-history commands after in-place
+    /// `ftruncate`).
+    #[serde(default)]
+    pub allow_everysec_bgrewrite_torn_incr_bug: bool,
+    /// Opt-in flag allowing `fdatasync`/`fsync` `EIO`/`ENOSPC` on `appendonlydir/*.incr.aof` under
+    /// non-`always` (`everysec`) persistence, which hits upstream Valkey 9.2.0 Bug #7
+    /// (`src/aof.c:1199-1219,1401-1402`, `src/bio.c:300-304`, `src/server.c:5428-5432`:
+    /// `flushAppendOnlyFile()` advances `aof_last_incr_fsync_offset = aof_last_incr_size` before
+    /// `BIO_AOF_FSYNC` completes, so a single transient `fdatasync` failure permanently deadlocks
+    /// writes into `-MISCONF` with zero future retry).
+    #[serde(default)]
+    pub allow_everysec_fsync_misconf_deadlock_bug: bool,
+    /// Opt-in flag allowing `forkless-policy prefer-forkless` combined with diskless socket
+    /// `FULLRESYNC` (`repl-diskless-sync yes`), which embeds `RDB_OPCODE_UPDATE` (242) inline
+    /// commands into replica RDB files and hits upstream Valkey 9.2.0 Bug #8
+    /// (`src/valkey-check-rdb.c:710-836`: `valkey-check-rdb` / `valkey-check-aof` fail with
+    /// `Invalid object type: 242`) as well as pre-PR-#5365 Stock Bug 1 (`src/bgiteration.c:1514`).
+    #[serde(default)]
+    pub allow_forkless_socket_close_assert_bug: bool,
+}
+
+/// Self-contained curated regression or negative-control bundle stored under `suites/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScenarioBundle {
+    pub schema_version: u32,
+    pub id: String,
+    pub description: String,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planted_bug: Option<String>,
+    #[serde(default)]
+    pub required_violations: Vec<String>,
+    #[serde(default)]
+    pub allowed_extra_violations: Vec<String>,
+    pub workload: WorkloadSpec,
+    pub schedule: FaultSchedule,
+}
+
+/// Coverage dimensions recorded for each generated seed for pairwise matrix reporting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmCoverageDims {
+    pub persistence_mode: PersistenceMode,
+    pub io_threads: u32,
+    pub bg_op: String,
+    pub eviction_mode: String,
+    pub active_fault_classes: Vec<FaultClass>,
+}
+
+/// Options controlling [`generate_run`].
+#[derive(Debug, Clone)]
+pub struct GenOptions {
+    pub seed: u64,
+    pub profile: FeatureWorkloadProfile,
+    pub io_threads_override: Option<u32>,
+    pub duration_ms_override: Option<u64>,
+}
+
+/// Complete schema-validated run inputs emitted by [`generate_run`].
+#[derive(Debug, Clone)]
+pub struct GeneratedRun {
+    pub workload: WorkloadSpec,
+    pub schedule: FaultSchedule,
+    pub coverage: SwarmCoverageDims,
+    pub plugins: Vec<String>,
+    pub planted_bug: Option<String>,
+}
+
+/// Summary of pairwise ($k=2$) interaction coverage across a seed range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairwiseMatrixReport {
+    pub profile_id: String,
+    pub seed_count: usize,
+    pub total_pairs: usize,
+    pub covered_pairs: usize,
+    pub uncovered_pairs: Vec<String>,
+}

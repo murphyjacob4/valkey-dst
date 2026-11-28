@@ -1,0 +1,22 @@
+# Copyright (c) Valkey Contributors
+# All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+[package]
+name = "simdisk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dst-schema.workspace = true
+libc.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

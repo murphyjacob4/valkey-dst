@@ -1,0 +1,4120 @@
+// Copyright (c) Valkey Contributors
+// All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Single-threaded deterministic `libc::poll` simulation client engine,
+//! five observer pools, and [`SimDirector`] host adapter.
+
+use crate::conn::{
+    check_connect_complete, nonblocking_read, nonblocking_write, open_nonblocking_tcp, ConnState,
+    HandshakeConfig, RespConn, RECONNECT_BACKOFF_US,
+};
+use crate::crc16::{compute_cmd_slot, key_hash_slot, HashTagTable};
+use crate::director::{DirectorEnv, SimDirector};
+use crate::eval::{eval_argv, eval_multi_exec, format_preload_key, EvalContext, WorkerRng};
+use crate::monitor::parse_monitor_line;
+use dst_schema::{
+    ByteStr, ClientDirectiveSpec, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
+    ClientTrackingMode, DirectorTraceRecord, EndpointSelector, ExplicitOpStep, FaultSchedule,
+    KeySlotSpec, NodeRoleHint, NodeSampleRecord, ObserverPoolSpec, PubSubSubKind, RedirectMode,
+    RespProtocolVersion, RespValue, SideEffectKind, SideEffectRecord, SimDiskCtrlCmd,
+    SimDiskCtrlResp, SimDiskEventRecord, SubOpRecord, TemplateMode, TrackingInvalidationMode,
+    WorkerTargetPolicy, WorkloadSpec, SCHEMA_VERSION_V1,
+};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Shadow v3.3.0 default clock origin (`2000-01-01T00:00:00Z`) in nanoseconds,
+/// matching `SIMFAULTS_DEFAULT_ORIGIN_NS` in `c/include/simfaults_ctl.h`.
+pub const SIMFAULTS_DEFAULT_ORIGIN_NS: i64 = 946_684_800_000_000_000;
+
+const MAX_POLL_MS: i32 = 10;
+const BOOTSTRAP_POLL_US: u64 = 20_000;
+const SIMDISK_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const PRELOAD_PAD: &[u8] = b"0123456789abcdef";
+
+/// Clock origin selection for simulated `t_us` timestamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginMode {
+    Auto,
+    FixedNs(i64),
+    Now,
+}
+
+/// Runtime configuration for [`run_sim_client`].
+#[derive(Debug, Clone)]
+pub struct SimClientConfig {
+    pub workload_path: PathBuf,
+    pub schedule_path: Option<PathBuf>,
+    pub out_dir: PathBuf,
+    pub ctl_dir: PathBuf,
+    pub simdisk_ctrl_override: Option<Option<SocketAddr>>,
+    pub origin_override: OriginMode,
+}
+
+struct SimClock {
+    origin_ns: i128,
+}
+
+impl SimClock {
+    fn new(mode: OriginMode) -> Self {
+        let raw = raw_mono_ns();
+        let origin_ns = match mode {
+            OriginMode::Auto if raw >= SIMFAULTS_DEFAULT_ORIGIN_NS as i128 => {
+                SIMFAULTS_DEFAULT_ORIGIN_NS as i128
+            }
+            OriginMode::Auto | OriginMode::Now => raw,
+            OriginMode::FixedNs(ns) => ns as i128,
+        };
+        Self { origin_ns }
+    }
+
+    fn now_us(&self) -> u64 {
+        let delta = raw_mono_ns().saturating_sub(self.origin_ns);
+        if delta <= 0 {
+            0
+        } else {
+            (delta / 1_000) as u64
+        }
+    }
+}
+
+fn raw_mono_ns() -> i128 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid stack-allocated `libc::timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 {
+        return 0;
+    }
+    (ts.tv_sec as i128)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec.max(0) as i128)
+}
+
+fn ignore_sigpipe() {
+    // SAFETY: installing `SIG_IGN` for `SIGPIPE` is async-signal-safe POSIX.
+    unsafe {
+        let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+fn next_prefixed_id(counter: &mut u64, prefix: &str) -> String {
+    let id = *counter;
+    *counter += 1;
+    format!("{prefix}{id}")
+}
+
+fn is_script_command(cmd: &[u8]) -> bool {
+    cmd.eq_ignore_ascii_case(b"EVAL")
+        || cmd.eq_ignore_ascii_case(b"EVALSHA")
+        || cmd.eq_ignore_ascii_case(b"EVAL_RO")
+        || cmd.eq_ignore_ascii_case(b"EVALSHA_RO")
+        || cmd.eq_ignore_ascii_case(b"FCALL")
+        || cmd.eq_ignore_ascii_case(b"FCALL_RO")
+}
+
+fn resp_bytes(val: &RespValue) -> Option<ByteStr> {
+    match val {
+        RespValue::Bulk { val } | RespValue::Status { val } => Some(val.clone()),
+        _ => None,
+    }
+}
+
+fn parse_info_fields(reply: &RespValue, out: &mut BTreeMap<String, String>) {
+    let Some(raw) = resp_bytes(reply) else { return };
+    for line in raw.to_lossy_string().lines() {
+        let line = line.trim_end_matches('\r');
+        if !line.is_empty() && !line.starts_with('#') {
+            if let Some((k, v)) = line.split_once(':') {
+                out.insert(k.to_owned(), v.to_owned());
+            }
+        }
+    }
+}
+
+fn selector_matches(sel: &EndpointSelector, node: &ClientNodeEndpoint) -> bool {
+    match sel {
+        EndpointSelector::Node { node_id } => node.node_id == *node_id,
+        EndpointSelector::Role { role } => node.role_hint == *role,
+        EndpointSelector::AllNodes => true,
+    }
+}
+
+fn uniform_multi_slot(watch: &[ByteStr], subs: &[(Vec<ByteStr>, Option<u16>)]) -> Option<u16> {
+    let mut slot: Option<u16> = None;
+    let iter = watch
+        .iter()
+        .map(|k| key_hash_slot(k.as_bytes()))
+        .chain(subs.iter().filter_map(|(_, s)| *s));
+    for s in iter {
+        match slot {
+            None => slot = Some(s),
+            Some(prev) if prev != s => return None,
+            Some(_) => {}
+        }
+    }
+    slot
+}
+
+fn parse_redirect(val: &ByteStr, nodes: &[NodeRuntime]) -> Option<(u16, usize)> {
+    let mut parts = val.as_str()?.split_ascii_whitespace();
+    let _code = parts.next()?;
+    let slot = parts.next()?.parse::<u16>().ok().filter(|&s| s < 16384)?;
+    let addr: SocketAddr = parts.next()?.parse().ok()?;
+    let idx = nodes.iter().position(|n| n.addr == addr)?;
+    Some((slot, idx))
+}
+
+fn parse_tracking_push(val: &RespValue) -> Option<(bool, Option<Vec<ByteStr>>)> {
+    let RespValue::Push { elements } = val else {
+        return None;
+    };
+    if !resp_bytes(elements.first()?)?
+        .as_bytes()
+        .eq_ignore_ascii_case(b"invalidate")
+    {
+        return None;
+    }
+    match elements.get(1) {
+        Some(RespValue::Nil) | None => Some((true, None)),
+        Some(RespValue::Array { elements: ks }) => {
+            Some((false, Some(ks.iter().filter_map(resp_bytes).collect())))
+        }
+        _ => None,
+    }
+}
+
+fn parse_keyspace_event(channel: &ByteStr, payload: &ByteStr) -> Option<SideEffectKind> {
+    let raw = channel.as_bytes();
+    let (is_ks, rest) = if let Some(r) = raw.strip_prefix(b"__keyspace@") {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix(b"__keyevent@") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let sep = rest.windows(3).position(|w| w == b"__:")?;
+    let db_str = std::str::from_utf8(&rest[..sep]).ok()?;
+    if db_str.is_empty() || !db_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let db = db_str.parse::<u32>().ok()?;
+    let suffix = ByteStr::from(&rest[sep + 3..]);
+    let (key, event) = if is_ks {
+        (suffix, payload.clone())
+    } else {
+        (payload.clone(), suffix)
+    };
+    Some(SideEffectKind::KeyspaceNotify {
+        db,
+        channel: channel.clone(),
+        key,
+        event,
+    })
+}
+
+fn parse_pubsub_frame(val: &RespValue) -> Option<SideEffectKind> {
+    let elems = match val {
+        RespValue::Array { elements } | RespValue::Push { elements } => elements,
+        _ => return None,
+    };
+    let tag = resp_bytes(elems.first()?)?;
+    let t = tag.as_bytes();
+    let (sub_kind, pattern, ch_i, pay_i) = if t.eq_ignore_ascii_case(b"message") && elems.len() >= 3
+    {
+        (PubSubSubKind::Message, None, 1, 2)
+    } else if t.eq_ignore_ascii_case(b"pmessage") && elems.len() >= 4 {
+        (PubSubSubKind::Pmessage, Some(resp_bytes(&elems[1])?), 2, 3)
+    } else if t.eq_ignore_ascii_case(b"smessage") && elems.len() >= 3 {
+        (PubSubSubKind::Smessage, None, 1, 2)
+    } else {
+        return None;
+    };
+    let channel = resp_bytes(&elems[ch_i])?;
+    let payload = resp_bytes(&elems[pay_i])?;
+    Some(
+        parse_keyspace_event(&channel, &payload).unwrap_or(SideEffectKind::PubSub {
+            sub_kind,
+            pattern,
+            channel,
+            payload,
+        }),
+    )
+}
+
+fn atomic_append_line(path: &Path, line: &str) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    if !line.ends_with('\n') {
+        buf.push(b'\n');
+    }
+    file.write_all(&buf)
+        .map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+struct TraceWriters {
+    history: BufWriter<File>,
+    side_effects: BufWriter<File>,
+    node_samples: BufWriter<File>,
+    director_trace: BufWriter<File>,
+    next_se_seq: u64,
+    next_ns_seq: u64,
+}
+
+impl TraceWriters {
+    fn open(out_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(out_dir)
+            .map_err(|e| format!("create_dir_all {}: {e}", out_dir.display()))?;
+        let mk = |name: &str| {
+            let p = out_dir.join(name);
+            File::create(&p)
+                .map(BufWriter::new)
+                .map_err(|e| format!("create {}: {e}", p.display()))
+        };
+        Ok(Self {
+            history: mk("client_history.jsonl")?,
+            side_effects: mk("side_effects.jsonl")?,
+            node_samples: mk("node_samples.jsonl")?,
+            director_trace: mk("director_trace.jsonl")?,
+            next_se_seq: 1,
+            next_ns_seq: 1,
+        })
+    }
+
+    fn write_line<T: serde::Serialize>(w: &mut BufWriter<File>, rec: &T) {
+        if let Ok(line) = serde_json::to_string(rec) {
+            let _ = w.write_all(line.as_bytes());
+            let _ = w.write_all(b"\n");
+        }
+    }
+
+    fn write_history(&mut self, rec: &ClientHistoryRecord) {
+        Self::write_line(&mut self.history, rec);
+    }
+
+    fn write_side_effect(
+        &mut self,
+        recv_us: u64,
+        observer_id: &str,
+        node_id: &str,
+        conn_id: &str,
+        kind: SideEffectKind,
+    ) {
+        let seq = self.next_se_seq;
+        self.next_se_seq += 1;
+        Self::write_line(
+            &mut self.side_effects,
+            &SideEffectRecord {
+                seq,
+                recv_us,
+                observer_id: observer_id.to_owned(),
+                node_id: node_id.to_owned(),
+                conn_id: conn_id.to_owned(),
+                kind,
+            },
+        );
+    }
+
+    fn write_node_sample(
+        &mut self,
+        node_id: &str,
+        invoke_us: u64,
+        t_us: u64,
+        reachable: bool,
+        error: Option<String>,
+        fields: BTreeMap<String, String>,
+    ) {
+        let seq = self.next_ns_seq;
+        self.next_ns_seq += 1;
+        Self::write_line(
+            &mut self.node_samples,
+            &NodeSampleRecord {
+                seq,
+                node_id: node_id.to_owned(),
+                invoke_us,
+                t_us,
+                reachable,
+                error,
+                fields,
+            },
+        );
+    }
+
+    fn flush_all(&mut self) {
+        let _ = self.history.flush();
+        let _ = self.side_effects.flush();
+        let _ = self.node_samples.flush();
+        let _ = self.director_trace.flush();
+    }
+}
+
+struct NodeRuntime {
+    spec: ClientNodeEndpoint,
+    addr: SocketAddr,
+    observed_role: NodeRoleHint,
+}
+
+#[derive(Clone, Copy)]
+struct OpMeta<'a> {
+    op_id: u64,
+    attempt: u32,
+    worker_id: u32,
+    pipe_id: Option<u64>,
+    target_node: &'a str,
+    slot: Option<u16>,
+    db: u32,
+    now_us: u64,
+    timeout_us: u64,
+}
+
+#[derive(Clone)]
+enum PendingOpKind {
+    Single,
+    MultiExec {
+        watch_keys: Vec<ByteStr>,
+        need_watch: bool,
+        need_multi: bool,
+        sub_ops: Vec<SubOpRecord>,
+        next_sub: usize,
+    },
+}
+
+struct PendingOp {
+    op_id: u64,
+    attempt: u32,
+    worker_id: u32,
+    pipe_id: Option<u64>,
+    target_node: String,
+    conn_id: String,
+    wire_seq: u64,
+    slot: Option<u16>,
+    db: u32,
+    cmd: ByteStr,
+    args: Vec<ByteStr>,
+    stream_start: u64,
+    exec_stream_start: u64,
+    queued_us: u64,
+    invoke_us: Option<u64>,
+    deadline_us: u64,
+    kind: PendingOpKind,
+}
+
+enum PendingEntry {
+    InternalSelect,
+    InternalAsking,
+    InternalCmd,
+    UserOp(Box<PendingOp>),
+}
+
+struct CompletedOp {
+    op: PendingOp,
+    reply: RespValue,
+}
+
+enum RetryPayload {
+    Single(Vec<ByteStr>),
+    MultiExec {
+        watch_keys: Vec<ByteStr>,
+        sub_commands: Vec<(Vec<ByteStr>, Option<u16>)>,
+    },
+}
+
+struct RetryOp {
+    op_id: u64,
+    attempt: u32,
+    target_node_idx: usize,
+    need_asking: bool,
+    db: u32,
+    slot: Option<u16>,
+    payload: RetryPayload,
+}
+
+/// A [`RespConn`] paired with its FIFO pending op queue and exact `obuf` accounting.
+struct ConnQueue {
+    conn: RespConn,
+    pending: VecDeque<PendingEntry>,
+    abrupt_close_at_us: Option<u64>,
+    touched: bool,
+}
+
+impl ConnQueue {
+    fn new(addr: SocketAddr, hs: HandshakeConfig, touched: bool) -> Self {
+        Self {
+            conn: RespConn::new(addr, hs),
+            pending: VecDeque::new(),
+            abrupt_close_at_us: None,
+            touched,
+        }
+    }
+
+    fn has_in_flight(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn has_timed_out(&self, now_us: u64) -> bool {
+        self.pending
+            .iter()
+            .any(|e| matches!(e, PendingEntry::UserOp(op) if now_us >= op.deadline_us))
+    }
+
+    fn ensure_db(&mut self, desired_db: u32) {
+        if self.conn.cur_db != desired_db {
+            self.conn.queue_command(&[
+                ByteStr::from("SELECT"),
+                ByteStr::from(desired_db.to_string()),
+            ]);
+            self.conn.cur_db = desired_db;
+            self.pending.push_back(PendingEntry::InternalSelect);
+        }
+    }
+
+    fn queue_asking(&mut self) {
+        self.conn.queue_command(&[ByteStr::from("ASKING")]);
+        self.pending.push_back(PendingEntry::InternalAsking);
+    }
+
+    fn queue_single(&mut self, meta: OpMeta<'_>, argv: &[ByteStr]) {
+        let (wire_seq, stream_start, _) = self.conn.queue_command(argv);
+        let cmd = argv.first().cloned().unwrap_or_default();
+        let args = argv.get(1..).map_or_else(Vec::new, <[ByteStr]>::to_vec);
+        self.pending
+            .push_back(PendingEntry::UserOp(Box::new(PendingOp {
+                op_id: meta.op_id,
+                attempt: meta.attempt,
+                worker_id: meta.worker_id,
+                pipe_id: meta.pipe_id,
+                target_node: meta.target_node.to_owned(),
+                conn_id: self.conn.conn_id.clone(),
+                wire_seq,
+                slot: meta.slot,
+                db: meta.db,
+                cmd,
+                args,
+                stream_start,
+                exec_stream_start: stream_start,
+                queued_us: meta.now_us,
+                invoke_us: None,
+                deadline_us: meta.now_us.saturating_add(meta.timeout_us),
+                kind: PendingOpKind::Single,
+            })));
+    }
+
+    fn queue_multi(
+        &mut self,
+        meta: OpMeta<'_>,
+        watch_keys: &[ByteStr],
+        subs: &[(Vec<ByteStr>, Option<u16>)],
+    ) {
+        let need_watch = !watch_keys.is_empty();
+        let watch_start = if need_watch {
+            let mut argv = Vec::with_capacity(1 + watch_keys.len());
+            argv.push(ByteStr::from("WATCH"));
+            argv.extend_from_slice(watch_keys);
+            Some(self.conn.queue_command(&argv).1)
+        } else {
+            None
+        };
+        let multi_start = self.conn.queue_command(&[ByteStr::from("MULTI")]).1;
+        let sub_ops = subs
+            .iter()
+            .map(|(argv, slot)| {
+                let (wire_seq, _, _) = self.conn.queue_command(argv);
+                SubOpRecord {
+                    wire_seq,
+                    cmd: argv.first().cloned().unwrap_or_default(),
+                    args: argv.get(1..).map_or_else(Vec::new, <[ByteStr]>::to_vec),
+                    slot: *slot,
+                    queue_reply: None,
+                }
+            })
+            .collect();
+        let (exec_seq, exec_start, _) = self.conn.queue_command(&[ByteStr::from("EXEC")]);
+        self.pending
+            .push_back(PendingEntry::UserOp(Box::new(PendingOp {
+                op_id: meta.op_id,
+                attempt: meta.attempt,
+                worker_id: meta.worker_id,
+                pipe_id: None,
+                target_node: meta.target_node.to_owned(),
+                conn_id: self.conn.conn_id.clone(),
+                wire_seq: exec_seq,
+                slot: meta.slot,
+                db: meta.db,
+                cmd: ByteStr::from("MULTI"),
+                args: Vec::new(),
+                stream_start: watch_start.unwrap_or(multi_start),
+                exec_stream_start: exec_start,
+                queued_us: meta.now_us,
+                invoke_us: None,
+                deadline_us: meta.now_us.saturating_add(meta.timeout_us),
+                kind: PendingOpKind::MultiExec {
+                    watch_keys: watch_keys.to_vec(),
+                    need_watch,
+                    need_multi: true,
+                    sub_ops,
+                    next_sub: 0,
+                },
+            })));
+    }
+
+    fn flush_and_stamp(&mut self, now_us: u64) -> Option<String> {
+        let prog = self.conn.flush_writes(now_us);
+        for entry in &mut self.pending {
+            if let PendingEntry::UserOp(op) = entry {
+                if op.invoke_us.is_none() && prog.bytes_sent > op.stream_start {
+                    op.invoke_us = Some(now_us);
+                }
+            }
+        }
+        prog.closed_err
+    }
+
+    fn deliver_reply(&mut self, frame: RespValue) -> Option<CompletedOp> {
+        match self.pending.front_mut()? {
+            PendingEntry::InternalSelect => {
+                if matches!(frame, RespValue::Error { .. }) {
+                    self.conn.cur_db = u32::MAX;
+                }
+                self.pending.pop_front();
+                None
+            }
+            PendingEntry::InternalAsking | PendingEntry::InternalCmd => {
+                self.pending.pop_front();
+                None
+            }
+            PendingEntry::UserOp(op) => match &mut op.kind {
+                PendingOpKind::Single => {
+                    let Some(PendingEntry::UserOp(op)) = self.pending.pop_front() else {
+                        return None;
+                    };
+                    if op.cmd.as_bytes().eq_ignore_ascii_case(b"SELECT")
+                        && !matches!(frame, RespValue::Error { .. })
+                    {
+                        if let Some(db) = op
+                            .args
+                            .first()
+                            .and_then(|a| a.as_str()?.parse::<u32>().ok())
+                        {
+                            self.conn.cur_db = db;
+                        }
+                    }
+                    Some(CompletedOp {
+                        op: *op,
+                        reply: frame,
+                    })
+                }
+                PendingOpKind::MultiExec {
+                    need_watch,
+                    need_multi,
+                    sub_ops,
+                    next_sub,
+                    ..
+                } => {
+                    if *need_watch {
+                        *need_watch = false;
+                        None
+                    } else if *need_multi {
+                        *need_multi = false;
+                        None
+                    } else if *next_sub < sub_ops.len() {
+                        sub_ops[*next_sub].queue_reply = Some(frame);
+                        *next_sub += 1;
+                        None
+                    } else {
+                        let Some(PendingEntry::UserOp(op)) = self.pending.pop_front() else {
+                            return None;
+                        };
+                        Some(CompletedOp {
+                            op: *op,
+                            reply: frame,
+                        })
+                    }
+                }
+            },
+        }
+    }
+
+    fn close_and_drain(
+        &mut self,
+        disc_us: u64,
+        backoff_us: u64,
+        reason: &str,
+        writers: &mut TraceWriters,
+    ) {
+        let sent = self.conn.force_close(disc_us, backoff_us);
+        self.abrupt_close_at_us = None;
+        while let Some(entry) = self.pending.pop_front() {
+            let PendingEntry::UserOp(op) = entry else {
+                continue;
+            };
+            let is_multi = matches!(op.kind, PendingOpKind::MultiExec { .. });
+            let sub_ops = match op.kind {
+                PendingOpKind::Single => None,
+                PendingOpKind::MultiExec { sub_ops, .. } => Some(sub_ops),
+            };
+            let commit_off = if is_multi {
+                op.exec_stream_start
+            } else {
+                op.stream_start
+            };
+            let (outcome, error, invoke_us, complete_us) = if sent <= commit_off {
+                (
+                    ClientOutcome::Failed,
+                    Some("unsent_before_disconnect".into()),
+                    op.queued_us,
+                    Some(disc_us),
+                )
+            } else {
+                (
+                    ClientOutcome::Unknown,
+                    Some(reason.to_owned()),
+                    op.invoke_us.unwrap_or(op.queued_us),
+                    None,
+                )
+            };
+            writers.write_history(&ClientHistoryRecord {
+                op_id: op.op_id,
+                attempt: op.attempt,
+                worker_id: op.worker_id,
+                pipe_id: op.pipe_id,
+                target_node: op.target_node,
+                conn_id: op.conn_id,
+                wire_seq: Some(op.wire_seq),
+                slot: op.slot,
+                db: op.db,
+                cmd: op.cmd,
+                args: op.args,
+                sub_ops,
+                outcome,
+                error,
+                reply: None,
+                invoke_us,
+                complete_us,
+                disconnect_us: Some(disc_us),
+            });
+        }
+    }
+}
+
+fn emit_completed_op(
+    op: &PendingOp,
+    reply: &RespValue,
+    tick_us: u64,
+    wl: &WorkloadSpec,
+    writers: &mut TraceWriters,
+) {
+    let is_multi = matches!(op.kind, PendingOpKind::MultiExec { .. });
+    let sub_ops = match &op.kind {
+        PendingOpKind::Single => None,
+        PendingOpKind::MultiExec { sub_ops, .. } => Some(sub_ops.clone()),
+    };
+    let (outcome, error) = match reply {
+        RespValue::Error { code, .. } => {
+            if wl
+                .preexec_error_rules
+                .is_preexec_rejection(op.cmd.as_bytes(), code)
+            {
+                (ClientOutcome::Failed, Some(format!("preexec:{code}")))
+            } else if is_script_command(op.cmd.as_bytes()) {
+                (ClientOutcome::Unknown, Some("script_runtime_err".into()))
+            } else {
+                (ClientOutcome::Ok, None)
+            }
+        }
+        RespValue::Nil if is_multi => (ClientOutcome::Failed, Some("watch_aborted".into())),
+        _ => (ClientOutcome::Ok, None),
+    };
+    writers.write_history(&ClientHistoryRecord {
+        op_id: op.op_id,
+        attempt: op.attempt,
+        worker_id: op.worker_id,
+        pipe_id: op.pipe_id,
+        target_node: op.target_node.clone(),
+        conn_id: op.conn_id.clone(),
+        wire_seq: Some(op.wire_seq),
+        slot: op.slot,
+        db: op.db,
+        cmd: op.cmd.clone(),
+        args: op.args.clone(),
+        sub_ops,
+        outcome,
+        error,
+        reply: Some(reply.clone()),
+        invoke_us: op.invoke_us.unwrap_or(op.queued_us),
+        complete_us: Some(tick_us),
+        disconnect_us: None,
+    });
+}
+
+fn maybe_build_redirect(
+    comp: &CompletedOp,
+    wl: &WorkloadSpec,
+    nodes: &[NodeRuntime],
+    slot_owner: &mut [Option<usize>; 16384],
+) -> Option<RetryOp> {
+    if wl.redirect_policy.mode != RedirectMode::FollowMovedAsk
+        || comp.op.attempt > wl.redirect_policy.max_hops as u32
+    {
+        return None;
+    }
+    let RespValue::Error { code, val } = &comp.reply else {
+        return None;
+    };
+    if code != "MOVED" && code != "ASK" {
+        return None;
+    }
+    let (slot, target_node_idx) = parse_redirect(val, nodes)?;
+    if code == "MOVED" && wl.redirect_policy.update_slot_table_on_moved {
+        slot_owner[slot as usize] = Some(target_node_idx);
+    }
+    let payload = match &comp.op.kind {
+        PendingOpKind::Single => {
+            let mut argv = Vec::with_capacity(1 + comp.op.args.len());
+            argv.push(comp.op.cmd.clone());
+            argv.extend_from_slice(&comp.op.args);
+            RetryPayload::Single(argv)
+        }
+        PendingOpKind::MultiExec {
+            watch_keys,
+            sub_ops,
+            ..
+        } => RetryPayload::MultiExec {
+            watch_keys: watch_keys.clone(),
+            sub_commands: sub_ops
+                .iter()
+                .map(|s| {
+                    let mut argv = Vec::with_capacity(1 + s.args.len());
+                    argv.push(s.cmd.clone());
+                    argv.extend_from_slice(&s.args);
+                    (argv, s.slot)
+                })
+                .collect(),
+        },
+    };
+    Some(RetryOp {
+        op_id: comp.op.op_id,
+        attempt: comp.op.attempt + 1,
+        target_node_idx,
+        need_asking: code == "ASK",
+        db: comp.op.db,
+        slot: Some(slot),
+        payload,
+    })
+}
+
+enum WorkerKind {
+    Generative {
+        pool_idx: usize,
+        rng: WorkerRng,
+        next_op_us: u64,
+        load_burst_until_us: u64,
+        forced_pipeline: Option<(u8, u32)>,
+        forced_abrupt_disconnects: u32,
+    },
+    Explicit {
+        target_node_idx: usize,
+        steps: Vec<ExplicitOpStep>,
+        step_idx: usize,
+    },
+}
+
+struct WorkerState {
+    worker_id: u32,
+    tracking: ClientTrackingMode,
+    desired_db: u32,
+    node_conns: Vec<ConnQueue>,
+    pending_retries: VecDeque<RetryOp>,
+    kind: WorkerKind,
+}
+
+impl WorkerState {
+    fn has_in_flight(&self) -> bool {
+        self.node_conns.iter().any(ConnQueue::has_in_flight)
+    }
+}
+
+type SlottedCmd = (Vec<ByteStr>, Option<u16>);
+type ScanPlan = (u32, u32, Vec<SlottedCmd>, ScanState);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonitorState {
+    NeedSend,
+    AwaitingOk,
+    Streaming,
+}
+
+enum ScanState {
+    Idle,
+    Scanning {
+        db_idx: usize,
+    },
+    Inspecting {
+        db_idx: usize,
+        next_cursor: ByteStr,
+        keys: Vec<ByteStr>,
+        types: Vec<Option<String>>,
+        expect: usize,
+        recv: usize,
+    },
+    ReadingValues {
+        db_idx: usize,
+        next_cursor: ByteStr,
+        expect: usize,
+        recv: usize,
+    },
+}
+
+struct InfoInFlight {
+    invoke_us: u64,
+    deadline_us: u64,
+    expected: usize,
+    received: usize,
+    fields: BTreeMap<String, String>,
+}
+
+enum ObserverKind {
+    Monitor {
+        state: MonitorState,
+    },
+    PubSub {
+        patterns: Vec<String>,
+        channels: Vec<String>,
+        sharded_channels: Vec<String>,
+        sub_sent: bool,
+    },
+    TrackingProbe {
+        mode: ClientTrackingMode,
+        arm_interval_us: u64,
+        probe_keyspaces: Vec<String>,
+        next_arm_us: u64,
+        pending_arm_replies: usize,
+    },
+    ScanPttlReader {
+        worker_id: u32,
+        dbs: Vec<u32>,
+        interval_us: u64,
+        count_hint: u32,
+        next_run_us: u64,
+        state: ScanState,
+    },
+    InfoSampler {
+        interval_us: u64,
+        sections: Vec<String>,
+        next_sample_us: u64,
+        in_flight: Option<InfoInFlight>,
+        last_run_id: Option<String>,
+        connect_failed: Option<String>,
+    },
+}
+
+struct ObserverInstance {
+    observer_id: String,
+    node_idx: usize,
+    node_id: String,
+    queue: ConnQueue,
+    kind: ObserverKind,
+}
+
+enum BootstrapPhase {
+    Connecting,
+    WaitRepl {
+        next_poll_us: u64,
+        waiting: usize,
+        ready: Vec<bool>,
+    },
+    WaitCluster {
+        next_poll_us: u64,
+        waiting: usize,
+        ready: Vec<bool>,
+    },
+    InitCmds {
+        cmd_idx: usize,
+        waiting: usize,
+    },
+    Done,
+}
+
+struct BootstrapState {
+    phase: BootstrapPhase,
+    deadline_us: u64,
+    conns: Vec<RespConn>,
+    awaiting: Vec<bool>,
+}
+
+struct PreloadState {
+    done: bool,
+    worker_id: u32,
+    by_slot: bool,
+    target_node_idx: usize,
+    next_key_idx: u32,
+    bytes_written: u64,
+    bgrewrite_sent: bool,
+    bgrewrite_done: bool,
+    conns: Vec<ConnQueue>,
+    pending_retry: Option<RetryOp>,
+}
+
+struct NewAdminReq {
+    req_id: Option<u32>,
+    node_id: String,
+    bound_run_id: Option<String>,
+    pipeline: Vec<Vec<ByteStr>>,
+}
+
+enum AdminPhase {
+    Connecting,
+    CheckingRunId,
+    SendingPipeline {
+        pipe_stream_start: u64,
+        expected: usize,
+        received: usize,
+        all_ok: bool,
+    },
+    DeferredFail,
+}
+
+struct AdminTask {
+    task_id: u64,
+    req_id: Option<u32>,
+    bound_run_id: Option<String>,
+    pipeline: Vec<Vec<ByteStr>>,
+    conn: RespConn,
+    phase: AdminPhase,
+    deadline_us: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubState {
+    Disconnected,
+    Connecting,
+    AwaitingAck,
+    Subscribed,
+}
+
+struct SimDiskSubConn {
+    addr: SocketAddr,
+    fd: Option<OwnedFd>,
+    state: SubState,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    read_buf: Vec<u8>,
+    connect_start_us: u64,
+    reconnect_after_us: u64,
+}
+
+impl SimDiskSubConn {
+    fn new(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            fd: None,
+            state: SubState::Disconnected,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            read_buf: Vec::new(),
+            connect_start_us: 0,
+            reconnect_after_us: 0,
+        }
+    }
+
+    fn poll_events(&self) -> Option<(RawFd, i16)> {
+        let fd = self.fd.as_ref()?.as_raw_fd();
+        let ev = if self.state == SubState::Connecting {
+            libc::POLLOUT
+        } else if self.write_pos < self.write_buf.len() {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
+        Some((fd, ev))
+    }
+
+    fn start_connect(&mut self, now_us: u64) {
+        self.write_buf.clear();
+        self.write_pos = 0;
+        self.read_buf.clear();
+        self.connect_start_us = now_us;
+        match open_nonblocking_tcp(self.addr) {
+            Ok((fd, true)) => {
+                self.fd = Some(fd);
+                self.begin_subscribe();
+            }
+            Ok((fd, false)) => {
+                self.fd = Some(fd);
+                self.state = SubState::Connecting;
+            }
+            Err(_) => self.close(now_us),
+        }
+    }
+
+    fn finish_connect(&mut self, now_us: u64) {
+        if self.state != SubState::Connecting {
+            return;
+        }
+        if self
+            .fd
+            .as_ref()
+            .is_some_and(|f| check_connect_complete(f.as_raw_fd()).is_ok())
+        {
+            self.begin_subscribe();
+        } else {
+            self.close(now_us);
+        }
+    }
+
+    fn begin_subscribe(&mut self) {
+        self.state = SubState::AwaitingAck;
+        self.write_buf.clear();
+        self.write_pos = 0;
+        if let Ok(mut s) = serde_json::to_string(&SimDiskCtrlCmd::Subscribe) {
+            s.push('\n');
+            self.write_buf.extend_from_slice(s.as_bytes());
+        }
+        let _ = self.flush_writes();
+    }
+
+    fn flush_writes(&mut self) -> bool {
+        let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
+            return false;
+        };
+        while self.write_pos < self.write_buf.len() {
+            match nonblocking_write(fd, &self.write_buf[self.write_pos..]) {
+                Ok(0) => return false,
+                Ok(n) => self.write_pos += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        if self.write_pos == self.write_buf.len() {
+            self.write_buf.clear();
+            self.write_pos = 0;
+        }
+        true
+    }
+
+    fn read_events(&mut self, now_us: u64, out: &mut Vec<SimDiskEventRecord>) {
+        let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
+            return;
+        };
+        let mut tmp = [0u8; 4096];
+        let mut eof = false;
+        loop {
+            match nonblocking_read(fd, &mut tmp) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        let mut bad = false;
+        while let Some(nl) = self.read_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.read_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&line_bytes).trim().to_owned();
+            if line.is_empty() {
+                continue;
+            }
+            match self.state {
+                SubState::AwaitingAck => match serde_json::from_str::<SimDiskCtrlResp>(&line) {
+                    Ok(resp) if resp.ok => self.state = SubState::Subscribed,
+                    _ => {
+                        bad = true;
+                        break;
+                    }
+                },
+                SubState::Subscribed => {
+                    if let Ok(ev) = serde_json::from_str::<SimDiskEventRecord>(&line) {
+                        out.push(ev);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if bad || eof {
+            self.close(now_us);
+        }
+    }
+
+    fn close(&mut self, now_us: u64) {
+        self.fd = None;
+        self.state = SubState::Disconnected;
+        self.write_buf.clear();
+        self.write_pos = 0;
+        self.read_buf.clear();
+        self.reconnect_after_us = now_us.saturating_add(RECONNECT_BACKOFF_US);
+    }
+}
+
+struct HostEnv<'a> {
+    clock: &'a SimClock,
+    simdisk_ctrl_addr: Option<SocketAddr>,
+    simdisk_rpc_stream: &'a mut Option<TcpStream>,
+    ctl_dir: &'a Path,
+    writers: &'a mut TraceWriters,
+    pending_new_admins: &'a mut Vec<NewAdminReq>,
+    pending_directives: &'a mut Vec<ClientDirectiveSpec>,
+}
+
+impl HostEnv<'_> {
+    fn rpc_once(
+        addr: SocketAddr,
+        slot: &mut Option<TcpStream>,
+        payload: &str,
+    ) -> Result<SimDiskCtrlResp, String> {
+        if slot.is_none() {
+            let s = TcpStream::connect_timeout(&addr, SIMDISK_RPC_TIMEOUT)
+                .map_err(|e| format!("simdisk connect {addr}: {e}"))?;
+            let _ = s.set_nodelay(true);
+            let _ = s.set_read_timeout(Some(SIMDISK_RPC_TIMEOUT));
+            let _ = s.set_write_timeout(Some(SIMDISK_RPC_TIMEOUT));
+            *slot = Some(s);
+        }
+        let s = slot.as_mut().expect("stream initialized");
+        s.write_all(payload.as_bytes())
+            .and_then(|_| s.flush())
+            .map_err(|e| format!("simdisk write: {e}"))?;
+        let mut line = String::new();
+        let n = BufReader::new(&*s)
+            .read_line(&mut line)
+            .map_err(|e| format!("simdisk read: {e}"))?;
+        if n == 0 {
+            return Err("simdisk ctrl eof".into());
+        }
+        serde_json::from_str(line.trim()).map_err(|e| format!("simdisk resp json: {e}"))
+    }
+}
+
+impl DirectorEnv for HostEnv<'_> {
+    fn now_us(&self) -> u64 {
+        self.clock.now_us()
+    }
+
+    fn simdisk_ctrl_rpc(&mut self, cmd: &SimDiskCtrlCmd) -> Result<SimDiskCtrlResp, String> {
+        let addr = self
+            .simdisk_ctrl_addr
+            .ok_or_else(|| "simdisk_ctrl not configured".to_owned())?;
+        let mut payload =
+            serde_json::to_string(cmd).map_err(|e| format!("serialize simdisk cmd: {e}"))?;
+        payload.push('\n');
+        let had = self.simdisk_rpc_stream.is_some();
+        match Self::rpc_once(addr, self.simdisk_rpc_stream, &payload) {
+            Ok(resp) => Ok(resp),
+            Err(e) => {
+                *self.simdisk_rpc_stream = None;
+                if had {
+                    Self::rpc_once(addr, self.simdisk_rpc_stream, &payload)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    fn emit_simfaults_cmd(&mut self, node_id: &str, line: &str) -> Result<(), String> {
+        atomic_append_line(&self.ctl_dir.join(format!("{node_id}.simfaults")), line)
+    }
+
+    fn emit_supervisor_cmd(&mut self, node_id: &str, line: &str) -> Result<(), String> {
+        atomic_append_line(&self.ctl_dir.join(format!("{node_id}.supervisor")), line)
+    }
+
+    fn dispatch_valkey_admin(
+        &mut self,
+        req_id: u32,
+        node_id: &str,
+        bound_run_id: Option<&str>,
+        pipeline: &[Vec<String>],
+    ) -> Result<(), String> {
+        self.pending_new_admins.push(NewAdminReq {
+            req_id: Some(req_id),
+            node_id: node_id.to_owned(),
+            bound_run_id: bound_run_id.map(ToOwned::to_owned),
+            pipeline: pipeline
+                .iter()
+                .map(|c| c.iter().map(|s| ByteStr::from(s.as_str())).collect())
+                .collect(),
+        });
+        Ok(())
+    }
+
+    fn emit_client_directive(&mut self, dir: &ClientDirectiveSpec) {
+        self.pending_directives.push(dir.clone());
+    }
+
+    fn write_trace(&mut self, rec: &DirectorTraceRecord) {
+        TraceWriters::write_line(&mut self.writers.director_trace, rec);
+        let _ = self.writers.director_trace.flush();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PollEntry {
+    WorkerConn { worker_idx: usize, node_idx: usize },
+    Observer { obs_idx: usize },
+    Bootstrap { node_idx: usize },
+    Preload { node_idx: usize },
+    Admin { task_id: u64 },
+    SimDiskSub,
+}
+
+struct Engine {
+    wl: WorkloadSpec,
+    nodes: Vec<NodeRuntime>,
+    extra_admin_addrs: BTreeMap<String, SocketAddr>,
+    slot_owner: [Option<usize>; 16384],
+    hot_keys: BTreeMap<String, ByteStr>,
+    template_by_id: BTreeMap<String, usize>,
+    clock: SimClock,
+    ctl_dir: PathBuf,
+    writers: TraceWriters,
+    simdisk_ctrl_addr: Option<SocketAddr>,
+    simdisk_rpc_stream: Option<TcpStream>,
+    simdisk_sub: Option<SimDiskSubConn>,
+    director: Option<SimDirector>,
+    bootstrap: BootstrapState,
+    preload: PreloadState,
+    workers: Vec<WorkerState>,
+    observers: Vec<ObserverInstance>,
+    admin_tasks: Vec<AdminTask>,
+    pending_new_admins: Vec<NewAdminReq>,
+    pending_directives: Vec<ClientDirectiveSpec>,
+    next_op_id: u64,
+    next_conn_ids: [u64; 5], // [worker, obs, boot, pre, adm]
+    next_admin_task_id: u64,
+    connect_timeout_us: u64,
+    op_timeout_us: u64,
+    start_us: u64,
+    drain_start_us: u64,
+    stop_time_us: u64,
+}
+
+impl Engine {
+    fn new(cfg: &SimClientConfig) -> Result<Self, String> {
+        let wl: WorkloadSpec = serde_json::from_str(
+            &fs::read_to_string(&cfg.workload_path)
+                .map_err(|e| format!("read workload {}: {e}", cfg.workload_path.display()))?,
+        )
+        .map_err(|e| format!("parse workload {}: {e}", cfg.workload_path.display()))?;
+        if wl.schema_version != SCHEMA_VERSION_V1 {
+            return Err(format!(
+                "unsupported workload schema_version {}",
+                wl.schema_version
+            ));
+        }
+
+        let schedule = match &cfg.schedule_path {
+            Some(p) => {
+                let s: FaultSchedule = serde_json::from_str(
+                    &fs::read_to_string(p)
+                        .map_err(|e| format!("read schedule {}: {e}", p.display()))?,
+                )
+                .map_err(|e| format!("parse schedule {}: {e}", p.display()))?;
+                if s.schema_version != SCHEMA_VERSION_V1 {
+                    return Err(format!(
+                        "unsupported schedule schema_version {}",
+                        s.schema_version
+                    ));
+                }
+                Some(s)
+            }
+            None => None,
+        };
+
+        fs::create_dir_all(&cfg.ctl_dir)
+            .map_err(|e| format!("create_dir_all {}: {e}", cfg.ctl_dir.display()))?;
+        let writers = TraceWriters::open(&cfg.out_dir)?;
+        let clock = SimClock::new(cfg.origin_override);
+
+        let mut nodes = Vec::with_capacity(wl.nodes.len());
+        for ep in &wl.nodes {
+            let ip: IpAddr = ep
+                .ip
+                .parse()
+                .map_err(|e| format!("invalid IP `{}` for node `{}`: {e}", ep.ip, ep.node_id))?;
+            nodes.push(NodeRuntime {
+                spec: ep.clone(),
+                addr: SocketAddr::new(ip, ep.port),
+                observed_role: ep.role_hint,
+            });
+        }
+
+        let mut slot_owner = [None; 16384];
+        let mut extra_admin_addrs = BTreeMap::new();
+        if let Some(sched) = &schedule {
+            for sn in &sched.topology.nodes {
+                if let Ok(ip) = sn.ip.parse::<IpAddr>() {
+                    extra_admin_addrs.insert(sn.node_id.clone(), SocketAddr::new(ip, sn.port));
+                }
+                if let Some(n_idx) = nodes.iter().position(|n| n.spec.node_id == sn.node_id) {
+                    if let Some(ranges) = &sn.initial_slots {
+                        for &[start, end] in ranges {
+                            for s in start..=end.min(16383) {
+                                slot_owner[s as usize] = Some(n_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let simdisk_ctrl_addr = match cfg.simdisk_ctrl_override {
+            Some(ov) => ov,
+            None => match &schedule {
+                Some(s) => {
+                    let ip: IpAddr = s
+                        .topology
+                        .simdisk
+                        .ip
+                        .parse()
+                        .map_err(|e| format!("invalid simdisk ip: {e}"))?;
+                    Some(SocketAddr::new(ip, s.topology.simdisk.ctrl_port))
+                }
+                None => None,
+            },
+        };
+        let director = match schedule {
+            Some(s) => Some(SimDirector::new(s)?),
+            None => None,
+        };
+        let simdisk_sub = director
+            .as_ref()
+            .and(simdisk_ctrl_addr)
+            .map(SimDiskSubConn::new);
+
+        let tags = HashTagTable::global();
+        let mut hot_keys = BTreeMap::new();
+        for ks in &wl.keyspaces {
+            if ks.count == 0 {
+                continue;
+            }
+            let hk = match &ks.slot_spec {
+                KeySlotSpec::Untagged => ByteStr::from(format!("{}0", ks.prefix)),
+                KeySlotSpec::HashTaggedSlots { slots } => {
+                    let tag = tags.tag_for_slot(slots.first().copied().unwrap_or(0));
+                    ByteStr::from(format!("{{{tag}}}:{}0", ks.prefix))
+                }
+            };
+            hot_keys.insert(ks.id.clone(), hk);
+        }
+        let template_by_id = wl
+            .command_templates
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.clone(), i))
+            .collect();
+
+        let workers = Self::build_workers(&wl, &nodes)?;
+        let mut next_aux_wid = workers
+            .iter()
+            .map(|w| w.worker_id)
+            .max()
+            .map_or(0, |m| m + 1);
+        let preload_wid = next_aux_wid;
+        next_aux_wid += 1;
+        let observers = Self::build_observers(&wl, &nodes, &mut next_aux_wid);
+        let bootstrap = Self::build_bootstrap(&wl, &nodes, clock.now_us());
+        let preload = Self::build_preload(&wl, &nodes, preload_wid)?;
+
+        Ok(Self {
+            op_timeout_us: wl.timing.op_timeout_ms.max(1).saturating_mul(1_000),
+            connect_timeout_us: wl.timing.op_timeout_ms.max(50).saturating_mul(1_000),
+            start_us: wl.timing.start_ms.saturating_mul(1_000),
+            stop_time_us: wl.timing.stop_time_ms.saturating_mul(1_000),
+            drain_start_us: wl
+                .timing
+                .stop_time_ms
+                .saturating_sub(wl.timing.drain_lead_ms)
+                .saturating_mul(1_000),
+            wl,
+            nodes,
+            extra_admin_addrs,
+            slot_owner,
+            hot_keys,
+            template_by_id,
+            clock,
+            ctl_dir: cfg.ctl_dir.clone(),
+            writers,
+            simdisk_ctrl_addr,
+            simdisk_rpc_stream: None,
+            simdisk_sub,
+            director,
+            bootstrap,
+            preload,
+            workers,
+            observers,
+            admin_tasks: Vec::new(),
+            pending_new_admins: Vec::new(),
+            pending_directives: Vec::new(),
+            next_op_id: 1,
+            next_conn_ids: [1; 5],
+            next_admin_task_id: 1,
+        })
+    }
+
+    fn build_workers(wl: &WorkloadSpec, nodes: &[NodeRuntime]) -> Result<Vec<WorkerState>, String> {
+        let make_hs = |protocol, tracking, role_hint| HandshakeConfig {
+            protocol,
+            tracking,
+            send_readonly_on_replica: wl.redirect_policy.send_readonly_on_replica
+                && role_hint == NodeRoleHint::Replica,
+        };
+        if let Some(scripts) = &wl.explicit_worker_ops {
+            return scripts
+                .iter()
+                .map(|s| {
+                    let target_node_idx = nodes
+                        .iter()
+                        .position(|n| n.spec.node_id == s.target_node)
+                        .ok_or_else(|| format!("unknown node `{}`", s.target_node))?;
+                    let node_conns = nodes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| {
+                            ConnQueue::new(
+                                n.addr,
+                                make_hs(s.protocol, s.tracking, n.spec.role_hint),
+                                i == target_node_idx,
+                            )
+                        })
+                        .collect();
+                    Ok(WorkerState {
+                        worker_id: s.worker_id,
+                        tracking: s.tracking,
+                        desired_db: 0,
+                        node_conns,
+                        pending_retries: VecDeque::new(),
+                        kind: WorkerKind::Explicit {
+                            target_node_idx,
+                            steps: s.steps.clone(),
+                            step_idx: 0,
+                        },
+                    })
+                })
+                .collect();
+        }
+        let mut workers = Vec::new();
+        let mut wid = 0u32;
+        for (pool_idx, pool) in wl.worker_pools.iter().enumerate() {
+            for _ in 0..pool.count {
+                let node_conns = nodes
+                    .iter()
+                    .map(|n| {
+                        let touched = match &pool.target {
+                            WorkerTargetPolicy::FixedNode { node_id } => n.spec.node_id == *node_id,
+                            WorkerTargetPolicy::Role { role } => n.spec.role_hint == *role,
+                            WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => {
+                                seed_nodes.is_empty() || seed_nodes.contains(&n.spec.node_id)
+                            }
+                        };
+                        ConnQueue::new(
+                            n.addr,
+                            make_hs(pool.protocol, pool.tracking, n.spec.role_hint),
+                            touched,
+                        )
+                    })
+                    .collect();
+                workers.push(WorkerState {
+                    worker_id: wid,
+                    tracking: pool.tracking,
+                    desired_db: pool.dbs.first().copied().unwrap_or(0),
+                    node_conns,
+                    pending_retries: VecDeque::new(),
+                    kind: WorkerKind::Generative {
+                        pool_idx,
+                        rng: WorkerRng::new(wl.seed, wid),
+                        next_op_us: wl.timing.start_ms.saturating_mul(1_000),
+                        load_burst_until_us: 0,
+                        forced_pipeline: None,
+                        forced_abrupt_disconnects: 0,
+                    },
+                });
+                wid += 1;
+            }
+        }
+        Ok(workers)
+    }
+
+    fn build_observers(
+        wl: &WorkloadSpec,
+        nodes: &[NodeRuntime],
+        next_wid: &mut u32,
+    ) -> Vec<ObserverInstance> {
+        let mut out = Vec::new();
+        for spec in &wl.observer_pools {
+            for (node_idx, node) in nodes.iter().enumerate() {
+                if !selector_matches(spec.target(), &node.spec) {
+                    continue;
+                }
+                let ro = wl.redirect_policy.send_readonly_on_replica
+                    && node.spec.role_hint == NodeRoleHint::Replica;
+                let (hs, kind) = match spec {
+                    ObserverPoolSpec::Monitor { .. } => (
+                        HandshakeConfig::default(),
+                        ObserverKind::Monitor {
+                            state: MonitorState::NeedSend,
+                        },
+                    ),
+                    ObserverPoolSpec::PubSub {
+                        protocol,
+                        patterns,
+                        channels,
+                        sharded_channels,
+                        ..
+                    } => (
+                        HandshakeConfig {
+                            protocol: *protocol,
+                            tracking: ClientTrackingMode::Off,
+                            send_readonly_on_replica: false,
+                        },
+                        ObserverKind::PubSub {
+                            patterns: patterns.clone(),
+                            channels: channels.clone(),
+                            sharded_channels: sharded_channels.clone(),
+                            sub_sent: false,
+                        },
+                    ),
+                    ObserverPoolSpec::TrackingProbe {
+                        mode,
+                        arm_interval_ms,
+                        probe_keyspaces,
+                        ..
+                    } => (
+                        HandshakeConfig {
+                            protocol: RespProtocolVersion::Resp3,
+                            tracking: *mode,
+                            send_readonly_on_replica: ro,
+                        },
+                        ObserverKind::TrackingProbe {
+                            mode: *mode,
+                            arm_interval_us: arm_interval_ms.saturating_mul(1_000),
+                            probe_keyspaces: probe_keyspaces.clone(),
+                            next_arm_us: 0,
+                            pending_arm_replies: 0,
+                        },
+                    ),
+                    ObserverPoolSpec::ScanPttlReader {
+                        dbs,
+                        interval_ms,
+                        count_hint,
+                        ..
+                    } => {
+                        let wid = *next_wid;
+                        *next_wid += 1;
+                        (
+                            HandshakeConfig {
+                                protocol: RespProtocolVersion::Resp2,
+                                tracking: ClientTrackingMode::Off,
+                                send_readonly_on_replica: ro,
+                            },
+                            ObserverKind::ScanPttlReader {
+                                worker_id: wid,
+                                dbs: if dbs.is_empty() { vec![0] } else { dbs.clone() },
+                                interval_us: (*interval_ms).max(1).saturating_mul(1_000),
+                                count_hint: (*count_hint).max(1),
+                                next_run_us: wl.timing.start_ms.saturating_mul(1_000),
+                                state: ScanState::Idle,
+                            },
+                        )
+                    }
+                    ObserverPoolSpec::InfoSampler {
+                        interval_ms,
+                        sections,
+                        ..
+                    } => (
+                        HandshakeConfig::default(),
+                        ObserverKind::InfoSampler {
+                            interval_us: (*interval_ms).max(1).saturating_mul(1_000),
+                            sections: sections.clone(),
+                            next_sample_us: 0,
+                            in_flight: None,
+                            last_run_id: None,
+                            connect_failed: None,
+                        },
+                    ),
+                };
+                out.push(ObserverInstance {
+                    observer_id: spec.observer_id().to_owned(),
+                    node_idx,
+                    node_id: node.spec.node_id.clone(),
+                    queue: ConnQueue::new(node.addr, hs, true),
+                    kind,
+                });
+            }
+        }
+        out
+    }
+
+    fn build_bootstrap(wl: &WorkloadSpec, nodes: &[NodeRuntime], t0_us: u64) -> BootstrapState {
+        let skip = wl.bootstrap.ready_timeout_ms == 0
+            && !wl.bootstrap.wait_repl_connected
+            && !wl.bootstrap.wait_cluster_ok
+            && wl.bootstrap.init_commands.is_empty();
+        let conns = if skip {
+            Vec::new()
+        } else {
+            nodes
+                .iter()
+                .map(|n| RespConn::new(n.addr, HandshakeConfig::default()))
+                .collect()
+        };
+        let awaiting = vec![false; conns.len()];
+        let start_us = t0_us.max(wl.timing.start_ms.saturating_mul(1_000));
+        BootstrapState {
+            phase: if skip {
+                BootstrapPhase::Done
+            } else {
+                BootstrapPhase::Connecting
+            },
+            deadline_us: start_us
+                .saturating_add(wl.bootstrap.ready_timeout_ms.saturating_mul(1_000)),
+            conns,
+            awaiting,
+        }
+    }
+
+    fn build_preload(
+        wl: &WorkloadSpec,
+        nodes: &[NodeRuntime],
+        worker_id: u32,
+    ) -> Result<PreloadState, String> {
+        if !wl.preload.enabled || wl.preload.key_count == 0 {
+            return Ok(PreloadState {
+                done: true,
+                worker_id,
+                by_slot: false,
+                target_node_idx: 0,
+                next_key_idx: 0,
+                bytes_written: 0,
+                bgrewrite_sent: true,
+                bgrewrite_done: true,
+                conns: Vec::new(),
+                pending_retry: None,
+            });
+        }
+        let (by_slot, target_node_idx) = if wl.preload.target_node == "by_slot" {
+            if nodes.is_empty() {
+                return Err("preload target_node `by_slot` requires at least one node".into());
+            }
+            (true, 0)
+        } else {
+            let idx = nodes
+                .iter()
+                .position(|n| n.spec.node_id == wl.preload.target_node)
+                .ok_or_else(|| {
+                    format!("unknown preload target_node `{}`", wl.preload.target_node)
+                })?;
+            (false, idx)
+        };
+        let conns = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                ConnQueue::new(
+                    n.addr,
+                    HandshakeConfig::default(),
+                    by_slot || i == target_node_idx,
+                )
+            })
+            .collect();
+        Ok(PreloadState {
+            done: false,
+            worker_id,
+            by_slot,
+            target_node_idx,
+            next_key_idx: 0,
+            bytes_written: 0,
+            bgrewrite_sent: false,
+            bgrewrite_done: false,
+            conns,
+            pending_retry: None,
+        })
+    }
+
+    fn alloc_op_id(&mut self) -> u64 {
+        let id = self.next_op_id;
+        self.next_op_id += 1;
+        id
+    }
+
+    fn with_director(&mut self, tick_us: u64, f: impl FnOnce(&mut SimDirector, &mut HostEnv<'_>)) {
+        if let Some(mut dir) = self.director.take() {
+            {
+                let mut env = HostEnv {
+                    clock: &self.clock,
+                    simdisk_ctrl_addr: self.simdisk_ctrl_addr,
+                    simdisk_rpc_stream: &mut self.simdisk_rpc_stream,
+                    ctl_dir: &self.ctl_dir,
+                    writers: &mut self.writers,
+                    pending_new_admins: &mut self.pending_new_admins,
+                    pending_directives: &mut self.pending_directives,
+                };
+                f(&mut dir, &mut env);
+            }
+            self.director = Some(dir);
+        }
+        self.drain_director_side_outputs(tick_us);
+    }
+
+    fn run(&mut self) -> Result<(), String> {
+        let t0 = self.clock.now_us();
+        if let Some(sub) = self.simdisk_sub.as_mut() {
+            sub.start_connect(t0);
+        }
+        self.with_director(t0, |dir, env| dir.arm_all(env));
+        self.ensure_connections(t0);
+        self.step_bootstrap(t0);
+        self.step_preload(t0);
+
+        loop {
+            let now_us = self.clock.now_us();
+            if now_us >= self.stop_time_us {
+                break;
+            }
+            let timeout_ms = self.compute_poll_timeout_ms(now_us);
+            let (mut pfds, entries) = self.build_poll_list();
+            let rc = if pfds.is_empty() {
+                // SAFETY: empty pollfd pointer with nfds == 0 is standard POSIX timed wait.
+                unsafe { libc::poll(std::ptr::null_mut(), 0, timeout_ms) }
+            } else {
+                // SAFETY: `pfds` is a valid contiguous buffer of `pfds.len()` entries.
+                unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) }
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("poll: {err}"));
+            }
+
+            let tick_us = self.clock.now_us();
+            self.dispatch_poll_events(&pfds, &entries, tick_us);
+            self.check_timeouts_and_abrupt_closes(tick_us);
+            if tick_us >= self.stop_time_us {
+                break;
+            }
+            self.ensure_connections(tick_us);
+            self.step_bootstrap(tick_us);
+            self.step_preload(tick_us);
+            self.step_observers(tick_us);
+            self.step_workers(tick_us)?;
+            self.step_admins(tick_us);
+            self.with_director(tick_us, |dir, env| dir.on_tick(env));
+        }
+
+        self.clean_shutdown();
+        Ok(())
+    }
+
+    fn compute_poll_timeout_ms(&self, now_us: u64) -> i32 {
+        if !self.pending_new_admins.is_empty()
+            || !self.pending_directives.is_empty()
+            || self
+                .admin_tasks
+                .iter()
+                .any(|a| matches!(a.phase, AdminPhase::DeferredFail))
+        {
+            return 0;
+        }
+        let mut earliest = self.stop_time_us;
+        let ready_phase = self.preload.done && matches!(self.bootstrap.phase, BootstrapPhase::Done);
+        for w in &self.workers {
+            for nc in &w.node_conns {
+                if let Some(t) = nc.abrupt_close_at_us {
+                    earliest = earliest.min(t);
+                }
+            }
+            if ready_phase && !w.has_in_flight() && now_us < self.drain_start_us {
+                match &w.kind {
+                    WorkerKind::Generative { next_op_us, .. } => {
+                        earliest = earliest.min(*next_op_us);
+                    }
+                    WorkerKind::Explicit {
+                        steps, step_idx, ..
+                    } => {
+                        if let Some(ExplicitOpStep::WaitUntilUs { t_us }) = steps.get(*step_idx) {
+                            earliest = earliest.min(*t_us);
+                        }
+                    }
+                }
+            }
+        }
+        if earliest <= now_us {
+            return 1;
+        }
+        ((earliest - now_us).div_ceil(1_000).min(MAX_POLL_MS as u64) as i32).max(1)
+    }
+
+    fn build_poll_list(&self) -> (Vec<libc::pollfd>, Vec<PollEntry>) {
+        let (mut pfds, mut entries) = (Vec::new(), Vec::new());
+        let mut push = |opt: Option<(RawFd, i16)>, entry: PollEntry| {
+            if let Some((fd, events)) = opt {
+                pfds.push(libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                });
+                entries.push(entry);
+            }
+        };
+        // Fixed deterministic poll order:
+        // 1. Workers, 2. Observers, 3. Bootstrap & Preload, 4. Admins, 5. SimDiskSub.
+        for (worker_idx, w) in self.workers.iter().enumerate() {
+            for (node_idx, nc) in w.node_conns.iter().enumerate() {
+                push(
+                    nc.conn.poll_events(),
+                    PollEntry::WorkerConn {
+                        worker_idx,
+                        node_idx,
+                    },
+                );
+            }
+        }
+        for (obs_idx, obs) in self.observers.iter().enumerate() {
+            push(
+                obs.queue.conn.poll_events(),
+                PollEntry::Observer { obs_idx },
+            );
+        }
+        for (node_idx, c) in self.bootstrap.conns.iter().enumerate() {
+            push(c.poll_events(), PollEntry::Bootstrap { node_idx });
+        }
+        for (node_idx, nc) in self.preload.conns.iter().enumerate() {
+            push(nc.conn.poll_events(), PollEntry::Preload { node_idx });
+        }
+        for adm in &self.admin_tasks {
+            push(
+                adm.conn.poll_events(),
+                PollEntry::Admin {
+                    task_id: adm.task_id,
+                },
+            );
+        }
+        if let Some(sub) = &self.simdisk_sub {
+            push(sub.poll_events(), PollEntry::SimDiskSub);
+        }
+        (pfds, entries)
+    }
+
+    fn dispatch_poll_events(&mut self, pfds: &[libc::pollfd], entries: &[PollEntry], tick_us: u64) {
+        for (pfd, entry) in pfds.iter().zip(entries.iter()) {
+            let rev = pfd.revents;
+            if rev == 0 {
+                continue;
+            }
+            match *entry {
+                PollEntry::WorkerConn {
+                    worker_idx,
+                    node_idx,
+                } => {
+                    self.handle_worker_io(worker_idx, node_idx, rev, tick_us);
+                }
+                PollEntry::Observer { obs_idx } => self.handle_observer_io(obs_idx, rev, tick_us),
+                PollEntry::Bootstrap { node_idx } => {
+                    self.handle_bootstrap_io(node_idx, rev, tick_us)
+                }
+                PollEntry::Preload { node_idx } => self.handle_preload_io(node_idx, rev, tick_us),
+                PollEntry::Admin { task_id } => {
+                    if let Some(idx) = self.admin_tasks.iter().position(|t| t.task_id == task_id) {
+                        self.handle_admin_io(idx, rev, tick_us);
+                    }
+                }
+                PollEntry::SimDiskSub => self.handle_simdisk_sub_io(rev, tick_us),
+            }
+        }
+    }
+
+    fn handle_worker_io(&mut self, w_idx: usize, n_idx: usize, rev: i16, tick_us: u64) {
+        if self.workers[w_idx].node_conns[n_idx].conn.state == ConnState::Connecting {
+            if (rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0 {
+                let _ = self.workers[w_idx].node_conns[n_idx]
+                    .conn
+                    .finish_connect(tick_us);
+            }
+            return;
+        }
+        if (rev & libc::POLLOUT) != 0 {
+            if let Some(err) = self.workers[w_idx].node_conns[n_idx].flush_and_stamp(tick_us) {
+                self.close_worker_conn(w_idx, n_idx, tick_us, &err);
+                return;
+            }
+        }
+        if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let out = self.workers[w_idx].node_conns[n_idx]
+                .conn
+                .read_and_decode(tick_us);
+            let conn_id = self.workers[w_idx].node_conns[n_idx].conn.conn_id.clone();
+            let node_id = self.nodes[n_idx].spec.node_id.clone();
+            let wid = self.workers[w_idx].worker_id;
+            let tracking = self.workers[w_idx].tracking;
+
+            for frame in out.frames {
+                if let Some((flush, keys)) = parse_tracking_push(&frame) {
+                    let mode = match tracking {
+                        ClientTrackingMode::Bcast => TrackingInvalidationMode::Bcast,
+                        _ => TrackingInvalidationMode::Standard,
+                    };
+                    self.writers.write_side_effect(
+                        tick_us,
+                        &format!("inline_w{wid}"),
+                        &node_id,
+                        &conn_id,
+                        SideEffectKind::TrackingInvalidation { mode, flush, keys },
+                    );
+                    continue;
+                }
+                if let Some(comp) = self.workers[w_idx].node_conns[n_idx].deliver_reply(frame) {
+                    emit_completed_op(&comp.op, &comp.reply, tick_us, &self.wl, &mut self.writers);
+                    if let Some(retry) =
+                        maybe_build_redirect(&comp, &self.wl, &self.nodes, &mut self.slot_owner)
+                    {
+                        self.workers[w_idx].node_conns[retry.target_node_idx].touched = true;
+                        self.workers[w_idx].pending_retries.push_back(retry);
+                    }
+                }
+            }
+            if let Some(err) = out.closed_err {
+                self.close_worker_conn(w_idx, n_idx, tick_us, &err);
+            } else if (rev & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                self.close_worker_conn(w_idx, n_idx, tick_us, "poll_err");
+            }
+        }
+    }
+
+    fn close_worker_conn(&mut self, w_idx: usize, n_idx: usize, disc_us: u64, reason: &str) {
+        self.workers[w_idx].node_conns[n_idx].close_and_drain(
+            disc_us,
+            RECONNECT_BACKOFF_US,
+            reason,
+            &mut self.writers,
+        );
+    }
+
+    fn handle_observer_io(&mut self, o_idx: usize, rev: i16, tick_us: u64) {
+        if self.observers[o_idx].queue.conn.state == ConnState::Connecting {
+            if (rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0 {
+                if let Err(err) = self.observers[o_idx].queue.conn.finish_connect(tick_us) {
+                    self.on_observer_disconnected(o_idx, tick_us, &err);
+                }
+            }
+            return;
+        }
+        if (rev & libc::POLLOUT) != 0 {
+            if let Some(err) = self.observers[o_idx].queue.flush_and_stamp(tick_us) {
+                self.on_observer_disconnected(o_idx, tick_us, &err);
+                return;
+            }
+        }
+        if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let out = self.observers[o_idx].queue.conn.read_and_decode(tick_us);
+            let mut info_done = None;
+            let mut obs_err = out.closed_err;
+            for frame in out.frames {
+                if let Err(err) = self.process_observer_frame(o_idx, frame, tick_us, &mut info_done)
+                {
+                    obs_err = Some(err);
+                    break;
+                }
+            }
+            if let Some((node_id, invoke_us, fields)) = info_done {
+                self.on_info_sample_complete(o_idx, &node_id, invoke_us, tick_us, fields);
+            }
+            if let Some(err) = obs_err {
+                self.on_observer_disconnected(o_idx, tick_us, &err);
+            } else if (rev & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                self.on_observer_disconnected(o_idx, tick_us, "poll_err");
+            }
+        }
+    }
+
+    fn process_observer_frame(
+        &mut self,
+        o_idx: usize,
+        frame: RespValue,
+        tick_us: u64,
+        info_done: &mut Option<(String, u64, BTreeMap<String, String>)>,
+    ) -> Result<(), String> {
+        let obs = &mut self.observers[o_idx];
+        let conn_id = obs.queue.conn.conn_id.clone();
+        let (observer_id, node_id) = (obs.observer_id.clone(), obs.node_id.clone());
+
+        match &mut obs.kind {
+            ObserverKind::Monitor { state } => match *state {
+                MonitorState::AwaitingOk => {
+                    if matches!(frame, RespValue::Error { .. }) {
+                        return Err("monitor_err".into());
+                    }
+                    *state = MonitorState::Streaming;
+                }
+                MonitorState::Streaming => {
+                    if let Some(parsed) =
+                        resp_bytes(&frame).and_then(|r| parse_monitor_line(r.as_bytes()))
+                    {
+                        self.writers.write_side_effect(
+                            tick_us,
+                            &observer_id,
+                            &node_id,
+                            &conn_id,
+                            SideEffectKind::Monitor {
+                                server_ts_raw: parsed.server_ts_raw,
+                                db: parsed.db,
+                                client_addr: parsed.client_addr,
+                                argv: parsed.argv,
+                            },
+                        );
+                    }
+                }
+                MonitorState::NeedSend => {}
+            },
+            ObserverKind::PubSub { .. } => {
+                if let Some(kind) = parse_pubsub_frame(&frame) {
+                    self.writers
+                        .write_side_effect(tick_us, &observer_id, &node_id, &conn_id, kind);
+                }
+            }
+            ObserverKind::TrackingProbe {
+                mode,
+                pending_arm_replies,
+                ..
+            } => {
+                if let Some((flush, keys)) = parse_tracking_push(&frame) {
+                    let tmode = match mode {
+                        ClientTrackingMode::Bcast => TrackingInvalidationMode::Bcast,
+                        _ => TrackingInvalidationMode::Standard,
+                    };
+                    self.writers.write_side_effect(
+                        tick_us,
+                        &observer_id,
+                        &node_id,
+                        &conn_id,
+                        SideEffectKind::TrackingInvalidation {
+                            mode: tmode,
+                            flush,
+                            keys,
+                        },
+                    );
+                } else {
+                    *pending_arm_replies = pending_arm_replies.saturating_sub(1);
+                }
+            }
+            ObserverKind::ScanPttlReader { state, .. } => {
+                if let Some(comp) = obs.queue.deliver_reply(frame) {
+                    emit_completed_op(&comp.op, &comp.reply, tick_us, &self.wl, &mut self.writers);
+                    advance_scan_state(state, comp.reply);
+                }
+            }
+            ObserverKind::InfoSampler { in_flight, .. } => {
+                if let Some(inf) = in_flight.as_mut() {
+                    if matches!(frame, RespValue::Error { .. }) {
+                        return Err("info_err".into());
+                    }
+                    parse_info_fields(&frame, &mut inf.fields);
+                    inf.received += 1;
+                    if inf.received >= inf.expected {
+                        let done = in_flight.take().expect("in_flight");
+                        *info_done = Some((node_id, done.invoke_us, done.fields));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_info_sample_complete(
+        &mut self,
+        o_idx: usize,
+        node_id: &str,
+        invoke_us: u64,
+        tick_us: u64,
+        fields: BTreeMap<String, String>,
+    ) {
+        let node_idx = self.observers[o_idx].node_idx;
+        let prev_role = self.nodes[node_idx].observed_role;
+        match fields.get("role").map(String::as_str) {
+            Some("master" | "primary") => {
+                self.nodes[node_idx].observed_role = NodeRoleHint::Primary
+            }
+            Some("slave" | "replica") => self.nodes[node_idx].observed_role = NodeRoleHint::Replica,
+            _ => {}
+        }
+        let new_role = self.nodes[node_idx].observed_role;
+        if new_role != prev_role {
+            for w in &mut self.workers {
+                if let WorkerKind::Generative { pool_idx, .. } = w.kind {
+                    if matches!(
+                        self.wl.worker_pools[pool_idx].target,
+                        WorkerTargetPolicy::Role { role } if role == new_role
+                    ) {
+                        w.node_conns[node_idx].touched = true;
+                    }
+                }
+            }
+        }
+        let mut run_id_changed = false;
+        if let ObserverKind::InfoSampler { last_run_id, .. } = &mut self.observers[o_idx].kind {
+            if let Some(rid) = fields.get("run_id").filter(|r| !r.is_empty()) {
+                run_id_changed = last_run_id.as_deref().is_some_and(|prev| prev != rid);
+                *last_run_id = Some(rid.clone());
+            }
+        }
+        self.writers
+            .write_node_sample(node_id, invoke_us, tick_us, true, None, fields.clone());
+        if run_id_changed {
+            let node = &self.nodes[node_idx].spec;
+            let pipeline: Vec<Vec<ByteStr>> = self
+                .wl
+                .bootstrap
+                .init_commands
+                .iter()
+                .filter(|c| c.reapply_on_run_id_change && selector_matches(&c.target, node))
+                .map(|c| c.argv.iter().map(|s| ByteStr::from(s.as_str())).collect())
+                .collect();
+            if !pipeline.is_empty() {
+                self.pending_new_admins.push(NewAdminReq {
+                    req_id: None,
+                    node_id: node.node_id.clone(),
+                    bound_run_id: None,
+                    pipeline,
+                });
+            }
+        }
+        self.with_director(tick_us, |dir, env| {
+            dir.on_info_sample(node_id, true, &fields, env)
+        });
+    }
+
+    fn on_observer_disconnected(&mut self, o_idx: usize, disc_us: u64, reason: &str) {
+        self.observers[o_idx].queue.close_and_drain(
+            disc_us,
+            RECONNECT_BACKOFF_US,
+            reason,
+            &mut self.writers,
+        );
+        let node_id = self.observers[o_idx].node_id.clone();
+        let mut emit_unreach = None;
+        match &mut self.observers[o_idx].kind {
+            ObserverKind::Monitor { state } => *state = MonitorState::NeedSend,
+            ObserverKind::PubSub { sub_sent, .. } => *sub_sent = false,
+            ObserverKind::TrackingProbe {
+                pending_arm_replies,
+                ..
+            } => *pending_arm_replies = 0,
+            ObserverKind::ScanPttlReader {
+                state,
+                interval_us,
+                next_run_us,
+                ..
+            } => {
+                *state = ScanState::Idle;
+                *next_run_us = disc_us.saturating_add(*interval_us);
+            }
+            ObserverKind::InfoSampler {
+                in_flight,
+                connect_failed,
+                interval_us,
+                next_sample_us,
+                ..
+            } => {
+                if let Some(inf) = in_flight.take() {
+                    emit_unreach = Some((inf.invoke_us, reason.to_owned()));
+                    *next_sample_us = disc_us.saturating_add(*interval_us);
+                } else {
+                    *connect_failed = Some(reason.to_owned());
+                }
+            }
+        }
+        if let Some((invoke_us, err)) = emit_unreach {
+            self.emit_unreachable_sample(&node_id, invoke_us, disc_us, err);
+        }
+    }
+
+    fn emit_unreachable_sample(
+        &mut self,
+        node_id: &str,
+        invoke_us: u64,
+        tick_us: u64,
+        err: String,
+    ) {
+        let empty = BTreeMap::new();
+        self.writers.write_node_sample(
+            node_id,
+            invoke_us,
+            tick_us,
+            false,
+            Some(err),
+            empty.clone(),
+        );
+        self.with_director(tick_us, |dir, env| {
+            dir.on_info_sample(node_id, false, &empty, env)
+        });
+    }
+
+    fn handle_bootstrap_io(&mut self, n_idx: usize, rev: i16, tick_us: u64) {
+        if matches!(self.bootstrap.phase, BootstrapPhase::Done) {
+            return;
+        }
+        if self.bootstrap.conns[n_idx].state == ConnState::Connecting {
+            if (rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0 {
+                let _ = self.bootstrap.conns[n_idx].finish_connect(tick_us);
+            }
+            return;
+        }
+        if (rev & libc::POLLOUT) != 0
+            && self.bootstrap.conns[n_idx]
+                .flush_writes(tick_us)
+                .closed_err
+                .is_some()
+        {
+            self.close_bootstrap_conn(n_idx, tick_us);
+            return;
+        }
+        if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let out = self.bootstrap.conns[n_idx].read_and_decode(tick_us);
+            for frame in out.frames {
+                if !self.bootstrap.awaiting[n_idx] {
+                    continue;
+                }
+                self.bootstrap.awaiting[n_idx] = false;
+                match &mut self.bootstrap.phase {
+                    BootstrapPhase::WaitRepl { waiting, ready, .. } => {
+                        *waiting = waiting.saturating_sub(1);
+                        let mut f = BTreeMap::new();
+                        parse_info_fields(&frame, &mut f);
+                        let status = f
+                            .get("master_link_status")
+                            .or_else(|| f.get("primary_link_status"))
+                            .map(String::as_str);
+                        if status == Some("up") {
+                            ready[n_idx] = true;
+                        }
+                    }
+                    BootstrapPhase::WaitCluster { waiting, ready, .. } => {
+                        *waiting = waiting.saturating_sub(1);
+                        let mut f = BTreeMap::new();
+                        parse_info_fields(&frame, &mut f);
+                        if f.get("cluster_state").map(String::as_str) == Some("ok") {
+                            ready[n_idx] = true;
+                        }
+                    }
+                    BootstrapPhase::InitCmds { waiting, .. } => {
+                        *waiting = waiting.saturating_sub(1)
+                    }
+                    _ => {}
+                }
+            }
+            if out.closed_err.is_some() || (rev & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                self.close_bootstrap_conn(n_idx, tick_us);
+            }
+        }
+    }
+
+    fn close_bootstrap_conn(&mut self, n_idx: usize, tick_us: u64) {
+        self.bootstrap.conns[n_idx].force_close(tick_us, RECONNECT_BACKOFF_US);
+        if self.bootstrap.awaiting[n_idx] {
+            self.bootstrap.awaiting[n_idx] = false;
+            match &mut self.bootstrap.phase {
+                BootstrapPhase::WaitRepl { waiting, .. }
+                | BootstrapPhase::WaitCluster { waiting, .. }
+                | BootstrapPhase::InitCmds { waiting, .. } => *waiting = waiting.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_preload_io(&mut self, n_idx: usize, rev: i16, tick_us: u64) {
+        if self.preload.done {
+            return;
+        }
+        if self.preload.conns[n_idx].conn.state == ConnState::Connecting {
+            if (rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0 {
+                let _ = self.preload.conns[n_idx].conn.finish_connect(tick_us);
+            }
+            return;
+        }
+        if (rev & libc::POLLOUT) != 0 {
+            if let Some(err) = self.preload.conns[n_idx].flush_and_stamp(tick_us) {
+                self.close_preload_conn(n_idx, tick_us, &err);
+                return;
+            }
+        }
+        if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let out = self.preload.conns[n_idx].conn.read_and_decode(tick_us);
+            for frame in out.frames {
+                let was_bg = matches!(
+                    self.preload.conns[n_idx].pending.front(),
+                    Some(PendingEntry::InternalCmd)
+                );
+                if let Some(comp) = self.preload.conns[n_idx].deliver_reply(frame) {
+                    emit_completed_op(&comp.op, &comp.reply, tick_us, &self.wl, &mut self.writers);
+                    if let Some(retry) =
+                        maybe_build_redirect(&comp, &self.wl, &self.nodes, &mut self.slot_owner)
+                    {
+                        self.preload.conns[retry.target_node_idx].touched = true;
+                        self.preload.pending_retry = Some(retry);
+                    } else if let RespValue::Error { code, .. } = &comp.reply {
+                        if self.wl.preload.stop_on_oom && code == "OOM" {
+                            self.preload.next_key_idx = self.wl.preload.key_count;
+                        }
+                    } else {
+                        let klen = comp.op.args.first().map_or(0, ByteStr::len) as u64;
+                        let vlen = comp.op.args.get(1).map_or(0, ByteStr::len) as u64;
+                        self.preload.bytes_written += klen + vlen;
+                    }
+                } else if was_bg {
+                    self.preload.bgrewrite_done = true;
+                }
+            }
+            if let Some(err) = out.closed_err {
+                self.close_preload_conn(n_idx, tick_us, &err);
+            } else if (rev & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                self.close_preload_conn(n_idx, tick_us, "poll_err");
+            }
+        }
+    }
+
+    fn close_preload_conn(&mut self, n_idx: usize, disc_us: u64, reason: &str) {
+        let had_bg = self.preload.conns[n_idx]
+            .pending
+            .iter()
+            .any(|e| matches!(e, PendingEntry::InternalCmd));
+        self.preload.conns[n_idx].close_and_drain(
+            disc_us,
+            RECONNECT_BACKOFF_US,
+            reason,
+            &mut self.writers,
+        );
+        if had_bg {
+            self.preload.bgrewrite_done = true;
+        }
+    }
+
+    fn handle_admin_io(&mut self, idx: usize, rev: i16, tick_us: u64) {
+        if self.admin_tasks[idx].conn.state == ConnState::Connecting {
+            if (rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0
+                && self.admin_tasks[idx].conn.finish_connect(tick_us).is_err()
+            {
+                self.admin_tasks[idx].phase = AdminPhase::DeferredFail;
+            }
+            return;
+        }
+        if (rev & libc::POLLOUT) != 0
+            && self.admin_tasks[idx]
+                .conn
+                .flush_writes(tick_us)
+                .closed_err
+                .is_some()
+        {
+            self.finish_admin_task(idx, false, tick_us);
+            return;
+        }
+        if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            let task_id = self.admin_tasks[idx].task_id;
+            let out = self.admin_tasks[idx].conn.read_and_decode(tick_us);
+            if out.became_ready {
+                self.on_admin_conn_ready(idx, tick_us);
+            }
+            let Some(cur_idx) = self.admin_tasks.iter().position(|t| t.task_id == task_id) else {
+                return;
+            };
+            for frame in out.frames {
+                if self.process_admin_frame(cur_idx, frame, tick_us) {
+                    return;
+                }
+            }
+            if out.closed_err.is_some() || (rev & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                self.finish_admin_task(cur_idx, false, tick_us);
+            }
+        }
+    }
+
+    fn on_admin_conn_ready(&mut self, idx: usize, tick_us: u64) {
+        if !matches!(self.admin_tasks[idx].phase, AdminPhase::Connecting) {
+            return;
+        }
+        if self.admin_tasks[idx].bound_run_id.is_some() {
+            self.admin_tasks[idx]
+                .conn
+                .queue_command(&[ByteStr::from("INFO"), ByteStr::from("server")]);
+            self.admin_tasks[idx].phase = AdminPhase::CheckingRunId;
+            if self.admin_tasks[idx]
+                .conn
+                .flush_writes(tick_us)
+                .closed_err
+                .is_some()
+            {
+                self.finish_admin_task(idx, false, tick_us);
+            }
+        } else {
+            let _ = self.start_admin_pipeline(idx, tick_us);
+        }
+    }
+
+    /// Returns `true` if `self.admin_tasks[idx]` was completed and removed synchronously.
+    fn start_admin_pipeline(&mut self, idx: usize, tick_us: u64) -> bool {
+        let expected = self.admin_tasks[idx].pipeline.len();
+        if expected == 0 {
+            self.complete_admin(idx, false, true, tick_us);
+            return true;
+        }
+        let task = &mut self.admin_tasks[idx];
+        let pipe_stream_start = task.conn.total_queued_bytes;
+        let cmds = task.pipeline.clone();
+        for cmd in &cmds {
+            task.conn.queue_command(cmd);
+        }
+        task.phase = AdminPhase::SendingPipeline {
+            pipe_stream_start,
+            expected,
+            received: 0,
+            all_ok: true,
+        };
+        if task.conn.flush_writes(tick_us).closed_err.is_some() {
+            self.finish_admin_task(idx, false, tick_us);
+            return true;
+        }
+        false
+    }
+
+    fn process_admin_frame(&mut self, idx: usize, frame: RespValue, tick_us: u64) -> bool {
+        if matches!(frame, RespValue::Push { .. }) {
+            return false;
+        }
+        match &mut self.admin_tasks[idx].phase {
+            AdminPhase::CheckingRunId => {
+                if matches!(frame, RespValue::Error { .. }) {
+                    self.complete_admin(idx, false, false, tick_us);
+                    return true;
+                }
+                let mut f = BTreeMap::new();
+                parse_info_fields(&frame, &mut f);
+                if f.get("run_id").map(String::as_str)
+                    == self.admin_tasks[idx].bound_run_id.as_deref()
+                {
+                    self.start_admin_pipeline(idx, tick_us)
+                } else {
+                    self.complete_admin(idx, false, false, tick_us);
+                    true
+                }
+            }
+            AdminPhase::SendingPipeline {
+                pipe_stream_start,
+                expected,
+                received,
+                all_ok,
+            } => {
+                if matches!(frame, RespValue::Error { .. }) {
+                    *all_ok = false;
+                }
+                *received += 1;
+                if *received >= *expected {
+                    let ok = *all_ok;
+                    let start = *pipe_stream_start;
+                    let sent = self.admin_tasks[idx].conn.bytes_sent_to_kernel() > start;
+                    self.complete_admin(idx, sent, ok, tick_us);
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn finish_admin_task(&mut self, idx: usize, ok: bool, tick_us: u64) {
+        let sent_any = match self.admin_tasks[idx].phase {
+            AdminPhase::SendingPipeline {
+                pipe_stream_start, ..
+            } => self.admin_tasks[idx].conn.bytes_sent_to_kernel() > pipe_stream_start,
+            _ => false,
+        };
+        self.complete_admin(idx, sent_any, ok, tick_us);
+    }
+
+    fn complete_admin(&mut self, idx: usize, sent_any: bool, ok: bool, tick_us: u64) {
+        let mut task = self.admin_tasks.remove(idx);
+        let _ = task.conn.force_close(tick_us, 0);
+        if let Some(req_id) = task.req_id {
+            self.with_director(tick_us, |dir, env| {
+                dir.on_admin_done(req_id, sent_any, ok, env)
+            });
+        }
+    }
+
+    fn handle_simdisk_sub_io(&mut self, rev: i16, tick_us: u64) {
+        let mut events = Vec::new();
+        if let Some(sub) = self.simdisk_sub.as_mut() {
+            if sub.state == SubState::Connecting {
+                if (rev & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0 {
+                    sub.finish_connect(tick_us);
+                }
+                return;
+            }
+            if (rev & libc::POLLOUT) != 0 && !sub.flush_writes() {
+                sub.close(tick_us);
+                return;
+            }
+            if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                sub.read_events(tick_us, &mut events);
+            }
+        }
+        for ev in &events {
+            self.with_director(tick_us, |dir, env| dir.on_disk_event(ev, env));
+        }
+    }
+
+    fn check_timeouts_and_abrupt_closes(&mut self, tick_us: u64) {
+        for w_idx in 0..self.workers.len() {
+            for n_idx in 0..self.workers[w_idx].node_conns.len() {
+                let nc = &self.workers[w_idx].node_conns[n_idx];
+                let reason = if nc
+                    .conn
+                    .is_connect_timed_out(tick_us, self.connect_timeout_us)
+                {
+                    Some("connect_timeout")
+                } else if nc.abrupt_close_at_us.is_some_and(|t| tick_us >= t) {
+                    Some("abrupt_disconnect_fin")
+                } else if nc.has_timed_out(tick_us) {
+                    Some("op_timeout")
+                } else {
+                    None
+                };
+                if let Some(r) = reason {
+                    self.close_worker_conn(w_idx, n_idx, tick_us, r);
+                }
+            }
+        }
+        for o_idx in 0..self.observers.len() {
+            let obs = &self.observers[o_idx];
+            let reason = if obs
+                .queue
+                .conn
+                .is_connect_timed_out(tick_us, self.connect_timeout_us)
+            {
+                Some("connect_timeout")
+            } else if match &obs.kind {
+                ObserverKind::InfoSampler {
+                    in_flight: Some(inf),
+                    ..
+                } => tick_us >= inf.deadline_us,
+                ObserverKind::ScanPttlReader { .. } => obs.queue.has_timed_out(tick_us),
+                _ => false,
+            } {
+                Some("op_timeout")
+            } else {
+                None
+            };
+            if let Some(r) = reason {
+                self.on_observer_disconnected(o_idx, tick_us, r);
+            }
+        }
+        if !matches!(self.bootstrap.phase, BootstrapPhase::Done) {
+            for n_idx in 0..self.bootstrap.conns.len() {
+                if self.bootstrap.conns[n_idx]
+                    .is_connect_timed_out(tick_us, self.connect_timeout_us)
+                {
+                    self.close_bootstrap_conn(n_idx, tick_us);
+                }
+            }
+        }
+        if !self.preload.done {
+            for n_idx in 0..self.preload.conns.len() {
+                let nc = &self.preload.conns[n_idx];
+                if nc
+                    .conn
+                    .is_connect_timed_out(tick_us, self.connect_timeout_us)
+                {
+                    self.close_preload_conn(n_idx, tick_us, "connect_timeout");
+                } else if nc.has_timed_out(tick_us) {
+                    self.close_preload_conn(n_idx, tick_us, "op_timeout");
+                }
+            }
+        }
+        let mut idx = 0;
+        while idx < self.admin_tasks.len() {
+            let t = &self.admin_tasks[idx];
+            if matches!(t.phase, AdminPhase::DeferredFail)
+                || tick_us >= t.deadline_us
+                || t.conn
+                    .is_connect_timed_out(tick_us, self.connect_timeout_us)
+            {
+                self.finish_admin_task(idx, false, tick_us);
+            } else {
+                idx += 1;
+            }
+        }
+        if let Some(sub) = self.simdisk_sub.as_mut() {
+            if matches!(sub.state, SubState::Connecting | SubState::AwaitingAck)
+                && tick_us.saturating_sub(sub.connect_start_us) >= self.connect_timeout_us
+            {
+                sub.close(tick_us);
+            }
+        }
+    }
+
+    fn ensure_connections(&mut self, now_us: u64) {
+        for w in &mut self.workers {
+            for nc in &mut w.node_conns {
+                if nc.touched && nc.conn.can_reconnect(now_us) {
+                    let cid = next_prefixed_id(&mut self.next_conn_ids[0], "c");
+                    let _ = nc.conn.start_connect(cid, now_us);
+                }
+            }
+        }
+        for obs in &mut self.observers {
+            if obs.queue.conn.can_reconnect(now_us) {
+                let cid = next_prefixed_id(&mut self.next_conn_ids[1], "obs");
+                if let Err(err) = obs.queue.conn.start_connect(cid, now_us) {
+                    if let ObserverKind::InfoSampler { connect_failed, .. } = &mut obs.kind {
+                        *connect_failed = Some(err);
+                    }
+                }
+            }
+        }
+        if !matches!(self.bootstrap.phase, BootstrapPhase::Done) {
+            for c in &mut self.bootstrap.conns {
+                if c.can_reconnect(now_us) {
+                    let cid = next_prefixed_id(&mut self.next_conn_ids[2], "boot");
+                    let _ = c.start_connect(cid, now_us);
+                }
+            }
+        }
+        if matches!(self.bootstrap.phase, BootstrapPhase::Done) && !self.preload.done {
+            for nc in &mut self.preload.conns {
+                if nc.touched && nc.conn.can_reconnect(now_us) {
+                    let cid = next_prefixed_id(&mut self.next_conn_ids[3], "pre");
+                    let _ = nc.conn.start_connect(cid, now_us);
+                }
+            }
+        }
+        if let Some(sub) = self.simdisk_sub.as_mut() {
+            if sub.state == SubState::Disconnected && now_us >= sub.reconnect_after_us {
+                sub.start_connect(now_us);
+            }
+        }
+    }
+
+    fn step_bootstrap(&mut self, now_us: u64) {
+        if matches!(self.bootstrap.phase, BootstrapPhase::Done) {
+            return;
+        }
+        if now_us >= self.bootstrap.deadline_us {
+            self.finish_bootstrap(now_us);
+            return;
+        }
+        loop {
+            let next_after = |allow_repl: bool, allow_cluster: bool| -> BootstrapPhase {
+                if allow_repl && self.wl.bootstrap.wait_repl_connected {
+                    let ready = self
+                        .nodes
+                        .iter()
+                        .map(|n| n.spec.role_hint != NodeRoleHint::Replica)
+                        .collect();
+                    BootstrapPhase::WaitRepl {
+                        next_poll_us: now_us,
+                        waiting: 0,
+                        ready,
+                    }
+                } else if allow_cluster && self.wl.bootstrap.wait_cluster_ok {
+                    BootstrapPhase::WaitCluster {
+                        next_poll_us: now_us,
+                        waiting: 0,
+                        ready: vec![false; self.nodes.len()],
+                    }
+                } else if !self.wl.bootstrap.init_commands.is_empty() {
+                    BootstrapPhase::InitCmds {
+                        cmd_idx: 0,
+                        waiting: 0,
+                    }
+                } else {
+                    BootstrapPhase::Done
+                }
+            };
+            match &mut self.bootstrap.phase {
+                BootstrapPhase::Connecting => {
+                    if !self.bootstrap.conns.iter().all(RespConn::is_ready) {
+                        break;
+                    }
+                    let next = next_after(true, true);
+                    if matches!(next, BootstrapPhase::Done) {
+                        self.finish_bootstrap(now_us);
+                        break;
+                    }
+                    self.bootstrap.phase = next;
+                }
+                BootstrapPhase::WaitRepl {
+                    next_poll_us,
+                    waiting,
+                    ready,
+                } => {
+                    if ready.iter().all(|&r| r) {
+                        let next = next_after(false, true);
+                        if matches!(next, BootstrapPhase::Done) {
+                            self.finish_bootstrap(now_us);
+                            break;
+                        }
+                        self.bootstrap.phase = next;
+                        continue;
+                    }
+                    if *waiting == 0 && now_us >= *next_poll_us {
+                        *next_poll_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
+                        let cmd = [ByteStr::from("INFO"), ByteStr::from("replication")];
+                        for (i, c) in self.bootstrap.conns.iter_mut().enumerate() {
+                            if !ready[i] && c.is_ready() {
+                                c.queue_command(&cmd);
+                                let _ = c.flush_writes(now_us);
+                                self.bootstrap.awaiting[i] = true;
+                                *waiting += 1;
+                            }
+                        }
+                    }
+                    break;
+                }
+                BootstrapPhase::WaitCluster {
+                    next_poll_us,
+                    waiting,
+                    ready,
+                } => {
+                    if ready.iter().all(|&r| r) {
+                        let next = next_after(false, false);
+                        if matches!(next, BootstrapPhase::Done) {
+                            self.finish_bootstrap(now_us);
+                            break;
+                        }
+                        self.bootstrap.phase = next;
+                        continue;
+                    }
+                    if *waiting == 0 && now_us >= *next_poll_us {
+                        *next_poll_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
+                        let cmd = [ByteStr::from("CLUSTER"), ByteStr::from("INFO")];
+                        for (i, c) in self.bootstrap.conns.iter_mut().enumerate() {
+                            if !ready[i] && c.is_ready() {
+                                c.queue_command(&cmd);
+                                let _ = c.flush_writes(now_us);
+                                self.bootstrap.awaiting[i] = true;
+                                *waiting += 1;
+                            }
+                        }
+                    }
+                    break;
+                }
+                BootstrapPhase::InitCmds { cmd_idx, waiting } => {
+                    if *waiting > 0 {
+                        break;
+                    }
+                    if *cmd_idx >= self.wl.bootstrap.init_commands.len() {
+                        self.finish_bootstrap(now_us);
+                        break;
+                    }
+                    let spec = &self.wl.bootstrap.init_commands[*cmd_idx];
+                    let argv: Vec<ByteStr> = spec
+                        .argv
+                        .iter()
+                        .map(|s| ByteStr::from(s.as_str()))
+                        .collect();
+                    for (i, c) in self.bootstrap.conns.iter_mut().enumerate() {
+                        if selector_matches(&spec.target, &self.nodes[i].spec) && c.is_ready() {
+                            c.queue_command(&argv);
+                            let _ = c.flush_writes(now_us);
+                            self.bootstrap.awaiting[i] = true;
+                            *waiting += 1;
+                        }
+                    }
+                    *cmd_idx += 1;
+                    if *waiting > 0 {
+                        break;
+                    }
+                }
+                BootstrapPhase::Done => break,
+            }
+        }
+    }
+
+    fn finish_bootstrap(&mut self, now_us: u64) {
+        self.bootstrap.phase = BootstrapPhase::Done;
+        for c in &mut self.bootstrap.conns {
+            let _ = c.force_close(now_us, 0);
+        }
+        self.bootstrap.conns.clear();
+        self.bootstrap.awaiting.clear();
+    }
+
+    fn step_preload(&mut self, now_us: u64) {
+        if !matches!(self.bootstrap.phase, BootstrapPhase::Done) || self.preload.done {
+            return;
+        }
+        if now_us >= self.drain_start_us {
+            self.finish_preload(now_us);
+            return;
+        }
+        if self.preload.conns.iter().any(ConnQueue::has_in_flight) {
+            return;
+        }
+        if let Some(retry) = self.preload.pending_retry.take() {
+            let n_idx = retry.target_node_idx;
+            if !self.preload.conns[n_idx].conn.is_ready() {
+                self.preload.pending_retry = Some(retry);
+                return;
+            }
+            if let RetryPayload::Single(argv) = retry.payload {
+                let meta = OpMeta {
+                    op_id: retry.op_id,
+                    attempt: retry.attempt,
+                    worker_id: self.preload.worker_id,
+                    pipe_id: None,
+                    target_node: &self.nodes[n_idx].spec.node_id,
+                    slot: retry.slot,
+                    db: retry.db,
+                    now_us,
+                    timeout_us: self.op_timeout_us,
+                };
+                let nc = &mut self.preload.conns[n_idx];
+                nc.ensure_db(retry.db);
+                if retry.need_asking {
+                    nc.queue_asking();
+                }
+                nc.queue_single(meta, &argv);
+                if let Some(err) = nc.flush_and_stamp(now_us) {
+                    self.close_preload_conn(n_idx, now_us, &err);
+                }
+            }
+            return;
+        }
+        if self.preload.next_key_idx < self.wl.preload.key_count {
+            let key = format_preload_key(
+                &self.wl.preload,
+                self.preload.next_key_idx,
+                HashTagTable::global(),
+            );
+            let slot = Some(key_hash_slot(key.as_bytes()));
+            let n_idx = if self.preload.by_slot
+                || self.wl.redirect_policy.mode == RedirectMode::FollowMovedAsk
+            {
+                slot.and_then(|s| self.slot_owner[s as usize])
+                    .unwrap_or(self.preload.target_node_idx)
+            } else {
+                self.preload.target_node_idx
+            };
+            self.preload.conns[n_idx].touched = true;
+            if !self.preload.conns[n_idx].conn.is_ready() {
+                return;
+            }
+            let val = format_preload_value(self.preload.next_key_idx, self.wl.preload.value_bytes);
+            let argv = [ByteStr::from("SET"), key, val];
+            let op_id = self.alloc_op_id();
+            self.preload.next_key_idx += 1;
+            let meta = OpMeta {
+                op_id,
+                attempt: 1,
+                worker_id: self.preload.worker_id,
+                pipe_id: None,
+                target_node: &self.nodes[n_idx].spec.node_id,
+                slot,
+                db: self.wl.preload.db,
+                now_us,
+                timeout_us: self.op_timeout_us,
+            };
+            let nc = &mut self.preload.conns[n_idx];
+            nc.ensure_db(meta.db);
+            nc.queue_single(meta, &argv);
+            if let Some(err) = nc.flush_and_stamp(now_us) {
+                self.close_preload_conn(n_idx, now_us, &err);
+            }
+            return;
+        }
+        if !self.preload.bgrewrite_sent {
+            self.preload.bgrewrite_sent = true;
+            let want_bg = self
+                .wl
+                .preload
+                .trigger_bgrewriteaof_min_bytes
+                .is_some_and(|min_b| self.preload.bytes_written >= min_b);
+            let n_idx = self.preload.target_node_idx;
+            if want_bg && self.preload.conns[n_idx].conn.is_ready() {
+                let nc = &mut self.preload.conns[n_idx];
+                nc.conn.queue_command(&[ByteStr::from("BGREWRITEAOF")]);
+                nc.pending.push_back(PendingEntry::InternalCmd);
+                if let Some(err) = nc.flush_and_stamp(now_us) {
+                    self.close_preload_conn(n_idx, now_us, &err);
+                }
+                return;
+            }
+            self.preload.bgrewrite_done = true;
+        }
+        if self.preload.bgrewrite_done {
+            self.finish_preload(now_us);
+        }
+    }
+
+    fn finish_preload(&mut self, now_us: u64) {
+        self.preload.done = true;
+        for nc in &mut self.preload.conns {
+            nc.close_and_drain(now_us, 0, "preload_end", &mut self.writers);
+        }
+        self.preload.conns.clear();
+    }
+
+    fn step_observers(&mut self, now_us: u64) {
+        for o_idx in 0..self.observers.len() {
+            if matches!(
+                self.observers[o_idx].kind,
+                ObserverKind::ScanPttlReader { .. }
+            ) {
+                self.step_scan_observer(o_idx, now_us);
+                continue;
+            }
+            let is_ready = self.observers[o_idx].queue.conn.is_ready();
+            let mut disc_err = None;
+            let mut unreach = None;
+            {
+                let obs = &mut self.observers[o_idx];
+                let conn = &mut obs.queue.conn;
+                match &mut obs.kind {
+                    ObserverKind::Monitor { state }
+                        if is_ready && *state == MonitorState::NeedSend =>
+                    {
+                        conn.queue_command(&[ByteStr::from("MONITOR")]);
+                        *state = MonitorState::AwaitingOk;
+                        disc_err = conn.flush_writes(now_us).closed_err;
+                    }
+                    ObserverKind::PubSub {
+                        patterns,
+                        channels,
+                        sharded_channels,
+                        sub_sent,
+                    } if is_ready && !*sub_sent => {
+                        *sub_sent = true;
+                        for (cmd, list) in [
+                            ("PSUBSCRIBE", patterns.as_slice()),
+                            ("SUBSCRIBE", channels.as_slice()),
+                            ("SSUBSCRIBE", sharded_channels.as_slice()),
+                        ] {
+                            if !list.is_empty() {
+                                let mut argv = vec![ByteStr::from(cmd)];
+                                argv.extend(list.iter().map(|s| ByteStr::from(s.as_str())));
+                                conn.queue_command(&argv);
+                            }
+                        }
+                        disc_err = conn.flush_writes(now_us).closed_err;
+                    }
+                    ObserverKind::TrackingProbe {
+                        arm_interval_us,
+                        probe_keyspaces,
+                        next_arm_us,
+                        pending_arm_replies,
+                        ..
+                    } if is_ready
+                        && *arm_interval_us > 0
+                        && *pending_arm_replies == 0
+                        && !probe_keyspaces.is_empty()
+                        && now_us >= *next_arm_us
+                        && now_us < self.drain_start_us =>
+                    {
+                        *next_arm_us = now_us.saturating_add(*arm_interval_us);
+                        let keys = collect_probe_keys(&self.wl, probe_keyspaces);
+                        if !keys.is_empty() {
+                            let batches =
+                                if self.wl.redirect_policy.mode == RedirectMode::FollowMovedAsk {
+                                    let mut by_slot: BTreeMap<u16, Vec<ByteStr>> = BTreeMap::new();
+                                    for k in keys {
+                                        by_slot
+                                            .entry(key_hash_slot(k.as_bytes()))
+                                            .or_default()
+                                            .push(k);
+                                    }
+                                    by_slot.into_values().collect::<Vec<_>>()
+                                } else {
+                                    vec![keys]
+                                };
+                            for batch in batches {
+                                let mut argv = Vec::with_capacity(1 + batch.len());
+                                argv.push(ByteStr::from("MGET"));
+                                argv.extend(batch);
+                                conn.queue_command(&argv);
+                                *pending_arm_replies += 1;
+                            }
+                            disc_err = conn.flush_writes(now_us).closed_err;
+                        }
+                    }
+                    ObserverKind::InfoSampler {
+                        interval_us,
+                        sections,
+                        next_sample_us,
+                        in_flight,
+                        connect_failed,
+                        ..
+                    } if in_flight.is_none() && now_us >= *next_sample_us => {
+                        if is_ready {
+                            *connect_failed = None;
+                            *next_sample_us = now_us.saturating_add(*interval_us);
+                            let expected = if sections.is_empty() {
+                                conn.queue_command(&[ByteStr::from("INFO")]);
+                                1
+                            } else {
+                                for sec in sections.iter() {
+                                    conn.queue_command(&[
+                                        ByteStr::from("INFO"),
+                                        ByteStr::from(sec.as_str()),
+                                    ]);
+                                }
+                                sections.len()
+                            };
+                            *in_flight = Some(InfoInFlight {
+                                invoke_us: now_us,
+                                deadline_us: now_us.saturating_add(self.op_timeout_us),
+                                expected,
+                                received: 0,
+                                fields: BTreeMap::new(),
+                            });
+                            disc_err = conn.flush_writes(now_us).closed_err;
+                        } else if let Some(err) = connect_failed.take() {
+                            *next_sample_us = now_us.saturating_add(*interval_us);
+                            unreach = Some((obs.node_id.clone(), err));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(err) = disc_err {
+                self.on_observer_disconnected(o_idx, now_us, &err);
+            } else if let Some((nid, err)) = unreach {
+                self.emit_unreachable_sample(&nid, now_us, now_us, err);
+            }
+        }
+    }
+
+    fn step_scan_observer(&mut self, o_idx: usize, now_us: u64) {
+        if !self.observers[o_idx].queue.conn.is_ready()
+            || self.observers[o_idx].queue.has_in_flight()
+        {
+            return;
+        }
+        let (node_id, timeout_us, drain_us) = (
+            self.observers[o_idx].node_id.clone(),
+            self.op_timeout_us,
+            self.drain_start_us,
+        );
+        // Compute the batch of commands to send and the next ScanState.
+        let plan: Option<ScanPlan> = match &self.observers[o_idx].kind {
+            ObserverKind::ScanPttlReader {
+                worker_id,
+                dbs,
+                interval_us,
+                count_hint,
+                next_run_us,
+                state,
+            } => match state {
+                ScanState::Idle
+                    if now_us >= *next_run_us && now_us < drain_us && !dbs.is_empty() =>
+                {
+                    Some((
+                        *worker_id,
+                        dbs[0],
+                        vec![(scan_argv("0", *count_hint), None)],
+                        ScanState::Scanning { db_idx: 0 },
+                    ))
+                }
+                ScanState::Inspecting {
+                    db_idx,
+                    next_cursor,
+                    keys,
+                    types,
+                    expect,
+                    recv,
+                } => {
+                    if *expect == 0 && !keys.is_empty() {
+                        let mut cmds = Vec::with_capacity(keys.len() * 2);
+                        for k in keys {
+                            let s = Some(key_hash_slot(k.as_bytes()));
+                            cmds.push((vec![ByteStr::from("TYPE"), k.clone()], s));
+                            cmds.push((vec![ByteStr::from("PTTL"), k.clone()], s));
+                        }
+                        Some((
+                            *worker_id,
+                            dbs[*db_idx],
+                            cmds,
+                            ScanState::Inspecting {
+                                db_idx: *db_idx,
+                                next_cursor: next_cursor.clone(),
+                                keys: keys.clone(),
+                                types: types.clone(),
+                                expect: keys.len() * 2,
+                                recv: 0,
+                            },
+                        ))
+                    } else if *expect > 0 && *recv >= *expect {
+                        let cmds: Vec<(Vec<ByteStr>, Option<u16>)> = keys
+                            .iter()
+                            .zip(types.iter())
+                            .filter_map(|(k, t)| {
+                                let argv = build_type_read_cmd(k, t.as_deref()?)?;
+                                let slot = compute_cmd_slot(&argv);
+                                Some((argv, slot))
+                            })
+                            .collect();
+                        if !cmds.is_empty() {
+                            let expect = cmds.len();
+                            Some((
+                                *worker_id,
+                                dbs[*db_idx],
+                                cmds,
+                                ScanState::ReadingValues {
+                                    db_idx: *db_idx,
+                                    next_cursor: next_cursor.clone(),
+                                    expect,
+                                    recv: 0,
+                                },
+                            ))
+                        } else {
+                            next_scan_step(
+                                *worker_id,
+                                dbs,
+                                *db_idx,
+                                next_cursor,
+                                *count_hint,
+                                now_us,
+                                drain_us,
+                                *interval_us,
+                            )
+                        }
+                    } else if *expect == 0 {
+                        next_scan_step(
+                            *worker_id,
+                            dbs,
+                            *db_idx,
+                            next_cursor,
+                            *count_hint,
+                            now_us,
+                            drain_us,
+                            *interval_us,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                ScanState::ReadingValues {
+                    db_idx,
+                    next_cursor,
+                    expect,
+                    recv,
+                } if *recv >= *expect => next_scan_step(
+                    *worker_id,
+                    dbs,
+                    *db_idx,
+                    next_cursor,
+                    *count_hint,
+                    now_us,
+                    drain_us,
+                    *interval_us,
+                ),
+                _ => None,
+            },
+            _ => return,
+        };
+
+        let Some((worker_id, db, cmds, next_state)) = plan else {
+            return;
+        };
+        if cmds.is_empty() {
+            if let ObserverKind::ScanPttlReader {
+                state,
+                next_run_us,
+                interval_us,
+                ..
+            } = &mut self.observers[o_idx].kind
+            {
+                *state = next_state;
+                *next_run_us = now_us.saturating_add(*interval_us);
+            }
+            return;
+        }
+        let first_op_id = self.next_op_id;
+        let pipe_id = (cmds.len() >= 2).then_some(first_op_id);
+        let op_ids: Vec<u64> = (0..cmds.len()).map(|_| self.alloc_op_id()).collect();
+        let obs = &mut self.observers[o_idx];
+        obs.queue.ensure_db(db);
+        for ((argv, slot), op_id) in cmds.iter().zip(op_ids) {
+            obs.queue.queue_single(
+                OpMeta {
+                    op_id,
+                    attempt: 1,
+                    worker_id,
+                    pipe_id,
+                    target_node: &node_id,
+                    slot: *slot,
+                    db,
+                    now_us,
+                    timeout_us,
+                },
+                argv,
+            );
+        }
+        if let ObserverKind::ScanPttlReader { state, .. } = &mut obs.kind {
+            *state = next_state;
+        }
+        if let Some(err) = obs.queue.flush_and_stamp(now_us) {
+            self.on_observer_disconnected(o_idx, now_us, &err);
+        }
+    }
+
+    fn step_workers(&mut self, now_us: u64) -> Result<(), String> {
+        if !matches!(self.bootstrap.phase, BootstrapPhase::Done)
+            || !self.preload.done
+            || now_us < self.start_us
+        {
+            return Ok(());
+        }
+        for w_idx in 0..self.workers.len() {
+            self.dispatch_worker_retries(w_idx, now_us);
+            if now_us >= self.drain_start_us
+                || self.workers[w_idx].has_in_flight()
+                || !self.workers[w_idx].pending_retries.is_empty()
+            {
+                continue;
+            }
+            if matches!(self.workers[w_idx].kind, WorkerKind::Explicit { .. }) {
+                self.step_explicit_worker(w_idx, now_us);
+            } else {
+                self.step_generative_worker(w_idx, now_us)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_worker_retries(&mut self, w_idx: usize, now_us: u64) {
+        let mut remaining = VecDeque::new();
+        let retries = std::mem::take(&mut self.workers[w_idx].pending_retries);
+        let worker_id = self.workers[w_idx].worker_id;
+        for retry in retries {
+            let n_idx = retry.target_node_idx;
+            self.workers[w_idx].node_conns[n_idx].touched = true;
+            if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
+                remaining.push_back(retry);
+                continue;
+            }
+            let meta = OpMeta {
+                op_id: retry.op_id,
+                attempt: retry.attempt,
+                worker_id,
+                pipe_id: None,
+                target_node: &self.nodes[n_idx].spec.node_id,
+                slot: retry.slot,
+                db: retry.db,
+                now_us,
+                timeout_us: self.op_timeout_us,
+            };
+            let nc = &mut self.workers[w_idx].node_conns[n_idx];
+            nc.ensure_db(retry.db);
+            if retry.need_asking {
+                nc.queue_asking();
+            }
+            match retry.payload {
+                RetryPayload::Single(argv) => nc.queue_single(meta, &argv),
+                RetryPayload::MultiExec {
+                    watch_keys,
+                    sub_commands,
+                } => {
+                    nc.queue_multi(meta, &watch_keys, &sub_commands);
+                }
+            }
+            if let Some(err) = nc.flush_and_stamp(now_us) {
+                self.close_worker_conn(w_idx, n_idx, now_us, &err);
+            }
+        }
+        self.workers[w_idx].pending_retries = remaining;
+    }
+
+    fn step_explicit_worker(&mut self, w_idx: usize, now_us: u64) {
+        loop {
+            let (default_n, step) = match &self.workers[w_idx].kind {
+                WorkerKind::Explicit {
+                    target_node_idx,
+                    steps,
+                    step_idx,
+                } => {
+                    let Some(s) = steps.get(*step_idx) else {
+                        return;
+                    };
+                    (*target_node_idx, s.clone())
+                }
+                WorkerKind::Generative { .. } => return,
+            };
+            let advance = |w: &mut WorkerState| {
+                if let WorkerKind::Explicit { step_idx, .. } = &mut w.kind {
+                    *step_idx += 1;
+                }
+            };
+            let route = |slot: Option<u16>| {
+                if self.wl.redirect_policy.mode == RedirectMode::FollowMovedAsk {
+                    slot.and_then(|s| self.slot_owner[s as usize])
+                        .unwrap_or(default_n)
+                } else {
+                    default_n
+                }
+            };
+            match step {
+                ExplicitOpStep::WaitUntilUs { t_us } => {
+                    if now_us < t_us {
+                        return;
+                    }
+                    advance(&mut self.workers[w_idx]);
+                }
+                ExplicitOpStep::SelectDb { db } => {
+                    self.workers[w_idx].desired_db = db;
+                    advance(&mut self.workers[w_idx]);
+                }
+                ExplicitOpStep::Single { argv, .. } => {
+                    let b: Vec<ByteStr> = argv.iter().map(|s| ByteStr::from(s.as_str())).collect();
+                    let slot = compute_cmd_slot(&b);
+                    let n_idx = route(slot);
+                    if !self.submit_single(w_idx, n_idx, slot, &b, now_us, None) {
+                        return;
+                    }
+                    advance(&mut self.workers[w_idx]);
+                    return;
+                }
+                ExplicitOpStep::Pipeline {
+                    commands,
+                    abrupt_close,
+                    ..
+                } => {
+                    if commands.is_empty() {
+                        advance(&mut self.workers[w_idx]);
+                        continue;
+                    }
+                    let batch: Vec<(Vec<ByteStr>, Option<u16>)> = commands
+                        .iter()
+                        .map(|c| {
+                            let b: Vec<ByteStr> =
+                                c.iter().map(|s| ByteStr::from(s.as_str())).collect();
+                            let s = compute_cmd_slot(&b);
+                            (b, s)
+                        })
+                        .collect();
+                    let delay = abrupt_close.map(|_| 0);
+                    if !self.submit_pipeline(w_idx, default_n, &batch, now_us, delay) {
+                        return;
+                    }
+                    advance(&mut self.workers[w_idx]);
+                    return;
+                }
+                ExplicitOpStep::MultiExec {
+                    watch_keys,
+                    sub_commands,
+                } => {
+                    let bw: Vec<ByteStr> = watch_keys
+                        .iter()
+                        .map(|s| ByteStr::from(s.as_str()))
+                        .collect();
+                    let bs: Vec<(Vec<ByteStr>, Option<u16>)> = sub_commands
+                        .iter()
+                        .map(|c| {
+                            let b: Vec<ByteStr> =
+                                c.iter().map(|s| ByteStr::from(s.as_str())).collect();
+                            let s = compute_cmd_slot(&b);
+                            (b, s)
+                        })
+                        .collect();
+                    let slot = uniform_multi_slot(&bw, &bs);
+                    let n_idx = route(slot);
+                    if !self.submit_multi(w_idx, n_idx, slot, &bw, &bs, now_us, None) {
+                        return;
+                    }
+                    advance(&mut self.workers[w_idx]);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn step_generative_worker(&mut self, w_idx: usize, now_us: u64) -> Result<(), String> {
+        let (pool_idx, next_op_us, burst, forced_pipe, forced_abrupt, mut rng) =
+            match &self.workers[w_idx].kind {
+                WorkerKind::Generative {
+                    pool_idx,
+                    rng,
+                    next_op_us,
+                    load_burst_until_us,
+                    forced_pipeline,
+                    forced_abrupt_disconnects,
+                } => (
+                    *pool_idx,
+                    *next_op_us,
+                    now_us < *load_burst_until_us,
+                    *forced_pipeline,
+                    *forced_abrupt_disconnects,
+                    rng.clone(),
+                ),
+                WorkerKind::Explicit { .. } => return Ok(()),
+            };
+        if !burst && now_us < next_op_us {
+            return Ok(());
+        }
+        let pool = &self.wl.worker_pools[pool_idx];
+        if pool.weights.is_empty() {
+            return Ok(());
+        }
+        let allowed_dbs: &[u32] = if pool.dbs.is_empty() { &[0] } else { &pool.dbs };
+        let mut desired_db = self.workers[w_idx].desired_db;
+        if allowed_dbs.len() > 1
+            && pool.db_switch_prob_pct > 0
+            && rng.range_u64(0, 99) < pool.db_switch_prob_pct as u64
+        {
+            desired_db = allowed_dbs[(rng.next_u64() as usize) % allowed_dbs.len()];
+        }
+
+        let pipe_weights: Vec<(usize, u32)> = pool
+            .weights
+            .iter()
+            .filter_map(|tw| {
+                let &t_idx = self.template_by_id.get(&tw.template_id)?;
+                let tpl = &self.wl.command_templates[t_idx];
+                (tw.weight > 0 && tpl.pipeline_eligible && tpl.mode == TemplateMode::Single)
+                    .then_some((t_idx, tw.weight))
+            })
+            .collect();
+
+        let (depth, used_forced_pipe) = if let Some((d, rem)) = forced_pipe {
+            if rem > 0 && !pipe_weights.is_empty() {
+                (d.max(2) as usize, true)
+            } else {
+                (1, false)
+            }
+        } else if !pipe_weights.is_empty()
+            && pool.pipeline.prob_pct > 0
+            && pool.pipeline.max_depth >= 2
+            && rng.range_u64(0, 99) < pool.pipeline.prob_pct as u64
+        {
+            let min_d = pool.pipeline.min_depth.max(2) as u64;
+            let max_d = pool.pipeline.max_depth.max(min_d as u8) as u64;
+            (rng.range_u64(min_d, max_d) as usize, false)
+        } else {
+            (1, false)
+        };
+
+        let do_abrupt = forced_abrupt > 0
+            || (pool.abrupt_disconnect.prob_pct > 0
+                && rng.range_u64(0, 99) < pool.abrupt_disconnect.prob_pct as u64);
+        let abrupt_delay = do_abrupt.then(|| {
+            rng.range_u64(
+                pool.abrupt_disconnect.delay_after_send_us.min,
+                pool.abrupt_disconnect.delay_after_send_us.max,
+            )
+        });
+
+        let worker_id = self.workers[w_idx].worker_id;
+        let hash_tags = HashTagTable::global();
+
+        if depth >= 2 {
+            let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, None, &mut rng) else {
+                return Ok(());
+            };
+            self.workers[w_idx].node_conns[n_idx].touched = true;
+            if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
+                return Ok(());
+            }
+            let base_op = self.next_op_id;
+            let mut batch = Vec::with_capacity(depth);
+            for i in 0..depth {
+                let Some(t_idx) = pick_weighted(&pipe_weights, &mut rng) else {
+                    return Ok(());
+                };
+                let ctx = EvalContext {
+                    workload: &self.wl,
+                    worker_id,
+                    op_id: base_op + i as u64,
+                    sub_idx: 0,
+                    cur_db: desired_db,
+                    allowed_dbs,
+                    hot_keys: &self.hot_keys,
+                    hash_tags,
+                };
+                batch.push(eval_argv(
+                    &self.wl.command_templates[t_idx].argv,
+                    &ctx,
+                    &mut rng,
+                    &mut BTreeMap::new(),
+                )?);
+            }
+            self.workers[w_idx].desired_db = desired_db;
+            self.submit_pipeline(w_idx, n_idx, &batch, now_us, abrupt_delay);
+        } else {
+            let weights: Vec<(usize, u32)> = pool
+                .weights
+                .iter()
+                .filter_map(|tw| Some((*self.template_by_id.get(&tw.template_id)?, tw.weight)))
+                .filter(|&(_, w)| w > 0)
+                .collect();
+            let Some(t_idx) = pick_weighted(&weights, &mut rng) else {
+                return Ok(());
+            };
+            let tpl = &self.wl.command_templates[t_idx];
+            let ctx = EvalContext {
+                workload: &self.wl,
+                worker_id,
+                op_id: self.next_op_id,
+                sub_idx: 0,
+                cur_db: desired_db,
+                allowed_dbs,
+                hot_keys: &self.hot_keys,
+                hash_tags,
+            };
+            let submitted = match tpl.mode {
+                TemplateMode::Single => {
+                    let (argv, slot) = eval_argv(&tpl.argv, &ctx, &mut rng, &mut BTreeMap::new())?;
+                    let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, &mut rng) else {
+                        return Ok(());
+                    };
+                    self.workers[w_idx].desired_db = desired_db;
+                    self.submit_single(w_idx, n_idx, slot, &argv, now_us, abrupt_delay)
+                }
+                TemplateMode::MultiExec => {
+                    let ev = eval_multi_exec(tpl, &ctx, &mut rng)?;
+                    let slot = uniform_multi_slot(&ev.watch_keys, &ev.sub_commands);
+                    let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, &mut rng) else {
+                        return Ok(());
+                    };
+                    self.workers[w_idx].desired_db = desired_db;
+                    self.submit_multi(
+                        w_idx,
+                        n_idx,
+                        slot,
+                        &ev.watch_keys,
+                        &ev.sub_commands,
+                        now_us,
+                        abrupt_delay,
+                    )
+                }
+            };
+            if !submitted {
+                return Ok(());
+            }
+        }
+
+        let pacing = self.wl.worker_pools[pool_idx].pacing_us;
+        let delay = if burst {
+            0
+        } else {
+            rng.range_u64(pacing.min, pacing.max)
+        };
+        if let WorkerKind::Generative {
+            rng: w_rng,
+            next_op_us,
+            forced_pipeline,
+            forced_abrupt_disconnects,
+            ..
+        } = &mut self.workers[w_idx].kind
+        {
+            *w_rng = rng;
+            *next_op_us = now_us.saturating_add(delay);
+            if used_forced_pipe {
+                if let Some((_, rem)) = forced_pipeline.as_mut() {
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0 {
+                        *forced_pipeline = None;
+                    }
+                }
+            }
+            if forced_abrupt > 0 {
+                *forced_abrupt_disconnects = forced_abrupt_disconnects.saturating_sub(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_single(
+        &mut self,
+        w_idx: usize,
+        n_idx: usize,
+        slot: Option<u16>,
+        argv: &[ByteStr],
+        now_us: u64,
+        abrupt_delay: Option<u64>,
+    ) -> bool {
+        self.workers[w_idx].node_conns[n_idx].touched = true;
+        if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
+            return false;
+        }
+        let op_id = self.alloc_op_id();
+        let meta = OpMeta {
+            op_id,
+            attempt: 1,
+            worker_id: self.workers[w_idx].worker_id,
+            pipe_id: None,
+            target_node: &self.nodes[n_idx].spec.node_id,
+            slot,
+            db: self.workers[w_idx].desired_db,
+            now_us,
+            timeout_us: self.op_timeout_us,
+        };
+        let nc = &mut self.workers[w_idx].node_conns[n_idx];
+        nc.ensure_db(meta.db);
+        nc.queue_single(meta, argv);
+        self.flush_and_arm_abrupt(w_idx, n_idx, now_us, abrupt_delay);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_multi(
+        &mut self,
+        w_idx: usize,
+        n_idx: usize,
+        slot: Option<u16>,
+        watch_keys: &[ByteStr],
+        subs: &[(Vec<ByteStr>, Option<u16>)],
+        now_us: u64,
+        abrupt_delay: Option<u64>,
+    ) -> bool {
+        self.workers[w_idx].node_conns[n_idx].touched = true;
+        if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
+            return false;
+        }
+        let op_id = self.alloc_op_id();
+        let meta = OpMeta {
+            op_id,
+            attempt: 1,
+            worker_id: self.workers[w_idx].worker_id,
+            pipe_id: None,
+            target_node: &self.nodes[n_idx].spec.node_id,
+            slot,
+            db: self.workers[w_idx].desired_db,
+            now_us,
+            timeout_us: self.op_timeout_us,
+        };
+        let nc = &mut self.workers[w_idx].node_conns[n_idx];
+        nc.ensure_db(meta.db);
+        nc.queue_multi(meta, watch_keys, subs);
+        self.flush_and_arm_abrupt(w_idx, n_idx, now_us, abrupt_delay);
+        true
+    }
+
+    fn submit_pipeline(
+        &mut self,
+        w_idx: usize,
+        n_idx: usize,
+        batch: &[(Vec<ByteStr>, Option<u16>)],
+        now_us: u64,
+        abrupt_delay: Option<u64>,
+    ) -> bool {
+        self.workers[w_idx].node_conns[n_idx].touched = true;
+        if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
+            return false;
+        }
+        let first_op_id = self.next_op_id;
+        let pipe_id = (batch.len() >= 2).then_some(first_op_id);
+        let op_ids: Vec<u64> = (0..batch.len()).map(|_| self.alloc_op_id()).collect();
+        let wid = self.workers[w_idx].worker_id;
+        let db = self.workers[w_idx].desired_db;
+        let target_node = self.nodes[n_idx].spec.node_id.clone();
+        let nc = &mut self.workers[w_idx].node_conns[n_idx];
+        nc.ensure_db(db);
+        for ((argv, slot), op_id) in batch.iter().zip(op_ids) {
+            nc.queue_single(
+                OpMeta {
+                    op_id,
+                    attempt: 1,
+                    worker_id: wid,
+                    pipe_id,
+                    target_node: &target_node,
+                    slot: *slot,
+                    db,
+                    now_us,
+                    timeout_us: self.op_timeout_us,
+                },
+                argv,
+            );
+        }
+        self.flush_and_arm_abrupt(w_idx, n_idx, now_us, abrupt_delay);
+        true
+    }
+
+    fn flush_and_arm_abrupt(
+        &mut self,
+        w_idx: usize,
+        n_idx: usize,
+        now_us: u64,
+        abrupt_delay: Option<u64>,
+    ) {
+        if let Some(err) = self.workers[w_idx].node_conns[n_idx].flush_and_stamp(now_us) {
+            self.close_worker_conn(w_idx, n_idx, now_us, &err);
+        } else if let Some(delay) = abrupt_delay {
+            if delay == 0 {
+                self.close_worker_conn(w_idx, n_idx, now_us, "abrupt_disconnect_fin");
+            } else {
+                self.workers[w_idx].node_conns[n_idx].abrupt_close_at_us =
+                    Some(now_us.saturating_add(delay));
+            }
+        }
+    }
+
+    fn pick_target_node(
+        &self,
+        w_idx: usize,
+        pool_idx: usize,
+        slot: Option<u16>,
+        rng: &mut WorkerRng,
+    ) -> Option<usize> {
+        match &self.wl.worker_pools[pool_idx].target {
+            WorkerTargetPolicy::FixedNode { node_id } => {
+                self.nodes.iter().position(|n| n.spec.node_id == *node_id)
+            }
+            WorkerTargetPolicy::Role { role } => {
+                let matching: Vec<usize> = self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.observed_role == *role)
+                    .map(|(i, _)| i)
+                    .collect();
+                let ready: Vec<usize> = matching
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.workers[w_idx].node_conns[i].conn.is_ready())
+                    .collect();
+                let set = if !ready.is_empty() { &ready } else { &matching };
+                (!set.is_empty()).then(|| set[(rng.next_u64() as usize) % set.len()])
+            }
+            WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => {
+                if let Some(owner) = slot.and_then(|s| self.slot_owner[s as usize]) {
+                    return Some(owner);
+                }
+                let cands: Vec<usize> = self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| seed_nodes.is_empty() || seed_nodes.contains(&n.spec.node_id))
+                    .map(|(i, _)| i)
+                    .collect();
+                (!cands.is_empty()).then(|| cands[(rng.next_u64() as usize) % cands.len()])
+            }
+        }
+    }
+
+    fn step_admins(&mut self, now_us: u64) {
+        let ready_ids: Vec<u64> = self
+            .admin_tasks
+            .iter()
+            .filter(|t| matches!(t.phase, AdminPhase::Connecting) && t.conn.is_ready())
+            .map(|t| t.task_id)
+            .collect();
+        for tid in ready_ids {
+            if let Some(idx) = self.admin_tasks.iter().position(|t| t.task_id == tid) {
+                self.on_admin_conn_ready(idx, now_us);
+            }
+        }
+    }
+
+    fn drain_director_side_outputs(&mut self, now_us: u64) {
+        for req in std::mem::take(&mut self.pending_new_admins) {
+            let task_id = self.next_admin_task_id;
+            self.next_admin_task_id += 1;
+            let addr = self
+                .nodes
+                .iter()
+                .find(|n| n.spec.node_id == req.node_id)
+                .map(|n| n.addr)
+                .or_else(|| self.extra_admin_addrs.get(&req.node_id).copied());
+            let (conn, phase, deadline_us) = match addr {
+                Some(a) => {
+                    let mut c = RespConn::new(a, HandshakeConfig::default());
+                    let cid = next_prefixed_id(&mut self.next_conn_ids[4], "adm");
+                    let p = if c.start_connect(cid, now_us).is_ok() {
+                        AdminPhase::Connecting
+                    } else {
+                        AdminPhase::DeferredFail
+                    };
+                    (
+                        c,
+                        p,
+                        now_us.saturating_add(self.op_timeout_us.max(self.connect_timeout_us)),
+                    )
+                }
+                None => (
+                    RespConn::new(
+                        SocketAddr::from(([127, 0, 0, 1], 0)),
+                        HandshakeConfig::default(),
+                    ),
+                    AdminPhase::DeferredFail,
+                    now_us,
+                ),
+            };
+            self.admin_tasks.push(AdminTask {
+                task_id,
+                req_id: req.req_id,
+                bound_run_id: req.bound_run_id,
+                pipeline: req.pipeline,
+                conn,
+                phase,
+                deadline_us,
+            });
+        }
+        for dir in std::mem::take(&mut self.pending_directives) {
+            let target_pool = dir.pool_id();
+            for w in &mut self.workers {
+                let WorkerKind::Generative {
+                    pool_idx,
+                    next_op_us,
+                    load_burst_until_us,
+                    forced_pipeline,
+                    forced_abrupt_disconnects,
+                    ..
+                } = &mut w.kind
+                else {
+                    continue;
+                };
+                if target_pool.is_some_and(|p| self.wl.worker_pools[*pool_idx].pool_id != p) {
+                    continue;
+                }
+                match &dir {
+                    ClientDirectiveSpec::LoadBurst { duration_ms, .. } => {
+                        *load_burst_until_us = (*load_burst_until_us)
+                            .max(now_us.saturating_add(duration_ms.saturating_mul(1_000)));
+                        *next_op_us = (*next_op_us).min(now_us);
+                    }
+                    ClientDirectiveSpec::ForcePipeline { depth, count, .. } => {
+                        let prev = forced_pipeline.map_or(0, |(_, c)| c);
+                        *forced_pipeline = Some(((*depth).max(2), prev.saturating_add(*count)));
+                    }
+                    ClientDirectiveSpec::AbruptDisconnect { count, .. } => {
+                        *forced_abrupt_disconnects =
+                            forced_abrupt_disconnects.saturating_add(*count);
+                    }
+                }
+            }
+        }
+    }
+
+    fn clean_shutdown(&mut self) {
+        let end_us = self.clock.now_us();
+        for w_idx in 0..self.workers.len() {
+            for n_idx in 0..self.workers[w_idx].node_conns.len() {
+                self.close_worker_conn(w_idx, n_idx, end_us, "sim_end");
+            }
+        }
+        // Flush ScanPttlReader ops honestly; close all other observers silently (suppressing
+        // spurious sim_end InfoSampler samples and director callbacks during teardown).
+        for obs in &mut self.observers {
+            if matches!(obs.kind, ObserverKind::ScanPttlReader { .. }) {
+                obs.queue
+                    .close_and_drain(end_us, 0, "sim_end", &mut self.writers);
+            } else {
+                let _ = obs.queue.conn.force_close(end_us, 0);
+            }
+        }
+        self.finish_bootstrap(end_us);
+        if !self.preload.done {
+            self.finish_preload(end_us);
+        }
+        for adm in &mut self.admin_tasks {
+            let _ = adm.conn.force_close(end_us, 0);
+        }
+        self.admin_tasks.clear();
+        if let Some(sub) = self.simdisk_sub.as_mut() {
+            sub.close(end_us);
+        }
+        if let Some(addr) = self.simdisk_ctrl_addr {
+            if let Ok(mut payload) = serde_json::to_string(&SimDiskCtrlCmd::Finalize) {
+                payload.push('\n');
+                if HostEnv::rpc_once(addr, &mut self.simdisk_rpc_stream, &payload).is_err() {
+                    self.simdisk_rpc_stream = None;
+                    let _ = HostEnv::rpc_once(addr, &mut self.simdisk_rpc_stream, &payload);
+                }
+            }
+        }
+        self.simdisk_rpc_stream = None;
+        self.writers.flush_all();
+    }
+}
+
+fn advance_scan_state(state: &mut ScanState, reply: RespValue) {
+    match state {
+        ScanState::Scanning { db_idx } => {
+            let cur_db = *db_idx;
+            if let RespValue::Array { elements } = reply {
+                if elements.len() >= 2 {
+                    let next_cursor =
+                        resp_bytes(&elements[0]).unwrap_or_else(|| ByteStr::from("0"));
+                    let keys: Vec<ByteStr> = match &elements[1] {
+                        RespValue::Array { elements: ks } => {
+                            ks.iter().filter_map(resp_bytes).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let n = keys.len();
+                    *state = ScanState::Inspecting {
+                        db_idx: cur_db,
+                        next_cursor,
+                        keys,
+                        types: vec![None; n],
+                        expect: 0,
+                        recv: 0,
+                    };
+                    return;
+                }
+            }
+            *state = ScanState::Idle;
+        }
+        ScanState::Inspecting { types, recv, .. } => {
+            if recv.is_multiple_of(2) {
+                if let Some(slot) = types.get_mut(*recv / 2) {
+                    *slot =
+                        resp_bytes(&reply).and_then(|b| b.as_str().map(str::to_ascii_lowercase));
+                }
+            }
+            *recv += 1;
+        }
+        ScanState::ReadingValues { recv, .. } => *recv += 1,
+        ScanState::Idle => {}
+    }
+}
+
+fn scan_argv(cursor: &str, count_hint: u32) -> Vec<ByteStr> {
+    vec![
+        ByteStr::from("SCAN"),
+        ByteStr::from(cursor),
+        ByteStr::from("COUNT"),
+        ByteStr::from(count_hint.to_string()),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn next_scan_step(
+    worker_id: u32,
+    dbs: &[u32],
+    db_idx: usize,
+    next_cursor: &ByteStr,
+    count_hint: u32,
+    now_us: u64,
+    drain_us: u64,
+    _interval_us: u64,
+) -> Option<ScanPlan> {
+    if next_cursor.as_bytes() != b"0" && now_us < drain_us {
+        let mut argv = scan_argv("0", count_hint);
+        argv[1] = next_cursor.clone();
+        Some((
+            worker_id,
+            dbs[db_idx],
+            vec![(argv, None)],
+            ScanState::Scanning { db_idx },
+        ))
+    } else if db_idx + 1 < dbs.len() && now_us < drain_us {
+        Some((
+            worker_id,
+            dbs[db_idx + 1],
+            vec![(scan_argv("0", count_hint), None)],
+            ScanState::Scanning { db_idx: db_idx + 1 },
+        ))
+    } else {
+        Some((worker_id, 0, Vec::new(), ScanState::Idle))
+    }
+}
+
+fn pick_weighted(weights: &[(usize, u32)], rng: &mut WorkerRng) -> Option<usize> {
+    let total: u64 = weights.iter().map(|&(_, w)| w as u64).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut r = rng.next_u64() % total;
+    for &(idx, w) in weights {
+        if r < w as u64 {
+            return Some(idx);
+        }
+        r -= w as u64;
+    }
+    weights.last().map(|&(idx, _)| idx)
+}
+
+fn format_preload_value(idx: u32, value_bytes: u32) -> ByteStr {
+    let target = value_bytes as usize;
+    let mut out = format!("pre:{idx}:").into_bytes();
+    if out.len() >= target {
+        out.truncate(target);
+    } else {
+        let mut i = (idx as usize) % PRELOAD_PAD.len();
+        while out.len() < target {
+            out.push(PRELOAD_PAD[i % PRELOAD_PAD.len()]);
+            i += 1;
+        }
+    }
+    ByteStr::from(out)
+}
+
+fn collect_probe_keys(wl: &WorkloadSpec, ks_ids: &[String]) -> Vec<ByteStr> {
+    let tags = HashTagTable::global();
+    let mut keys = Vec::new();
+    for ks_id in ks_ids {
+        let Some(ks) = wl.keyspaces.iter().find(|k| k.id == *ks_id) else {
+            continue;
+        };
+        for idx in 0..ks.count.min(32) {
+            let key = match &ks.slot_spec {
+                KeySlotSpec::Untagged => ByteStr::from(format!("{}{idx}", ks.prefix)),
+                KeySlotSpec::HashTaggedSlots { slots } => {
+                    let slot = if slots.is_empty() {
+                        0
+                    } else {
+                        slots[(idx as usize) % slots.len()]
+                    };
+                    ByteStr::from(format!(
+                        "{{{}}}:{}{idx}",
+                        tags.tag_for_slot(slot),
+                        ks.prefix
+                    ))
+                }
+            };
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+fn build_type_read_cmd(key: &ByteStr, key_type: &str) -> Option<Vec<ByteStr>> {
+    match key_type {
+        "string" => Some(vec![ByteStr::from("GET"), key.clone()]),
+        "list" => Some(vec![
+            ByteStr::from("LRANGE"),
+            key.clone(),
+            ByteStr::from("0"),
+            ByteStr::from("-1"),
+        ]),
+        "hash" => Some(vec![ByteStr::from("HGETALL"), key.clone()]),
+        "set" => Some(vec![ByteStr::from("SMEMBERS"), key.clone()]),
+        "zset" => Some(vec![
+            ByteStr::from("ZRANGE"),
+            key.clone(),
+            ByteStr::from("0"),
+            ByteStr::from("-1"),
+            ByteStr::from("WITHSCORES"),
+        ]),
+        "stream" => Some(vec![
+            ByteStr::from("XRANGE"),
+            key.clone(),
+            ByteStr::from("-"),
+            ByteStr::from("+"),
+        ]),
+        _ => None,
+    }
+}
+
+/// Runs the deterministic single-threaded simulation client until `timing.stop_time_ms`.
+pub fn run_sim_client(cfg: &SimClientConfig) -> Result<(), String> {
+    ignore_sigpipe();
+    Engine::new(cfg)?.run()
+}

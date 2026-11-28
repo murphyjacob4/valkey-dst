@@ -1,0 +1,13 @@
+# Copyright (c) Valkey Contributors
+# All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Track checked-in deterministic oracle trace fixture snapshots despite root
+# .gitignore patterns for runtime dump*.rdb, appendonly.aof*, and appendonlydir*.
+!dump*.rdb
+!appendonly.aof*
+!appendonlydir*
+!**/appendonlydir/**
+!*.rdb
+!*.aof
+!*.manifest

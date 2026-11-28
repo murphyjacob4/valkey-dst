@@ -1,0 +1,26 @@
+{
+  "profile_id": "smoke",
+  "description": "Compact single-node persistence and crash smoke profile for fast Shadow verification.",
+  "plugins": [],
+  "persistence_modes": [
+    "aof_always",
+    "aof_everysec",
+    "hybrid_aof_rdb"
+  ],
+  "fault_classes": [
+    "disk_stall",
+    "disk_delay",
+    "crash_drop",
+    "crash_unsynced_prefix",
+    "process_pause",
+    "clock_jump",
+    "background_rewrite",
+    "client_churn"
+  ],
+  "io_threads_choices": [1, 2, 4],
+  "server_conf_overrides": {},
+  "extra_info_sections": [],
+  "extra_command_templates": [],
+  "extra_director_actions": [],
+  "allow_fsync_dir_eio_during_bgrewrite": false
+}

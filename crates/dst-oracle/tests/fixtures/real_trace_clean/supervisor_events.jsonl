@@ -1,0 +1,3 @@
+{"t_us":200000,"node_id":"n1","boot_id":1,"event":"boot_spawn","pid":1001,"expected":true}
+{"t_us":3514000,"node_id":"n1","boot_id":1,"event":"scheduled_crash","pid":1001,"expected":true,"signal":9,"crash_id":1}
+{"t_us":3814000,"node_id":"n1","boot_id":2,"event":"boot_spawn","pid":1009,"expected":true}

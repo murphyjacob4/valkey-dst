@@ -1,0 +1,334 @@
+{
+  "schema_version": 1,
+  "id": "negctl_planted_skip_aof_fdatasync",
+  "description": "Negative control: activates planted bug skip_aof_fdatasync under appendfsync=always and crashes with Drop, verifying AckedDurable catches skipped AOF fsync.",
+  "plugins": [],
+  "planted_bug": "skip_aof_fdatasync",
+  "required_violations": [
+    "AckedDurable"
+  ],
+  "allowed_extra_violations": [
+    "Linearizable",
+    "NoLostVisibility",
+    "PersistenceIntegrity",
+    "MultiAtomic"
+  ],
+  "workload": {
+    "schema_version": 1,
+    "seed": 73001,
+    "suite": "negctl_planted_skip_aof_fdatasync",
+    "timing": {
+      "start_ms": 1000,
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 5200,
+      "stop_time_ms": 8500,
+      "drain_lead_ms": 300,
+      "op_timeout_ms": 1500,
+      "no_quiesce": false
+    },
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.1",
+        "port": 6379,
+        "role_hint": "primary"
+      }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 4000,
+      "wait_repl_connected": false,
+      "wait_cluster_ok": false,
+      "init_commands": [
+        {
+          "target": {
+            "kind": "node",
+            "node_id": "n1"
+          },
+          "argv": ["SAVE"],
+          "reapply_on_run_id_change": false
+        }
+      ]
+    },
+    "preload": {
+      "enabled": true,
+      "target_node": "n1",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 4,
+      "hash_tag_mode": {
+        "mode": "none"
+      },
+      "value_bytes": 32,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "none",
+      "max_hops": 0,
+      "update_slot_table_on_moved": false,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING",
+        "READONLY",
+        "MASTERDOWN",
+        "MOVED",
+        "ASK",
+        "TRYAGAIN",
+        "CROSSSLOT",
+        "CLUSTERDOWN",
+        "NOREPLICAS",
+        "MISCONF",
+        "BUSY",
+        "EXECABORT",
+        "NOSCRIPT",
+        "NOPERM",
+        "NOAUTH",
+        "WRONGPASS",
+        "UNBLOCKED"
+      ],
+      "single_command_codes": [
+        "OOM"
+      ]
+    },
+    "keyspaces": [
+      {
+        "id": "ks_str",
+        "data_type": "string",
+        "prefix": "s:",
+        "count": 8,
+        "hot_key_bias_pct": 25,
+        "slot_spec": {
+          "mode": "untagged"
+        }
+      },
+      {
+        "id": "ks_cnt",
+        "data_type": "int_counter",
+        "prefix": "c:",
+        "count": 4,
+        "hot_key_bias_pct": 25,
+        "slot_spec": {
+          "mode": "untagged"
+        }
+      }
+    ],
+    "value_generators": {
+      "v_str": {
+        "kind": "tagged_ascii",
+        "min_bytes": 24,
+        "max_bytes": 48
+      }
+    },
+    "command_templates": [
+      {
+        "id": "str_set",
+        "mode": "single",
+        "mutates_state_hint": true,
+        "pipeline_eligible": true,
+        "argv": [
+          { "kind": "lit", "val": "SET" },
+          { "kind": "key", "keyspace": "ks_str" },
+          { "kind": "val", "gen": "v_str" }
+        ]
+      },
+      {
+        "id": "cnt_incr",
+        "mode": "single",
+        "mutates_state_hint": true,
+        "pipeline_eligible": true,
+        "argv": [
+          { "kind": "lit", "val": "INCR" },
+          { "kind": "key", "keyspace": "ks_cnt" }
+        ]
+      },
+      {
+        "id": "tx_multi_set",
+        "mode": "multi_exec",
+        "mutates_state_hint": true,
+        "pipeline_eligible": false,
+        "sub_commands": [
+          [
+            { "kind": "lit", "val": "SET" },
+            { "kind": "key", "keyspace": "ks_str", "bind": "k1" },
+            { "kind": "val", "gen": "v_str" }
+          ],
+          [
+            { "kind": "lit", "val": "SET" },
+            { "kind": "key", "keyspace": "ks_str", "distinct_from": "k1" },
+            { "kind": "val", "gen": "v_str" }
+          ]
+        ]
+      },
+      {
+        "id": "str_get",
+        "mode": "single",
+        "mutates_state_hint": false,
+        "pipeline_eligible": true,
+        "argv": [
+          { "kind": "lit", "val": "GET" },
+          { "kind": "key", "keyspace": "ks_str" }
+        ]
+      }
+    ],
+    "worker_pools": [
+      {
+        "pool_id": "pool_writers",
+        "count": 2,
+        "target": {
+          "kind": "fixed_node",
+          "node_id": "n1"
+        },
+        "protocol": "resp2",
+        "tracking": "off",
+        "dbs": [0],
+        "db_switch_prob_pct": 0,
+        "pacing_us": {
+          "min": 20000,
+          "max": 45000
+        },
+        "pipeline": {
+          "prob_pct": 0,
+          "min_depth": 2,
+          "max_depth": 2
+        },
+        "abrupt_disconnect": {
+          "prob_pct": 0,
+          "mechanism": "close_fin",
+          "delay_after_send_us": {
+            "min": 0,
+            "max": 0
+          }
+        },
+        "weights": [
+          { "template_id": "str_set", "weight": 60 },
+          { "template_id": "cnt_incr", "weight": 25 },
+          { "template_id": "tx_multi_set", "weight": 15 }
+        ]
+      },
+      {
+        "pool_id": "pool_readers",
+        "count": 1,
+        "target": {
+          "kind": "fixed_node",
+          "node_id": "n1"
+        },
+        "protocol": "resp2",
+        "tracking": "off",
+        "dbs": [0],
+        "db_switch_prob_pct": 0,
+        "pacing_us": {
+          "min": 25000,
+          "max": 50000
+        },
+        "pipeline": {
+          "prob_pct": 0,
+          "min_depth": 2,
+          "max_depth": 2
+        },
+        "abrupt_disconnect": {
+          "prob_pct": 0,
+          "mechanism": "close_fin",
+          "delay_after_send_us": {
+            "min": 0,
+            "max": 0
+          }
+        },
+        "weights": [
+          { "template_id": "str_get", "weight": 100 }
+        ]
+      }
+    ],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": {
+          "kind": "node",
+          "node_id": "n1"
+        },
+        "interval_ms": 100,
+        "sections": ["server", "persistence", "replication", "stats"]
+      },
+      {
+        "kind": "monitor",
+        "observer_id": "obs_monitor",
+        "target": {
+          "kind": "node",
+          "node_id": "n1"
+        }
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 73001,
+    "scenario": "negctl_planted_skip_aof_fdatasync",
+    "topology": {
+      "mode": "standalone",
+      "switch_latency_us": 1000,
+      "simdisk": {
+        "ip": "11.0.0.100",
+        "data_port": 19001,
+        "ctrl_port": 19002
+      },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 600,
+          "valkey_config": {
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "io-threads": ["1"],
+            "save": [""]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 5200,
+      "settle_ms": 600,
+      "quiesce_lead_ms": 400,
+      "liveness_bound_ms": 1200,
+      "liveness_sustain_ms": 500,
+      "stop_time_ms": 8500,
+      "no_quiesce": false
+    },
+    "expected_violations": [
+      "AckedDurable"
+    ],
+    "sometimes_assertions": [],
+    "atoms": [
+      {
+        "id": 1,
+        "rng_seed": 7301,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 3600
+        },
+        "window": {
+          "after_ms": 2500,
+          "until_ms": 4000,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "crash",
+          "target": {
+            "select": "node",
+            "node_id": "n1"
+          },
+          "crash_policy": "drop",
+          "restart_after_ms": 500
+        }
+      }
+    ]
+  }
+}

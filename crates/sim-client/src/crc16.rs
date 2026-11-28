@@ -1,0 +1,382 @@
+// Copyright (c) Valkey Contributors
+// All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+#![forbid(unsafe_code)]
+
+//! Valkey XMODEM CRC16, cluster hash-slot calculation (`src/cluster.c`),
+//! deterministic 3-char hash-tag preimage table, and command slot extraction.
+
+use dst_schema::ByteStr;
+use std::sync::OnceLock;
+
+/// Number of Valkey Cluster hash slots (`0..16384`).
+pub const NUM_HASH_SLOTS: usize = 16384;
+
+const ALNUM: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+#[rustfmt::skip]
+const CRC16_TAB: [u16; 256] = [
+    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7,
+    0x8108, 0x9129, 0xa14a, 0xb16b, 0xc18c, 0xd1ad, 0xe1ce, 0xf1ef,
+    0x1231, 0x0210, 0x3273, 0x2252, 0x52b5, 0x4294, 0x72f7, 0x62d6,
+    0x9339, 0x8318, 0xb37b, 0xa35a, 0xd3bd, 0xc39c, 0xf3ff, 0xe3de,
+    0x2462, 0x3443, 0x0420, 0x1401, 0x64e6, 0x74c7, 0x44a4, 0x5485,
+    0xa56a, 0xb54b, 0x8528, 0x9509, 0xe5ee, 0xf5cf, 0xc5ac, 0xd58d,
+    0x3653, 0x2672, 0x1611, 0x0630, 0x76d7, 0x66f6, 0x5695, 0x46b4,
+    0xb75b, 0xa77a, 0x9719, 0x8738, 0xf7df, 0xe7fe, 0xd79d, 0xc7bc,
+    0x48c4, 0x58e5, 0x6886, 0x78a7, 0x0840, 0x1861, 0x2802, 0x3823,
+    0xc9cc, 0xd9ed, 0xe98e, 0xf9af, 0x8948, 0x9969, 0xa90a, 0xb92b,
+    0x5af5, 0x4ad4, 0x7ab7, 0x6a96, 0x1a71, 0x0a50, 0x3a33, 0x2a12,
+    0xdbfd, 0xcbdc, 0xfbbf, 0xeb9e, 0x9b79, 0x8b58, 0xbb3b, 0xab1a,
+    0x6ca6, 0x7c87, 0x4ce4, 0x5cc5, 0x2c22, 0x3c03, 0x0c60, 0x1c41,
+    0xedae, 0xfd8f, 0xcdec, 0xddcd, 0xad2a, 0xbd0b, 0x8d68, 0x9d49,
+    0x7e97, 0x6eb6, 0x5ed5, 0x4ef4, 0x3e13, 0x2e32, 0x1e51, 0x0e70,
+    0xff9f, 0xefbe, 0xdfdd, 0xcffc, 0xbf1b, 0xaf3a, 0x9f59, 0x8f78,
+    0x9188, 0x81a9, 0xb1ca, 0xa1eb, 0xd10c, 0xc12d, 0xf14e, 0xe16f,
+    0x1080, 0x00a1, 0x30c2, 0x20e3, 0x5004, 0x4025, 0x7046, 0x6067,
+    0x83b9, 0x9398, 0xa3fb, 0xb3da, 0xc33d, 0xd31c, 0xe37f, 0xf35e,
+    0x02b1, 0x1290, 0x22f3, 0x32d2, 0x4235, 0x5214, 0x6277, 0x7256,
+    0xb5ea, 0xa5cb, 0x95a8, 0x8589, 0xf56e, 0xe54f, 0xd52c, 0xc50d,
+    0x34e2, 0x24c3, 0x14a0, 0x0481, 0x7466, 0x6447, 0x5424, 0x4405,
+    0xa7db, 0xb7fa, 0x8799, 0x97b8, 0xe75f, 0xf77e, 0xc71d, 0xd73c,
+    0x26d3, 0x36f2, 0x0691, 0x16b0, 0x6657, 0x7676, 0x4615, 0x5634,
+    0xd94c, 0xc96d, 0xf90e, 0xe92f, 0x99c8, 0x89e9, 0xb98a, 0xa9ab,
+    0x5844, 0x4865, 0x7806, 0x6827, 0x18c0, 0x08e1, 0x3882, 0x28a3,
+    0xcb7d, 0xdb5c, 0xeb3f, 0xfb1e, 0x8bf9, 0x9bd8, 0xabbb, 0xbb9a,
+    0x4a75, 0x5a54, 0x6a37, 0x7a16, 0x0af1, 0x1ad0, 0x2ab3, 0x3a92,
+    0xfd2e, 0xed0f, 0xdd6c, 0xcd4d, 0xbdaa, 0xad8b, 0x9de8, 0x8dc9,
+    0x7c26, 0x6c07, 0x5c64, 0x4c45, 0x3ca2, 0x2c83, 0x1ce0, 0x0cc1,
+    0xef1f, 0xff3e, 0xcf5d, 0xdf7c, 0xaf9b, 0xbfba, 0x8fd9, 0x9ff8,
+    0x6e17, 0x7e36, 0x4e55, 0x5e74, 0x2e93, 0x3eb2, 0x0ed1, 0x1ef0,
+];
+
+/// Computes Valkey's XMODEM CRC16 (`src/crc16.c`).
+pub fn crc16(buf: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &b in buf {
+        crc = (crc << 8) ^ CRC16_TAB[((crc >> 8) as u8 ^ b) as usize];
+    }
+    crc
+}
+
+/// Computes Valkey Cluster hash slot `0..16384` matching `keyHashSlot` (`src/cluster.c:58-77`).
+pub fn key_hash_slot(key: &[u8]) -> u16 {
+    let Some(s) = key.iter().position(|&b| b == b'{') else {
+        return crc16(key) & 0x3FFF;
+    };
+    let Some(rel_e) = key[s + 1..].iter().position(|&b| b == b'}') else {
+        return crc16(key) & 0x3FFF;
+    };
+    if rel_e == 0 {
+        return crc16(key) & 0x3FFF;
+    }
+    crc16(&key[s + 1..s + 1 + rel_e]) & 0x3FFF
+}
+
+/// Deterministic canonical `[0-9A-Za-z]{3}` hash-tag preimage table for all 16,384 slots.
+#[derive(Debug, Clone)]
+pub struct HashTagTable {
+    tags: Vec<[u8; 3]>,
+}
+
+impl Default for HashTagTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HashTagTable {
+    /// Builds the canonical lexicographically-smallest `[0-9A-Za-z]{3}` preimage table.
+    pub fn new() -> Self {
+        let mut tags = vec![[0u8; 3]; NUM_HASH_SLOTS];
+        let mut filled = 0usize;
+        'outer: for &a in ALNUM {
+            for &b in ALNUM {
+                for &c in ALNUM {
+                    let cand = [a, b, c];
+                    let slot = (crc16(&cand) & 0x3FFF) as usize;
+                    if tags[slot][0] == 0 {
+                        tags[slot] = cand;
+                        filled += 1;
+                        if filled == NUM_HASH_SLOTS {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(filled, NUM_HASH_SLOTS);
+        Self { tags }
+    }
+
+    /// Returns a shared lazily-initialized process-wide table.
+    pub fn global() -> &'static Self {
+        static TABLE: OnceLock<HashTagTable> = OnceLock::new();
+        TABLE.get_or_init(Self::new)
+    }
+
+    /// Returns the canonical 3-byte ASCII hash tag for `slot` (`slot & 0x3FFF`).
+    pub fn tag_for_slot(&self, slot: u16) -> &str {
+        let bytes = &self.tags[(slot as usize) & 0x3FFF];
+        std::str::from_utf8(bytes).expect("ALNUM tags are valid ASCII")
+    }
+}
+
+fn uniform_slot<'a>(keys: impl IntoIterator<Item = &'a [u8]>) -> Option<u16> {
+    let mut slot: Option<u16> = None;
+    for k in keys {
+        let s = key_hash_slot(k);
+        match slot {
+            None => slot = Some(s),
+            Some(prev) if prev != s => return None,
+            Some(_) => {}
+        }
+    }
+    slot
+}
+
+fn parse_usize_arg(arg: &ByteStr) -> Option<usize> {
+    arg.as_str()?.parse::<usize>().ok()
+}
+
+/// Extracts the single Valkey Cluster hash slot for standard commands.
+///
+/// Returns `None` for keyless commands (`PING`, `FLUSHDB`, `WAIT`, `SCAN`, `MULTI`,
+/// `EXEC`, etc.) or multi-key commands whose keys span multiple slots.
+pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
+    let cmd_raw = argv.first()?.as_bytes();
+    if cmd_raw.is_empty() || cmd_raw.len() > 32 {
+        return None;
+    }
+    let mut upper = [0u8; 32];
+    for (dst, &b) in upper.iter_mut().zip(cmd_raw.iter()) {
+        *dst = b.to_ascii_uppercase();
+    }
+    let cmd = std::str::from_utf8(&upper[..cmd_raw.len()]).ok()?;
+
+    match cmd {
+        // Single-key commands with key at argv[1].
+        "SET" | "GET" | "GETDEL" | "GETEX" | "GETSET" | "SETEX" | "PSETEX" | "SETNX" | "APPEND"
+        | "STRLEN" | "SETRANGE" | "GETRANGE" | "SUBSTR" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
+        | "INCRBYFLOAT" | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITFIELD"
+        | "BITFIELD_RO" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "EXPIRETIME"
+        | "PEXPIRETIME" | "TTL" | "PTTL" | "PERSIST" | "TYPE" | "DUMP" | "RESTORE" | "MOVE"
+        | "SORT" | "SORT_RO" | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP"
+        | "LLEN" | "LRANGE" | "LTRIM" | "LINDEX" | "LSET" | "LREM" | "LINSERT" | "LPOS"
+        | "HSET" | "HSETNX" | "HMSET" | "HGET" | "HMGET" | "HGETALL" | "HDEL" | "HEXISTS"
+        | "HLEN" | "HKEYS" | "HVALS" | "HINCRBY" | "HINCRBYFLOAT" | "HSTRLEN" | "HRANDFIELD"
+        | "HSCAN" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HTTL" | "HPTTL"
+        | "HPERSIST" | "HGETEX" | "HGETDEL" | "SADD" | "SREM" | "SMEMBERS" | "SISMEMBER"
+        | "SMISMEMBER" | "SCARD" | "SPOP" | "SRANDMEMBER" | "SSCAN" | "ZADD" | "ZREM"
+        | "ZINCRBY" | "ZSCORE" | "ZMSCORE" | "ZRANK" | "ZREVRANK" | "ZCARD" | "ZCOUNT"
+        | "ZLEXCOUNT" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE"
+        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZPOPMIN" | "ZPOPMAX" | "ZREMRANGEBYRANK"
+        | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZRANDMEMBER" | "ZSCAN" | "XADD" | "XLEN"
+        | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK" | "XPENDING" | "XCLAIM"
+        | "XAUTOCLAIM" | "PFADD" | "GEOADD" | "GEODIST" | "GEOHASH" | "GEOPOS" | "GEOSEARCH" => {
+            argv.get(1).map(|k| key_hash_slot(k.as_bytes()))
+        }
+
+        // Two-key commands at argv[1] and argv[2].
+        "COPY" | "RENAME" | "RENAMENX" | "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "BRPOPLPUSH"
+        | "SMOVE" | "ZRANGESTORE" | "GEOSEARCHSTORE" | "LCS" => {
+            if argv.len() < 3 {
+                return None;
+            }
+            uniform_slot([argv[1].as_bytes(), argv[2].as_bytes()])
+        }
+
+        // All trailing arguments argv[1..] are keys.
+        "DEL" | "UNLINK" | "EXISTS" | "MGET" | "TOUCH" | "WATCH" | "PFCOUNT" | "PFMERGE"
+        | "SDIFF" | "SINTER" | "SUNION" | "SDIFFSTORE" | "SINTERSTORE" | "SUNIONSTORE" => {
+            if argv.len() < 2 {
+                return None;
+            }
+            uniform_slot(argv[1..].iter().map(ByteStr::as_bytes))
+        }
+
+        // Interleaved <key> <val> pairs starting at argv[1].
+        "MSET" | "MSETNX" => {
+            if argv.len() < 3 {
+                return None;
+            }
+            uniform_slot(argv[1..].iter().step_by(2).map(ByteStr::as_bytes))
+        }
+
+        // MSETEX <numkeys> <k1> <v1> ...
+        "MSETEX" => {
+            let numkeys = parse_usize_arg(argv.get(1)?)?;
+            if numkeys == 0 || argv.len() < 2 + numkeys.saturating_mul(2) {
+                return None;
+            }
+            uniform_slot((0..numkeys).map(|i| argv[2 + i * 2].as_bytes()))
+        }
+
+        // Script commands: <cmd> <script/sha/fn> <numkeys> <key1>...
+        "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" => {
+            let numkeys = parse_usize_arg(argv.get(2)?)?;
+            if numkeys == 0 || argv.len() < 3 + numkeys {
+                return None;
+            }
+            uniform_slot(argv[3..3 + numkeys].iter().map(ByteStr::as_bytes))
+        }
+
+        // <cmd> <numkeys> <key1>...
+        "ZUNION" | "ZINTER" | "ZDIFF" | "SINTERCARD" | "LMPOP" | "ZMPOP" => {
+            let numkeys = parse_usize_arg(argv.get(1)?)?;
+            if numkeys == 0 || argv.len() < 2 + numkeys {
+                return None;
+            }
+            uniform_slot(argv[2..2 + numkeys].iter().map(ByteStr::as_bytes))
+        }
+
+        // <cmd> <timeout> <numkeys> <key1>...
+        "BLMPOP" | "BZMPOP" => {
+            let numkeys = parse_usize_arg(argv.get(2)?)?;
+            if numkeys == 0 || argv.len() < 3 + numkeys {
+                return None;
+            }
+            uniform_slot(argv[3..3 + numkeys].iter().map(ByteStr::as_bytes))
+        }
+
+        // <cmd> <dest> <numkeys> <key1>...
+        "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE" => {
+            let numkeys = parse_usize_arg(argv.get(2)?)?;
+            if argv.len() < 3 + numkeys {
+                return None;
+            }
+            let dest = std::iter::once(argv[1].as_bytes());
+            let srcs = argv[3..3 + numkeys].iter().map(ByteStr::as_bytes);
+            uniform_slot(dest.chain(srcs))
+        }
+
+        // Blocking pop: <cmd> <key1> [<key2>...] <timeout>
+        "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" => {
+            if argv.len() < 3 {
+                return None;
+            }
+            uniform_slot(argv[1..argv.len() - 1].iter().map(ByteStr::as_bytes))
+        }
+
+        // BITOP <op> <destkey> <srckey>...
+        "BITOP" => {
+            if argv.len() < 3 {
+                return None;
+            }
+            uniform_slot(argv[2..].iter().map(ByteStr::as_bytes))
+        }
+
+        // Keyless or unrecognized commands.
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bs(items: &[&str]) -> Vec<ByteStr> {
+        items.iter().map(|&s| ByteStr::from(s)).collect()
+    }
+
+    #[test]
+    fn crc16_matches_xmodem_test_vector() {
+        assert_eq!(crc16(b"123456789"), 0x31C3);
+        assert_eq!(crc16(b""), 0x0000);
+    }
+
+    #[test]
+    fn key_hash_slot_follows_valkey_brace_rules() {
+        // Basic hash tag extraction.
+        assert_eq!(
+            key_hash_slot(b"{user1000}.following"),
+            key_hash_slot(b"user1000")
+        );
+        assert_eq!(
+            key_hash_slot(b"{user1000}.followers"),
+            key_hash_slot(b"user1000")
+        );
+        // Only the first `{` and first `}` after it count.
+        assert_eq!(key_hash_slot(b"foo{{bar}}zap"), key_hash_slot(b"{bar"));
+        assert_eq!(key_hash_slot(b"foo{bar}{zap}"), key_hash_slot(b"bar"));
+        // Empty `{}` hashes the entire key.
+        assert_eq!(key_hash_slot(b"foo{}bar"), crc16(b"foo{}bar") & 0x3FFF);
+        // Unclosed `{` hashes the entire key.
+        assert_eq!(key_hash_slot(b"foo{bar"), crc16(b"foo{bar") & 0x3FFF);
+        // `}` before `{` is ignored.
+        assert_eq!(key_hash_slot(b"a}b{tag}c"), key_hash_slot(b"tag"));
+    }
+
+    #[test]
+    fn hash_tag_table_covers_all_16384_slots_deterministically() {
+        let table = HashTagTable::global();
+        for slot in 0..NUM_HASH_SLOTS as u16 {
+            let tag = table.tag_for_slot(slot);
+            assert_eq!(tag.len(), 3);
+            assert!(tag.bytes().all(|b| b.is_ascii_alphanumeric()));
+            let key = format!("{{{tag}}}:k:0");
+            assert_eq!(key_hash_slot(key.as_bytes()), slot);
+        }
+    }
+
+    #[test]
+    fn compute_cmd_slot_covers_single_multi_eval_and_keyless() {
+        let tag = HashTagTable::global().tag_for_slot(42);
+        let k1 = format!("{{{tag}}}:a");
+        let k2 = format!("{{{tag}}}:b");
+        let other = format!("{{{}}}:c", HashTagTable::global().tag_for_slot(43));
+
+        assert_eq!(compute_cmd_slot(&bs(&["set", &k1, "v"])), Some(42));
+        assert_eq!(compute_cmd_slot(&bs(&["MGET", &k1, &k2])), Some(42));
+        assert_eq!(compute_cmd_slot(&bs(&["MGET", &k1, &other])), None);
+        assert_eq!(
+            compute_cmd_slot(&bs(&["MSET", &k1, "1", &k2, "2"])),
+            Some(42)
+        );
+        assert_eq!(
+            compute_cmd_slot(&bs(&["MSET", &k1, "1", &other, "2"])),
+            None
+        );
+        assert_eq!(compute_cmd_slot(&bs(&["COPY", &k1, &k2])), Some(42));
+        assert_eq!(
+            compute_cmd_slot(&bs(&["LMOVE", &k1, &k2, "LEFT", "RIGHT"])),
+            Some(42)
+        );
+        assert_eq!(compute_cmd_slot(&bs(&["SUNIONSTORE", &k1, &k2])), Some(42));
+        assert_eq!(
+            compute_cmd_slot(&bs(&["EVAL", "return 1", "2", &k1, &k2, "arg1"])),
+            Some(42)
+        );
+        assert_eq!(
+            compute_cmd_slot(&bs(&["EVAL_RO", "return 1", "2", &k1, &other])),
+            None
+        );
+        assert_eq!(compute_cmd_slot(&bs(&["EVAL", "return 1", "0"])), None);
+        assert_eq!(
+            compute_cmd_slot(&bs(&["ZUNIONSTORE", &k1, "1", &k2])),
+            Some(42)
+        );
+
+        for keyless in [
+            vec!["PING"],
+            vec!["FLUSHDB"],
+            vec!["FLUSHALL"],
+            vec!["SWAPDB", "0", "1"],
+            vec!["WAIT", "1", "100"],
+            vec!["WAITAOF", "1", "0", "100"],
+            vec!["BGSAVE"],
+            vec!["BGREWRITEAOF"],
+            vec!["SCAN", "0"],
+            vec!["INFO", "server"],
+            vec!["MULTI"],
+            vec!["EXEC"],
+        ] {
+            assert_eq!(
+                compute_cmd_slot(&bs(&keyless)),
+                None,
+                "expected None for {keyless:?}"
+            );
+        }
+    }
+}

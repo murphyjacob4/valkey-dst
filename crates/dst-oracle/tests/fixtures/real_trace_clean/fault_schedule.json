@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "seed": 16001,
+  "scenario": "real_trace_clean_fixture",
+  "topology": {
+    "mode": "standalone",
+    "switch_latency_us": 1000,
+    "simdisk": {
+      "ip": "11.0.0.1",
+      "data_port": 19001,
+      "ctrl_port": 19002
+    },
+    "client_ip": "11.0.0.3",
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.2",
+        "port": 6379,
+        "bandwidth_mbps": 1000,
+        "initial_role": "primary",
+        "simdisk_enabled": true,
+        "valkey_config": {
+          "appendonly": [
+            "yes"
+          ],
+          "appendfsync": [
+            "always"
+          ],
+          "save": [
+            ""
+          ]
+        }
+      }
+    ]
+  },
+  "quiesce": {
+    "fault_start_ms": 2500,
+    "fault_stop_ms": 5000,
+    "settle_ms": 300,
+    "quiesce_lead_ms": 800,
+    "liveness_bound_ms": 1000,
+    "liveness_sustain_ms": 400,
+    "stop_time_ms": 7500,
+    "no_quiesce": false
+  },
+  "expected_violations": [],
+  "sometimes_assertions": [],
+  "atoms": [
+    {
+      "id": 1,
+      "rng_seed": 101,
+      "trigger": {
+        "kind": "time",
+        "at_ms": 3000
+      },
+      "window": {
+        "after_ms": 2500,
+        "until_ms": 4000,
+        "delay_ms": 0
+      },
+      "action": {
+        "kind": "clock_jump",
+        "target": {
+          "select": "node",
+          "node_id": "n1"
+        },
+        "clock": "realtime",
+        "delta_us": 500000
+      }
+    },
+    {
+      "id": 2,
+      "rng_seed": 102,
+      "trigger": {
+        "kind": "time",
+        "at_ms": 3500
+      },
+      "window": {
+        "after_ms": 2500,
+        "until_ms": 4000,
+        "delay_ms": 0
+      },
+      "action": {
+        "kind": "crash",
+        "target": {
+          "select": "node",
+          "node_id": "n1"
+        },
+        "crash_policy": "drop",
+        "restart_after_ms": 300
+      }
+    }
+  ]
+}

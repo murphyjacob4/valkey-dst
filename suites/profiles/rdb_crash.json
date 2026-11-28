@@ -1,0 +1,29 @@
+{
+  "profile_id": "rdb_crash",
+  "description": "Single-node RDB-only snapshot crash-consistency sweep with BGSAVE, disk faults, and clock/pause faults.",
+  "plugins": [],
+  "persistence_modes": [
+    "rdb_only"
+  ],
+  "fault_classes": [
+    "disk_stall",
+    "disk_delay",
+    "disk_errno",
+    "crash_drop",
+    "crash_land",
+    "crash_unsynced_prefix",
+    "process_pause",
+    "clock_jump",
+    "clock_skew",
+    "admin_reconfig",
+    "background_save",
+    "client_churn",
+    "recovery_io_error"
+  ],
+  "io_threads_choices": [1, 2, 4],
+  "server_conf_overrides": {},
+  "extra_info_sections": [],
+  "extra_command_templates": [],
+  "extra_director_actions": [],
+  "allow_fsync_dir_eio_during_bgrewrite": false
+}

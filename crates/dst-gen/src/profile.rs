@@ -1,0 +1,448 @@
+// Copyright (c) Valkey Contributors
+// All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+#![forbid(unsafe_code)]
+
+//! Declarative workload and fault profiles (`FeatureWorkloadProfile`) for `dst-gen`.
+
+use crate::{FaultClass, FeatureWorkloadProfile, PersistenceMode};
+use dst_schema::TopologyMode;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+/// All five single-node persistence modes supported by the Series-1 generator.
+pub(crate) const ALL_PERSISTENCE_MODES: &[PersistenceMode] = &[
+    PersistenceMode::AofAlways,
+    PersistenceMode::AofEverysec,
+    PersistenceMode::RdbOnly,
+    PersistenceMode::HybridAofRdb,
+    PersistenceMode::DynamicToggle,
+];
+
+/// All fourteen fault classes supported by the Series-1 single-node generator.
+pub(crate) const ALL_FAULT_CLASSES: &[FaultClass] = &[
+    FaultClass::DiskStall,
+    FaultClass::DiskDelay,
+    FaultClass::DiskErrno,
+    FaultClass::CrashDrop,
+    FaultClass::CrashLand,
+    FaultClass::CrashUnsyncedPrefix,
+    FaultClass::ProcessPause,
+    FaultClass::ClockJump,
+    FaultClass::ClockSkew,
+    FaultClass::AdminReconfig,
+    FaultClass::BackgroundSave,
+    FaultClass::BackgroundRewrite,
+    FaultClass::ClientChurn,
+    FaultClass::RecoveryIoError,
+];
+
+/// All fault classes supported by Series-2 multi-node replication profiles.
+pub(crate) const REPLICATION_FAULT_CLASSES: &[FaultClass] = &[
+    FaultClass::DiskStall,
+    FaultClass::DiskDelay,
+    FaultClass::DiskErrno,
+    FaultClass::CrashDrop,
+    FaultClass::CrashLand,
+    FaultClass::CrashUnsyncedPrefix,
+    FaultClass::ProcessPause,
+    FaultClass::ClockJump,
+    FaultClass::ClockSkew,
+    FaultClass::BackgroundSave,
+    FaultClass::BackgroundRewrite,
+    FaultClass::ClientChurn,
+    FaultClass::PartitionSym,
+    FaultClass::PartitionAsym,
+    FaultClass::ForceFullresync,
+    FaultClass::RolePromotion,
+];
+
+/// Default `io-threads` choices when a profile leaves `io_threads_choices` empty.
+pub(crate) const DEFAULT_IO_THREADS: &[u32] = &[1, 2, 4];
+
+/// Default node-count choices for replication profiles when `node_count_choices` is empty.
+pub(crate) const DEFAULT_REPLICATION_NODE_COUNTS: &[u32] = &[2, 3];
+
+/// Validates structural fields of a [`FeatureWorkloadProfile`].
+pub(crate) fn validate_profile(profile: &FeatureWorkloadProfile) -> Result<(), String> {
+    if profile.profile_id.trim().is_empty() {
+        return Err("profile.profile_id must not be empty".to_owned());
+    }
+    match profile.topology_mode {
+        TopologyMode::Standalone => {
+            for &cnt in &profile.node_count_choices {
+                if cnt != 1 {
+                    return Err(format!(
+                        "standalone profile `{}` has invalid node_count_choices entry {cnt} (expected 1)",
+                        profile.profile_id
+                    ));
+                }
+            }
+        }
+        TopologyMode::Replication => {
+            for &cnt in &profile.node_count_choices {
+                if !(2..=5).contains(&cnt) {
+                    return Err(format!(
+                        "replication profile `{}` has invalid node_count_choices entry {cnt} (expected 2..=5)",
+                        profile.profile_id
+                    ));
+                }
+            }
+        }
+        TopologyMode::Cluster => {
+            return Err(format!(
+                "profile `{}` uses topology_mode=cluster which is reserved for Series 3",
+                profile.profile_id
+            ));
+        }
+    }
+    for &threads in &profile.io_threads_choices {
+        if threads == 0 || threads > 64 {
+            return Err(format!(
+                "profile `{}` has invalid io_threads choice {threads} (expected 1..=64)",
+                profile.profile_id
+            ));
+        }
+    }
+    for key in profile.server_conf_overrides.keys() {
+        if key.trim().is_empty() {
+            return Err(format!(
+                "profile `{}` has empty server_conf_overrides key",
+                profile.profile_id
+            ));
+        }
+    }
+    for (idx, action) in profile.extra_director_actions.iter().enumerate() {
+        if action.id.trim().is_empty() {
+            return Err(format!(
+                "profile `{}` extra_director_actions[{idx}].id must not be empty",
+                profile.profile_id
+            ));
+        }
+        if action.pipeline.is_empty()
+            || action
+                .pipeline
+                .iter()
+                .any(|cmd| cmd.is_empty() || cmd[0].trim().is_empty())
+        {
+            return Err(format!(
+                "profile `{}` extra_director_actions[{idx}] (`{}`) has empty pipeline command",
+                profile.profile_id, action.id
+            ));
+        }
+        if action.undo_after_ms == Some(0) {
+            return Err(format!(
+                "profile `{}` extra_director_actions[{idx}] (`{}`) undo_after_ms must be > 0",
+                profile.profile_id, action.id
+            ));
+        }
+        if let Some(undo) = &action.quiesce_undo {
+            if undo.is_empty()
+                || undo
+                    .iter()
+                    .any(|cmd| cmd.is_empty() || cmd[0].trim().is_empty())
+            {
+                return Err(format!(
+                    "profile `{}` extra_director_actions[{idx}] (`{}`) has empty quiesce_undo command",
+                    profile.profile_id, action.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Loads and validates a declarative [`FeatureWorkloadProfile`] JSON file.
+pub fn load_profile_from_file(path: &Path) -> Result<FeatureWorkloadProfile, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read profile `{}`: {err}", path.display()))?;
+    let profile: FeatureWorkloadProfile = serde_json::from_str(&raw)
+        .map_err(|err| format!("failed to parse profile `{}`: {err}", path.display()))?;
+    validate_profile(&profile)?;
+    Ok(profile)
+}
+
+/// Returns one of the built-in profiles (`"smoke"`, `"aof_crash"`, `"rdb_crash"`,
+/// `"hybrid_crash"`, `"persistence_single"`, `"replication_async"`, or `"replication_waitaof"`).
+pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
+    match name {
+        "smoke" => Ok(FeatureWorkloadProfile {
+            profile_id: "smoke".to_owned(),
+            description: "Compact single-node persistence and crash smoke profile for fast Shadow verification.".to_owned(),
+            topology_mode: TopologyMode::Standalone,
+            node_count_choices: Vec::new(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::HybridAofRdb,
+            ],
+            fault_classes: vec![
+                FaultClass::DiskStall,
+                FaultClass::DiskDelay,
+                FaultClass::CrashDrop,
+                FaultClass::CrashUnsyncedPrefix,
+                FaultClass::ProcessPause,
+                FaultClass::ClockJump,
+                FaultClass::BackgroundRewrite,
+                FaultClass::ClientChurn,
+            ],
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+        }),
+        "aof_crash" => Ok(FeatureWorkloadProfile {
+            profile_id: "aof_crash".to_owned(),
+            description: "Single-node AOF persistence crash-consistency sweep across always, everysec, and dynamic fsync toggling.".to_owned(),
+            topology_mode: TopologyMode::Standalone,
+            node_count_choices: Vec::new(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::DynamicToggle,
+            ],
+            fault_classes: vec![
+                FaultClass::DiskStall,
+                FaultClass::DiskDelay,
+                FaultClass::DiskErrno,
+                FaultClass::CrashDrop,
+                FaultClass::CrashLand,
+                FaultClass::CrashUnsyncedPrefix,
+                FaultClass::ProcessPause,
+                FaultClass::ClockJump,
+                FaultClass::ClockSkew,
+                FaultClass::AdminReconfig,
+                FaultClass::BackgroundRewrite,
+                FaultClass::ClientChurn,
+                FaultClass::RecoveryIoError,
+            ],
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+        }),
+        "rdb_crash" => Ok(FeatureWorkloadProfile {
+            profile_id: "rdb_crash".to_owned(),
+            description: "Single-node RDB-only snapshot crash-consistency sweep with BGSAVE, disk faults, and clock/pause faults.".to_owned(),
+            topology_mode: TopologyMode::Standalone,
+            node_count_choices: Vec::new(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: vec![PersistenceMode::RdbOnly],
+            fault_classes: vec![
+                FaultClass::DiskStall,
+                FaultClass::DiskDelay,
+                FaultClass::DiskErrno,
+                FaultClass::CrashDrop,
+                FaultClass::CrashLand,
+                FaultClass::CrashUnsyncedPrefix,
+                FaultClass::ProcessPause,
+                FaultClass::ClockJump,
+                FaultClass::ClockSkew,
+                FaultClass::AdminReconfig,
+                FaultClass::BackgroundSave,
+                FaultClass::ClientChurn,
+                FaultClass::RecoveryIoError,
+            ],
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+        }),
+        "hybrid_crash" => Ok(FeatureWorkloadProfile {
+            profile_id: "hybrid_crash".to_owned(),
+            description: "Single-node hybrid AOF+RDB preamble crash-consistency sweep across all fault classes.".to_owned(),
+            topology_mode: TopologyMode::Standalone,
+            node_count_choices: Vec::new(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::HybridAofRdb,
+                PersistenceMode::DynamicToggle,
+            ],
+            fault_classes: ALL_FAULT_CLASSES.to_vec(),
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+        }),
+        "persistence_single" => Ok(FeatureWorkloadProfile {
+            profile_id: "persistence_single".to_owned(),
+            description: "Full Series-1 single-node persistence swarm sweep across all five persistence modes, all fourteen fault classes, and all io-threads configurations.".to_owned(),
+            topology_mode: TopologyMode::Standalone,
+            node_count_choices: Vec::new(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: ALL_PERSISTENCE_MODES.to_vec(),
+            fault_classes: ALL_FAULT_CLASSES.to_vec(),
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+        }),
+        "replication_async" => Ok(FeatureWorkloadProfile {
+            profile_id: "replication_async".to_owned(),
+            description: "Multi-node (2- and 3-node) async replication swarm sweep with isolated per-node simdisk, symmetric/asymmetric TCP partitions, disk/diskless/forkless FULLRESYNC, replica/primary crashes, and coordinated failover.".to_owned(),
+            topology_mode: TopologyMode::Replication,
+            node_count_choices: DEFAULT_REPLICATION_NODE_COUNTS.to_vec(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::RdbOnly,
+                PersistenceMode::HybridAofRdb,
+            ],
+            fault_classes: REPLICATION_FAULT_CLASSES.to_vec(),
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+        }),
+        "replication_waitaof" => Ok(FeatureWorkloadProfile {
+            profile_id: "replication_waitaof".to_owned(),
+            description: "Multi-node (2- and 3-node) replication sweep with WAIT and WAITAOF durability quorums, isolated per-node simdisk, directional TCP partitions, FULLRESYNC (disk/diskless/forkless), replica/primary crashes, and failover.".to_owned(),
+            topology_mode: TopologyMode::Replication,
+            node_count_choices: DEFAULT_REPLICATION_NODE_COUNTS.to_vec(),
+            enable_wait_commands: true,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::HybridAofRdb,
+            ],
+            fault_classes: REPLICATION_FAULT_CLASSES.to_vec(),
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+        }),
+        _ => Err(format!(
+            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, replication_async, replication_waitaof"
+        )),
+    }
+}
+
+/// Returns the non-empty effective persistence modes for `profile`.
+pub(crate) fn effective_persistence_modes(
+    profile: &FeatureWorkloadProfile,
+) -> Vec<PersistenceMode> {
+    if profile.persistence_modes.is_empty() {
+        ALL_PERSISTENCE_MODES.to_vec()
+    } else {
+        profile.persistence_modes.clone()
+    }
+}
+
+/// Returns the non-empty effective fault classes for `profile`.
+pub(crate) fn effective_fault_classes(profile: &FeatureWorkloadProfile) -> Vec<FaultClass> {
+    if profile.fault_classes.is_empty() {
+        if profile.topology_mode == TopologyMode::Replication {
+            REPLICATION_FAULT_CLASSES.to_vec()
+        } else {
+            ALL_FAULT_CLASSES.to_vec()
+        }
+    } else {
+        profile.fault_classes.clone()
+    }
+}
+
+/// Returns the non-empty effective `io-threads` choices for `profile`.
+pub(crate) fn effective_io_threads(profile: &FeatureWorkloadProfile) -> Vec<u32> {
+    if profile.io_threads_choices.is_empty() {
+        DEFAULT_IO_THREADS.to_vec()
+    } else {
+        profile.io_threads_choices.clone()
+    }
+}
+
+/// Returns the non-empty effective server node counts for `profile`.
+pub(crate) fn effective_node_counts(profile: &FeatureWorkloadProfile) -> Vec<u32> {
+    match profile.topology_mode {
+        TopologyMode::Standalone => vec![1],
+        TopologyMode::Replication => {
+            if profile.node_count_choices.is_empty() {
+                DEFAULT_REPLICATION_NODE_COUNTS.to_vec()
+            } else {
+                profile.node_count_choices.clone()
+            }
+        }
+        TopologyMode::Cluster => vec![3],
+    }
+}

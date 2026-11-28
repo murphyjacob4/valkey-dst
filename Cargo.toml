@@ -1,0 +1,40 @@
+# Copyright (c) Valkey Contributors
+# All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/dst-schema",
+    "crates/simdisk",
+    "crates/sim-client",
+    "crates/dst-oracle",
+    "crates/dst-gen",
+    "crates/dst-minimise",
+    "crates/dst-runner",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+publish = false
+
+[workspace.dependencies]
+dst-schema = { path = "crates/dst-schema" }
+sim-client = { path = "crates/sim-client" }
+dst-oracle = { path = "crates/dst-oracle" }
+dst-gen = { path = "crates/dst-gen" }
+dst-minimise = { path = "crates/dst-minimise" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand_chacha = "0.9"
+sha2 = "0.10"
+libc = "0.2"
+proptest = "1"
+tempfile = "3"
+
+# Optimize third-party test dependencies (serde_json, proptest, sha2) in dev/test builds
+# while keeping workspace crates at opt-level = 0 for fast incremental compilation.
+[profile.dev.package."*"]
+opt-level = 2

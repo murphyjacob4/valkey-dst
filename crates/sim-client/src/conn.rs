@@ -1,0 +1,779 @@
+// Copyright (c) Valkey Contributors
+// All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+//! Non-blocking RESP2/RESP3 TCP connection with exact user-space write-buffer
+//! byte accounting (`bytes_sent_to_kernel`) and strict `wire_seq` handshake
+//! parity with Valkey's `resetClient` (`src/networking.c:3822`).
+
+use crate::resp::{encode_command_bytes, RespDecoder};
+use dst_schema::{ByteStr, ClientTrackingMode, RespProtocolVersion, RespValue};
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+/// Default reconnect backoff after disconnect or timeout (50 ms).
+pub const RECONNECT_BACKOFF_US: u64 = 50_000;
+
+const COMPACT_THRESHOLD: usize = 65_536;
+
+/// Connection lifecycle state for [`RespConn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnState {
+    Disconnected,
+    Connecting,
+    HandshakePhase1,
+    HandshakePhase2,
+    Ready,
+}
+
+/// Handshake options applied on every new TCP incarnation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandshakeConfig {
+    pub protocol: RespProtocolVersion,
+    pub tracking: ClientTrackingMode,
+    pub send_readonly_on_replica: bool,
+}
+
+impl Default for HandshakeConfig {
+    fn default() -> Self {
+        Self {
+            protocol: RespProtocolVersion::Resp2,
+            tracking: ClientTrackingMode::Off,
+            send_readonly_on_replica: false,
+        }
+    }
+}
+
+/// Result of flushing queued bytes from user space to the kernel socket buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteProgress {
+    pub bytes_sent: u64,
+    pub wrote_any: bool,
+    pub closed_err: Option<String>,
+}
+
+/// Result of a non-blocking read + RESP decode pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReadOutcome {
+    pub frames: Vec<RespValue>,
+    pub became_ready: bool,
+    pub closed_err: Option<String>,
+}
+
+/// Opens a non-blocking IPv4/IPv6 TCP socket and starts `connect(2)`.
+///
+/// Returns `(fd, connected_immediately)`. Never blocks on Blackhole partitions.
+pub(crate) fn open_nonblocking_tcp(addr: SocketAddr) -> Result<(OwnedFd, bool), String> {
+    let domain = match addr {
+        SocketAddr::V4(_) => libc::AF_INET,
+        SocketAddr::V6(_) => libc::AF_INET6,
+    };
+    // SAFETY: standard POSIX socket(2) call with valid domain/type constants.
+    let raw = unsafe {
+        libc::socket(
+            domain,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(format!("socket: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: `raw` is a newly created valid fd owned solely by this `OwnedFd`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    let nodelay: libc::c_int = 1;
+    // SAFETY: `fd` is a valid TCP socket and `&nodelay` points to a valid `c_int`.
+    let _ = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            (&nodelay as *const libc::c_int).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+
+    let rc = match addr {
+        SocketAddr::V4(v4) => {
+            let sa = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: v4.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: `sa` is an initialized `sockaddr_in` with matching size.
+            unsafe {
+                libc::connect(
+                    fd.as_raw_fd(),
+                    (&sa as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            }
+        }
+        SocketAddr::V6(v6) => {
+            let sa = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                },
+                sin6_scope_id: v6.scope_id(),
+            };
+            // SAFETY: `sa` is an initialized `sockaddr_in6` with matching size.
+            unsafe {
+                libc::connect(
+                    fd.as_raw_fd(),
+                    (&sa as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            }
+        }
+    };
+
+    if rc == 0 {
+        return Ok((fd, true));
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EINPROGRESS) {
+        return Ok((fd, false));
+    }
+    Err(format!("connect: {err}"))
+}
+
+/// Checks non-blocking `connect(2)` completion via `getsockopt(SO_ERROR)`.
+pub(crate) fn check_connect_complete(fd: RawFd) -> Result<(), String> {
+    let mut so_err: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is an open socket and `so_err`/`len` are valid stack outputs.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut so_err as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(format!("getsockopt: {}", io::Error::last_os_error()));
+    }
+    if so_err != 0 {
+        return Err(format!(
+            "connect_err: {}",
+            io::Error::from_raw_os_error(so_err)
+        ));
+    }
+    Ok(())
+}
+
+/// Thin non-blocking `read(2)` wrapper.
+pub(crate) fn nonblocking_read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `fd` is a valid open descriptor and `buf` is a valid writable slice.
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// Thin non-blocking `write(2)` wrapper.
+pub(crate) fn nonblocking_write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    // SAFETY: `fd` is a valid open descriptor and `buf` is a valid readable slice.
+    let n = unsafe { libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), buf.len()) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+/// Non-blocking RESP2/RESP3 connection with exact owned write-buffer accounting.
+pub struct RespConn {
+    fd: Option<OwnedFd>,
+    pub addr: SocketAddr,
+    pub conn_id: String,
+    pub handshake: HandshakeConfig,
+    pub state: ConnState,
+    pub write_buf: Vec<u8>,
+    pub write_pos: usize,
+    pub total_queued_bytes: u64,
+    pub read_buf: Vec<u8>,
+    pub read_pos: usize,
+    pub next_wire_seq: u64,
+    pub cur_db: u32,
+    pub connect_start_us: u64,
+    pub reconnect_after_us: u64,
+    hs_expected: usize,
+    hs_received: usize,
+}
+
+impl RespConn {
+    /// Creates a new disconnected [`RespConn`] targeting `addr`.
+    pub fn new(addr: SocketAddr, handshake: HandshakeConfig) -> Self {
+        Self {
+            fd: None,
+            addr,
+            conn_id: String::new(),
+            handshake,
+            state: ConnState::Disconnected,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            total_queued_bytes: 0,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            next_wire_seq: 0,
+            cur_db: 0,
+            connect_start_us: 0,
+            reconnect_after_us: 0,
+            hs_expected: 0,
+            hs_received: 0,
+        }
+    }
+
+    /// Returns the raw file descriptor if a socket is currently open.
+    pub fn raw_fd(&self) -> Option<RawFd> {
+        self.fd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    /// Returns `true` when the handshake has succeeded and workload commands may be sent.
+    pub fn is_ready(&self) -> bool {
+        self.state == ConnState::Ready && self.fd.is_some()
+    }
+
+    /// Returns `true` when there are unsent bytes remaining in `write_buf`.
+    pub fn has_pending_write(&self) -> bool {
+        self.write_pos < self.write_buf.len()
+    }
+
+    /// Returns `true` when the connection is currently in `Connecting` or handshake states.
+    pub fn is_connecting_or_handshaking(&self) -> bool {
+        matches!(
+            self.state,
+            ConnState::Connecting | ConnState::HandshakePhase1 | ConnState::HandshakePhase2
+        )
+    }
+
+    /// Returns `true` when disconnected and past its reconnect backoff deadline.
+    pub fn can_reconnect(&self, now_us: u64) -> bool {
+        self.state == ConnState::Disconnected && now_us >= self.reconnect_after_us
+    }
+
+    /// Returns `true` when a connect or handshake attempt has exceeded `timeout_us`.
+    pub fn is_connect_timed_out(&self, now_us: u64, timeout_us: u64) -> bool {
+        self.is_connecting_or_handshaking()
+            && now_us.saturating_sub(self.connect_start_us) >= timeout_us
+    }
+
+    /// Returns the `libc::poll` event mask for this connection, or `None` if disconnected.
+    pub fn poll_events(&self) -> Option<(RawFd, i16)> {
+        let fd = self.raw_fd()?;
+        let events = if self.state == ConnState::Connecting {
+            libc::POLLOUT
+        } else if self.has_pending_write() {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
+        Some((fd, events))
+    }
+
+    /// Starts a non-blocking TCP connection with a fresh `conn_id`.
+    ///
+    /// On synchronous failure, transitions cleanly to `Disconnected` with backoff and
+    /// returns `Err(reason)`.
+    pub fn start_connect(&mut self, conn_id: String, now_us: u64) -> Result<(), String> {
+        self.reset_buffers();
+        self.conn_id = conn_id;
+        self.connect_start_us = now_us;
+        match open_nonblocking_tcp(self.addr) {
+            Ok((fd, connected_now)) => {
+                self.fd = Some(fd);
+                if connected_now {
+                    self.begin_handshake_phase1(now_us)?;
+                } else {
+                    self.state = ConnState::Connecting;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.force_close(now_us, RECONNECT_BACKOFF_US);
+                Err(err)
+            }
+        }
+    }
+
+    /// Completes a pending non-blocking `connect(2)` after `POLLOUT`/`POLLERR`/`POLLHUP`.
+    pub fn finish_connect(&mut self, now_us: u64) -> Result<(), String> {
+        if self.state != ConnState::Connecting {
+            return Ok(());
+        }
+        let Some(fd) = self.raw_fd() else {
+            return Err("connect_missing_fd".into());
+        };
+        if let Err(err) = check_connect_complete(fd) {
+            self.force_close(now_us, RECONNECT_BACKOFF_US);
+            return Err(err);
+        }
+        self.begin_handshake_phase1(now_us)
+    }
+
+    fn begin_handshake_phase1(&mut self, now_us: u64) -> Result<(), String> {
+        self.reset_buffers();
+        self.state = ConnState::HandshakePhase1;
+        self.hs_expected = 2;
+        self.hs_received = 0;
+
+        // wire_seq = 0: CLIENT SETNAME dst:<conn_id>
+        let setname = [
+            ByteStr::from("CLIENT"),
+            ByteStr::from("SETNAME"),
+            ByteStr::from(format!("dst:{}", self.conn_id)),
+        ];
+        let (seq0, _, _) = self.queue_command(&setname);
+        debug_assert_eq!(seq0, 0);
+
+        // wire_seq = 1: PING readiness gate (wait for +PONG before Phase 2 or workload ops).
+        let ping = [ByteStr::from("PING")];
+        let (seq1, _, _) = self.queue_command(&ping);
+        debug_assert_eq!(seq1, 1);
+
+        let prog = self.flush_writes(now_us);
+        if let Some(err) = prog.closed_err {
+            self.force_close(now_us, RECONNECT_BACKOFF_US);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn begin_handshake_phase2(&mut self, now_us: u64) -> Result<bool, String> {
+        let mut count = 0usize;
+        if self.handshake.protocol == RespProtocolVersion::Resp3 {
+            let cmd = [ByteStr::from("HELLO"), ByteStr::from("3")];
+            self.queue_command(&cmd);
+            count += 1;
+        }
+        match self.handshake.tracking {
+            ClientTrackingMode::Off => {}
+            ClientTrackingMode::Standard => {
+                let cmd = [
+                    ByteStr::from("CLIENT"),
+                    ByteStr::from("TRACKING"),
+                    ByteStr::from("ON"),
+                ];
+                self.queue_command(&cmd);
+                count += 1;
+            }
+            ClientTrackingMode::Bcast => {
+                let cmd = [
+                    ByteStr::from("CLIENT"),
+                    ByteStr::from("TRACKING"),
+                    ByteStr::from("ON"),
+                    ByteStr::from("BCAST"),
+                ];
+                self.queue_command(&cmd);
+                count += 1;
+            }
+        }
+        if self.handshake.send_readonly_on_replica {
+            let cmd = [ByteStr::from("READONLY")];
+            self.queue_command(&cmd);
+            count += 1;
+        }
+
+        if count == 0 {
+            self.state = ConnState::Ready;
+            self.hs_expected = 0;
+            self.hs_received = 0;
+            return Ok(true);
+        }
+
+        self.state = ConnState::HandshakePhase2;
+        self.hs_expected = count;
+        self.hs_received = 0;
+        let prog = self.flush_writes(now_us);
+        if let Some(err) = prog.closed_err {
+            self.force_close(now_us, RECONNECT_BACKOFF_US);
+            return Err(err);
+        }
+        Ok(false)
+    }
+
+    /// Encodes `argv` into `write_buf`, advancing `next_wire_seq` and `total_queued_bytes`.
+    ///
+    /// Returns `(wire_seq, stream_start, stream_end)`.
+    pub fn queue_command(&mut self, argv: &[ByteStr]) -> (u64, u64, u64) {
+        let wire_seq = self.next_wire_seq;
+        self.next_wire_seq += 1;
+        let stream_start = self.total_queued_bytes;
+        let before = self.write_buf.len();
+        encode_command_bytes(argv, &mut self.write_buf);
+        let encoded_len = (self.write_buf.len() - before) as u64;
+        self.total_queued_bytes += encoded_len;
+        (wire_seq, stream_start, self.total_queued_bytes)
+    }
+
+    /// Exact total number of queued bytes accepted by the kernel `write(2)` syscall so far.
+    pub fn bytes_sent_to_kernel(&self) -> u64 {
+        self.total_queued_bytes
+            .saturating_sub((self.write_buf.len() - self.write_pos) as u64)
+    }
+
+    /// Flushes queued RESP bytes to the socket without blocking.
+    ///
+    /// `pre_write_us` is accepted for caller clarity when stamping `invoke_us`.
+    pub fn flush_writes(&mut self, _pre_write_us: u64) -> WriteProgress {
+        let Some(fd) = self.raw_fd() else {
+            return WriteProgress {
+                bytes_sent: self.bytes_sent_to_kernel(),
+                wrote_any: false,
+                closed_err: Some("disconnected".into()),
+            };
+        };
+
+        let mut wrote_any = false;
+        let mut closed_err = None;
+        while self.write_pos < self.write_buf.len() {
+            match nonblocking_write(fd, &self.write_buf[self.write_pos..]) {
+                Ok(0) => {
+                    closed_err = Some("write_eof".into());
+                    break;
+                }
+                Ok(n) => {
+                    self.write_pos += n;
+                    wrote_any = true;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    closed_err = Some(format!("write_err:{e}"));
+                    break;
+                }
+            }
+        }
+
+        if self.write_pos == self.write_buf.len() {
+            self.write_buf.clear();
+            self.write_pos = 0;
+        } else if self.write_pos > COMPACT_THRESHOLD {
+            self.write_buf.drain(..self.write_pos);
+            self.write_pos = 0;
+        }
+
+        WriteProgress {
+            bytes_sent: self.bytes_sent_to_kernel(),
+            wrote_any,
+            closed_err,
+        }
+    }
+
+    /// Reads available bytes without blocking and decodes all complete RESP frames.
+    ///
+    /// Processes `HandshakePhase1` / `HandshakePhase2` replies internally, forwarding any
+    /// spontaneous RESP3 `Push` frames and all post-handshake frames in arrival order.
+    pub fn read_and_decode(&mut self, now_us: u64) -> ReadOutcome {
+        let mut out = ReadOutcome::default();
+        let Some(fd) = self.raw_fd() else {
+            out.closed_err = Some("disconnected".into());
+            return out;
+        };
+
+        let mut tmp = [0u8; 8192];
+        let mut eof_or_err: Option<String> = None;
+        loop {
+            match nonblocking_read(fd, &mut tmp) {
+                Ok(0) => {
+                    eof_or_err = Some("eof".into());
+                    break;
+                }
+                Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eof_or_err = Some(format!("read_err:{e}"));
+                    break;
+                }
+            }
+        }
+
+        // Decode every complete buffered frame BEFORE reporting EOF/error so replies
+        // delivered right ahead of peer FIN are never discarded.
+        while self.read_pos < self.read_buf.len() {
+            match RespDecoder::try_decode(&self.read_buf[self.read_pos..]) {
+                Ok(Some((val, consumed))) => {
+                    self.read_pos += consumed;
+                    if let Err(err) = self.handle_decoded_frame(val, now_us, &mut out) {
+                        out.closed_err = Some(err);
+                        return out;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    out.closed_err = Some(format!("decode_err:{err}"));
+                    break;
+                }
+            }
+        }
+
+        if self.read_pos == self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos > COMPACT_THRESHOLD {
+            self.read_buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+
+        if out.closed_err.is_none() {
+            out.closed_err = eof_or_err;
+        }
+        out
+    }
+
+    fn handle_decoded_frame(
+        &mut self,
+        val: RespValue,
+        now_us: u64,
+        out: &mut ReadOutcome,
+    ) -> Result<(), String> {
+        match self.state {
+            ConnState::HandshakePhase1 => {
+                if matches!(val, RespValue::Push { .. }) {
+                    out.frames.push(val);
+                    return Ok(());
+                }
+                let idx = self.hs_received;
+                self.hs_received += 1;
+                if let RespValue::Error { code, .. } = &val {
+                    return Err(format!("handshake_phase1_err:{code}"));
+                }
+                if idx == 1 {
+                    let is_pong = match &val {
+                        RespValue::Status { val } | RespValue::Bulk { val } => {
+                            val.as_bytes().eq_ignore_ascii_case(b"PONG")
+                        }
+                        _ => false,
+                    };
+                    if !is_pong {
+                        return Err("handshake_ping_unexpected_reply".into());
+                    }
+                }
+                if self.hs_received >= self.hs_expected && self.begin_handshake_phase2(now_us)? {
+                    out.became_ready = true;
+                }
+                Ok(())
+            }
+            ConnState::HandshakePhase2 => {
+                if matches!(val, RespValue::Push { .. }) {
+                    out.frames.push(val);
+                    return Ok(());
+                }
+                self.hs_received += 1;
+                if let RespValue::Error { code, .. } = &val {
+                    return Err(format!("handshake_phase2_err:{code}"));
+                }
+                if self.hs_received >= self.hs_expected {
+                    self.state = ConnState::Ready;
+                    out.became_ready = true;
+                }
+                Ok(())
+            }
+            ConnState::Ready => {
+                out.frames.push(val);
+                Ok(())
+            }
+            ConnState::Disconnected | ConnState::Connecting => Ok(()),
+        }
+    }
+
+    /// Unconditionally closes the underlying fd, sets reconnect backoff, and returns the
+    /// exact `bytes_sent_to_kernel()` captured immediately before clearing buffers.
+    pub fn force_close(&mut self, now_us: u64, backoff_us: u64) -> u64 {
+        let sent = self.bytes_sent_to_kernel();
+        self.fd = None;
+        self.state = ConnState::Disconnected;
+        self.reconnect_after_us = now_us.saturating_add(backoff_us);
+        self.reset_buffers();
+        sent
+    }
+
+    fn reset_buffers(&mut self) {
+        self.write_buf.clear();
+        self.write_pos = 0;
+        self.total_queued_bytes = 0;
+        self.read_buf.clear();
+        self.read_pos = 0;
+        self.next_wire_seq = 0;
+        self.cur_db = 0;
+        self.hs_expected = 0;
+        self.hs_received = 0;
+    }
+
+    #[cfg(test)]
+    fn from_ready_fd(fd: OwnedFd, conn_id: &str) -> Self {
+        let mut conn = Self::new(
+            SocketAddr::from(([127, 0, 0, 1], 6379)),
+            HandshakeConfig::default(),
+        );
+        conn.fd = Some(fd);
+        conn.conn_id = conn_id.to_owned();
+        conn.state = ConnState::Ready;
+        conn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dst_schema::ClientOutcome;
+
+    #[test]
+    fn socketpair_partial_write_classifies_ok_unknown_and_unsent_failed() {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: valid 2-element stack array for AF_UNIX socketpair.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "socketpair failed: {}", io::Error::last_os_error());
+        // SAFETY: both fds were just created by socketpair.
+        let client_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: peer_fd is the other half of the newly created socketpair.
+        let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        // Shrink send/recv buffers so a large mid-pipeline command reliably hits EAGAIN.
+        let small: libc::c_int = 4096;
+        // SAFETY: valid open sockets and valid stack integer.
+        unsafe {
+            let _ = libc::setsockopt(
+                client_fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&small as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                peer_fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&small as *const libc::c_int).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+
+        let mut conn = RespConn::from_ready_fd(client_fd, "c1");
+
+        // Command 0: small SET that fits completely into the socket buffer.
+        let (seq0, s0, e0) = conn.queue_command(&[
+            ByteStr::from("SET"),
+            ByteStr::from("k:0"),
+            ByteStr::from("small_val"),
+        ]);
+        assert_eq!(seq0, 0);
+        let p0 = conn.flush_writes(1_000);
+        assert!(p0.closed_err.is_none());
+        assert_eq!(p0.bytes_sent, e0);
+
+        // Peer writes +OK for cmd 0 while leaving the client->peer buffer unread.
+        let ok_reply = b"+OK\r\n";
+        let nw = nonblocking_write(peer_fd.as_raw_fd(), ok_reply).unwrap();
+        assert_eq!(nw, ok_reply.len());
+
+        // Command 1: oversized SET (1 MiB) so write() accepts a strict prefix and hits EAGAIN.
+        let big_val = vec![b'x'; 1024 * 1024];
+        let (seq1, s1, e1) = conn.queue_command(&[
+            ByteStr::from("SET"),
+            ByteStr::from("k:1"),
+            ByteStr::from(big_val),
+        ]);
+        assert_eq!(seq1, 1);
+        assert_eq!(s1, e0);
+
+        // Command 2: trailing pipelined SET strictly behind cmd 1 in user-space write_buf.
+        let (seq2, s2, _e2) = conn.queue_command(&[
+            ByteStr::from("SET"),
+            ByteStr::from("k:2"),
+            ByteStr::from("v:2"),
+        ]);
+        assert_eq!(seq2, 2);
+        assert_eq!(s2, e1);
+
+        let p1 = conn.flush_writes(2_000);
+        assert!(p1.closed_err.is_none());
+        assert!(
+            p1.bytes_sent > s1 && p1.bytes_sent < e1,
+            "expected partial write of cmd 1: bytes_sent={} s1={} e1={}",
+            p1.bytes_sent,
+            s1,
+            e1
+        );
+        assert!(p1.bytes_sent <= s2);
+
+        // Peer closes abruptly right after sending +OK for cmd 0.
+        drop(peer_fd);
+
+        let read_out = conn.read_and_decode(3_000);
+        assert_eq!(read_out.frames.len(), 1);
+        assert_eq!(
+            read_out.frames[0],
+            RespValue::Status {
+                val: ByteStr::from("OK")
+            }
+        );
+        assert!(
+            read_out
+                .closed_err
+                .as_deref()
+                .is_some_and(|e| e == "eof" || e.starts_with("read_err:")),
+            "expected peer close error, got {:?}",
+            read_out.closed_err
+        );
+
+        let sent = conn.force_close(3_000, RECONNECT_BACKOFF_US);
+        assert_eq!(sent, p1.bytes_sent);
+        assert_eq!(conn.state, ConnState::Disconnected);
+        assert_eq!(conn.reconnect_after_us, 3_000 + RECONNECT_BACKOFF_US);
+
+        // Verify exact classification invariants for cmd 0, cmd 1, and cmd 2.
+        let classify = |has_reply: bool, stream_start: u64, disc_us: u64| {
+            if has_reply {
+                (ClientOutcome::Ok, None, Some(disc_us), None)
+            } else if sent <= stream_start {
+                (
+                    ClientOutcome::Failed,
+                    Some("unsent_before_disconnect"),
+                    Some(disc_us),
+                    Some(disc_us),
+                )
+            } else {
+                (ClientOutcome::Unknown, Some("eof"), None, Some(disc_us))
+            }
+        };
+
+        assert_eq!(
+            classify(true, s0, 3_000),
+            (ClientOutcome::Ok, None, Some(3_000), None)
+        );
+        assert_eq!(
+            classify(false, s1, 3_000),
+            (ClientOutcome::Unknown, Some("eof"), None, Some(3_000))
+        );
+        assert_eq!(
+            classify(false, s2, 3_000),
+            (
+                ClientOutcome::Failed,
+                Some("unsent_before_disconnect"),
+                Some(3_000),
+                Some(3_000)
+            )
+        );
+    }
+}

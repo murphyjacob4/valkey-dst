@@ -1,0 +1,324 @@
+{
+  "schema_version": 1,
+  "id": "stock_bug6_everysec_bgrewrite_nonfinal_torn_incr",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #6 (zero disk errors): under appendfsync everysec, openNewIncrAofForAppend() (src/aof.c:810-829) persists a new appendonly.aof.manifest listing appendonly.aof.2.incr.aof before BIO_CLOSE_AOF fsyncs appendonly.aof.1.incr.aof. Power loss (UnsyncedPrefix) during that window leaves a torn tail in the non-final 1.incr.aof, so loadAppendOnlyFiles() (src/aof.c:2027-2031) truncates 1.incr.aof in place and aborts with 'Fatal error: the truncated file is not the last file' (excising mid-history commands on the next restart or crash-looping permanently).",
+  "plugins": [],
+  "required_violations": [
+    "PersistenceIntegrity",
+    "ProcessCrash"
+  ],
+  "allowed_extra_violations": [
+    "Linearizable",
+    "MultiAtomic",
+    "AckedDurable",
+    "NoLostVisibility",
+    "RecoveryLiveness"
+  ],
+  "workload": {
+    "schema_version": 1,
+    "seed": 70008,
+    "suite": "stock_bug6_everysec_bgrewrite_nonfinal_torn_incr",
+    "timing": {
+      "start_ms": 1000,
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 7400,
+      "stop_time_ms": 11000,
+      "drain_lead_ms": 300,
+      "op_timeout_ms": 1500,
+      "no_quiesce": false
+    },
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.1",
+        "port": 6379,
+        "role_hint": "primary"
+      }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 4000,
+      "wait_repl_connected": false,
+      "wait_cluster_ok": false,
+      "init_commands": []
+    },
+    "preload": {
+      "enabled": true,
+      "target_node": "n1",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 4,
+      "hash_tag_mode": {
+        "mode": "none"
+      },
+      "value_bytes": 32,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "none",
+      "max_hops": 0,
+      "update_slot_table_on_moved": false,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING",
+        "READONLY",
+        "MASTERDOWN",
+        "MOVED",
+        "ASK",
+        "TRYAGAIN",
+        "CROSSSLOT",
+        "CLUSTERDOWN",
+        "NOREPLICAS",
+        "MISCONF",
+        "BUSY",
+        "EXECABORT",
+        "NOSCRIPT",
+        "NOPERM",
+        "NOAUTH",
+        "WRONGPASS",
+        "UNBLOCKED"
+      ],
+      "single_command_codes": [
+        "OOM"
+      ]
+    },
+    "keyspaces": [
+      {
+        "id": "ks_str",
+        "data_type": "string",
+        "prefix": "s:",
+        "count": 12,
+        "hot_key_bias_pct": 10,
+        "slot_spec": {
+          "mode": "untagged"
+        }
+      }
+    ],
+    "value_generators": {
+      "v_str": {
+        "kind": "tagged_ascii",
+        "min_bytes": 64,
+        "max_bytes": 128
+      }
+    },
+    "command_templates": [
+      {
+        "id": "str_set",
+        "mode": "single",
+        "mutates_state_hint": true,
+        "pipeline_eligible": true,
+        "argv": [
+          { "kind": "lit", "val": "SET" },
+          { "kind": "key", "keyspace": "ks_str" },
+          { "kind": "val", "gen": "v_str" }
+        ]
+      },
+      {
+        "id": "str_mset",
+        "mode": "single",
+        "mutates_state_hint": true,
+        "pipeline_eligible": true,
+        "argv": [
+          { "kind": "lit", "val": "MSET" },
+          { "kind": "key", "keyspace": "ks_str" },
+          { "kind": "val", "gen": "v_str" },
+          { "kind": "key", "keyspace": "ks_str" },
+          { "kind": "val", "gen": "v_str" }
+        ]
+      },
+      {
+        "id": "str_get",
+        "mode": "single",
+        "mutates_state_hint": false,
+        "pipeline_eligible": true,
+        "argv": [
+          { "kind": "lit", "val": "GET" },
+          { "kind": "key", "keyspace": "ks_str" }
+        ]
+      }
+    ],
+    "worker_pools": [
+      {
+        "pool_id": "pool_writers",
+        "count": 2,
+        "target": {
+          "kind": "fixed_node",
+          "node_id": "n1"
+        },
+        "protocol": "resp2",
+        "tracking": "off",
+        "dbs": [0],
+        "db_switch_prob_pct": 0,
+        "pacing_us": {
+          "min": 8000,
+          "max": 16000
+        },
+        "pipeline": {
+          "prob_pct": 0,
+          "min_depth": 2,
+          "max_depth": 2
+        },
+        "abrupt_disconnect": {
+          "prob_pct": 0,
+          "mechanism": "close_fin",
+          "delay_after_send_us": {
+            "min": 0,
+            "max": 0
+          }
+        },
+        "weights": [
+          { "template_id": "str_set", "weight": 50 },
+          { "template_id": "str_mset", "weight": 35 },
+          { "template_id": "str_get", "weight": 15 }
+        ]
+      }
+    ],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": {
+          "kind": "node",
+          "node_id": "n1"
+        },
+        "interval_ms": 100,
+        "sections": ["server", "persistence", "replication", "stats"]
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 70008,
+    "scenario": "stock_bug6_everysec_bgrewrite_nonfinal_torn_incr",
+    "topology": {
+      "mode": "standalone",
+      "switch_latency_us": 1000,
+      "simdisk": {
+        "ip": "11.0.0.100",
+        "data_port": 19001,
+        "ctrl_port": 19002
+      },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "simdisk_enabled": true,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["yes"],
+            "appendfsync": ["everysec"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "io-threads": ["1"],
+            "save": [""]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 7400,
+      "settle_ms": 600,
+      "quiesce_lead_ms": 400,
+      "liveness_bound_ms": 1200,
+      "liveness_sustain_ms": 500,
+      "stop_time_ms": 11000,
+      "no_quiesce": false
+    },
+    "expected_violations": [
+      "PersistenceIntegrity",
+      "ProcessCrash"
+    ],
+    "sometimes_assertions": [],
+    "atoms": [
+      {
+        "id": 1,
+        "rng_seed": 70081,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 3250
+        },
+        "window": {
+          "after_ms": 2500,
+          "until_ms": 4000,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "valkey_admin",
+          "target": {
+            "select": "node",
+            "node_id": "n1"
+          },
+          "settle_sensitive": false,
+          "bind_to_current_run_id": false,
+          "pipeline": [
+            ["BGREWRITEAOF"]
+          ]
+        }
+      },
+      {
+        "id": 2,
+        "rng_seed": 70082,
+        "trigger": {
+          "kind": "disk_event",
+          "node": {
+            "select": "node",
+            "node_id": "n1"
+          },
+          "ops": ["open"],
+          "path_glob": "appendonlydir/appendonly.aof.2.incr.aof",
+          "phase": "completed"
+        },
+        "window": {
+          "after_ms": 3250,
+          "until_ms": 6000,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "disk_stall",
+          "target": {
+            "select": "node",
+            "node_id": "n1"
+          },
+          "ops": ["fdatasync", "fsync"],
+          "path_glob": "appendonlydir/appendonly.aof.1.incr.aof",
+          "release_ms": 400,
+          "release_order": "fifo",
+          "permanent": false
+        }
+      },
+      {
+        "id": 3,
+        "rng_seed": 70083,
+        "trigger": {
+          "kind": "disk_event",
+          "node": {
+            "select": "node",
+            "node_id": "n1"
+          },
+          "ops": ["fdatasync", "fsync"],
+          "path_glob": "appendonlydir/appendonly.aof.1.incr.aof",
+          "phase": "held"
+        },
+        "window": {
+          "after_ms": 3250,
+          "until_ms": 6600,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "crash",
+          "target": {
+            "select": "node",
+            "node_id": "n1"
+          },
+          "crash_policy": "unsynced_prefix",
+          "restart_after_ms": 400
+        }
+      }
+    ]
+  }
+}

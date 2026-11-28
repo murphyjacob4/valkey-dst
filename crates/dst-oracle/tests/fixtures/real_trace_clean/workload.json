@@ -1,0 +1,256 @@
+{
+  "schema_version": 1,
+  "seed": 16001,
+  "suite": "real_trace_clean_fixture",
+  "timing": {
+    "start_ms": 1500,
+    "fault_start_ms": 2500,
+    "fault_stop_ms": 5000,
+    "stop_time_ms": 7500,
+    "drain_lead_ms": 500,
+    "op_timeout_ms": 1500,
+    "no_quiesce": false
+  },
+  "nodes": [
+    {
+      "node_id": "n1",
+      "ip": "11.0.0.2",
+      "port": 6379,
+      "role_hint": "primary"
+    }
+  ],
+  "bootstrap": {
+    "ready_timeout_ms": 4000,
+    "wait_repl_connected": false,
+    "wait_cluster_ok": false,
+    "init_commands": [
+      {
+        "target": {
+          "kind": "node",
+          "node_id": "n1"
+        },
+        "argv": [
+          "SAVE"
+        ],
+        "reapply_on_run_id_change": false
+      }
+    ]
+  },
+  "preload": {
+    "enabled": true,
+    "target_node": "n1",
+    "db": 0,
+    "key_prefix": "p:",
+    "key_count": 2,
+    "hash_tag_mode": {
+      "mode": "none"
+    },
+    "value_bytes": 16,
+    "stop_on_oom": false
+  },
+  "redirect_policy": {
+    "mode": "none",
+    "max_hops": 0,
+    "update_slot_table_on_moved": false,
+    "send_readonly_on_replica": false
+  },
+  "preexec_error_rules": {
+    "process_command_codes": [
+      "LOADING",
+      "READONLY",
+      "MASTERDOWN",
+      "MOVED",
+      "ASK",
+      "TRYAGAIN",
+      "CROSSSLOT",
+      "CLUSTERDOWN",
+      "NOREPLICAS",
+      "MISCONF",
+      "BUSY",
+      "EXECABORT",
+      "NOSCRIPT",
+      "NOPERM",
+      "NOAUTH",
+      "WRONGPASS",
+      "UNBLOCKED"
+    ],
+    "single_command_codes": [
+      "OOM"
+    ]
+  },
+  "keyspaces": [
+    {
+      "id": "ks_str",
+      "data_type": "string",
+      "prefix": "k:",
+      "count": 4,
+      "hot_key_bias_pct": 25,
+      "slot_spec": {
+        "mode": "untagged"
+      }
+    }
+  ],
+  "value_generators": {
+    "v_str": {
+      "kind": "tagged_ascii",
+      "min_bytes": 4,
+      "max_bytes": 8
+    }
+  },
+  "command_templates": [
+    {
+      "id": "set_px",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_str"
+        },
+        {
+          "kind": "lit",
+          "val": "PX"
+        },
+        {
+          "kind": "int",
+          "min": 2000,
+          "max": 5000
+        }
+      ]
+    },
+    {
+      "id": "get_k",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "GET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ]
+    },
+    {
+      "id": "pttl_k",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "PTTL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ]
+    },
+    {
+      "id": "mget_k",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "MGET"
+        },
+        {
+          "kind": "key_list",
+          "keyspace": "ks_str",
+          "min_count": 2,
+          "max_count": 3,
+          "same_slot": false
+        }
+      ]
+    }
+  ],
+  "worker_pools": [
+    {
+      "pool_id": "w0",
+      "count": 1,
+      "target": {
+        "kind": "fixed_node",
+        "node_id": "n1"
+      },
+      "protocol": "resp2",
+      "tracking": "off",
+      "dbs": [
+        0
+      ],
+      "db_switch_prob_pct": 0,
+      "pacing_us": {
+        "min": 180000,
+        "max": 220000
+      },
+      "pipeline": {
+        "prob_pct": 0,
+        "min_depth": 1,
+        "max_depth": 1
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 0
+        }
+      },
+      "weights": [
+        {
+          "template_id": "set_px",
+          "weight": 45
+        },
+        {
+          "template_id": "get_k",
+          "weight": 25
+        },
+        {
+          "template_id": "pttl_k",
+          "weight": 15
+        },
+        {
+          "template_id": "mget_k",
+          "weight": 15
+        }
+      ]
+    }
+  ],
+  "observer_pools": [
+    {
+      "kind": "info_sampler",
+      "observer_id": "obs_info",
+      "target": {
+        "kind": "node",
+        "node_id": "n1"
+      },
+      "interval_ms": 600,
+      "sections": [
+        "server",
+        "persistence"
+      ]
+    },
+    {
+      "kind": "monitor",
+      "observer_id": "obs_mon",
+      "target": {
+        "kind": "node",
+        "node_id": "n1"
+      }
+    }
+  ]
+}

@@ -1,0 +1,1053 @@
+/*
+ * Copyright (c) Valkey Contributors
+ * All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#define _GNU_SOURCE
+
+#include "simfaults_ctl.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <libgen.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#define CHECK(cond)                                                             \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            fprintf(stderr, "FAIL %s:%d: condition failed: %s (errno=%d %s)\n", \
+                    __FILE__, __LINE__, #cond, errno, strerror(errno));         \
+            exit(1);                                                            \
+        }                                                                       \
+    } while (0)
+
+static int64_t ts_ms(const struct timespec *ts) {
+    return (int64_t)ts->tv_sec * 1000LL + (int64_t)(ts->tv_nsec / 1000000L);
+}
+
+static int64_t now_mono_ms(void) {
+    struct timespec ts = {0, 0};
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return ts_ms(&ts);
+}
+
+static int64_t now_rt_ms(void) {
+    struct timespec ts = {0, 0};
+    CHECK(clock_gettime(CLOCK_REALTIME, &ts) == 0);
+    return ts_ms(&ts);
+}
+
+static void write_file_str(const char *path, const char *content) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    CHECK(fd >= 0);
+    size_t len = strlen(content);
+    ssize_t n = write(fd, content, len);
+    CHECK(n == (ssize_t)len);
+    CHECK(close(fd) == 0);
+}
+
+static void append_file_str(const char *path, const char *content) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    CHECK(fd >= 0);
+    size_t len = strlen(content);
+    ssize_t n = write(fd, content, len);
+    CHECK(n == (ssize_t)len);
+    CHECK(close(fd) == 0);
+}
+
+static size_t read_file_str(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    size_t total = 0;
+    while (total + 1 < cap) {
+        ssize_t n = read(fd, buf + total, cap - 1 - total);
+        CHECK(n >= 0);
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    buf[total] = '\0';
+    CHECK(close(fd) == 0);
+    return total;
+}
+
+static int count_substr(const char *haystack, const char *needle) {
+    int count = 0;
+    size_t nlen = strlen(needle);
+    const char *p = haystack;
+    while ((p = strstr(p, needle)) != NULL) {
+        count++;
+        p += nlen;
+    }
+    return count;
+}
+
+/* --------------------------------------------------------------------------
+ * Direct unit tests for simfaults_ctl.h
+ * -------------------------------------------------------------------------- */
+
+static void test_ctl_parsers(void) {
+    SimfaultsRule rule;
+    char fmt[256];
+
+    /* Comments and blank lines return 0. */
+    CHECK(simfaults_parse_rule_line("", &rule) == 0 && rule.kind == SIMFAULTS_RULE_NONE);
+    CHECK(simfaults_parse_rule_line("   \t  # comment\n", &rule) == 0 && rule.kind == SIMFAULTS_RULE_NONE);
+
+    /* CLOCK_SET round-trip. */
+    CHECK(simfaults_parse_rule_line("CLOCK_SET 50 1000000 # trailing\n", &rule) == 1);
+    CHECK(rule.kind == SIMFAULTS_RULE_CLOCK_SET);
+    CHECK(rule.u.clock_set.at_ms == 50);
+    CHECK(rule.u.clock_set.wall_ms == 1000000);
+    CHECK(simfaults_format_rule_line(&rule, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "CLOCK_SET 50 1000000") == 0);
+
+    /* CLOCK_STEP round-trip. */
+    CHECK(simfaults_parse_rule_line("CLOCK_STEP 120 -500000 both\r\n", &rule) == 1);
+    CHECK(rule.kind == SIMFAULTS_RULE_CLOCK_STEP);
+    CHECK(rule.u.clock_step.at_ms == 120);
+    CHECK(rule.u.clock_step.delta_us == -500000);
+    CHECK(rule.u.clock_step.clock == SIMFAULTS_CLOCK_BOTH);
+    CHECK(simfaults_format_rule_line(&rule, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "CLOCK_STEP 120 -500000 both") == 0);
+
+    /* CLOCK_SKEW round-trip. */
+    CHECK(simfaults_parse_rule_line("CLOCK_SKEW 100 300 50000 realtime", &rule) == 1);
+    CHECK(rule.kind == SIMFAULTS_RULE_CLOCK_SKEW);
+    CHECK(rule.u.clock_skew.start_ms == 100);
+    CHECK(rule.u.clock_skew.end_ms == 300);
+    CHECK(rule.u.clock_skew.ppm == 50000);
+    CHECK(rule.u.clock_skew.clock == SIMFAULTS_CLOCK_REALTIME);
+    CHECK(simfaults_format_rule_line(&rule, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "CLOCK_SKEW 100 300 50000 realtime") == 0);
+
+    /* PAUSE round-trip. */
+    CHECK(simfaults_parse_rule_line("PAUSE 50 150 1", &rule) == 1);
+    CHECK(rule.kind == SIMFAULTS_RULE_PAUSE);
+    CHECK(rule.u.pause.start_ms == 50);
+    CHECK(rule.u.pause.end_ms == 150);
+    CHECK(rule.u.pause.freeze_monotonic == true);
+    CHECK(simfaults_format_rule_line(&rule, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "PAUSE 50 150 1") == 0);
+
+    /* Invalid rules rejected. */
+    CHECK(simfaults_parse_rule_line("CLOCK_SET -1 1000", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("CLOCK_STEP 10 20 bogus", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("CLOCK_SKEW 100 100 10 realtime", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("CLOCK_SKEW 100 200 -500001 realtime", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("PAUSE 100 50 1", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("PAUSE 50 100 2", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("UNKNOWN 1 2 3", &rule) == -1);
+
+    /* Supervisor directives round-trip. */
+    SimfaultsSupCmd sup;
+    CHECK(simfaults_parse_sup_line("  # comment", &sup) == 0 && sup.kind == SIMFAULTS_SUP_NONE);
+
+    CHECK(simfaults_parse_sup_line("CRASH 5000", &sup) == 1);
+    CHECK(sup.kind == SIMFAULTS_SUP_CRASH && sup.at_ms == 5000 && sup.target_boot_id == 0 && !sup.has_restart_delay);
+    CHECK(simfaults_format_sup_line(&sup, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "CRASH 5000") == 0);
+
+    CHECK(simfaults_parse_sup_line("CRASH 5000 2", &sup) == 1);
+    CHECK(sup.kind == SIMFAULTS_SUP_CRASH && sup.at_ms == 5000 && sup.target_boot_id == 2 && !sup.has_restart_delay);
+    CHECK(simfaults_format_sup_line(&sup, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "CRASH 5000 2") == 0);
+
+    CHECK(simfaults_parse_sup_line("CRASH 5000 2 250", &sup) == 1);
+    CHECK(sup.kind == SIMFAULTS_SUP_CRASH && sup.at_ms == 5000 && sup.target_boot_id == 2 &&
+          sup.has_restart_delay && sup.restart_delay_ms == 250);
+    CHECK(simfaults_format_sup_line(&sup, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "CRASH 5000 2 250") == 0);
+
+    CHECK(simfaults_parse_sup_line("RESTART 6000", &sup) == 1);
+    CHECK(sup.kind == SIMFAULTS_SUP_RESTART && sup.at_ms == 6000);
+    CHECK(simfaults_format_sup_line(&sup, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "RESTART 6000") == 0);
+
+    CHECK(simfaults_parse_sup_line("CRASH", &sup) == -1);
+    CHECK(simfaults_parse_sup_line("RESTART 100 extra", &sup) == -1);
+
+    /* Node map parsing & strict endpoint resolution. */
+    SimfaultsNodeMap map;
+    CHECK(simfaults_parse_node_map("n1=11.0.0.1,n2=11.0.0.2,client=11.0.0.10", &map) == 0);
+    CHECK(map.count == 3);
+
+    uint32_t ip = 0;
+    bool wild = false;
+    CHECK(simfaults_resolve_endpoint(&map, "*", &ip, &wild) == 0 && wild && ip == 0);
+
+    struct in_addr expected;
+    CHECK(inet_pton(AF_INET, "11.0.0.1", &expected) == 1);
+    CHECK(simfaults_resolve_endpoint(&map, "n1", &ip, &wild) == 0 && !wild && ip == expected.s_addr);
+
+    CHECK(inet_pton(AF_INET, "11.0.0.99", &expected) == 1);
+    CHECK(simfaults_resolve_endpoint(&map, "11.0.0.99", &ip, &wild) == 0 && !wild && ip == expected.s_addr);
+
+    CHECK(simfaults_resolve_endpoint(&map, "unknown_node", &ip, &wild) == -1);
+    CHECK(simfaults_resolve_endpoint(&map, "0.0.0.0", &ip, &wild) == -1);
+
+    CHECK(simfaults_parse_node_map("*=11.0.0.1", &map) == -1);
+    CHECK(simfaults_parse_node_map("n1=0.0.0.0", &map) == -1);
+    CHECK(simfaults_parse_node_map("n1=11.0.0.1,n1=11.0.0.2", &map) == -1);
+    CHECK(simfaults_parse_node_map("n1=notanip", &map) == -1);
+    CHECK(simfaults_parse_node_map("n1=11.0.0.1,", &map) == -1);
+
+    /* Origin parsing. */
+    int64_t orig = 0;
+    CHECK(simfaults_parse_origin_ns(NULL, 12345, &orig) == 0 && orig == SIMFAULTS_DEFAULT_ORIGIN_NS);
+    CHECK(simfaults_parse_origin_ns("", 12345, &orig) == 0 && orig == SIMFAULTS_DEFAULT_ORIGIN_NS);
+    CHECK(simfaults_parse_origin_ns("now", 12345, &orig) == 0 && orig == 12345);
+    CHECK(simfaults_parse_origin_ns("0", 12345, &orig) == 0 && orig == 0);
+    CHECK(simfaults_parse_origin_ns("invalid", 12345, &orig) == -1);
+
+    printf("PASS: test_simfaults (ctl header unit tests)\n");
+}
+
+/* --------------------------------------------------------------------------
+ * Preloaded sub-case 1: SIMFAULTS_FIXED_REALTIME_MS=1000
+ * -------------------------------------------------------------------------- */
+
+static void child_fixed_realtime(void) {
+    struct timespec ts = {0, 0};
+    struct timeval tv = {0, 0};
+    time_t t = 0;
+
+    int64_t m0 = now_mono_ms();
+
+    for (int iter = 0; iter < 2; iter++) {
+        CHECK(clock_gettime(CLOCK_REALTIME, &ts) == 0);
+        CHECK(ts.tv_sec == 1 && ts.tv_nsec == 0);
+
+#ifdef CLOCK_REALTIME_COARSE
+        CHECK(clock_gettime(CLOCK_REALTIME_COARSE, &ts) == 0);
+        CHECK(ts.tv_sec == 1 && ts.tv_nsec == 0);
+#endif
+
+        CHECK(gettimeofday(&tv, NULL) == 0);
+        CHECK(tv.tv_sec == 1 && tv.tv_usec == 0);
+
+        t = 0;
+        CHECK(time(&t) == 1 && t == 1);
+
+        CHECK(timespec_get(&ts, TIME_UTC) == TIME_UTC);
+        CHECK(ts.tv_sec == 1 && ts.tv_nsec == 0);
+
+#ifdef SYS_clock_gettime
+        memset(&ts, 0, sizeof(ts));
+        CHECK(syscall(SYS_clock_gettime, CLOCK_REALTIME, &ts) == 0);
+        CHECK(ts.tv_sec == 1 && ts.tv_nsec == 0);
+#endif
+#ifdef SYS_gettimeofday
+        memset(&tv, 0, sizeof(tv));
+        CHECK(syscall(SYS_gettimeofday, &tv, NULL) == 0);
+        CHECK(tv.tv_sec == 1 && tv.tv_usec == 0);
+#endif
+#ifdef SYS_time
+        t = 0;
+        CHECK(syscall(SYS_time, &t) == 1 && t == 1);
+#endif
+
+        if (iter == 0) {
+            struct timespec req = {0, 35 * 1000000L};
+            CHECK(nanosleep(&req, NULL) == 0);
+        }
+    }
+
+    int64_t m1 = now_mono_ms();
+    CHECK(m1 - m0 >= 25);
+
+    /* CLOCK_REALTIME condvar timedwait under pinned realtime still waits relative delta. */
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    struct timespec abs_ts = {1, 45 * 1000000L}; /* fixed_rt (1.000s) + 45ms */
+    int64_t c0 = now_mono_ms();
+    CHECK(pthread_mutex_lock(&mu) == 0);
+    int rc = pthread_cond_timedwait(&cv, &mu, &abs_ts);
+    CHECK(pthread_mutex_unlock(&mu) == 0);
+    int64_t c1 = now_mono_ms();
+    CHECK(rc == ETIMEDOUT);
+    CHECK(c1 - c0 >= 35 && c1 - c0 < 500);
+
+    printf("PASS: test_simfaults (SIMFAULTS_FIXED_REALTIME_MS=1000)\n");
+}
+
+/* --------------------------------------------------------------------------
+ * Preloaded sub-case 2: CLOCK_SET + CLOCK_SKEW + CLOCK_STEP math
+ * -------------------------------------------------------------------------- */
+
+static void child_clock_math(void) {
+    /* Config:
+     *   CLOCK_SET 0 1000000
+     *   CLOCK_SKEW 0 100 500000 realtime
+     *   CLOCK_STEP 130 2000000 both
+     *   CLOCK_STEP 170 -500000 realtime
+     */
+    int64_t m0 = now_mono_ms();
+    int64_t r0 = now_rt_ms();
+    CHECK(r0 >= 1000000 && r0 < 1000060);
+
+    /* Advance past end of 100ms skew window (into [100ms, 130ms)). */
+    struct timespec req1 = {0, 108 * 1000000L};
+    CHECK(nanosleep(&req1, NULL) == 0);
+
+    int64_t m1 = now_mono_ms();
+    int64_t r1 = now_rt_ms();
+    int64_t diff1 = r1 - (m1 - m0);
+    /* Expected: 1000000 + 50ms skew = 1000050ms (invariant to scheduler wakeup). */
+    CHECK(diff1 >= 1000040 && diff1 <= 1000065);
+
+    /* Wait past 130ms so CLOCK_STEP (+2.0s on both) fires. */
+    struct timespec req2 = {0, 35 * 1000000L};
+    CHECK(nanosleep(&req2, NULL) == 0);
+
+    int64_t m2 = now_mono_ms();
+    int64_t r2 = now_rt_ms();
+    CHECK(m2 - m0 >= 2100);
+    CHECK(r2 >= 1002150);
+    int64_t diff2 = r2 - (m2 - m0);
+    CHECK(diff2 >= 1000040 && diff2 <= 1000065);
+
+    /* Wait past 170ms (45ms more) so CLOCK_STEP (-0.5s realtime only) fires. */
+    struct timespec req3 = {0, 50 * 1000000L};
+    CHECK(nanosleep(&req3, NULL) == 0);
+
+    int64_t m3 = now_mono_ms();
+    int64_t r3 = now_rt_ms();
+    int64_t diff3 = r3 - (m3 - m0);
+    /* Realtime stepped -500ms relative to monotonic: 1000050 - 500 = 999550ms. */
+    CHECK(diff3 >= 999540 && diff3 <= 999565);
+
+    /* Wait past 280ms so negative CLOCK_SKEW (200..280ms, -500000 ppm -> -40ms) finishes. */
+    struct timespec req4 = {0, 110 * 1000000L};
+    CHECK(nanosleep(&req4, NULL) == 0);
+
+    int64_t m4 = now_mono_ms();
+    int64_t r4 = now_rt_ms();
+    int64_t diff4 = r4 - (m4 - m0);
+    /* Expected: 999550 - 40 = 999510ms. */
+    CHECK(diff4 >= 999500 && diff4 <= 999525);
+
+    printf("PASS: test_simfaults (CLOCK_SET/CLOCK_SKEW/CLOCK_STEP math)\n");
+}
+
+/* --------------------------------------------------------------------------
+ * Preloaded sub-case 3: pthread_cond_timedwait (CLOCK_REALTIME + CLOCK_MONOTONIC)
+ * -------------------------------------------------------------------------- */
+
+struct signalArgs {
+    pthread_mutex_t *mu;
+    pthread_cond_t *cv;
+    bool *ready;
+    long delay_ms;
+};
+
+static void *signal_thread_fn(void *arg) {
+    struct signalArgs *sa = (struct signalArgs *)arg;
+    struct timespec req = {0, sa->delay_ms * 1000000L};
+    (void)nanosleep(&req, NULL);
+    pthread_mutex_lock(sa->mu);
+    *sa->ready = true;
+    pthread_cond_signal(sa->cv);
+    pthread_mutex_unlock(sa->mu);
+    return NULL;
+}
+
+static void child_condvar_clocks(void) {
+    /* Config:
+     *   CLOCK_SET 0 1000000            (year 1970 + 1000s, far behind host 2026)
+     *   CLOCK_STEP 0 5000000 monotonic (+5s ahead of real CLOCK_MONOTONIC)
+     */
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+
+    /* 1. CLOCK_REALTIME condvar (timeout). */
+    pthread_cond_t cv_rt;
+    CHECK(pthread_cond_init(&cv_rt, NULL) == 0);
+
+    struct timespec rt_now = {0, 0};
+    CHECK(clock_gettime(CLOCK_REALTIME, &rt_now) == 0);
+    CHECK(rt_now.tv_sec >= 1000 && rt_now.tv_sec < 1010);
+    struct timespec rt_abs = rt_now;
+    rt_abs.tv_nsec += 60 * 1000000L;
+    if (rt_abs.tv_nsec >= 1000000000L) {
+        rt_abs.tv_sec += 1;
+        rt_abs.tv_nsec -= 1000000000L;
+    }
+
+    int64_t t0 = now_mono_ms();
+    CHECK(pthread_mutex_lock(&mu) == 0);
+    int rc = pthread_cond_timedwait(&cv_rt, &mu, &rt_abs);
+    CHECK(pthread_mutex_unlock(&mu) == 0);
+    int64_t t1 = now_mono_ms();
+    CHECK(rc == ETIMEDOUT);
+    CHECK(t1 - t0 >= 45 && t1 - t0 < 500);
+
+    /* 2. CLOCK_MONOTONIC condvar (timeout: must wait ~60ms, NOT 5.06s!). */
+    pthread_condattr_t attr;
+    CHECK(pthread_condattr_init(&attr) == 0);
+    CHECK(pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
+    pthread_cond_t cv_mono;
+    CHECK(pthread_cond_init(&cv_mono, &attr) == 0);
+    CHECK(pthread_condattr_destroy(&attr) == 0);
+
+    struct timespec m_now = {0, 0};
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &m_now) == 0);
+    struct timespec m_abs = m_now;
+    m_abs.tv_nsec += 60 * 1000000L;
+    if (m_abs.tv_nsec >= 1000000000L) {
+        m_abs.tv_sec += 1;
+        m_abs.tv_nsec -= 1000000000L;
+    }
+
+    t0 = now_mono_ms();
+    CHECK(pthread_mutex_lock(&mu) == 0);
+    rc = pthread_cond_timedwait(&cv_mono, &mu, &m_abs);
+    CHECK(pthread_mutex_unlock(&mu) == 0);
+    t1 = now_mono_ms();
+    CHECK(rc == ETIMEDOUT);
+    CHECK(t1 - t0 >= 45 && t1 - t0 < 500);
+
+    /* 3. CLOCK_MONOTONIC condvar woken early by signal. */
+    bool ready = false;
+    struct signalArgs sa = {.mu = &mu, .cv = &cv_mono, .ready = &ready, .delay_ms = 20};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, signal_thread_fn, &sa) == 0);
+
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &m_now) == 0);
+    m_abs = m_now;
+    m_abs.tv_sec += 2;
+    t0 = now_mono_ms();
+    CHECK(pthread_mutex_lock(&mu) == 0);
+    while (!ready) {
+        rc = pthread_cond_timedwait(&cv_mono, &mu, &m_abs);
+        CHECK(rc == 0);
+    }
+    CHECK(pthread_mutex_unlock(&mu) == 0);
+    t1 = now_mono_ms();
+    CHECK(pthread_join(th, NULL) == 0);
+    CHECK(t1 - t0 < 500);
+
+    /* Destroy & reuse same condvar address with opposite clock (tests table delete). */
+    CHECK(pthread_cond_destroy(&cv_mono) == 0);
+    CHECK(pthread_cond_destroy(&cv_rt) == 0);
+    CHECK(pthread_cond_init(&cv_mono, NULL) == 0); /* Now CLOCK_REALTIME! */
+    CHECK(clock_gettime(CLOCK_REALTIME, &rt_now) == 0);
+    rt_abs = rt_now;
+    rt_abs.tv_nsec += 40 * 1000000L;
+    if (rt_abs.tv_nsec >= 1000000000L) {
+        rt_abs.tv_sec += 1;
+        rt_abs.tv_nsec -= 1000000000L;
+    }
+    t0 = now_mono_ms();
+    CHECK(pthread_mutex_lock(&mu) == 0);
+    rc = pthread_cond_timedwait(&cv_mono, &mu, &rt_abs);
+    CHECK(pthread_mutex_unlock(&mu) == 0);
+    t1 = now_mono_ms();
+    CHECK(rc == ETIMEDOUT);
+    CHECK(t1 - t0 >= 30 && t1 - t0 < 500);
+    CHECK(pthread_cond_destroy(&cv_mono) == 0);
+
+    printf("PASS: test_simfaults (pthread_cond_timedwait REALTIME + MONOTONIC)\n");
+}
+
+/* --------------------------------------------------------------------------
+ * Preloaded sub-case 4: Overlapping pause merge + freeze_monotonic=1 + epoll cap
+ * -------------------------------------------------------------------------- */
+
+static void child_overlapping_pause(void) {
+    /* Config:
+     *   PAUSE 50 150 1
+     *   PAUSE 100 220 1
+     * Merged pause is [50ms, 220ms] (170ms duration) with CLOCK_MONOTONIC & CLOCK_BOOTTIME frozen.
+     */
+    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(epfd >= 0);
+
+    int64_t m0 = now_mono_ms();
+    int64_t rt0 = now_rt_ms();
+#ifdef CLOCK_BOOTTIME
+    struct timespec bt0 = {0, 0};
+    CHECK(clock_gettime(CLOCK_BOOTTIME, &bt0) == 0);
+#endif
+
+    /* epoll_wait(70ms) starts before 50ms, caps at 50ms, pauses through 220ms,
+     * then finishes the remaining 20ms of virtual monotonic time (~240ms wall). */
+    struct epoll_event ev;
+    int n = epoll_wait(epfd, &ev, 1, 70);
+    CHECK(n == 0);
+
+    int64_t m1 = now_mono_ms();
+    int64_t rt1 = now_rt_ms();
+#ifdef CLOCK_BOOTTIME
+    struct timespec bt1 = {0, 0};
+    CHECK(clock_gettime(CLOCK_BOOTTIME, &bt1) == 0);
+    int64_t boot_elapsed = ts_ms(&bt1) - ts_ms(&bt0);
+    CHECK(boot_elapsed >= 55 && boot_elapsed <= 145);
+#endif
+
+    int64_t wall_elapsed = rt1 - rt0;
+    int64_t mono_elapsed = m1 - m0;
+
+    /* Wall clock must have passed 220ms + remaining ~20ms (>= 225ms, strictly > 180ms). */
+    CHECK(wall_elapsed >= 220);
+    /* Monotonic clock froze across the 170ms merged pause, so mono_elapsed ~= 70ms! */
+    CHECK(mono_elapsed >= 55 && mono_elapsed <= 145);
+    /* Wall minus monotonic should reflect the ~170ms freeze (not 0ms, not double-subtracted 220ms!). */
+    int64_t frozen_ms = wall_elapsed - mono_elapsed;
+    CHECK(frozen_ms >= 145 && frozen_ms <= 200);
+
+    /* Sanity check poll, ppoll, select, pselect, usleep, clock_nanosleep. */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    struct pollfd pf = {.fd = pfd[0], .events = POLLIN, .revents = 0};
+    CHECK(poll(&pf, 1, 5) == 0);
+    struct timespec t5 = {0, 5 * 1000000L};
+    CHECK(ppoll(&pf, 1, &t5, NULL) == 0);
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(pfd[0], &rfds);
+    struct timeval tv5 = {0, 5000};
+    CHECK(select(pfd[0] + 1, &rfds, NULL, NULL, &tv5) == 0);
+    FD_ZERO(&rfds);
+    FD_SET(pfd[0], &rfds);
+    CHECK(pselect(pfd[0] + 1, &rfds, NULL, NULL, &t5, NULL) == 0);
+    CHECK(usleep(5000) == 0);
+    CHECK(clock_nanosleep(CLOCK_MONOTONIC, 0, &t5, NULL) == 0);
+    CHECK(close(pfd[0]) == 0);
+    CHECK(close(pfd[1]) == 0);
+    CHECK(close(epfd) == 0);
+
+    printf("PASS: test_simfaults (overlapping pause merge [50,150]+[100,220] & freeze_monotonic=1)\n");
+}
+
+/* --------------------------------------------------------------------------
+ * Preloaded sub-case 5: SIMFAULTS_LIVE dynamic append reload
+ * -------------------------------------------------------------------------- */
+
+static void child_live_reload(void) {
+    const char *ready_fd_env = getenv("TEST_LIVE_READY_FD");
+    CHECK(ready_fd_env != NULL);
+    int ready_fd = atoi(ready_fd_env);
+
+    int64_t rt0 = now_rt_ms();
+    int64_t m0 = now_mono_ms();
+
+    /* Signal parent that we are running. */
+    char ok = 'R';
+    CHECK(write(ready_fd, &ok, 1) == 1);
+    CHECK(close(ready_fd) == 0);
+
+    /* Poll until parent's live CLOCK_STEP (+10s realtime) is observed. */
+    bool saw_step = false;
+    for (int i = 0; i < 200; i++) {
+        int64_t rt = now_rt_ms();
+        if (rt - rt0 >= 9500) {
+            saw_step = true;
+            break;
+        }
+        struct timespec sl = {0, 5 * 1000000L};
+        (void)nanosleep(&sl, NULL);
+    }
+    CHECK(saw_step);
+
+    /* Wait until parent's live PAUSE (0..220ms, freeze_monotonic=1) finishes. */
+    int64_t rt_after_step = now_rt_ms();
+    for (int i = 0; i < 100; i++) {
+        struct timespec sl = {0, 5 * 1000000L};
+        (void)nanosleep(&sl, NULL);
+        if (now_rt_ms() - rt_after_step >= 180) break;
+    }
+    int64_t m_end = now_mono_ms();
+    /* Monotonic advanced much less than real 220ms due to live freeze_monotonic pause. */
+    CHECK(m_end - m0 < 180);
+
+    printf("PASS: test_simfaults (SIMFAULTS_LIVE dynamic append reload)\n");
+}
+
+/* --------------------------------------------------------------------------
+ * Preloaded sub-case 6: fork() safety under concurrent thread activity
+ * -------------------------------------------------------------------------- */
+
+struct forkSpinArgs {
+    atomic_bool stop;
+};
+
+static void *fork_spinner_fn(void *arg) {
+    struct forkSpinArgs *a = (struct forkSpinArgs *)arg;
+    while (!atomic_load(&a->stop)) {
+        struct timespec ts = {0, 0};
+        (void)clock_gettime(CLOCK_REALTIME, &ts);
+        (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    }
+    return NULL;
+}
+
+static void child_fork_safety(void) {
+    struct forkSpinArgs sa;
+    atomic_init(&sa.stop, false);
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, fork_spinner_fn, &sa) == 0);
+
+    struct timespec brief = {0, 10 * 1000000L};
+    (void)nanosleep(&brief, NULL);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        struct timespec ts = {0, 0};
+        struct timespec sl = {0, 25 * 1000000L};
+        CHECK(nanosleep(&sl, NULL) == 0);
+        CHECK(clock_gettime(CLOCK_REALTIME, &ts) == 0);
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+        pthread_cond_t cv;
+        CHECK(pthread_cond_init(&cv, NULL) == 0);
+        CHECK(pthread_cond_destroy(&cv) == 0);
+        _exit(0);
+    }
+
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    atomic_store(&sa.stop, true);
+    CHECK(pthread_join(th, NULL) == 0);
+    struct timespec after = {0, 0};
+    CHECK(clock_gettime(CLOCK_REALTIME, &after) == 0);
+    printf("PASS: test_simfaults (fork() lock safety & child trace suppression)\n");
+}
+
+/* --------------------------------------------------------------------------
+ * Parent test orchestrator
+ * -------------------------------------------------------------------------- */
+
+static bool resolve_so_path(const char *argv0, char *out, size_t cap) {
+    const char *env_so = getenv("SIMFAULTS_SO");
+    if (env_so && env_so[0] != '\0') {
+        snprintf(out, cap, "%s", env_so);
+        return access(out, R_OK) == 0;
+    }
+
+    char copy[PATH_MAX];
+    snprintf(copy, sizeof(copy), "%s", argv0);
+    char *dir = dirname(copy);
+    int n = snprintf(out, cap, "%s/libsimfaults_preload.so", dir);
+    if (n > 0 && (size_t)n < cap && access(out, R_OK) == 0) return true;
+    return false;
+}
+
+struct childEnvSpec {
+    const char *mode;
+    const char *node_id;
+    const char *node_map;
+    const char *check_endpoints;
+    const char *origin_ns;
+    const char *fixed_rt_ms;
+    const char *cfg_path;
+    const char *live_path;
+    const char *trace_path;
+    const char *boot_id;
+};
+
+static int spawn_preloaded(const char *self_exe,
+                           const char *so_path,
+                           const struct childEnvSpec *spec,
+                           char *stderr_buf,
+                           size_t stderr_cap) {
+    int errpipe[2] = {-1, -1};
+    if (stderr_buf && stderr_cap > 0) {
+        CHECK(pipe(errpipe) == 0);
+    }
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        if (errpipe[1] >= 0) {
+            CHECK(dup2(errpipe[1], STDERR_FILENO) == STDERR_FILENO);
+            close(errpipe[0]);
+            close(errpipe[1]);
+        }
+        CHECK(setenv("LD_PRELOAD", so_path, 1) == 0);
+        CHECK(setenv("LD_BIND_NOW", "1", 1) == 0);
+        CHECK(setenv("TEST_SIMFAULTS_MODE", spec->mode, 1) == 0);
+
+        const char *unset_list[] = {
+            "SIMFAULTS_NODE_ID",
+            "SIMFAULTS_NODE_MAP",
+            "SIMFAULTS_CHECK_ENDPOINTS",
+            "SIMFAULTS_ORIGIN_NS",
+            "SIMFAULTS_FIXED_REALTIME_MS",
+            "SIMFAULTS_CFG",
+            "SIMFAULTS_LIVE",
+            "SIMFAULTS_TRACE_FILE",
+            "VALKEY_DST_BOOT_ID",
+        };
+        for (size_t i = 0; i < sizeof(unset_list) / sizeof(unset_list[0]); i++) {
+            (void)unsetenv(unset_list[i]);
+        }
+
+        if (spec->node_id) CHECK(setenv("SIMFAULTS_NODE_ID", spec->node_id, 1) == 0);
+        if (spec->node_map) CHECK(setenv("SIMFAULTS_NODE_MAP", spec->node_map, 1) == 0);
+        if (spec->check_endpoints) CHECK(setenv("SIMFAULTS_CHECK_ENDPOINTS", spec->check_endpoints, 1) == 0);
+        if (spec->origin_ns) CHECK(setenv("SIMFAULTS_ORIGIN_NS", spec->origin_ns, 1) == 0);
+        if (spec->fixed_rt_ms) CHECK(setenv("SIMFAULTS_FIXED_REALTIME_MS", spec->fixed_rt_ms, 1) == 0);
+        if (spec->cfg_path) CHECK(setenv("SIMFAULTS_CFG", spec->cfg_path, 1) == 0);
+        if (spec->live_path) CHECK(setenv("SIMFAULTS_LIVE", spec->live_path, 1) == 0);
+        if (spec->trace_path) CHECK(setenv("SIMFAULTS_TRACE_FILE", spec->trace_path, 1) == 0);
+        if (spec->boot_id) CHECK(setenv("VALKEY_DST_BOOT_ID", spec->boot_id, 1) == 0);
+
+        execl(self_exe, self_exe, (char *)NULL);
+        perror("execl");
+        _exit(127);
+    }
+
+    if (errpipe[1] >= 0) {
+        close(errpipe[1]);
+        size_t pos = 0;
+        while (pos + 1 < stderr_cap) {
+            ssize_t n = read(errpipe[0], stderr_buf + pos, stderr_cap - 1 - pos);
+            if (n <= 0) break;
+            pos += (size_t)n;
+        }
+        stderr_buf[pos] = '\0';
+        close(errpipe[0]);
+    }
+
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+
+static void run_live_reload_test(const char *self_exe, const char *so_path, const char *tmpdir) {
+    char live_path[PATH_MAX];
+    char trace_path[PATH_MAX];
+    snprintf(live_path, sizeof(live_path), "%s/live.ctl", tmpdir);
+    snprintf(trace_path, sizeof(trace_path), "%s/live_trace.jsonl", tmpdir);
+    (void)unlink(live_path);
+    (void)unlink(trace_path);
+
+    int ready_pipe[2];
+    CHECK(pipe(ready_pipe) == 0);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(ready_pipe[0]);
+        char fd_str[32];
+        snprintf(fd_str, sizeof(fd_str), "%d", ready_pipe[1]);
+        CHECK(setenv("LD_PRELOAD", so_path, 1) == 0);
+        CHECK(setenv("LD_BIND_NOW", "1", 1) == 0);
+        CHECK(setenv("TEST_SIMFAULTS_MODE", "live_reload", 1) == 0);
+        CHECK(setenv("TEST_LIVE_READY_FD", fd_str, 1) == 0);
+        CHECK(setenv("SIMFAULTS_NODE_ID", "n_live", 1) == 0);
+        CHECK(setenv("SIMFAULTS_ORIGIN_NS", "now", 1) == 0);
+        CHECK(setenv("SIMFAULTS_LIVE", live_path, 1) == 0);
+        CHECK(setenv("SIMFAULTS_TRACE_FILE", trace_path, 1) == 0);
+        (void)unsetenv("SIMFAULTS_CFG");
+        (void)unsetenv("SIMFAULTS_FIXED_REALTIME_MS");
+        (void)unsetenv("SIMFAULTS_NODE_MAP");
+        execl(self_exe, self_exe, (char *)NULL);
+        _exit(127);
+    }
+    close(ready_pipe[1]);
+
+    char ready_byte = 0;
+    CHECK(read(ready_pipe[0], &ready_byte, 1) == 1 && ready_byte == 'R');
+    close(ready_pipe[0]);
+
+    /* Append live clock step across a split partial write, then live pause. */
+    append_file_str(live_path, "CLOCK_STEP 0 ");
+    struct timespec split_gap = {0, 10 * 1000000L};
+    (void)nanosleep(&split_gap, NULL);
+    append_file_str(live_path, "10000000 realtime\n");
+    struct timespec brief = {0, 20 * 1000000L};
+    (void)nanosleep(&brief, NULL);
+    append_file_str(live_path, "PAUSE 0 220 1\n");
+
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    char trace[4096];
+    CHECK(read_file_str(trace_path, trace, sizeof(trace)) > 0);
+    CHECK(strstr(trace, "\"node_id\":\"n_live\"") != NULL);
+    CHECK(strstr(trace, "\"event\":\"clock_step\",\"clock\":\"realtime\",\"delta_us\":10000000") != NULL);
+    CHECK(strstr(trace, "\"event\":\"pause_enter\"") != NULL);
+    CHECK(strstr(trace, "\"event\":\"pause_exit\"") != NULL);
+}
+
+int main(int argc, char **argv) {
+    (void)argc;
+    const char *mode = getenv("TEST_SIMFAULTS_MODE");
+    if (mode && mode[0] != '\0') {
+        if (strcmp(mode, "fixed_realtime") == 0) {
+            child_fixed_realtime();
+            return 0;
+        }
+        if (strcmp(mode, "clock_math") == 0) {
+            child_clock_math();
+            return 0;
+        }
+        if (strcmp(mode, "condvar_clocks") == 0) {
+            child_condvar_clocks();
+            return 0;
+        }
+        if (strcmp(mode, "overlapping_pause") == 0) {
+            child_overlapping_pause();
+            return 0;
+        }
+        if (strcmp(mode, "live_reload") == 0) {
+            child_live_reload();
+            return 0;
+        }
+        if (strcmp(mode, "fork_safety") == 0) {
+            child_fork_safety();
+            return 0;
+        }
+        if (strcmp(mode, "noop") == 0) {
+            return 0;
+        }
+        fprintf(stderr, "Unknown TEST_SIMFAULTS_MODE=%s\n", mode);
+        return 3;
+    }
+
+    /* 1. Direct C11 header parser tests. */
+    test_ctl_parsers();
+
+    /* 2. Spawn preloaded tests when libsimfaults_preload.so is available. */
+    char so_path[PATH_MAX];
+    CHECK(resolve_so_path(argv[0], so_path, sizeof(so_path)));
+
+    char tmpdir_tmpl[] = "/tmp/test-simfaults-XXXXXX";
+    char *tmpdir = mkdtemp(tmpdir_tmpl);
+    CHECK(tmpdir != NULL);
+
+    /* Case A: SIMFAULTS_FIXED_REALTIME_MS=1000 across all 4 realtime APIs + syscalls. */
+    {
+        struct childEnvSpec spec = {
+            .mode = "fixed_realtime",
+            .node_id = "n1",
+            .origin_ns = "now",
+            .fixed_rt_ms = "1000",
+        };
+        CHECK(spawn_preloaded(argv[0], so_path, &spec, NULL, 0) == 0);
+    }
+
+    /* Case B: CLOCK_SET + CLOCK_SKEW + CLOCK_STEP piecewise-linear math + trace JSONL. */
+    {
+        char cfg[PATH_MAX], trace[PATH_MAX];
+        snprintf(cfg, sizeof(cfg), "%s/clock.cfg", tmpdir);
+        snprintf(trace, sizeof(trace), "%s/clock_trace.jsonl", tmpdir);
+        write_file_str(cfg,
+                       "# Clock piecewise-linear test\n"
+                       "CLOCK_SET 0 1000000\n"
+                       "CLOCK_SKEW 0 100 500000 realtime\n"
+                       "CLOCK_STEP 130 2000000 both\n"
+                       "CLOCK_STEP 170 -500000 realtime\n"
+                       "CLOCK_SKEW 200 280 -500000 realtime\n");
+        struct childEnvSpec spec = {
+            .mode = "clock_math",
+            .node_id = "n1",
+            .origin_ns = "now",
+            .cfg_path = cfg,
+            .trace_path = trace,
+        };
+        CHECK(spawn_preloaded(argv[0], so_path, &spec, NULL, 0) == 0);
+
+        char buf[4096];
+        CHECK(read_file_str(trace, buf, sizeof(buf)) > 0);
+        CHECK(strstr(buf, "\"node_id\":\"n1\",\"event\":\"clock_set\",\"clock\":\"realtime\",\"wall_ms\":1000000") != NULL);
+        CHECK(strstr(buf, "\"event\":\"clock_skew\",\"clock\":\"realtime\",\"ppm\":500000,\"start_ms\":0,\"end_ms\":100") != NULL);
+        CHECK(strstr(buf, "\"event\":\"clock_step\",\"clock\":\"both\",\"delta_us\":2000000") != NULL);
+        CHECK(strstr(buf, "\"event\":\"clock_step\",\"clock\":\"realtime\",\"delta_us\":-500000") != NULL);
+        CHECK(strstr(buf, "\"event\":\"clock_skew\",\"clock\":\"realtime\",\"ppm\":-500000,\"start_ms\":200,\"end_ms\":280") != NULL);
+    }
+
+    /* Case C: pthread_cond_timedwait with BOTH CLOCK_REALTIME and CLOCK_MONOTONIC condvars. */
+    {
+        char cfg[PATH_MAX];
+        snprintf(cfg, sizeof(cfg), "%s/cond.cfg", tmpdir);
+        write_file_str(cfg,
+                       "CLOCK_SET 0 1000000\n"
+                       "CLOCK_STEP 0 5000000 monotonic\n");
+        struct childEnvSpec spec = {
+            .mode = "condvar_clocks",
+            .node_id = "n1",
+            .origin_ns = "now",
+            .cfg_path = cfg,
+        };
+        CHECK(spawn_preloaded(argv[0], so_path, &spec, NULL, 0) == 0);
+    }
+
+    /* Case D: Overlapping pause merge ([50,150] + [100,220]) + freeze_monotonic=1 + trace. */
+    {
+        char cfg[PATH_MAX], trace[PATH_MAX];
+        snprintf(cfg, sizeof(cfg), "%s/pause.cfg", tmpdir);
+        snprintf(trace, sizeof(trace), "%s/pause_trace.jsonl", tmpdir);
+        write_file_str(cfg,
+                       "PAUSE 50 150 1\n"
+                       "PAUSE 100 220 1\n");
+        struct childEnvSpec spec = {
+            .mode = "overlapping_pause",
+            .node_id = "n2",
+            .origin_ns = "now",
+            .cfg_path = cfg,
+            .trace_path = trace,
+        };
+        int64_t p0 = now_mono_ms();
+        CHECK(spawn_preloaded(argv[0], so_path, &spec, NULL, 0) == 0);
+        int64_t p1 = now_mono_ms();
+        CHECK(p1 - p0 >= 220);
+
+        char buf[4096];
+        CHECK(read_file_str(trace, buf, sizeof(buf)) > 0);
+        CHECK(count_substr(buf, "\"event\":\"pause_enter\"") == 1);
+        CHECK(count_substr(buf, "\"event\":\"pause_exit\"") == 1);
+        CHECK(strstr(buf, "\"node_id\":\"n2\",\"event\":\"pause_enter\",\"start_ms\":50,\"end_ms\":220,\"freeze_monotonic\":true") != NULL);
+        CHECK(strstr(buf, "\"node_id\":\"n2\",\"event\":\"pause_exit\",\"start_ms\":50,\"end_ms\":220,\"freeze_monotonic\":true,\"duration_us\":") != NULL);
+    }
+
+    /* Case E: SIMFAULTS_LIVE dynamic append reload. */
+    run_live_reload_test(argv[0], so_path, tmpdir);
+
+    /* Case F: fork() lock safety & fork-child trace suppression (no duplicate clock_step). */
+    {
+        char fcfg[PATH_MAX], ftrace[PATH_MAX];
+        snprintf(fcfg, sizeof(fcfg), "%s/fork_clock.cfg", tmpdir);
+        snprintf(ftrace, sizeof(ftrace), "%s/fork_trace.jsonl", tmpdir);
+        write_file_str(fcfg, "CLOCK_STEP 15 333000 realtime\n");
+        struct childEnvSpec spec = {
+            .mode = "fork_safety",
+            .node_id = "n1",
+            .origin_ns = "now",
+            .cfg_path = fcfg,
+            .trace_path = ftrace,
+        };
+        CHECK(spawn_preloaded(argv[0], so_path, &spec, NULL, 0) == 0);
+        char buf[4096];
+        CHECK(read_file_str(ftrace, buf, sizeof(buf)) > 0);
+        CHECK(count_substr(buf, "\"delta_us\":333000") == 1);
+    }
+
+    /* Case G: Strict _exit(2) on unknown SIMFAULTS_NODE_MAP lookup (and valid wildcard/node pass). */
+    {
+        struct childEnvSpec ok_spec = {
+            .mode = "noop",
+            .node_id = "n1",
+            .node_map = "n1=11.0.0.1,n2=11.0.0.2",
+            .check_endpoints = "*,n1,n2",
+            .origin_ns = "now",
+        };
+        CHECK(spawn_preloaded(argv[0], so_path, &ok_spec, NULL, 0) == 0);
+
+        char errbuf[1024];
+        struct childEnvSpec bad_node = {
+            .mode = "noop",
+            .node_id = "unknown_node",
+            .node_map = "n1=11.0.0.1,n2=11.0.0.2",
+            .origin_ns = "now",
+        };
+        int rc = spawn_preloaded(argv[0], so_path, &bad_node, errbuf, sizeof(errbuf));
+        CHECK(rc == 2);
+        CHECK(strstr(errbuf, "unknown") != NULL);
+
+        struct childEnvSpec bad_ep = {
+            .mode = "noop",
+            .node_id = "n1",
+            .node_map = "n1=11.0.0.1,n2=11.0.0.2",
+            .check_endpoints = "*,bogus_peer",
+            .origin_ns = "now",
+        };
+        rc = spawn_preloaded(argv[0], so_path, &bad_ep, errbuf, sizeof(errbuf));
+        CHECK(rc == 2);
+        CHECK(strstr(errbuf, "bogus_peer") != NULL);
+
+        printf("PASS: test_simfaults (strict _exit(2) on unknown SIMFAULTS_NODE_MAP lookup)\n");
+    }
+
+    /* Case H: Rebooted incarnation deduplicates already-logged clock events while emitting
+     * clock rules injected while the node was down between boots. */
+    {
+        char live_p[PATH_MAX], trace_p[PATH_MAX], origin_str[64];
+        snprintf(live_p, sizeof(live_p), "%s/reboot.live", tmpdir);
+        snprintf(trace_p, sizeof(trace_p), "%s/reboot_trace.jsonl", tmpdir);
+        struct timespec now_m = {0, 0};
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &now_m) == 0);
+        int64_t origin = (int64_t)now_m.tv_sec * 1000000000LL + (int64_t)now_m.tv_nsec - 500000000LL;
+        snprintf(origin_str, sizeof(origin_str), "%" PRId64, origin);
+
+        /* Rule 1 was already emitted by Boot 1; Rules 2 & 3 were appended while node was down. */
+        write_file_str(trace_p,
+                       "{\"t_us\":100000,\"node_id\":\"n1\",\"event\":\"clock_step\",\"clock\":\"realtime\",\"delta_us\":111000}\n");
+        write_file_str(live_p,
+                       "CLOCK_STEP 100 111000 realtime\n"
+                       "CLOCK_STEP 200 -222000 realtime\n"
+                       "CLOCK_SKEW 250 900 -50000 both\n");
+
+        struct childEnvSpec boot2 = {
+            .mode = "noop",
+            .node_id = "n1",
+            .origin_ns = origin_str,
+            .live_path = live_p,
+            .trace_path = trace_p,
+            .boot_id = "2",
+        };
+        CHECK(spawn_preloaded(argv[0], so_path, &boot2, NULL, 0) == 0);
+
+        /* Spawn Boot 3 too — nothing should be duplicated on a third boot! */
+        struct childEnvSpec boot3 = boot2;
+        boot3.boot_id = "3";
+        CHECK(spawn_preloaded(argv[0], so_path, &boot3, NULL, 0) == 0);
+
+        char buf[4096];
+        CHECK(read_file_str(trace_p, buf, sizeof(buf)) > 0);
+        CHECK(count_substr(buf, "\"delta_us\":111000") == 1);
+        CHECK(count_substr(buf, "\"delta_us\":-222000") == 1);
+        CHECK(count_substr(buf, "\"event\":\"clock_skew\",\"clock\":\"both\",\"ppm\":-50000,\"start_ms\":250,\"end_ms\":900}") == 1);
+        printf("PASS: test_simfaults (reboot clock catch-up trace emission & deduplication)\n");
+    }
+
+    /* Cleanup temporary files. */
+    char clean_path[PATH_MAX];
+    const char *tmp_files[] = {
+        "clock.cfg",
+        "clock_trace.jsonl",
+        "cond.cfg",
+        "pause.cfg",
+        "pause_trace.jsonl",
+        "live.ctl",
+        "live_trace.jsonl",
+        "fork_clock.cfg",
+        "fork_trace.jsonl",
+        "reboot.live",
+        "reboot_trace.jsonl",
+    };
+    for (size_t i = 0; i < sizeof(tmp_files) / sizeof(tmp_files[0]); i++) {
+        snprintf(clean_path, sizeof(clean_path), "%s/%s", tmpdir, tmp_files[i]);
+        (void)unlink(clean_path);
+    }
+    (void)rmdir(tmpdir);
+
+    return 0;
+}

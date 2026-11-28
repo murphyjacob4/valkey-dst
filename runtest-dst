@@ -1,0 +1,86 @@
+#!/bin/sh
+# Copyright (c) Valkey Contributors
+# All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Entrypoint for Valkey Deterministic Simulation Testing (valkey-dst).
+# Invoked directly by contributors and CI workflows against any VALKEY_DST=yes Valkey checkout.
+
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+DST_DIR="$SCRIPT_DIR"
+CARGO_BIN="${CARGO:-$(command -v cargo 2>/dev/null || echo "$HOME/.cargo/bin/cargo")}"
+
+if [ ! -x "$CARGO_BIN" ]; then
+    echo "runtest-dst: cargo not found (set CARGO=/path/to/cargo or install Rust toolchain)" >&2
+    exit 2
+fi
+
+if [ "$#" -eq 0 ]; then
+    set -- smoke
+fi
+
+case "$1" in
+    unit|--unit)
+        shift
+        exec make -C "$DST_DIR" CARGO="$CARGO_BIN" test "$@"
+        ;;
+    -h|--help|help)
+        cat <<'EOF'
+Usage: ./runtest-dst <subcommand> [options]
+
+Subcommands (no Shadow required):
+  unit                   Run hygiene, format, C shim/supervisor tests, clippy, and Rust unit/proptest suite
+  matrix-report          Print k=2 pairwise coverage matrix for dst-gen over a seed range
+
+Subcommands (requires Shadow v3.3.0; set VALKEY_DST_SHADOW_BIN or put `shadow` on PATH):
+  smoke                  Run fast single-node Shadow smoke check
+  run                    Run a single seed or curated scenario bundle
+  sweep                  Run a parallel multi-seed sweep with JSONL results and `sometimes` gate
+  replay                 Re-execute saved failing run(s) and optionally assert byte-identical replay
+  verify-determinism     Prove dual-run SHA-256 byte-identity + distinct-seed divergence across io-threads
+  neg-controls           Run stock Valkey negative-control suite (must trip expected invariants)
+  regressions            Run curated regression reproducers (e.g. stock_bug2_manifest_fsync_dir_eio)
+  minimise               Shrink a failing run with clean-room hierarchical ddmin (dst-minimise)
+
+Flag aliases:
+  --verify-determinism, --neg-controls, --regression <name>, --regressions, --seeds <N>, --replay <path>
+
+Environment variables:
+  VALKEY_BIN_DIR         Directory containing valkey-server, valkey-check-aof, valkey-check-rdb (default: ../valkey/src)
+  VALKEY_DST_SHADOW_BIN  Path to Shadow v3.3.0 binary (default: lookup `shadow` in PATH)
+  VALKEY_DST_SHADOW_LIBC Path to libshadow_libc.so (default: auto-discovered relative to Shadow)
+  VALKEY_DST_PROFILE     Cargo profile: `release` (default) or `debug`
+EOF
+        exit 0
+        ;;
+esac
+
+# Build C preload shims and Rust DST binaries in matching profile so dst-runner finds
+# simdisk_server, sim_client, and dst-oracle alongside itself.
+make -C "$DST_DIR" shims >/dev/null
+
+PROFILE="${VALKEY_DST_PROFILE:-release}"
+case "$PROFILE" in
+    release)
+        CARGO_PROFILE_FLAGS="--release"
+        TARGET_BIN_DIR="$DST_DIR/target/release"
+        ;;
+    debug|dev)
+        CARGO_PROFILE_FLAGS=""
+        TARGET_BIN_DIR="$DST_DIR/target/debug"
+        ;;
+    *)
+        echo "runtest-dst: unsupported VALKEY_DST_PROFILE='$PROFILE' (expected 'release' or 'debug')" >&2
+        exit 2
+        ;;
+esac
+
+"$CARGO_BIN" build --locked --manifest-path "$DST_DIR/Cargo.toml" $CARGO_PROFILE_FLAGS \
+    --bin simdisk_server \
+    --bin sim_client \
+    --bin dst-oracle \
+    --bin dst-runner
+
+exec "$TARGET_BIN_DIR/dst-runner" --repo-root "$SCRIPT_DIR" "$@"

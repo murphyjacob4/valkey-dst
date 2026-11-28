@@ -1,0 +1,1438 @@
+// Copyright (c) Valkey Contributors
+// All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+#![forbid(unsafe_code)]
+
+use dst_gen::{
+    builtin_profile, compute_pairwise_matrix, generate_run, load_profile_from_file,
+    load_scenario_bundle, AdminActionTemplate, FaultClass, GenOptions, PersistenceMode,
+};
+use dst_schema::{
+    validate_pair, ArgExpr, AtomTrigger, ClockTarget, CommandTemplate, CrashPolicy, DiskOpKind,
+    ErrorDirtyBehavior, FaultAction, ObserverPoolSpec, TemplateMode,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn suites_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../suites")
+}
+
+fn json_files_in(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read dir `{}`: {e}", dir.display()))
+        .map(|ent| ent.expect("dir entry").path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn identical_seed_produces_byte_identical_json() {
+    for profile_name in [
+        "smoke",
+        "aof_crash",
+        "rdb_crash",
+        "hybrid_crash",
+        "persistence_single",
+    ] {
+        let profile = builtin_profile(profile_name).expect("builtin profile");
+        let opts = GenOptions {
+            seed: 424242,
+            profile,
+            io_threads_override: None,
+            duration_ms_override: None,
+        };
+        let run_a = generate_run(&opts).expect("first generate_run");
+        let run_b = generate_run(&opts).expect("second generate_run");
+
+        let wl_a = serde_json::to_vec(&run_a.workload).expect("serialize workload a");
+        let wl_b = serde_json::to_vec(&run_b.workload).expect("serialize workload b");
+        let sc_a = serde_json::to_vec(&run_a.schedule).expect("serialize schedule a");
+        let sc_b = serde_json::to_vec(&run_b.schedule).expect("serialize schedule b");
+
+        assert_eq!(
+            wl_a, wl_b,
+            "workload JSON must be byte-identical for {profile_name}"
+        );
+        assert_eq!(
+            sc_a, sc_b,
+            "schedule JSON must be byte-identical for {profile_name}"
+        );
+        assert_eq!(run_a.coverage, run_b.coverage);
+    }
+}
+
+#[test]
+fn distinct_seeds_produce_divergent_outputs() {
+    let profile = builtin_profile("persistence_single").expect("builtin profile");
+    let mut workload_jsons: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut schedule_jsons: BTreeSet<Vec<u8>> = BTreeSet::new();
+
+    for seed in 1u64..=32 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: profile.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate_run");
+        workload_jsons.insert(serde_json::to_vec(&run.workload).expect("serialize workload"));
+        schedule_jsons.insert(serde_json::to_vec(&run.schedule).expect("serialize schedule"));
+    }
+
+    assert_eq!(
+        workload_jsons.len(),
+        32,
+        "every distinct seed should produce a unique workload"
+    );
+    assert_eq!(
+        schedule_jsons.len(),
+        32,
+        "every distinct seed should produce a unique schedule"
+    );
+}
+
+#[test]
+fn schema_validity_and_stock_valkey_caveats_across_250_seeds_per_profile() {
+    let profile_names = [
+        "persistence_single",
+        "smoke",
+        "aof_crash",
+        "rdb_crash",
+        "hybrid_crash",
+    ];
+
+    let mut saw_waitaof_on_aof_always = false;
+    let mut saw_crash_atom = 0usize;
+    let mut saw_disk_fault_atom = 0usize;
+
+    for profile_name in profile_names {
+        let profile = builtin_profile(profile_name).expect("builtin profile");
+        for seed in 1u64..=250 {
+            let run = generate_run(&GenOptions {
+                seed,
+                profile: profile.clone(),
+                io_threads_override: None,
+                duration_ms_override: None,
+            })
+            .unwrap_or_else(|e| panic!("generate_run failed ({profile_name}, seed={seed}): {e}"));
+
+            validate_pair(&run.workload, &run.schedule).unwrap_or_else(|e| {
+                panic!("validate_pair failed ({profile_name}, seed={seed}): {e}")
+            });
+
+            // Atom invariants: 2..=5 atoms, ids 1..=N, rng_seed != 0.
+            let n = run.schedule.atoms.len();
+            assert!(
+                (2..=5).contains(&n),
+                "expected 2..=5 atoms for {profile_name} seed={seed}, got {n}"
+            );
+            for (idx, atom) in run.schedule.atoms.iter().enumerate() {
+                assert_eq!(atom.id, (idx + 1) as u32);
+                assert_ne!(atom.rng_seed, 0);
+                match &atom.action {
+                    FaultAction::Crash {
+                        crash_policy,
+                        restart_after_ms,
+                        ..
+                    } => {
+                        assert!(
+                            !matches!(crash_policy, CrashPolicy::SabotageDropDurableBytes { .. }),
+                            "generator must never emit sabotage crash policy"
+                        );
+                        assert!(restart_after_ms.is_some());
+                    }
+                    FaultAction::ClockJump {
+                        clock, delta_us, ..
+                    } => {
+                        if matches!(clock, ClockTarget::Monotonic | ClockTarget::Both) {
+                            assert!(*delta_us > 0);
+                        }
+                    }
+                    FaultAction::ClockSkew { clock, ppm, .. } => {
+                        assert_ne!(*clock, ClockTarget::Monotonic);
+                        assert!(*ppm >= -500_000);
+                    }
+                    _ => {}
+                }
+            }
+
+            // Always include InfoSampler observer and bootstrap SAVE.
+            assert!(run
+                .workload
+                .observer_pools
+                .iter()
+                .any(|o| matches!(o, ObserverPoolSpec::InfoSampler { .. })));
+            assert!(run
+                .workload
+                .bootstrap
+                .init_commands
+                .iter()
+                .any(|c| c.argv == ["SAVE"]));
+
+            // Stock Valkey caveat #1: WAITAOF only on AofAlways without everysec/no reconfig.
+            let has_waitaof = run.workload.command_templates.iter().any(|tpl| {
+                tpl.argv
+                    .first()
+                    .is_some_and(|a| matches!(a, ArgExpr::Lit { val } if val == "WAITAOF"))
+            });
+            let toggles_fsync_non_always = run.schedule.atoms.iter().any(|atom| {
+                if let FaultAction::ValkeyAdmin { pipeline, .. } = &atom.action {
+                    pipeline.iter().any(|cmd| {
+                        cmd.len() >= 4
+                            && cmd[0].eq_ignore_ascii_case("CONFIG")
+                            && cmd[1].eq_ignore_ascii_case("SET")
+                            && ((cmd[2].eq_ignore_ascii_case("appendfsync")
+                                && !cmd[3].eq_ignore_ascii_case("always"))
+                                || (cmd[2].eq_ignore_ascii_case("appendonly")
+                                    && cmd[3].eq_ignore_ascii_case("no")))
+                    })
+                } else {
+                    false
+                }
+            });
+            if run.coverage.persistence_mode != PersistenceMode::AofAlways
+                || toggles_fsync_non_always
+            {
+                assert!(
+                    !has_waitaof,
+                    "WAITAOF emitted when appendfsync could be non-always ({profile_name}, seed={seed})"
+                );
+            } else {
+                assert!(
+                    has_waitaof,
+                    "WAITAOF missing on clean AofAlways seed ({profile_name}, seed={seed})"
+                );
+                saw_waitaof_on_aof_always = true;
+            }
+
+            // Stock Valkey caveat #2: no BGREWRITEAOF + FsyncDir EIO on appendonlydir unless allowed.
+            let has_bgrewrite = run.schedule.atoms.iter().any(|a| {
+                matches!(
+                    &a.action,
+                    FaultAction::ValkeyAdmin { pipeline, .. }
+                        if pipeline.iter().any(|c| c.first().is_some_and(|s| s == "BGREWRITEAOF"))
+                )
+            });
+            let has_fsync_dir_errno = run.schedule.atoms.iter().any(|a| {
+                matches!(
+                    &a.action,
+                    FaultAction::DiskErrno { ops, path_glob, .. }
+                        if ops.contains(&DiskOpKind::FsyncDir) && path_glob == "appendonlydir"
+                )
+            });
+            assert!(
+                !(has_bgrewrite && has_fsync_dir_errno),
+                "Stock Bug 2 combination must not be generated in clean profiles ({profile_name}, seed={seed})"
+            );
+
+            // Check sometimes_assertions metadata.
+            let assertion_ids: BTreeSet<&str> = run
+                .schedule
+                .sometimes_assertions
+                .iter()
+                .map(|a| a.id.as_str())
+                .collect();
+            assert!(assertion_ids.contains("crash_executed"));
+            assert!(assertion_ids.contains("disk_fault_injected"));
+            assert!(assertion_ids.contains("snapshot_verified"));
+
+            if profile_name == "persistence_single" {
+                if run
+                    .schedule
+                    .atoms
+                    .iter()
+                    .any(|a| matches!(a.action, FaultAction::Crash { .. }))
+                {
+                    saw_crash_atom += 1;
+                }
+                if run.schedule.atoms.iter().any(|a| {
+                    matches!(
+                        a.action,
+                        FaultAction::DiskStall { .. }
+                            | FaultAction::DiskDelay { .. }
+                            | FaultAction::DiskErrno { .. }
+                    )
+                }) {
+                    saw_disk_fault_atom += 1;
+                }
+            }
+        }
+    }
+
+    assert!(saw_waitaof_on_aof_always);
+    // Comfortably clear 20/100 sometimes_assertions thresholds.
+    assert!(
+        saw_crash_atom >= 100,
+        "expected >= 40% crash hit rate over 250 seeds, got {saw_crash_atom}/250"
+    );
+    assert!(
+        saw_disk_fault_atom >= 100,
+        "expected >= 40% disk fault hit rate over 250 seeds, got {saw_disk_fault_atom}/250"
+    );
+}
+
+#[test]
+fn pairwise_matrix_achieves_zero_uncovered_pairs_across_250_seeds() {
+    let profile = builtin_profile("persistence_single").expect("persistence_single");
+    let seeds: Vec<u64> = (1..=250).collect();
+    let report = compute_pairwise_matrix(&profile, &seeds).expect("compute_pairwise_matrix");
+
+    assert_eq!(report.profile_id, "persistence_single");
+    assert_eq!(report.seed_count, 250);
+    assert!(report.total_pairs > 200);
+    assert_eq!(
+        report.uncovered_pairs,
+        Vec::<String>::new(),
+        "uncovered pairs remain: {:?}",
+        report.uncovered_pairs
+    );
+    assert_eq!(report.covered_pairs, report.total_pairs);
+}
+
+#[test]
+fn overrides_and_profile_extensions_validate_cleanly() {
+    let mut profile = builtin_profile("aof_crash").expect("aof_crash");
+    profile.extra_info_sections.push("memory".to_owned());
+    profile
+        .server_conf_overrides
+        .insert("hz".to_owned(), vec!["20".to_owned()]);
+    profile.extra_command_templates.push(CommandTemplate {
+        id: "custom_echo_ping".to_owned(),
+        mode: TemplateMode::Single,
+        mutates_state_hint: false,
+        pipeline_eligible: true,
+        argv: vec![
+            ArgExpr::Lit {
+                val: "PING".to_owned(),
+            },
+            ArgExpr::Lit {
+                val: "dst".to_owned(),
+            },
+        ],
+        watch_keys: Vec::new(),
+        sub_commands: Vec::new(),
+    });
+    profile.extra_director_actions.push(AdminActionTemplate {
+        id: "set_hz_40".to_owned(),
+        settle_sensitive: false,
+        bind_to_current_run_id: false,
+        pipeline: vec![vec![
+            "CONFIG".to_owned(),
+            "SET".to_owned(),
+            "hz".to_owned(),
+            "40".to_owned(),
+        ]],
+        undo_after_ms: Some(500),
+        quiesce_undo: Some(vec![vec![
+            "CONFIG".to_owned(),
+            "SET".to_owned(),
+            "hz".to_owned(),
+            "20".to_owned(),
+        ]]),
+    });
+
+    for &dur in &[8500u64, 15000, 30000] {
+        let run = generate_run(&GenOptions {
+            seed: 9001,
+            profile: profile.clone(),
+            io_threads_override: Some(4),
+            duration_ms_override: Some(dur),
+        })
+        .expect("generate_run with overrides");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+        assert_eq!(run.coverage.io_threads, 4);
+        assert_eq!(run.workload.timing.stop_time_ms, dur);
+        assert_eq!(run.schedule.quiesce.stop_time_ms, dur);
+        assert_eq!(
+            run.schedule.topology.nodes[0].valkey_config.get("hz"),
+            Some(&vec!["20".to_owned()])
+        );
+        assert!(run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "custom_echo_ping"));
+    }
+
+    assert!(builtin_profile("nonexistent_profile").is_err());
+    assert!(generate_run(&GenOptions {
+        seed: 1,
+        profile: builtin_profile("smoke").unwrap(),
+        io_threads_override: Some(0),
+        duration_ms_override: None,
+    })
+    .is_err());
+    assert!(generate_run(&GenOptions {
+        seed: 1,
+        profile: builtin_profile("smoke").unwrap(),
+        io_threads_override: None,
+        duration_ms_override: Some(1000),
+    })
+    .is_err());
+}
+
+#[test]
+fn validate_all_suite_json_files_under_tests_dst_suites() {
+    let root = suites_root();
+
+    // 1. Profiles.
+    let profile_files = json_files_in(&root.join("profiles"));
+    assert!(
+        profile_files.len() >= 4,
+        "expected >= 4 profile JSON files, found {}",
+        profile_files.len()
+    );
+    let mut loaded_profiles: BTreeSet<String> = BTreeSet::new();
+    for path in &profile_files {
+        let prof = load_profile_from_file(path)
+            .unwrap_or_else(|e| panic!("failed to load profile `{}`: {e}", path.display()));
+        loaded_profiles.insert(prof.profile_id.clone());
+
+        // Built-in parity check + run generation check.
+        if let Ok(builtin) = builtin_profile(&prof.profile_id) {
+            assert_eq!(
+                prof,
+                builtin,
+                "profile JSON `{}` diverged from builtin_profile(\"{}\")",
+                path.display(),
+                prof.profile_id
+            );
+        }
+        for seed in [1u64, 7, 42] {
+            let run = generate_run(&GenOptions {
+                seed,
+                profile: prof.clone(),
+                io_threads_override: None,
+                duration_ms_override: None,
+            })
+            .unwrap_or_else(|e| panic!("profile `{}` seed {seed} failed: {e}", prof.profile_id));
+            validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+        }
+    }
+    for required in ["smoke", "aof_crash", "rdb_crash", "hybrid_crash"] {
+        assert!(
+            loaded_profiles.contains(required),
+            "missing profile JSON `{required}.json`"
+        );
+    }
+
+    // 2. Regressions.
+    let regression_files = json_files_in(&root.join("regressions"));
+    assert!(
+        regression_files.len() >= 12,
+        "expected >= 12 regression bundles, found {}",
+        regression_files.len()
+    );
+    let mut loaded_regressions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in &regression_files {
+        let bundle = load_scenario_bundle(path)
+            .unwrap_or_else(|e| panic!("failed to load regression `{}`: {e}", path.display()));
+        assert!(!bundle.required_violations.is_empty());
+        assert!(!bundle.schedule.expected_violations.is_empty());
+        loaded_regressions.insert(bundle.id, bundle.required_violations);
+    }
+    assert_eq!(
+        loaded_regressions.get("stock_bug_u1_manifest_stat_eio"),
+        Some(&vec![
+            "Linearizable".to_owned(),
+            "PersistenceIntegrity".to_owned()
+        ])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug2_manifest_fsync_dir_eio"),
+        Some(&vec!["PersistenceIntegrity".to_owned()])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug_u3_stale_incr_case_a"),
+        Some(&vec![
+            "Linearizable".to_owned(),
+            "PersistenceIntegrity".to_owned()
+        ])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug_u3_doomed_incr_case_b"),
+        Some(&vec![
+            "ProcessCrash".to_owned(),
+            "PersistenceIntegrity".to_owned()
+        ])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug3_io_threads_fsync_always"),
+        Some(&vec!["AckedDurable".to_owned()])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug4_resp_aof_stream_pel_loss"),
+        Some(&vec![
+            "Linearizable".to_owned(),
+            "PersistenceIntegrity".to_owned()
+        ])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug5_everysec_bio_fsync_discard_dirty"),
+        Some(&vec![
+            "PersistenceIntegrity".to_owned(),
+            "Linearizable".to_owned()
+        ])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug6_everysec_bgrewrite_nonfinal_torn_incr"),
+        Some(&vec![
+            "PersistenceIntegrity".to_owned(),
+            "ProcessCrash".to_owned()
+        ])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug7_everysec_fsync_misconf_deadlock"),
+        Some(&vec!["RecoveryLiveness".to_owned()])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug8_valkey_check_rdb_opcode_update"),
+        Some(&vec!["PersistenceIntegrity".to_owned()])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug9_bgiteration_update_ptr_assert"),
+        Some(&vec!["ProcessCrash".to_owned()])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug11_forkless_copy_torn_snapshot"),
+        Some(&vec![
+            "PersistenceIntegrity".to_owned(),
+            "Linearizable".to_owned()
+        ])
+    );
+
+    // 3. Negative controls.
+    let negctl_files = json_files_in(&root.join("negative_controls"));
+    assert!(
+        negctl_files.len() >= 5,
+        "expected >= 5 negative control bundles, found {}",
+        negctl_files.len()
+    );
+    let mut loaded_negctls: BTreeMap<String, (Option<String>, Vec<String>)> = BTreeMap::new();
+    for path in &negctl_files {
+        let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
+            panic!("failed to load negative control `{}`: {e}", path.display())
+        });
+        assert!(!bundle.required_violations.is_empty());
+        assert!(!bundle.schedule.expected_violations.is_empty());
+        loaded_negctls.insert(bundle.id, (bundle.planted_bug, bundle.required_violations));
+    }
+
+    assert_eq!(
+        loaded_negctls.get("negctl_fsync_always_drop_durable"),
+        Some(&(None, vec!["AckedDurable".to_owned()]))
+    );
+    assert_eq!(
+        loaded_negctls.get("negctl_permanent_stall"),
+        Some(&(None, vec!["RecoveryLiveness".to_owned()]))
+    );
+    assert_eq!(
+        loaded_negctls.get("negctl_planted_skip_aof_fdatasync"),
+        Some(&(
+            Some("skip_aof_fdatasync".to_owned()),
+            vec!["AckedDurable".to_owned()]
+        ))
+    );
+    assert_eq!(
+        loaded_negctls.get("negctl_planted_skip_manifest_dir_fsync"),
+        Some(&(
+            Some("skip_manifest_dir_fsync".to_owned()),
+            vec!["AckedDurable".to_owned()]
+        ))
+    );
+    assert_eq!(
+        loaded_negctls.get("negctl_unfsynced_always_claim"),
+        Some(&(
+            Some("skip_aof_fdatasync".to_owned()),
+            vec!["AckedDurable".to_owned()]
+        ))
+    );
+
+    // Ensure FaultClass Ord covers all 14 variants deterministically.
+    let p_single = builtin_profile("persistence_single").unwrap();
+    assert_eq!(p_single.fault_classes.len(), 14);
+    assert!(p_single.fault_classes.contains(&FaultClass::ClientChurn));
+    assert!(p_single
+        .fault_classes
+        .contains(&FaultClass::RecoveryIoError));
+}
+
+#[test]
+fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
+    let profile = builtin_profile("persistence_single").expect("persistence_single");
+    let mut saw_recovery_io = false;
+    let mut saw_discard_dirty = false;
+    let mut saw_short_write = false;
+    let mut saw_unlink_errno = false;
+    let mut saw_rename_errno = false;
+    let mut saw_open_errno = false;
+    let mut saw_appendonly_off = false;
+    let mut saw_auto_gc_toggle = false;
+    let mut saw_aof_inc_fsync_no = false;
+    let mut saw_rdb_inc_fsync_no = false;
+
+    for seed in 1u64..=250 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: profile.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        if cfg.get("aof-rewrite-incremental-fsync") == Some(&vec!["no".to_owned()]) {
+            saw_aof_inc_fsync_no = true;
+        }
+        if cfg.get("rdb-save-incremental-fsync") == Some(&vec!["no".to_owned()]) {
+            saw_rdb_inc_fsync_no = true;
+        }
+
+        let mut has_bgrewrite = false;
+        let mut has_appendonly_off = false;
+        for atom in &run.schedule.atoms {
+            match &atom.action {
+                FaultAction::DiskErrno {
+                    ops,
+                    path_glob,
+                    error_dirty_behavior,
+                    short_write_bytes,
+                    ..
+                } => {
+                    // Clean profile must never hit U1 (Stat/Fstat EIO on manifest or appendonlydir).
+                    assert!(
+                        !(ops.contains(&DiskOpKind::Stat) || ops.contains(&DiskOpKind::Fstat)),
+                        "clean sweep must not emit Stat/Fstat EIO (seed={seed})"
+                    );
+                    if matches!(atom.trigger, AtomTrigger::AtomChain { .. })
+                        && (ops.contains(&DiskOpKind::Open) || ops.contains(&DiskOpKind::Read))
+                        && (path_glob.contains("manifest")
+                            || path_glob.contains(".incr.aof")
+                            || path_glob.contains(".base.")
+                            || path_glob == "dump.rdb")
+                    {
+                        saw_recovery_io = true;
+                    }
+                    if *error_dirty_behavior == ErrorDirtyBehavior::DiscardDirtyPages {
+                        saw_discard_dirty = true;
+                    }
+                    if short_write_bytes.is_some() {
+                        saw_short_write = true;
+                    }
+                    if ops.contains(&DiskOpKind::Unlink) {
+                        saw_unlink_errno = true;
+                    }
+                    if ops.contains(&DiskOpKind::Rename) {
+                        saw_rename_errno = true;
+                    }
+                    if ops.contains(&DiskOpKind::Open) {
+                        saw_open_errno = true;
+                    }
+                }
+                FaultAction::ValkeyAdmin { pipeline, .. } => {
+                    for cmd in pipeline {
+                        if cmd.first().is_some_and(|s| s == "BGREWRITEAOF") {
+                            has_bgrewrite = true;
+                        }
+                        if cmd.len() >= 4
+                            && cmd[0] == "CONFIG"
+                            && cmd[1] == "SET"
+                            && cmd[2] == "appendonly"
+                            && cmd[3] == "no"
+                        {
+                            has_appendonly_off = true;
+                            saw_appendonly_off = true;
+                        }
+                        if cmd.len() >= 4
+                            && cmd[0] == "CONFIG"
+                            && cmd[1] == "SET"
+                            && cmd[2] == "aof-disable-auto-gc"
+                        {
+                            saw_auto_gc_toggle = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Clean profile must never hit U3 (CONFIG SET appendonly no + BGREWRITEAOF).
+        assert!(
+            !(has_bgrewrite && has_appendonly_off),
+            "clean sweep must not emit U3 (appendonly no + BGREWRITEAOF) (seed={seed})"
+        );
+    }
+
+    assert!(saw_recovery_io, "expected RecoveryIoError atoms");
+    assert!(saw_discard_dirty, "expected DiscardDirtyPages DiskErrno");
+    assert!(saw_short_write, "expected short_write_bytes DiskErrno");
+    assert!(saw_unlink_errno, "expected Unlink DiskErrno");
+    assert!(saw_rename_errno, "expected Rename DiskErrno");
+    assert!(saw_open_errno, "expected Open DiskErrno");
+    assert!(saw_appendonly_off, "expected CONFIG SET appendonly no");
+    assert!(
+        saw_auto_gc_toggle,
+        "expected CONFIG SET aof-disable-auto-gc"
+    );
+    assert!(
+        saw_aof_inc_fsync_no,
+        "expected aof-rewrite-incremental-fsync no"
+    );
+    assert!(
+        saw_rdb_inc_fsync_no,
+        "expected rdb-save-incremental-fsync no"
+    );
+
+    // Opt-in U1 gate.
+    let mut u1_prof = builtin_profile("aof_crash").unwrap();
+    u1_prof.fault_classes = vec![FaultClass::CrashDrop, FaultClass::RecoveryIoError];
+    u1_prof.allow_manifest_stat_eio_bug = true;
+    let mut saw_u1_stat = false;
+    for seed in 1u64..=100 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: u1_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("u1 generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("u1 validate_pair");
+        if run.schedule.atoms.iter().any(|a| {
+            matches!(
+                &a.action,
+                FaultAction::DiskErrno { ops, path_glob, .. }
+                    if ops.contains(&DiskOpKind::Stat)
+                        && (path_glob == "appendonlydir/appendonly.aof.manifest"
+                            || path_glob == "appendonlydir")
+            )
+        }) {
+            saw_u1_stat = true;
+            break;
+        }
+    }
+    assert!(
+        saw_u1_stat,
+        "expected allow_manifest_stat_eio_bug=true to emit Stat EIO on manifest/appendonlydir"
+    );
+
+    // Opt-in U3 gate.
+    let mut u3_prof = builtin_profile("aof_crash").unwrap();
+    u3_prof.persistence_modes = vec![PersistenceMode::DynamicToggle];
+    u3_prof.fault_classes = vec![
+        FaultClass::AdminReconfig,
+        FaultClass::BackgroundRewrite,
+        FaultClass::CrashDrop,
+    ];
+    u3_prof.allow_aof_off_rewrite_stale_incr_bug = true;
+    let mut saw_u3_combo = false;
+    for seed in 1u64..=100 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: u3_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("u3 generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("u3 validate_pair");
+        let has_bgr = run.schedule.atoms.iter().any(|a| {
+            matches!(
+                &a.action,
+                FaultAction::ValkeyAdmin { pipeline, .. }
+                    if pipeline.iter().any(|c| c.first().is_some_and(|s| s == "BGREWRITEAOF"))
+            )
+        });
+        let has_aof_off = run.schedule.atoms.iter().any(|a| {
+            matches!(
+                &a.action,
+                FaultAction::ValkeyAdmin { pipeline, .. }
+                    if pipeline.iter().any(|c| c.len() >= 4 && c[2] == "appendonly" && c[3] == "no")
+            )
+        });
+        if has_bgr && has_aof_off {
+            saw_u3_combo = true;
+            break;
+        }
+    }
+    assert!(
+        saw_u3_combo,
+        "expected allow_aof_off_rewrite_stale_incr_bug=true to emit appendonly no + BGREWRITEAOF"
+    );
+}
+
+#[test]
+fn allow_fsync_dir_eio_during_bgrewrite_flag_and_error_paths() {
+    let mut prof = builtin_profile("aof_crash").unwrap();
+    prof.persistence_modes = vec![PersistenceMode::AofAlways];
+    prof.fault_classes = vec![FaultClass::BackgroundRewrite, FaultClass::DiskErrno];
+    prof.allow_fsync_dir_eio_during_bgrewrite = true;
+
+    let mut saw_fsync_dir_eio = false;
+    for seed in 1u64..=100 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+        if run.schedule.atoms.iter().any(|a| {
+            matches!(
+                &a.action,
+                FaultAction::DiskErrno { ops, path_glob, .. }
+                    if ops.contains(&DiskOpKind::FsyncDir) && path_glob == "appendonlydir"
+            )
+        }) {
+            saw_fsync_dir_eio = true;
+            break;
+        }
+    }
+    assert!(
+        saw_fsync_dir_eio,
+        "expected allow_fsync_dir_eio_during_bgrewrite=true to emit FsyncDir EIO on appendonlydir"
+    );
+
+    // Nonexistent files fail cleanly with descriptive errors.
+    assert!(load_profile_from_file(Path::new("/nonexistent_dst_profile.json")).is_err());
+    assert!(load_scenario_bundle(Path::new("/nonexistent_dst_bundle.json")).is_err());
+}
+
+#[test]
+fn s1_9_bugs4_and_5_clean_sweep_gates_and_opt_in_flags() {
+    let profile = builtin_profile("persistence_single").expect("persistence_single");
+    let mut saw_stream_untrimmed_resp_rewrite = false;
+    let mut saw_stream_trimmed_rdb_preamble = false;
+    let mut saw_always_fsync_discard_dirty = false;
+
+    for seed in 1u64..=1000 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: profile.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        let aof_on = cfg
+            .get("appendonly")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s == "yes");
+        let fsync_mode = cfg
+            .get("appendfsync")
+            .and_then(|v| v.last())
+            .map(|s| s.as_str())
+            .unwrap_or("everysec");
+        let preamble_no = cfg
+            .get("aof-use-rdb-preamble")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s == "no");
+
+        let mut has_bgrewrite_or_aof_toggle = false;
+        let mut has_preamble_no_reconfig = false;
+        let has_admin_reconfig = run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::AdminReconfig);
+
+        for atom in &run.schedule.atoms {
+            match &atom.action {
+                FaultAction::ValkeyAdmin { pipeline, .. } => {
+                    for cmd in pipeline {
+                        if cmd.first().is_some_and(|s| s == "BGREWRITEAOF")
+                            || (cmd.len() >= 4 && cmd[2] == "appendonly")
+                        {
+                            has_bgrewrite_or_aof_toggle = true;
+                        }
+                        if cmd.len() >= 4 && cmd[2] == "aof-use-rdb-preamble" && cmd[3] == "no" {
+                            has_preamble_no_reconfig = true;
+                        }
+                    }
+                }
+                FaultAction::DiskErrno {
+                    ops,
+                    path_glob,
+                    error_dirty_behavior,
+                    ..
+                } => {
+                    let is_aof_fsync = aof_on
+                        && path_glob.contains(".incr.aof")
+                        && ops
+                            .iter()
+                            .any(|o| matches!(o, DiskOpKind::Fdatasync | DiskOpKind::Fsync));
+                    if is_aof_fsync
+                        && *error_dirty_behavior == ErrorDirtyBehavior::DiscardDirtyPages
+                    {
+                        assert!(
+                            fsync_mode == "always" && !has_admin_reconfig,
+                            "clean sweep must not emit DiscardDirtyPages on non-always/reconfigurable AOF fdatasync (seed={seed})"
+                        );
+                        saw_always_fsync_discard_dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let has_stream_xadd = run
+            .workload
+            .command_templates
+            .iter()
+            .find(|t| t.id == "stream_xadd");
+        let has_stream_xtrim = run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "stream_xtrim");
+        if let Some(xadd) = has_stream_xadd {
+            let xadd_has_maxlen = xadd
+                .argv
+                .iter()
+                .any(|arg| matches!(arg, dst_schema::ArgExpr::Lit { val } if val == "MAXLEN"));
+            if aof_on && (preamble_no || has_preamble_no_reconfig) && has_bgrewrite_or_aof_toggle {
+                assert!(
+                    !xadd_has_maxlen && !has_stream_xtrim,
+                    "clean sweep must not trim streams when RESP AOF rewrite is possible (seed={seed})"
+                );
+                saw_stream_untrimmed_resp_rewrite = true;
+            } else if xadd_has_maxlen && has_stream_xtrim {
+                saw_stream_trimmed_rdb_preamble = true;
+            }
+        }
+    }
+
+    assert!(
+        saw_stream_untrimmed_resp_rewrite,
+        "expected clean sweeps to keep untrimmed Streams under RESP AOF rewrite"
+    );
+    assert!(
+        saw_stream_trimmed_rdb_preamble,
+        "expected clean sweeps to still exercise trimmed Streams outside RESP AOF rewrite"
+    );
+    assert!(
+        saw_always_fsync_discard_dirty,
+        "expected clean sweeps to still exercise DiscardDirtyPages on strict appendfsync=always"
+    );
+
+    // Opt-in Bug #4 gate: allow_resp_aof_stream_pel_loss_bug = true emits MAXLEN + XTRIM with RESP AOF rewrite.
+    let mut b4_prof = builtin_profile("aof_crash").unwrap();
+    b4_prof.persistence_modes = vec![PersistenceMode::AofAlways];
+    b4_prof.fault_classes = vec![FaultClass::BackgroundRewrite, FaultClass::CrashDrop];
+    b4_prof
+        .server_conf_overrides
+        .insert("aof-use-rdb-preamble".to_owned(), vec!["no".to_owned()]);
+    b4_prof.allow_resp_aof_stream_pel_loss_bug = true;
+    let mut saw_b4_combo = false;
+    for seed in 1u64..=100 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: b4_prof.clone(),
+            io_threads_override: Some(1),
+            duration_ms_override: None,
+        })
+        .expect("b4 generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("b4 validate_pair");
+        let has_bgr = run.coverage.bg_op == "bgrewriteaof";
+        let has_xtrim = run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "stream_xtrim");
+        if has_bgr && has_xtrim {
+            saw_b4_combo = true;
+            break;
+        }
+    }
+    assert!(
+        saw_b4_combo,
+        "expected allow_resp_aof_stream_pel_loss_bug=true to emit stream_xtrim with RESP BGREWRITEAOF"
+    );
+
+    // Opt-in Bug #5 gate: allow_everysec_fsync_discard_dirty_bug = true emits DiscardDirtyPages on everysec .incr.aof fdatasync.
+    let mut b5_prof = builtin_profile("aof_crash").unwrap();
+    b5_prof.persistence_modes = vec![PersistenceMode::AofEverysec];
+    b5_prof.fault_classes = vec![FaultClass::DiskErrno, FaultClass::CrashDrop];
+    b5_prof.allow_everysec_fsync_discard_dirty_bug = true;
+    let mut saw_b5_combo = false;
+    for seed in 1u64..=100 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: b5_prof.clone(),
+            io_threads_override: Some(1),
+            duration_ms_override: None,
+        })
+        .expect("b5 generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("b5 validate_pair");
+        if run.schedule.atoms.iter().any(|a| {
+            matches!(
+                &a.action,
+                FaultAction::DiskErrno {
+                    ops,
+                    path_glob,
+                    error_dirty_behavior: ErrorDirtyBehavior::DiscardDirtyPages,
+                    ..
+                } if ops.contains(&DiskOpKind::Fdatasync) && path_glob.contains(".incr.aof")
+            )
+        }) {
+            saw_b5_combo = true;
+            break;
+        }
+    }
+    assert!(
+        saw_b5_combo,
+        "expected allow_everysec_fsync_discard_dirty_bug=true to emit DiscardDirtyPages on everysec .incr.aof fdatasync"
+    );
+}
+
+#[test]
+fn s1_10_bugs6_and_7_clean_sweep_gates_and_opt_in_flags() {
+    let profile = builtin_profile("persistence_single").expect("persistence_single");
+    let mut saw_ordered_unsynced_before_bgrewrite = false;
+    let mut saw_always_fsync_errno = false;
+
+    for seed in 1u64..=1000 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: profile.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        let aof_on = cfg
+            .get("appendonly")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s == "yes");
+        let fsync_mode = cfg
+            .get("appendfsync")
+            .and_then(|v| v.last())
+            .map(|s| s.as_str())
+            .unwrap_or("everysec");
+        let has_admin_reconfig = run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::AdminReconfig);
+        let may_be_non_always = fsync_mode != "always" || has_admin_reconfig;
+
+        let mut unsynced_crash_id: Option<u32> = None;
+        let mut bgrewrite_atom: Option<&dst_schema::FaultAtom> = None;
+
+        for atom in &run.schedule.atoms {
+            match &atom.action {
+                FaultAction::Crash {
+                    crash_policy: dst_schema::CrashPolicy::UnsyncedPrefix,
+                    ..
+                } => {
+                    unsynced_crash_id = Some(atom.id);
+                }
+                FaultAction::ValkeyAdmin { pipeline, .. }
+                    if pipeline
+                        .iter()
+                        .any(|c| c.first().is_some_and(|s| s == "BGREWRITEAOF")) =>
+                {
+                    bgrewrite_atom = Some(atom);
+                }
+                FaultAction::DiskErrno { ops, path_glob, .. } => {
+                    let is_aof_fsync = aof_on
+                        && path_glob.contains(".incr.aof")
+                        && ops
+                            .iter()
+                            .any(|o| matches!(o, DiskOpKind::Fdatasync | DiskOpKind::Fsync));
+                    if is_aof_fsync {
+                        assert!(
+                            !may_be_non_always,
+                            "clean sweep must not emit Fdatasync/Fsync DiskErrno on non-always/reconfigurable .incr.aof (Bug #7, seed={seed})"
+                        );
+                        saw_always_fsync_errno = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if aof_on && may_be_non_always {
+            if let (Some(cid), Some(bgr)) = (unsynced_crash_id, bgrewrite_atom) {
+                assert!(
+                    cid < bgr.id
+                        && matches!(
+                            bgr.trigger,
+                            AtomTrigger::AtomChain {
+                                ref_id,
+                                on: dst_schema::ChainPoint::End
+                            } if ref_id == cid
+                        ),
+                    "clean sweep must schedule UnsyncedPrefix crash strictly before BGREWRITEAOF (Bug #6, seed={seed})"
+                );
+                saw_ordered_unsynced_before_bgrewrite = true;
+            }
+        }
+    }
+
+    assert!(
+        saw_ordered_unsynced_before_bgrewrite,
+        "expected clean sweeps to preserve both UnsyncedPrefix and BGREWRITEAOF ordered safely"
+    );
+    assert!(
+        saw_always_fsync_errno,
+        "expected clean sweeps to still exercise Fdatasync DiskErrno under strict appendfsync=always"
+    );
+
+    // Opt-in Bug #6 gate: allow_everysec_bgrewrite_torn_incr_bug = true schedules UnsyncedPrefix after BGREWRITEAOF.
+    let mut b6_prof = builtin_profile("aof_crash").unwrap();
+    b6_prof.persistence_modes = vec![PersistenceMode::AofEverysec];
+    b6_prof.fault_classes = vec![
+        FaultClass::BackgroundRewrite,
+        FaultClass::CrashUnsyncedPrefix,
+    ];
+    b6_prof.allow_everysec_bgrewrite_torn_incr_bug = true;
+    let mut saw_b6_combo = false;
+    for seed in 1u64..=100 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: b6_prof.clone(),
+            io_threads_override: Some(1),
+            duration_ms_override: None,
+        })
+        .expect("b6 generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("b6 validate_pair");
+        let bgr_id = run.schedule.atoms.iter().find_map(|a| {
+            matches!(
+                &a.action,
+                FaultAction::ValkeyAdmin { pipeline, .. }
+                    if pipeline.iter().any(|c| c.first().is_some_and(|s| s == "BGREWRITEAOF"))
+            )
+            .then_some(a.id)
+        });
+        let crash_after_bgr = run.schedule.atoms.iter().any(|a| {
+            matches!(
+                &a.action,
+                FaultAction::Crash {
+                    crash_policy: dst_schema::CrashPolicy::UnsyncedPrefix,
+                    ..
+                }
+            ) && bgr_id.is_some_and(|bid| a.id > bid)
+        });
+        if crash_after_bgr {
+            saw_b6_combo = true;
+            break;
+        }
+    }
+    assert!(
+        saw_b6_combo,
+        "expected allow_everysec_bgrewrite_torn_incr_bug=true to schedule UnsyncedPrefix after BGREWRITEAOF"
+    );
+
+    // Opt-in Bug #7 gate: allow_everysec_fsync_misconf_deadlock_bug = true emits RetainDirty Fdatasync on everysec .incr.aof.
+    let mut b7_prof = builtin_profile("aof_crash").unwrap();
+    b7_prof.persistence_modes = vec![PersistenceMode::AofEverysec];
+    b7_prof.fault_classes = vec![FaultClass::DiskErrno, FaultClass::CrashDrop];
+    b7_prof.allow_everysec_fsync_misconf_deadlock_bug = true;
+    let mut saw_b7_combo = false;
+    for seed in 1u64..=100 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: b7_prof.clone(),
+            io_threads_override: Some(1),
+            duration_ms_override: None,
+        })
+        .expect("b7 generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("b7 validate_pair");
+        if run.schedule.atoms.iter().any(|a| {
+            matches!(
+                &a.action,
+                FaultAction::DiskErrno {
+                    ops,
+                    path_glob,
+                    error_dirty_behavior: ErrorDirtyBehavior::RetainDirty,
+                    ..
+                } if ops.contains(&DiskOpKind::Fdatasync) && path_glob.contains(".incr.aof")
+            )
+        }) {
+            saw_b7_combo = true;
+            break;
+        }
+    }
+    assert!(
+        saw_b7_combo,
+        "expected allow_everysec_fsync_misconf_deadlock_bug=true to emit RetainDirty Fdatasync on everysec .incr.aof"
+    );
+}
+
+#[test]
+fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let profiles_dir = manifest_dir.join("../../suites/profiles");
+
+    for name in ["replication_async", "replication_waitaof"] {
+        let from_file = load_profile_from_file(&profiles_dir.join(format!("{name}.json")))
+            .expect("load replication profile json");
+        let builtin = builtin_profile(name).expect("builtin replication profile");
+        assert_eq!(from_file, builtin, "profile `{name}` JSON != builtin");
+    }
+
+    let prof = builtin_profile("replication_waitaof").unwrap();
+    let mut saw_2_node = false;
+    let mut saw_3_node = false;
+    let mut saw_sym_part = false;
+    let mut saw_asym_part = false;
+    let mut saw_fullresync = false;
+    let mut saw_failover = false;
+    let mut saw_replica_crash = false;
+    let mut saw_diskless = false;
+    let mut saw_forkless_disk = false;
+
+    let mut saw_waitaof_both_1 = false;
+    let mut saw_waitaof_both_2 = false;
+
+    for seed in 1u64..=100 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate replication_waitaof run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+
+        assert_eq!(
+            run.schedule.topology.mode,
+            dst_schema::TopologyMode::Replication
+        );
+        assert!(run.workload.bootstrap.wait_repl_connected);
+        let n = run.schedule.topology.nodes.len();
+        assert!(n == 2 || n == 3, "unexpected node count {n}");
+        if n == 2 {
+            saw_2_node = true;
+        } else {
+            saw_3_node = true;
+        }
+        assert!(run
+            .schedule
+            .topology
+            .nodes
+            .iter()
+            .all(|node| node.simdisk_enabled));
+        assert!(run.schedule.topology.nodes[1..]
+            .iter()
+            .all(|r| r.initial_role == dst_schema::InitialRole::Replica
+                && r.initial_primary_node.as_deref() == Some("n1")));
+
+        // Verify WAIT present on all replication_waitaof seeds, and WAITAOF quorum templates
+        // emitted on appendfsync=always seeds.
+        assert!(run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "wait_1"));
+        if run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "waitaof_both_1")
+        {
+            saw_waitaof_both_1 = true;
+        }
+        if run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "waitaof_both_2")
+        {
+            saw_waitaof_both_2 = true;
+        }
+        assert!(run
+            .workload
+            .worker_pools
+            .iter()
+            .any(|p| p.pool_id == "pool_replica_readers"));
+
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        let is_forkless = cfg
+            .get("forkless-policy")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s == "prefer-forkless");
+        let is_diskless = cfg
+            .get("repl-diskless-sync")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s == "yes");
+        assert!(
+            !(is_forkless && is_diskless),
+            "clean replication sweep must guard Stock Bug 1 (forkless + diskless socket sync)"
+        );
+        if is_diskless {
+            saw_diskless = true;
+        }
+        if is_forkless {
+            saw_forkless_disk = true;
+            assert_eq!(
+                cfg.get("forkless-infrastructure-enabled")
+                    .and_then(|v| v.last())
+                    .map(String::as_str),
+                Some("yes")
+            );
+        }
+
+        for atom in &run.schedule.atoms {
+            match &atom.action {
+                FaultAction::NetworkPartition { links, .. } => {
+                    if links
+                        .iter()
+                        .any(|l| l.direction == dst_schema::LinkDirection::Symmetric)
+                    {
+                        saw_sym_part = true;
+                    }
+                    if links
+                        .iter()
+                        .any(|l| l.direction == dst_schema::LinkDirection::OutboundOnly)
+                    {
+                        saw_asym_part = true;
+                    }
+                }
+                FaultAction::ValkeyAdmin { pipeline, .. } => {
+                    if pipeline.len() == 2
+                        && pipeline[0].first().map(String::as_str) == Some("REPLICAOF")
+                    {
+                        saw_fullresync = true;
+                    }
+                    if pipeline
+                        .iter()
+                        .any(|c| c.first().map(String::as_str) == Some("FAILOVER"))
+                    {
+                        saw_failover = true;
+                    }
+                }
+                FaultAction::Crash { target, .. } => {
+                    if matches!(
+                        target,
+                        dst_schema::FaultNodeRef::Node { node_id } if node_id != "n1"
+                    ) {
+                        saw_replica_crash = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(
+        saw_2_node && saw_3_node,
+        "expected both 2-node and 3-node seeds"
+    );
+    assert!(saw_sym_part, "expected symmetric partition seeds");
+    assert!(saw_asym_part, "expected asymmetric partition seeds");
+    assert!(saw_fullresync, "expected force_fullresync seeds");
+    assert!(saw_failover, "expected role_promotion failover seeds");
+    assert!(saw_replica_crash, "expected replica crash seeds");
+    assert!(saw_diskless, "expected diskless sync seeds");
+    assert!(saw_forkless_disk, "expected forkless disk sync seeds");
+    assert!(
+        saw_waitaof_both_1 && saw_waitaof_both_2,
+        "expected WAITAOF replica quorum templates on appendfsync=always seeds"
+    );
+
+    // Verify deterministic byte-identical generation.
+    let a = generate_run(&GenOptions {
+        seed: 2026,
+        profile: prof.clone(),
+        io_threads_override: Some(2),
+        duration_ms_override: None,
+    })
+    .unwrap();
+    let b = generate_run(&GenOptions {
+        seed: 2026,
+        profile: prof,
+        io_threads_override: Some(2),
+        duration_ms_override: None,
+    })
+    .unwrap();
+    assert_eq!(
+        serde_json::to_string(&a.workload).unwrap(),
+        serde_json::to_string(&b.workload).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&a.schedule).unwrap(),
+        serde_json::to_string(&b.schedule).unwrap()
+    );
+
+    // Verify replication_async omits replication WAIT/WAITAOF quorum templates.
+    let async_run = generate_run(&GenOptions {
+        seed: 10,
+        profile: builtin_profile("replication_async").unwrap(),
+        io_threads_override: None,
+        duration_ms_override: None,
+    })
+    .unwrap();
+    assert!(!async_run
+        .workload
+        .command_templates
+        .iter()
+        .any(|t| t.id.starts_with("wait_") || t.id.starts_with("waitaof_both")));
+
+    // Verify S2.4 replication clean-sweep guards across 100 seeds:
+    //  1) DiskErrno always targets CurrentRole::Primary (avoiding intentional replica serverPanic at server.c:4967).
+    //  2) Multi-node RESP AOF (`aof-use-rdb-preamble no`) omits Stream MAXLEN trimming (Stock Bug #4).
+    //  3) crash-memcheck-enabled is set to `no`.
+    let waitaof_prof = builtin_profile("replication_waitaof").unwrap();
+    for seed in 1..=100u64 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: waitaof_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        for node in &run.schedule.topology.nodes {
+            assert_eq!(
+                node.valkey_config.get("crash-memcheck-enabled"),
+                Some(&vec!["no".to_owned()]),
+                "seed {seed} node {} missing crash-memcheck-enabled no",
+                node.node_id
+            );
+        }
+        for atom in &run.schedule.atoms {
+            if let FaultAction::DiskErrno { target, .. } = &atom.action {
+                assert_eq!(
+                    *target,
+                    dst_schema::FaultNodeRef::CurrentRole {
+                        role: dst_schema::InitialRole::Primary,
+                    },
+                    "seed {seed} atom {} DiskErrno must target CurrentRole::Primary",
+                    atom.id
+                );
+            }
+        }
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        let aof_on = cfg
+            .get("appendonly")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s == "yes");
+        let preamble_no = cfg
+            .get("aof-use-rdb-preamble")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s == "no");
+        if aof_on && preamble_no {
+            for tpl in &run.workload.command_templates {
+                assert!(
+                    tpl.id != "stream_xtrim",
+                    "seed {seed} multi-node RESP AOF should omit stream_xtrim"
+                );
+                if tpl.id == "stream_xadd" {
+                    assert!(
+                        !tpl.argv.iter().any(
+                            |e| matches!(e, dst_schema::ArgExpr::Lit { val } if val == "MAXLEN"),
+                        ),
+                        "seed {seed} multi-node RESP AOF should omit XADD MAXLEN"
+                    );
+                }
+            }
+        }
+    }
+}
