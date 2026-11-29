@@ -365,6 +365,7 @@ struct NodeRuntime {
     spec: ClientNodeEndpoint,
     addr: SocketAddr,
     observed_role: NodeRoleHint,
+    cluster_node_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -930,6 +931,11 @@ struct ObserverInstance {
 
 enum BootstrapPhase {
     Connecting,
+    FetchClusterIds {
+        next_poll_us: u64,
+        waiting: usize,
+        ready: Vec<bool>,
+    },
     WaitRepl {
         next_poll_us: u64,
         waiting: usize,
@@ -940,9 +946,17 @@ enum BootstrapPhase {
         waiting: usize,
         ready: Vec<bool>,
     },
+    FetchSlotTable {
+        next_poll_us: u64,
+        waiting: bool,
+        done: bool,
+    },
     InitCmds {
         cmd_idx: usize,
         waiting: usize,
+        dispatched: bool,
+        had_transient_err: bool,
+        retry_at_us: u64,
     },
     Done,
 }
@@ -1354,6 +1368,7 @@ impl Engine {
                 spec: ep.clone(),
                 addr: SocketAddr::new(ip, ep.port),
                 observed_role: ep.role_hint,
+                cluster_node_id: None,
             });
         }
 
@@ -2295,6 +2310,21 @@ impl Engine {
                 }
                 self.bootstrap.awaiting[n_idx] = false;
                 match &mut self.bootstrap.phase {
+                    BootstrapPhase::FetchClusterIds { waiting, ready, .. } => {
+                        *waiting = waiting.saturating_sub(1);
+                        let id_opt = match &frame {
+                            RespValue::Bulk { val } | RespValue::Status { val } => {
+                                val.as_str().map(str::trim)
+                            }
+                            _ => None,
+                        };
+                        if let Some(cid) = id_opt {
+                            if cid.len() == 40 && cid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                self.nodes[n_idx].cluster_node_id = Some(cid.to_owned());
+                                ready[n_idx] = true;
+                            }
+                        }
+                    }
                     BootstrapPhase::WaitRepl { waiting, ready, .. } => {
                         *waiting = waiting.saturating_sub(1);
                         let mut f = BTreeMap::new();
@@ -2315,8 +2345,24 @@ impl Engine {
                             ready[n_idx] = true;
                         }
                     }
-                    BootstrapPhase::InitCmds { waiting, .. } => {
-                        *waiting = waiting.saturating_sub(1)
+                    BootstrapPhase::FetchSlotTable { waiting, done, .. } => {
+                        *waiting = false;
+                        if parse_cluster_slots_frame(&frame, &self.nodes, &mut self.slot_owner) > 0
+                        {
+                            *done = true;
+                        }
+                    }
+                    BootstrapPhase::InitCmds {
+                        waiting,
+                        had_transient_err,
+                        ..
+                    } => {
+                        *waiting = waiting.saturating_sub(1);
+                        if self.wl.bootstrap.wait_cluster_ok
+                            && is_transient_cluster_init_err(&frame)
+                        {
+                            *had_transient_err = true;
+                        }
                     }
                     _ => {}
                 }
@@ -2332,9 +2378,24 @@ impl Engine {
         if self.bootstrap.awaiting[n_idx] {
             self.bootstrap.awaiting[n_idx] = false;
             match &mut self.bootstrap.phase {
-                BootstrapPhase::WaitRepl { waiting, .. }
-                | BootstrapPhase::WaitCluster { waiting, .. }
-                | BootstrapPhase::InitCmds { waiting, .. } => *waiting = waiting.saturating_sub(1),
+                BootstrapPhase::FetchClusterIds { waiting, .. }
+                | BootstrapPhase::WaitRepl { waiting, .. }
+                | BootstrapPhase::WaitCluster { waiting, .. } => {
+                    *waiting = waiting.saturating_sub(1)
+                }
+                BootstrapPhase::FetchSlotTable { waiting, .. } => {
+                    *waiting = false;
+                }
+                BootstrapPhase::InitCmds {
+                    waiting,
+                    had_transient_err,
+                    ..
+                } => {
+                    *waiting = waiting.saturating_sub(1);
+                    if self.wl.bootstrap.wait_cluster_ok {
+                        *had_transient_err = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -2475,9 +2536,17 @@ impl Engine {
             self.complete_admin(idx, false, true, tick_us);
             return true;
         }
+        let cmds: Vec<Vec<ByteStr>> = self.admin_tasks[idx]
+            .pipeline
+            .iter()
+            .map(|cmd| {
+                cmd.iter()
+                    .map(|tok| expand_cluster_placeholder_bytestr(&self.nodes, tok))
+                    .collect()
+            })
+            .collect();
         let task = &mut self.admin_tasks[idx];
         let pipe_stream_start = task.conn.total_queued_bytes;
-        let cmds = task.pipeline.clone();
         for cmd in &cmds {
             task.conn.queue_command(cmd);
         }
@@ -2719,32 +2788,34 @@ impl Engine {
             self.finish_bootstrap(now_us);
             return;
         }
+        let is_cluster = self.wl.bootstrap.wait_cluster_ok;
         loop {
-            let next_after = |allow_repl: bool, allow_cluster: bool| -> BootstrapPhase {
-                if allow_repl && self.wl.bootstrap.wait_repl_connected {
-                    let ready = self
-                        .nodes
-                        .iter()
-                        .map(|n| n.spec.role_hint != NodeRoleHint::Replica)
-                        .collect();
-                    BootstrapPhase::WaitRepl {
-                        next_poll_us: now_us,
-                        waiting: 0,
-                        ready,
-                    }
-                } else if allow_cluster && self.wl.bootstrap.wait_cluster_ok {
-                    BootstrapPhase::WaitCluster {
-                        next_poll_us: now_us,
-                        waiting: 0,
-                        ready: vec![false; self.nodes.len()],
-                    }
-                } else if !self.wl.bootstrap.init_commands.is_empty() {
-                    BootstrapPhase::InitCmds {
-                        cmd_idx: 0,
-                        waiting: 0,
-                    }
-                } else {
-                    BootstrapPhase::Done
+            let make_wait_repl = |now_us: u64| -> BootstrapPhase {
+                let ready = self
+                    .nodes
+                    .iter()
+                    .map(|n| n.spec.role_hint != NodeRoleHint::Replica)
+                    .collect();
+                BootstrapPhase::WaitRepl {
+                    next_poll_us: now_us,
+                    waiting: 0,
+                    ready,
+                }
+            };
+            let make_init_cmds = || -> BootstrapPhase {
+                BootstrapPhase::InitCmds {
+                    cmd_idx: 0,
+                    waiting: 0,
+                    dispatched: false,
+                    had_transient_err: false,
+                    retry_at_us: 0,
+                }
+            };
+            let make_wait_cluster = |now_us: u64| -> BootstrapPhase {
+                BootstrapPhase::WaitCluster {
+                    next_poll_us: now_us,
+                    waiting: 0,
+                    ready: vec![false; self.nodes.len()],
                 }
             };
             match &mut self.bootstrap.phase {
@@ -2752,12 +2823,51 @@ impl Engine {
                     if !self.bootstrap.conns.iter().all(RespConn::is_ready) {
                         break;
                     }
-                    let next = next_after(true, true);
+                    let next = if is_cluster {
+                        BootstrapPhase::FetchClusterIds {
+                            next_poll_us: now_us,
+                            waiting: 0,
+                            ready: vec![false; self.nodes.len()],
+                        }
+                    } else if self.wl.bootstrap.wait_repl_connected {
+                        make_wait_repl(now_us)
+                    } else if !self.wl.bootstrap.init_commands.is_empty() {
+                        make_init_cmds()
+                    } else {
+                        BootstrapPhase::Done
+                    };
                     if matches!(next, BootstrapPhase::Done) {
                         self.finish_bootstrap(now_us);
                         break;
                     }
                     self.bootstrap.phase = next;
+                }
+                BootstrapPhase::FetchClusterIds {
+                    next_poll_us,
+                    waiting,
+                    ready,
+                } => {
+                    if ready.iter().all(|&r| r) {
+                        self.bootstrap.phase = if !self.wl.bootstrap.init_commands.is_empty() {
+                            make_init_cmds()
+                        } else {
+                            make_wait_cluster(now_us)
+                        };
+                        continue;
+                    }
+                    if *waiting == 0 && now_us >= *next_poll_us {
+                        *next_poll_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
+                        let cmd = [ByteStr::from("CLUSTER"), ByteStr::from("MYID")];
+                        for (i, c) in self.bootstrap.conns.iter_mut().enumerate() {
+                            if !ready[i] && c.is_ready() {
+                                c.queue_command(&cmd);
+                                let _ = c.flush_writes(now_us);
+                                self.bootstrap.awaiting[i] = true;
+                                *waiting += 1;
+                            }
+                        }
+                    }
+                    break;
                 }
                 BootstrapPhase::WaitRepl {
                     next_poll_us,
@@ -2765,7 +2875,11 @@ impl Engine {
                     ready,
                 } => {
                     if ready.iter().all(|&r| r) {
-                        let next = next_after(false, true);
+                        let next = if is_cluster || self.wl.bootstrap.init_commands.is_empty() {
+                            BootstrapPhase::Done
+                        } else {
+                            make_init_cmds()
+                        };
                         if matches!(next, BootstrapPhase::Done) {
                             self.finish_bootstrap(now_us);
                             break;
@@ -2793,12 +2907,11 @@ impl Engine {
                     ready,
                 } => {
                     if ready.iter().all(|&r| r) {
-                        let next = next_after(false, false);
-                        if matches!(next, BootstrapPhase::Done) {
-                            self.finish_bootstrap(now_us);
-                            break;
-                        }
-                        self.bootstrap.phase = next;
+                        self.bootstrap.phase = BootstrapPhase::FetchSlotTable {
+                            next_poll_us: now_us,
+                            waiting: false,
+                            done: false,
+                        };
                         continue;
                     }
                     if *waiting == 0 && now_us >= *next_poll_us {
@@ -2815,29 +2928,98 @@ impl Engine {
                     }
                     break;
                 }
-                BootstrapPhase::InitCmds { cmd_idx, waiting } => {
-                    if *waiting > 0 {
-                        break;
-                    }
-                    if *cmd_idx >= self.wl.bootstrap.init_commands.len() {
+                BootstrapPhase::FetchSlotTable {
+                    next_poll_us,
+                    waiting,
+                    done,
+                } => {
+                    if *done {
+                        if self.wl.bootstrap.wait_repl_connected {
+                            self.bootstrap.phase = make_wait_repl(now_us);
+                            continue;
+                        }
                         self.finish_bootstrap(now_us);
                         break;
                     }
+                    if !*waiting && now_us >= *next_poll_us {
+                        *next_poll_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
+                        if let Some((i, c)) = self
+                            .bootstrap
+                            .conns
+                            .iter_mut()
+                            .enumerate()
+                            .find(|(_, c)| c.is_ready())
+                        {
+                            let cmd = [ByteStr::from("CLUSTER"), ByteStr::from("SLOTS")];
+                            c.queue_command(&cmd);
+                            let _ = c.flush_writes(now_us);
+                            self.bootstrap.awaiting[i] = true;
+                            *waiting = true;
+                        }
+                    }
+                    break;
+                }
+                BootstrapPhase::InitCmds {
+                    cmd_idx,
+                    waiting,
+                    dispatched,
+                    had_transient_err,
+                    retry_at_us,
+                } => {
+                    if *waiting > 0 {
+                        break;
+                    }
+                    if *dispatched {
+                        *dispatched = false;
+                        if *had_transient_err {
+                            *had_transient_err = false;
+                            *retry_at_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
+                            break;
+                        }
+                        *cmd_idx += 1;
+                    }
+                    if *cmd_idx >= self.wl.bootstrap.init_commands.len() {
+                        if is_cluster {
+                            self.bootstrap.phase = make_wait_cluster(now_us);
+                            continue;
+                        }
+                        self.finish_bootstrap(now_us);
+                        break;
+                    }
+                    if now_us < *retry_at_us {
+                        break;
+                    }
                     let spec = &self.wl.bootstrap.init_commands[*cmd_idx];
+                    let matching_indices: Vec<usize> = self
+                        .nodes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, n)| selector_matches(&spec.target, &n.spec))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if is_cluster
+                        && matching_indices
+                            .iter()
+                            .any(|&i| !self.bootstrap.conns[i].is_ready())
+                    {
+                        *retry_at_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
+                        break;
+                    }
                     let argv: Vec<ByteStr> = spec
                         .argv
                         .iter()
-                        .map(|s| ByteStr::from(s.as_str()))
+                        .map(|s| expand_cluster_placeholder_str(&self.nodes, s))
                         .collect();
-                    for (i, c) in self.bootstrap.conns.iter_mut().enumerate() {
-                        if selector_matches(&spec.target, &self.nodes[i].spec) && c.is_ready() {
+                    for &i in &matching_indices {
+                        let c = &mut self.bootstrap.conns[i];
+                        if c.is_ready() {
                             c.queue_command(&argv);
                             let _ = c.flush_writes(now_us);
                             self.bootstrap.awaiting[i] = true;
                             *waiting += 1;
                         }
                     }
-                    *cmd_idx += 1;
+                    *dispatched = true;
                     if *waiting > 0 {
                         break;
                     }
@@ -3069,10 +3251,17 @@ impl Engine {
                                 1
                             } else {
                                 for sec in sections.iter() {
-                                    conn.queue_command(&[
-                                        ByteStr::from("INFO"),
-                                        ByteStr::from(sec.as_str()),
-                                    ]);
+                                    if sec.eq_ignore_ascii_case("cluster_info") {
+                                        conn.queue_command(&[
+                                            ByteStr::from("CLUSTER"),
+                                            ByteStr::from("INFO"),
+                                        ]);
+                                    } else {
+                                        conn.queue_command(&[
+                                            ByteStr::from("INFO"),
+                                            ByteStr::from(sec.as_str()),
+                                        ]);
+                                    }
                                 }
                                 sections.len()
                             };
@@ -3793,7 +3982,9 @@ impl Engine {
             }
             WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => {
                 if let Some(owner) = slot.and_then(|s| self.slot_owner[s as usize]) {
-                    return Some(owner);
+                    if self.workers[w_idx].node_conns[owner].conn.is_ready() {
+                        return Some(owner);
+                    }
                 }
                 let cands: Vec<usize> = self
                     .nodes
@@ -3802,7 +3993,13 @@ impl Engine {
                     .filter(|(_, n)| seed_nodes.is_empty() || seed_nodes.contains(&n.spec.node_id))
                     .map(|(i, _)| i)
                     .collect();
-                (!cands.is_empty()).then(|| cands[(rng.next_u64() as usize) % cands.len()])
+                let ready: Vec<usize> = cands
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.workers[w_idx].node_conns[i].conn.is_ready())
+                    .collect();
+                let set = if !ready.is_empty() { &ready } else { &cands };
+                (!set.is_empty()).then(|| set[(rng.next_u64() as usize) % set.len()])
             }
         }
     }
@@ -4113,8 +4310,194 @@ fn build_type_read_cmd(key: &ByteStr, key_type: &str) -> Option<Vec<ByteStr>> {
     }
 }
 
+/// Expands `@cluster_id:<node_id>` tokens using the 40-hex `CLUSTER MYID` captured
+/// during bootstrap; leaves all other tokens unchanged.
+fn expand_cluster_placeholder_str(nodes: &[NodeRuntime], raw: &str) -> ByteStr {
+    if let Some(target_id) = raw.strip_prefix("@cluster_id:") {
+        if let Some(node) = nodes.iter().find(|n| n.spec.node_id == target_id) {
+            if let Some(ref cid) = node.cluster_node_id {
+                return ByteStr::from(cid.as_str());
+            }
+        }
+    }
+    ByteStr::from(raw)
+}
+
+fn expand_cluster_placeholder_bytestr(nodes: &[NodeRuntime], raw: &ByteStr) -> ByteStr {
+    if let Some(s) = raw.as_str() {
+        if s.starts_with("@cluster_id:") {
+            return expand_cluster_placeholder_str(nodes, s);
+        }
+    }
+    raw.clone()
+}
+
+fn is_transient_cluster_init_err(frame: &RespValue) -> bool {
+    match frame {
+        RespValue::Error { code, val } => {
+            let msg = val.as_str().unwrap_or("");
+            matches!(code.as_str(), "CLUSTERDOWN" | "TRYAGAIN" | "LOADING")
+                || msg.contains("Unknown node")
+                || msg.contains("I don't know about node")
+        }
+        _ => false,
+    }
+}
+
+/// Populates `slot_owner[start..=end]` from a `CLUSTER SLOTS` RESP array reply and returns
+/// the number of slots assigned.
+fn parse_cluster_slots_frame(
+    frame: &RespValue,
+    nodes: &[NodeRuntime],
+    slot_owner: &mut [Option<usize>; 16384],
+) -> usize {
+    let RespValue::Array { elements: entries } = frame else {
+        return 0;
+    };
+    let mut assigned = 0usize;
+    for entry in entries {
+        let RespValue::Array { elements: parts } = entry else {
+            continue;
+        };
+        if parts.len() < 3 {
+            continue;
+        }
+        let (RespValue::Int { val: start }, RespValue::Int { val: end }) = (&parts[0], &parts[1])
+        else {
+            continue;
+        };
+        if *start < 0 || *end < *start || *end >= 16384 {
+            continue;
+        }
+        let RespValue::Array { elements: primary } = &parts[2] else {
+            continue;
+        };
+        if primary.len() < 2 {
+            continue;
+        }
+        let ip = match &primary[0] {
+            RespValue::Bulk { val } | RespValue::Status { val } => val.as_str(),
+            _ => None,
+        };
+        let RespValue::Int { val: port } = &primary[1] else {
+            continue;
+        };
+        let Some(ip_str) = ip else {
+            continue;
+        };
+        let Ok(port_u16) = u16::try_from(*port) else {
+            continue;
+        };
+        if let Some(n_idx) = nodes
+            .iter()
+            .position(|n| n.spec.ip == ip_str && n.spec.port == port_u16)
+        {
+            for owner in &mut slot_owner[(*start as usize)..=(*end as usize)] {
+                *owner = Some(n_idx);
+                assigned += 1;
+            }
+        }
+    }
+    assigned
+}
+
 /// Runs the deterministic single-threaded simulation client until `timing.stop_time_ms`.
 pub fn run_sim_client(cfg: &SimClientConfig) -> Result<(), String> {
     ignore_sigpipe();
     Engine::new(cfg)?.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_node(id: &str, ip: &str, port: u16, cluster_id: Option<&str>) -> NodeRuntime {
+        NodeRuntime {
+            spec: ClientNodeEndpoint {
+                node_id: id.to_owned(),
+                ip: ip.to_owned(),
+                port,
+                role_hint: NodeRoleHint::ClusterMember,
+            },
+            addr: format!("{ip}:{port}").parse().expect("valid addr"),
+            observed_role: NodeRoleHint::ClusterMember,
+            cluster_node_id: cluster_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn expands_cluster_id_placeholders_and_preserves_literals() {
+        let nodes = vec![
+            test_node(
+                "n1",
+                "11.0.0.1",
+                6379,
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ),
+            test_node("n2", "11.0.0.2", 6379, None),
+        ];
+        assert_eq!(
+            expand_cluster_placeholder_str(&nodes, "@cluster_id:n1"),
+            ByteStr::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            expand_cluster_placeholder_str(&nodes, "@cluster_id:n2"),
+            ByteStr::from("@cluster_id:n2")
+        );
+        assert_eq!(
+            expand_cluster_placeholder_bytestr(&nodes, &ByteStr::from("@cluster_id:n1")),
+            ByteStr::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            expand_cluster_placeholder_str(&nodes, "SLOTSRANGE"),
+            ByteStr::from("SLOTSRANGE")
+        );
+    }
+
+    #[test]
+    fn parses_cluster_slots_reply_into_slot_owner_table() {
+        let nodes = vec![
+            test_node("n1", "11.0.0.1", 6379, None),
+            test_node("n2", "11.0.0.2", 6379, None),
+        ];
+        let frame = RespValue::Array {
+            elements: vec![
+                RespValue::Array {
+                    elements: vec![
+                        RespValue::Int { val: 0 },
+                        RespValue::Int { val: 8191 },
+                        RespValue::Array {
+                            elements: vec![
+                                RespValue::Bulk {
+                                    val: ByteStr::from("11.0.0.1"),
+                                },
+                                RespValue::Int { val: 6379 },
+                            ],
+                        },
+                    ],
+                },
+                RespValue::Array {
+                    elements: vec![
+                        RespValue::Int { val: 8192 },
+                        RespValue::Int { val: 16383 },
+                        RespValue::Array {
+                            elements: vec![
+                                RespValue::Bulk {
+                                    val: ByteStr::from("11.0.0.2"),
+                                },
+                                RespValue::Int { val: 6379 },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        };
+        let mut table = [None; 16384];
+        let assigned = parse_cluster_slots_frame(&frame, &nodes, &mut table);
+        assert_eq!(assigned, 16384);
+        assert_eq!(table[0], Some(0));
+        assert_eq!(table[8191], Some(0));
+        assert_eq!(table[8192], Some(1));
+        assert_eq!(table[16383], Some(1));
+    }
 }

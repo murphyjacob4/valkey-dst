@@ -16,7 +16,7 @@ use crate::kv_model::{
 };
 use crate::loader::LoadedRun;
 use dst_schema::{
-    ByteStr, ClientHistoryRecord, ClientOutcome, MutateCause, RespValue, SubOpRecord,
+    ByteStr, ClientHistoryRecord, ClientOutcome, MutateCause, RespValue, SubOpRecord, TopologyMode,
 };
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -779,6 +779,7 @@ pub fn solve_linearizability(
                 });
             }
 
+            let is_cluster = run.schedule.topology.mode == TopologyMode::Cluster;
             // Corroborate every `cause == Internal` sub-op (both standalone and inside MULTI).
             let has_internal = eu
                 .records
@@ -794,6 +795,9 @@ pub fn solve_linearizability(
                         check_internal_sub_op_corroboration(
                             node_id,
                             timeline.maxmemory,
+                            is_cluster,
+                            &timeline.cluster_configs,
+                            &timeline.units,
                             eu,
                             sub,
                             &rolling,
@@ -2331,9 +2335,13 @@ fn check_time_bounds(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_internal_sub_op_corroboration(
     node_id: &str,
     maxmemory: u64,
+    is_cluster: bool,
+    cluster_configs: &[crate::durability::ClusterConfigRecord],
+    node_units: &[ExecutionUnit],
     eu: &ExecutionUnit,
     sub: &crate::durability::MutateSubOp,
     prev_state: &KvState,
@@ -2346,6 +2354,36 @@ fn check_internal_sub_op_corroboration(
         .and_then(|a| cmd_to_upper(a.as_bytes()))
         .unwrap_or_default();
 
+    let cluster_slot_cleanup_ok = |key: &[u8]| -> bool {
+        if !is_cluster {
+            return false;
+        }
+        let slot = crate::kv_model::key_hash_slot(key);
+        let slot_in =
+            |ranges: &[(u16, u16)]| ranges.iter().any(|&(lo, hi)| slot >= lo && slot <= hi);
+        // Corroborate `delKeysInSlot()` / `delKeysNotOwnedByMyself()` / aborted slot-import
+        // cleanup: slot is not owned in the closest preceding or following ClusterConfig of this
+        // boot, OR this node ever received `cause=slot_import` mutations for `slot` in this boot.
+        let prev_cc = cluster_configs
+            .iter()
+            .rfind(|cc| cc.boot_id == eu.id.boot_id && cc.t_us <= eu.t_us);
+        let next_cc = cluster_configs
+            .iter()
+            .find(|cc| cc.boot_id == eu.id.boot_id && cc.t_us >= eu.t_us);
+        let unowned_around = prev_cc.is_some_and(|cc| !slot_in(&cc.owned_slots))
+            || next_cc.is_some_and(|cc| !slot_in(&cc.owned_slots));
+        if unowned_around {
+            return true;
+        }
+        node_units.iter().any(|u| {
+            u.id.boot_id == eu.id.boot_id
+                && u.cause == MutateCause::SlotImport
+                && u.touched_keys
+                    .iter()
+                    .any(|(d, k)| *d == 0 && crate::kv_model::key_hash_slot(k) == slot)
+        })
+    };
+
     match cmd.as_str() {
         "DEL" | "UNLINK" => {
             if maxmemory > 0 {
@@ -2355,7 +2393,7 @@ fn check_internal_sub_op_corroboration(
                 let expired_ok = prev_state
                     .get(sub.db, k.as_bytes())
                     .is_some_and(|e| e.expire_at_ms.is_some_and(|exp| exp <= wall_hi));
-                if !expired_ok {
+                if !expired_ok && !cluster_slot_cleanup_ok(k.as_bytes()) {
                     violations.push(LinearizabilityViolation {
                         invariant: "Linearizable",
                         node_id: Some(node_id.to_owned()),
@@ -2376,6 +2414,31 @@ fn check_internal_sub_op_corroboration(
                         }),
                     });
                 }
+            }
+        }
+        "CLUSTER" if is_cluster => {
+            let subcmd = sub
+                .argv
+                .get(1)
+                .and_then(|a| cmd_to_upper(a.as_bytes()))
+                .unwrap_or_default();
+            if !matches!(subcmd.as_str(), "SYNCSLOTS" | "FLUSHSLOT") {
+                violations.push(LinearizabilityViolation {
+                    invariant: "Linearizable",
+                    node_id: Some(node_id.to_owned()),
+                    op_id: None,
+                    eu_id: Some(eu.id.clone()),
+                    message: format!(
+                        "uncorroborated cause=internal CLUSTER {subcmd} at seq={}",
+                        sub.seq
+                    ),
+                    evidence: serde_json::json!({
+                        "eu_id": eu.id,
+                        "seq": sub.seq,
+                        "cmd": cmd,
+                        "subcmd": subcmd,
+                    }),
+                });
             }
         }
         "HDEL" => {

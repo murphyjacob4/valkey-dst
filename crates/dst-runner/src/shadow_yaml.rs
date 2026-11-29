@@ -136,14 +136,20 @@ pub fn render_valkey_conf_for_topology(
     data_dir: &Path,
 ) -> String {
     let mut out = String::new();
-    let has_loglevel_override = node
-        .valkey_config
-        .iter()
-        .any(|(k, vals)| k.eq_ignore_ascii_case("loglevel") && !vals.is_empty());
-    let has_replicaof_override = node.valkey_config.iter().any(|(k, vals)| {
-        (k.eq_ignore_ascii_case("replicaof") || k.eq_ignore_ascii_case("slaveof"))
-            && !vals.is_empty()
-    });
+    let has_conf_key = |target: &str| {
+        node.valkey_config
+            .iter()
+            .any(|(k, vals)| k.eq_ignore_ascii_case(target) && !vals.is_empty())
+    };
+    let has_loglevel_override = has_conf_key("loglevel");
+    let has_replicaof_override = has_conf_key("replicaof") || has_conf_key("slaveof");
+    let is_cluster_node = node.cluster_bus_port.is_some()
+        || node.valkey_config.iter().any(|(k, vals)| {
+            k.eq_ignore_ascii_case("cluster-enabled")
+                && vals
+                    .last()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"))
+        });
 
     let _ = writeln!(out, "bind {}", quote_valkey_conf_value(&node.ip));
     let _ = writeln!(out, "port {}", node.port);
@@ -158,7 +164,26 @@ pub fn render_valkey_conf_for_topology(
     if !has_loglevel_override {
         let _ = writeln!(out, "loglevel notice");
     }
-    if node.initial_role == InitialRole::Replica && !has_replicaof_override {
+    if is_cluster_node {
+        if !has_conf_key("cluster-enabled") {
+            let _ = writeln!(out, "cluster-enabled yes");
+        }
+        if !has_conf_key("cluster-config-file") {
+            let _ = writeln!(out, "cluster-config-file nodes.conf");
+        }
+        if !has_conf_key("cluster-announce-ip") {
+            let _ = writeln!(
+                out,
+                "cluster-announce-ip {}",
+                quote_valkey_conf_value(&node.ip)
+            );
+        }
+        if let Some(bus_port) = node.cluster_bus_port {
+            if !has_conf_key("cluster-port") {
+                let _ = writeln!(out, "cluster-port {bus_port}");
+            }
+        }
+    } else if node.initial_role == InitialRole::Replica && !has_replicaof_override {
         if let Some(ref primary_id) = node.initial_primary_node {
             if let Some(primary) = all_nodes.iter().find(|n| &n.node_id == primary_id) {
                 let _ = writeln!(
@@ -719,5 +744,31 @@ mod tests {
         assert_eq!(fold_shadow_seed(0x0000_0001_0000_0001), 1);
         assert_eq!(fold_shadow_seed(1001), 1001);
         assert_ne!(fold_shadow_seed(1001), fold_shadow_seed(1002));
+    }
+
+    #[test]
+    fn render_valkey_conf_cluster_node_omits_replicaof_and_sets_bus_port() {
+        let mut primary = sample_node(None);
+        primary.node_id = "n1".to_owned();
+        primary.ip = "11.0.0.1".to_owned();
+        primary.cluster_bus_port = Some(16379);
+
+        let mut replica = sample_node(None);
+        replica.node_id = "n4".to_owned();
+        replica.ip = "11.0.0.4".to_owned();
+        replica.initial_role = InitialRole::Replica;
+        replica.initial_primary_node = Some("n1".to_owned());
+        replica.cluster_bus_port = Some(16379);
+
+        let rendered = render_valkey_conf_for_topology(
+            &replica,
+            &[primary, replica.clone()],
+            Path::new("/tmp/data/n4"),
+        );
+        assert!(!rendered.contains("replicaof "));
+        assert!(rendered.contains("cluster-enabled yes\n"));
+        assert!(rendered.contains("cluster-config-file nodes.conf\n"));
+        assert!(rendered.contains("cluster-announce-ip 11.0.0.4\n"));
+        assert!(rendered.contains("cluster-port 16379\n"));
     }
 }

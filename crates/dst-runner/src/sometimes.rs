@@ -224,6 +224,24 @@ pub fn evaluate_run_observations(obs: &RunSometimesInput) -> BTreeSet<String> {
         hits.insert("forkless_complete".to_owned());
     }
 
+    if obs.node_traces.iter().any(|rec| {
+        matches!(
+            rec.payload,
+            NodeTracePayload::Lifecycle(LifecycleEvent::ClusterConfig { .. })
+        )
+    }) {
+        hits.insert("cluster_config_saved".to_owned());
+    }
+
+    if obs.node_traces.iter().any(|rec| {
+        matches!(
+            &rec.payload,
+            NodeTracePayload::Mutate(m) if m.cause == dst_schema::MutateCause::SlotImport
+        )
+    }) {
+        hits.insert("slot_migration_executed".to_owned());
+    }
+
     for (counter, &count) in &obs.reachability {
         if count > 0 {
             hits.insert(counter.clone());

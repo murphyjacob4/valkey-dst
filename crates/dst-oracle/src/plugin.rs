@@ -96,6 +96,8 @@ pub struct SnapshotCheckOutcome {
     pub snap_id: String,
     pub issues: Vec<SnapshotIssue>,
     pub diffs: Vec<SnapshotStateDiff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes_conf: Option<crate::snapshot_verifier::ObservedNodesConf>,
 }
 
 /// Read-only, pre-joined view over the entire simulation run passed to every [`Invariant`].

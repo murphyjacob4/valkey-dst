@@ -234,6 +234,7 @@ struct simdiskFdEntry {
     int is_dir;
     int is_aof_incr;
     int is_aof_dir;
+    int is_nodes_conf;
     int writable;
     int append;
     int last_was_read;
@@ -271,6 +272,7 @@ struct simdiskState {
     int enabled;
     int planted_skip_aof_fdatasync;
     int planted_skip_manifest_dir_fsync;
+    int planted_skip_nodes_conf_fsync;
     char simdisk_dir[PATH_MAX];
     size_t simdisk_dir_len;
     char scratch_dir[PATH_MAX];
@@ -1094,6 +1096,13 @@ static int simdisk_is_aof_dir_rel_path(const char *rel) {
     return strstr(rel, "appendonlydir") != NULL;
 }
 
+static int simdisk_is_nodes_conf_rel_path(const char *rel) {
+    if (!rel || rel[0] == '\0') return 0;
+    const char *base = strrchr(rel, '/');
+    base = base ? (base + 1) : rel;
+    return strcmp(base, "nodes.conf") == 0 || strncmp(base, "nodes.conf.tmp-", 15) == 0;
+}
+
 static void simdisk_init_once_fn(void) {
     simdisk_ensure_syms();
     in_preload++;
@@ -1178,6 +1187,7 @@ static void simdisk_init_once_fn(void) {
     const char *bug_env = getenv("VALKEY_DST_PLANTED_BUG");
     simdisk_state.planted_skip_aof_fdatasync = simdisk_planted_bug_token_match(bug_env, "skip_aof_fdatasync");
     simdisk_state.planted_skip_manifest_dir_fsync = simdisk_planted_bug_token_match(bug_env, "skip_manifest_dir_fsync");
+    simdisk_state.planted_skip_nodes_conf_fsync = simdisk_planted_bug_token_match(bug_env, "skip_nodes_conf_fsync");
 
     simdisk_state.enabled = 1;
     in_preload--;
@@ -1616,6 +1626,7 @@ static int simdisk_open_common(int dirfd, const char *path, int flags, mode_t mo
     entry.is_dir = (resp.reserved & SIMDISK_RESP_FLAG_IS_DIR) != 0;
     entry.is_aof_incr = (!entry.is_dir && simdisk_is_aof_incr_rel_path(rp.rel_path));
     entry.is_aof_dir = (entry.is_dir && simdisk_is_aof_dir_rel_path(rp.rel_path));
+    entry.is_nodes_conf = (!entry.is_dir && simdisk_is_nodes_conf_rel_path(rp.rel_path));
     int acc = flags & O_ACCMODE;
     entry.writable = (acc == O_WRONLY || acc == O_RDWR);
     entry.append = (flags & O_APPEND) != 0;
@@ -2531,6 +2542,9 @@ int fsync(int fd) {
     if (simdisk_state.planted_skip_aof_fdatasync && !e.is_dir && e.is_aof_incr) {
         return 0;
     }
+    if (simdisk_state.planted_skip_nodes_conf_fsync && !e.is_dir && e.is_nodes_conf) {
+        return 0;
+    }
     SimdiskRespHdr resp;
     return simdisk_rpc(SIMDISK_OP_FSYNC, 0, fd, 0, 0, NULL, 0, &resp, NULL, 0, NULL);
 }
@@ -2550,6 +2564,9 @@ int fdatasync(int fd) {
         return 0;
     }
     if (simdisk_state.planted_skip_aof_fdatasync && !e.is_dir && e.is_aof_incr) {
+        return 0;
+    }
+    if (simdisk_state.planted_skip_nodes_conf_fsync && !e.is_dir && e.is_nodes_conf) {
         return 0;
     }
     SimdiskRespHdr resp;
@@ -3527,6 +3544,7 @@ static FILE *simdisk_fopen_common(const char *path, const char *mode, int is_64)
     entry.is_dir = is_dir;
     entry.is_aof_incr = (!is_dir && simdisk_is_aof_incr_rel_path(rp.rel_path));
     entry.is_aof_dir = (is_dir && simdisk_is_aof_dir_rel_path(rp.rel_path));
+    entry.is_nodes_conf = (!is_dir && simdisk_is_nodes_conf_rel_path(rp.rel_path));
     entry.writable = writable;
     entry.append = append;
     entry.last_was_read = 0;

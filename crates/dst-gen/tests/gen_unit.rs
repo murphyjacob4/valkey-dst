@@ -505,6 +505,13 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             "Linearizable".to_owned()
         ])
     );
+    assert_eq!(
+        loaded_regressions.get("stock_bug12_nodes_conf_nonfsync_rename_zero_byte"),
+        Some(&vec![
+            "ClusterConfigDurability".to_owned(),
+            "PersistenceIntegrity".to_owned()
+        ])
+    );
 
     // 3. Negative controls.
     let negctl_files = json_files_in(&root.join("negative_controls"));
@@ -551,6 +558,17 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             Some("skip_aof_fdatasync".to_owned()),
             vec!["AckedDurable".to_owned()]
         ))
+    );
+    assert_eq!(
+        loaded_negctls.get("negctl_cluster_skip_nodes_conf_fsync"),
+        Some(&(
+            Some("skip_nodes_conf_fsync".to_owned()),
+            vec!["ClusterConfigDurability".to_owned()]
+        ))
+    );
+    assert_eq!(
+        loaded_negctls.get("negctl_cluster_majority_partition_stall"),
+        Some(&(None, vec!["RecoveryLiveness".to_owned()]))
     );
 
     // Ensure FaultClass Ord covers all 14 variants deterministically.
@@ -1435,4 +1453,222 @@ fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof(
             }
         }
     }
+}
+
+#[test]
+fn s3_4_cluster_profiles_generate_valid_3_and_6_node_topologies_and_migrations() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let profiles_dir = manifest_dir.join("../../suites/profiles");
+
+    for name in ["cluster_failover", "cluster_migrateslots"] {
+        let from_file = load_profile_from_file(&profiles_dir.join(format!("{name}.json")))
+            .expect("load cluster profile json");
+        let builtin = builtin_profile(name).expect("builtin cluster profile");
+        assert_eq!(from_file, builtin, "profile `{name}` JSON != builtin");
+    }
+
+    // 1. cluster_failover: 6-node (3P+3R) with failover, bus/data partitions, and nodes.conf faults.
+    let failover_prof = builtin_profile("cluster_failover").unwrap();
+    let mut saw_cluster_failover = false;
+    let mut saw_bus_partition = false;
+    let mut saw_nodes_conf_fault = false;
+    let mut saw_best_effort_save = false;
+
+    for seed in 1u64..=60 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: failover_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate cluster_failover run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster_failover");
+
+        assert_eq!(
+            run.schedule.topology.mode,
+            dst_schema::TopologyMode::Cluster
+        );
+        assert_eq!(run.schedule.topology.nodes.len(), 6);
+        assert!(run.workload.bootstrap.wait_cluster_ok);
+        assert!(run.workload.bootstrap.wait_repl_connected);
+        assert_eq!(
+            run.workload.redirect_policy.mode,
+            dst_schema::RedirectMode::FollowMovedAsk
+        );
+        for (i, n) in run.schedule.topology.nodes.iter().enumerate() {
+            assert_eq!(n.cluster_bus_port, Some(16379));
+            if i < 3 {
+                assert_eq!(n.initial_role, dst_schema::InitialRole::Primary);
+                assert!(n.initial_slots.is_some());
+            } else {
+                assert_eq!(n.initial_role, dst_schema::InitialRole::Replica);
+                assert_eq!(
+                    n.initial_primary_node.as_deref(),
+                    Some(format!("n{}", i - 2).as_str())
+                );
+            }
+        }
+        if run.schedule.topology.nodes[0]
+            .valkey_config
+            .get("cluster-config-save-behavior")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s == "best-effort")
+        {
+            saw_best_effort_save = true;
+        }
+        for pool in &run.workload.worker_pools {
+            assert_eq!(pool.dbs, vec![0]);
+            assert_eq!(pool.db_switch_prob_pct, 0);
+            assert!(matches!(
+                pool.target,
+                dst_schema::WorkerTargetPolicy::ClusterSlotMap { .. }
+            ));
+        }
+        assert!(run
+            .workload
+            .command_templates
+            .iter()
+            .all(|t| t.id != "str_copy_other_db"));
+
+        for atom in &run.schedule.atoms {
+            match &atom.action {
+                FaultAction::ValkeyAdmin { pipeline, .. } => {
+                    if pipeline
+                        .iter()
+                        .any(|c| c.len() == 2 && c[0] == "CLUSTER" && c[1] == "FAILOVER")
+                    {
+                        saw_cluster_failover = true;
+                    }
+                }
+                FaultAction::NetworkPartition { links, .. } => {
+                    if links
+                        .iter()
+                        .any(|l| l.port_filter == dst_schema::PortFilter::ClusterBusPort)
+                    {
+                        saw_bus_partition = true;
+                    }
+                }
+                FaultAction::DiskErrno {
+                    target, path_glob, ..
+                } => {
+                    assert_eq!(
+                        *target,
+                        dst_schema::FaultNodeRef::CurrentRole {
+                            role: dst_schema::InitialRole::Primary,
+                        }
+                    );
+                    if path_glob.contains("nodes.conf") {
+                        saw_nodes_conf_fault = true;
+                    }
+                }
+                FaultAction::DiskStall { path_glob, .. }
+                | FaultAction::DiskDelay { path_glob, .. } => {
+                    if path_glob.contains("nodes.conf") {
+                        saw_nodes_conf_fault = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(saw_cluster_failover, "expected CLUSTER FAILOVER seeds");
+    assert!(saw_bus_partition, "expected ClusterBusPort partition seeds");
+    assert!(saw_nodes_conf_fault, "expected nodes.conf disk fault seeds");
+    assert!(
+        saw_best_effort_save,
+        "expected cluster-config-save-behavior=best-effort seeds"
+    );
+
+    // 2. cluster_migrateslots: both 3-node and 6-node topologies, CLUSTER MIGRATESLOTS on every seed.
+    let mig_prof = builtin_profile("cluster_migrateslots").unwrap();
+    let mut saw_3_node = false;
+    let mut saw_6_node = false;
+    let mut saw_mid_migration_crash = false;
+    for seed in 1u64..=60 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: mig_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate cluster_migrateslots run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster_migrateslots");
+
+        match run.schedule.topology.nodes.len() {
+            3 => {
+                saw_3_node = true;
+                assert!(!run.workload.bootstrap.wait_repl_connected);
+            }
+            6 => {
+                saw_6_node = true;
+                assert!(run.workload.bootstrap.wait_repl_connected);
+            }
+            other => panic!("unexpected cluster node count {other}"),
+        }
+
+        let mig_atom_id = run.schedule.atoms.iter().find_map(|a| {
+            matches!(
+                &a.action,
+                FaultAction::ValkeyAdmin { pipeline, .. }
+                    if pipeline.iter().any(|c| c.len() >= 7
+                        && c[0] == "CLUSTER"
+                        && c[1] == "MIGRATESLOTS"
+                        && c[2] == "SLOTSRANGE"
+                        && c[5] == "NODE"
+                        && c[6].starts_with("@cluster_id:"))
+            )
+            .then_some(a.id)
+        });
+        assert!(
+            mig_atom_id.is_some(),
+            "seed {seed} cluster_migrateslots must schedule CLUSTER MIGRATESLOTS"
+        );
+        if let Some(mid) = mig_atom_id {
+            if run.schedule.atoms.iter().any(|a| {
+                matches!(a.action, FaultAction::Crash { .. })
+                    && matches!(
+                        a.trigger,
+                        AtomTrigger::AtomChain {
+                            ref_id,
+                            on: dst_schema::ChainPoint::Fire
+                        } if ref_id == mid
+                    )
+            }) {
+                saw_mid_migration_crash = true;
+            }
+        }
+    }
+    assert!(
+        saw_3_node && saw_6_node,
+        "expected both 3-node and 6-node cluster seeds"
+    );
+    assert!(
+        saw_mid_migration_crash,
+        "expected mid-migration crash chaining onto SlotMigration"
+    );
+
+    // 3. Deterministic byte-identical generation for cluster profiles.
+    let a = generate_run(&GenOptions {
+        seed: 3030,
+        profile: mig_prof.clone(),
+        io_threads_override: Some(2),
+        duration_ms_override: None,
+    })
+    .unwrap();
+    let b = generate_run(&GenOptions {
+        seed: 3030,
+        profile: mig_prof,
+        io_threads_override: Some(2),
+        duration_ms_override: None,
+    })
+    .unwrap();
+    assert_eq!(
+        serde_json::to_string(&a.workload).unwrap(),
+        serde_json::to_string(&b.workload).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_string(&a.schedule).unwrap(),
+        serde_json::to_string(&b.schedule).unwrap()
+    );
 }

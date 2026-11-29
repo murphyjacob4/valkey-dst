@@ -4,9 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-//! Built-in stock Valkey invariants (Series 1 & Series 2).
+//! Built-in stock Valkey invariants (Series 1, Series 2, & Series 3 Cluster).
 
 pub mod acked_durable;
+pub mod cluster;
 pub mod history_integrity;
 pub mod linearizable;
 pub mod multi_atomic;
@@ -19,7 +20,7 @@ pub mod wait_durability;
 
 use crate::plugin::Invariant;
 
-/// Returns all 10 built-in stock Valkey invariants in deterministic order.
+/// Returns all 13 built-in stock Valkey invariants in deterministic order.
 pub fn stock_invariants() -> Vec<Box<dyn Invariant>> {
     vec![
         Box::new(history_integrity::HistoryIntegrity),
@@ -31,6 +32,9 @@ pub fn stock_invariants() -> Vec<Box<dyn Invariant>> {
         Box::new(multi_atomic::MultiAtomic),
         Box::new(replica_lineage::ReplicaLineage),
         Box::new(wait_durability::WaitDurability),
+        Box::new(cluster::ClusterConfigDurability),
+        Box::new(cluster::ClusterSlotConsistency),
+        Box::new(cluster::SlotMigrationIntegrity),
         Box::new(recovery_liveness::RecoveryLiveness),
     ]
 }

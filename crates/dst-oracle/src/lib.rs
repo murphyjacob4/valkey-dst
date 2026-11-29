@@ -180,6 +180,7 @@ pub fn check_run_dir_with_projection(
     let mut snapshot_outcomes: Vec<SnapshotCheckOutcome> = Vec::new();
     let mut verified_keys: BTreeSet<(String, String)> = BTreeSet::new();
 
+    let is_cluster_run = loaded.schedule.topology.mode == dst_schema::TopologyMode::Cluster;
     if let Some(bins) = &verifier_bins {
         for (node_id, timeline) in &dur.nodes {
             for snap in &timeline.snapshots {
@@ -194,6 +195,7 @@ pub fn check_run_dir_with_projection(
                 req.dbnum = snap.dbnum;
                 req.allow_torn_final_incr = snap.allow_torn_final_incr;
                 req.expect_load_failure = snap.has_manifest_error;
+                req.cluster_mode = is_cluster_run;
 
                 let observed = verify_snapshot(bins, &req)?;
                 let boot_failed = observed
@@ -211,6 +213,7 @@ pub fn check_run_dir_with_projection(
                     snap_id: snap.snap_id.clone(),
                     issues: observed.issues,
                     diffs,
+                    nodes_conf: observed.nodes_conf,
                 });
             }
         }
@@ -230,6 +233,7 @@ pub fn check_run_dir_with_projection(
             req.aof_dirname = &timeline.aof_dirname;
             req.rdb_filename = &timeline.rdb_filename;
             req.dbnum = timeline.dbnum;
+            req.cluster_mode = is_cluster_run;
 
             let observed = verify_snapshot(bins, &req)?;
             let boot_failed = observed
@@ -252,6 +256,7 @@ pub fn check_run_dir_with_projection(
                 snap_id: snap_id.clone(),
                 issues: observed.issues,
                 diffs,
+                nodes_conf: observed.nodes_conf,
             });
         }
     }

@@ -9,13 +9,13 @@
 //! with `SIMFAULTS_FIXED_REALTIME_MS=1000`.
 
 use crate::loader::OracleError;
-use dst_schema::RespValue;
+use dst_schema::{NodeRole, RespValue};
 use serde::{Deserialize, Serialize};
 use sim_client::resp::{encode_command, RespDecoder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::Shutdown;
+use std::net::{Shutdown, TcpListener};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -98,6 +98,8 @@ pub struct SnapshotVerifyRequest<'a> {
     pub dbnum: u32,
     pub allow_torn_final_incr: bool,
     pub expect_load_failure: bool,
+    pub cluster_mode: bool,
+    pub cluster_config_file: &'a str,
 }
 
 impl<'a> SnapshotVerifyRequest<'a> {
@@ -111,6 +113,8 @@ impl<'a> SnapshotVerifyRequest<'a> {
             dbnum: 16,
             allow_torn_final_incr: false,
             expect_load_failure: false,
+            cluster_mode: false,
+            cluster_config_file: "nodes.conf",
         }
     }
 }
@@ -120,6 +124,7 @@ impl<'a> SnapshotVerifyRequest<'a> {
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotCheckStage {
     ManifestParse,
+    NodesConfParse,
     CheckRdb,
     CheckAof,
     ServerBoot,
@@ -139,11 +144,25 @@ pub struct SnapshotIssue {
     pub detail: Option<String>,
 }
 
+/// Parsed Valkey Cluster `nodes.conf` state verified from a materialised snapshot directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedNodesConf {
+    pub myself_id: String,
+    pub role: NodeRole,
+    pub primary_id: Option<String>,
+    pub current_epoch: u64,
+    pub last_vote_epoch: u64,
+    pub config_epoch: u64,
+    pub owned_slots: Vec<(u16, u16)>,
+    pub known_node_ids: BTreeSet<String>,
+}
+
 /// Full observed state extracted from a live verification `valkey-server` boot, plus any
 /// Stage 1 / Stage 2 integrity issues encountered.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObservedSnapshot {
     pub dbs: BTreeMap<u32, BTreeMap<Vec<u8>, ObservedEntry>>,
+    pub nodes_conf: Option<ObservedNodesConf>,
     pub issues: Vec<SnapshotIssue>,
 }
 
@@ -440,13 +459,17 @@ pub fn verify_snapshot(
 
     let mut issues = Vec::new();
 
-    // Stage 1: Static checks (`valkey-check-rdb` + `valkey-check-aof`).
-    run_stage1_static_checks(bins, req, work_dir.path(), &mut issues)?;
+    // Stage 1: Static checks (`valkey-check-rdb`, `valkey-check-aof`, and cluster `nodes.conf`).
+    let nodes_conf = run_stage1_static_checks(bins, req, work_dir.path(), &mut issues)?;
 
     // Stage 2: Live `valkey-server` over Unix socket with pinned realtime clock.
     let dbs = run_stage2_live_inspect(bins, req, work_dir.path(), &mut issues)?;
 
-    Ok(ObservedSnapshot { dbs, issues })
+    Ok(ObservedSnapshot {
+        dbs,
+        nodes_conf,
+        issues,
+    })
 }
 
 fn create_work_dir() -> Result<TempDir, OracleError> {
@@ -578,12 +601,190 @@ fn truncate_diag(s: &str) -> String {
     format!("...{}", &trimmed[start..])
 }
 
+/// Strictly parses and validates a Valkey Cluster `nodes.conf` file, rejecting truncated
+/// files (missing `vars currentEpoch ...` trailer), malformed node IDs, invalid slot ranges,
+/// or missing/duplicate `myself` entries.
+pub fn parse_nodes_conf(content: &str) -> Result<ObservedNodesConf, String> {
+    struct MyselfParsed {
+        myself_id: String,
+        role: NodeRole,
+        primary_id: Option<String>,
+        config_epoch: u64,
+        owned_slots: Vec<(u16, u16)>,
+    }
+
+    let mut myself_entry: Option<MyselfParsed> = None;
+    let mut known_node_ids = BTreeSet::new();
+    let mut current_epoch: Option<u64> = None;
+    let mut last_vote_epoch: u64 = 0;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens[0] == "vars" {
+            if tokens.len() < 3 || tokens.len().is_multiple_of(2) {
+                return Err(format!("line {line_no}: malformed vars line `{line}`"));
+            }
+            let mut i = 1;
+            while i + 1 < tokens.len() {
+                let val = tokens[i + 1].parse::<u64>().map_err(|_| {
+                    format!(
+                        "line {line_no}: invalid u64 `{}` for var `{}`",
+                        tokens[i + 1],
+                        tokens[i]
+                    )
+                })?;
+                match tokens[i] {
+                    "currentEpoch" => current_epoch = Some(val),
+                    "lastVoteEpoch" => last_vote_epoch = val,
+                    _ => {}
+                }
+                i += 2;
+            }
+            continue;
+        }
+        if tokens.len() < 8 {
+            return Err(format!(
+                "line {line_no}: expected >= 8 fields in nodes.conf entry, got {}",
+                tokens.len()
+            ));
+        }
+        let node_id = tokens[0];
+        if node_id.len() != 40 || !node_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "line {line_no}: invalid 40-hex node id `{node_id}`"
+            ));
+        }
+        known_node_ids.insert(node_id.to_owned());
+
+        let flags: Vec<&str> = tokens[2].split(',').collect();
+        let primary_tok = tokens[3];
+        if primary_tok != "-"
+            && (primary_tok.len() != 40 || !primary_tok.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(format!(
+                "line {line_no}: invalid primary_id `{primary_tok}`"
+            ));
+        }
+        let _ping: i64 = tokens[4]
+            .parse()
+            .map_err(|_| format!("line {line_no}: invalid ping_sent `{}`", tokens[4]))?;
+        let _pong: i64 = tokens[5]
+            .parse()
+            .map_err(|_| format!("line {line_no}: invalid pong_recv `{}`", tokens[5]))?;
+        let config_epoch: u64 = tokens[6]
+            .parse()
+            .map_err(|_| format!("line {line_no}: invalid configEpoch `{}`", tokens[6]))?;
+        if tokens[7] != "connected" && tokens[7] != "disconnected" {
+            return Err(format!(
+                "line {line_no}: invalid link state `{}`",
+                tokens[7]
+            ));
+        }
+
+        let mut owned_slots = Vec::new();
+        for &slot_tok in &tokens[8..] {
+            if slot_tok.starts_with('[') && slot_tok.ends_with(']') {
+                continue;
+            }
+            if let Some((lo_s, hi_s)) = slot_tok.split_once('-') {
+                let lo: u16 = lo_s
+                    .parse()
+                    .map_err(|_| format!("line {line_no}: invalid slot range `{slot_tok}`"))?;
+                let hi: u16 = hi_s
+                    .parse()
+                    .map_err(|_| format!("line {line_no}: invalid slot range `{slot_tok}`"))?;
+                if lo > hi || hi >= 16384 {
+                    return Err(format!(
+                        "line {line_no}: out-of-bounds slot range `{slot_tok}`"
+                    ));
+                }
+                owned_slots.push((lo, hi));
+            } else {
+                let s: u16 = slot_tok
+                    .parse()
+                    .map_err(|_| format!("line {line_no}: invalid slot `{slot_tok}`"))?;
+                if s >= 16384 {
+                    return Err(format!("line {line_no}: out-of-bounds slot `{slot_tok}`"));
+                }
+                owned_slots.push((s, s));
+            }
+        }
+
+        if flags.contains(&"myself") {
+            if myself_entry.is_some() {
+                return Err(format!("line {line_no}: duplicate myself entry"));
+            }
+            let role = if flags.contains(&"slave") || flags.contains(&"replica") {
+                NodeRole::Replica
+            } else {
+                NodeRole::Primary
+            };
+            let primary_id = (primary_tok != "-").then(|| primary_tok.to_owned());
+            myself_entry = Some(MyselfParsed {
+                myself_id: node_id.to_owned(),
+                role,
+                primary_id,
+                config_epoch,
+                owned_slots,
+            });
+        }
+    }
+
+    let Some(cur_epoch) = current_epoch else {
+        return Err("missing `vars currentEpoch` trailer (possibly truncated nodes.conf)".into());
+    };
+    let Some(myself) = myself_entry else {
+        return Err("missing `myself` entry in nodes.conf".into());
+    };
+    Ok(ObservedNodesConf {
+        myself_id: myself.myself_id,
+        role: myself.role,
+        primary_id: myself.primary_id,
+        current_epoch: cur_epoch,
+        last_vote_epoch,
+        config_epoch: myself.config_epoch,
+        owned_slots: myself.owned_slots,
+        known_node_ids,
+    })
+}
+
 fn run_stage1_static_checks(
     bins: &SnapshotVerifierBins,
     req: &SnapshotVerifyRequest<'_>,
     work_dir: &Path,
     issues: &mut Vec<SnapshotIssue>,
-) -> Result<(), OracleError> {
+) -> Result<Option<ObservedNodesConf>, OracleError> {
+    let mut parsed_nodes_conf = None;
+    if req.cluster_mode {
+        let nc_path = work_dir.join(req.cluster_config_file);
+        if nc_path.is_file() {
+            let raw = fs::read_to_string(&nc_path).map_err(|source| OracleError::Io {
+                path: nc_path.clone(),
+                source,
+            })?;
+            match parse_nodes_conf(&raw) {
+                Ok(nc) => parsed_nodes_conf = Some(nc),
+                Err(msg) => {
+                    issues.push(SnapshotIssue {
+                        stage: SnapshotCheckStage::NodesConfParse,
+                        message: format!(
+                            "failed to parse cluster config `{}`: {msg}",
+                            req.cluster_config_file
+                        ),
+                        path: Some(req.cluster_config_file.to_owned()),
+                        exit_code: None,
+                        detail: Some(truncate_diag(&raw)),
+                    });
+                }
+            }
+        }
+    }
+
     // 1. Standalone RDB file (<work_dir>/<rdb_filename>), if present.
     let rdb_path = work_dir.join(req.rdb_filename);
     if rdb_path.is_file() {
@@ -619,7 +820,7 @@ fn run_stage1_static_checks(
                     exit_code: None,
                     detail: None,
                 });
-                return Ok(());
+                return Ok(parsed_nodes_conf);
             }
         };
 
@@ -822,7 +1023,7 @@ fn run_stage1_static_checks(
         }
     }
 
-    Ok(())
+    Ok(parsed_nodes_conf)
 }
 
 fn scrub_dst_env(cmd: &mut Command) {
@@ -920,9 +1121,73 @@ fn run_stage2_live_inspect(
     cmd.env("LD_PRELOAD", &bins.simfaults_preload)
         .env("SIMFAULTS_FIXED_REALTIME_MS", VERIFY_FIXED_REALTIME_MS)
         .arg("--dir")
-        .arg(work_dir)
-        .args(["--port", "0", "--unixsocket"])
-        .arg(&sock_path)
+        .arg(work_dir);
+
+    if req.cluster_mode {
+        // Reserve two distinct loopback ports and write a zero-peer synthetic `verify-nodes.conf`
+        // owning `0-16383` so Valkey initializes `server.cluster` (supporting RDB_OPCODE_SLOT_IMPORT
+        // and CLUSTER SYNCSLOTS AOF replay), preserves 100% of raw keys without pruning unowned
+        // slots, serves every key without `-MOVED`, and never attempts outbound peer connections.
+        // Because `SIMFAULTS_FIXED_REALTIME_MS=1000` pins `mstime()` forever, `clusterUpdateState()`
+        // keeps `server.cluster->state == CLUSTER_FAIL` during its 2s `CLUSTER_WRITABLE_DELAY`,
+        // so pass `--cluster-allow-reads-when-down yes` (and `--cluster-require-full-coverage no`)
+        // to allow all read-only inspection commands (`TYPE`, `PEXPIRETIME`, `GET`, etc.).
+        let p_listener = TcpListener::bind("127.0.0.1:0").map_err(|source| OracleError::Io {
+            path: work_dir.to_path_buf(),
+            source,
+        })?;
+        let data_port = p_listener
+            .local_addr()
+            .map_err(|source| OracleError::Io {
+                path: work_dir.to_path_buf(),
+                source,
+            })?
+            .port();
+        let c_listener = TcpListener::bind("127.0.0.1:0").map_err(|source| OracleError::Io {
+            path: work_dir.to_path_buf(),
+            source,
+        })?;
+        let bus_port = c_listener
+            .local_addr()
+            .map_err(|source| OracleError::Io {
+                path: work_dir.to_path_buf(),
+                source,
+            })?
+            .port();
+        let verify_nc_name = "verify-isolated-nodes.conf";
+        let verify_nc_path = work_dir.join(verify_nc_name);
+        let synthetic_nc = format!(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 127.0.0.1:{data_port}@{bus_port} myself,master - 0 0 1 connected 0-16383\n\
+             vars currentEpoch 1 lastVoteEpoch 0\n"
+        );
+        fs::write(&verify_nc_path, synthetic_nc).map_err(|source| OracleError::Io {
+            path: verify_nc_path,
+            source,
+        })?;
+        drop(c_listener);
+        drop(p_listener);
+        cmd.args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &data_port.to_string(),
+            "--cluster-enabled",
+            "yes",
+            "--cluster-port",
+            &bus_port.to_string(),
+            "--cluster-config-file",
+            verify_nc_name,
+            "--cluster-allow-reads-when-down",
+            "yes",
+            "--cluster-require-full-coverage",
+            "no",
+            "--unixsocket",
+        ]);
+    } else {
+        cmd.args(["--port", "0", "--unixsocket"]);
+    }
+
+    cmd.arg(&sock_path)
         .args([
             "--unixsocketperm",
             "700",
@@ -963,7 +1228,8 @@ fn run_stage2_live_inspect(
         None => return Ok(BTreeMap::new()),
     };
 
-    let dbs = match inspect_all_dbs(&mut client, req.dbnum, issues) {
+    let inspect_dbnum = if req.cluster_mode { 1 } else { req.dbnum };
+    let dbs = match inspect_all_dbs(&mut client, inspect_dbnum, issues) {
         Ok(map) => map,
         Err(msg) => {
             issues.push(SnapshotIssue {
@@ -2148,5 +2414,84 @@ mod tests {
             verify_snapshot(&bins, &SnapshotVerifyRequest::new(empty_dir.path(), true)).unwrap();
         assert!(empty_obs.issues.is_empty(), "{:?}", empty_obs.issues);
         assert!(empty_obs.dbs.is_empty());
+
+        // 8. Cluster-mode Stage 2 inspection must read all 6 types cleanly even while
+        // `SIMFAULTS_FIXED_REALTIME_MS=1000` pins `mstime()` inside `CLUSTER_WRITABLE_DELAY`,
+        // AND must replay `CLUSTER SYNCSLOTS` commands in AOF + parse `nodes.conf`.
+        let cluster_dir = create_work_dir().unwrap();
+        copy_dir_recursive(seed_dir.path(), cluster_dir.path()).unwrap();
+        // Keep only DB 0 commands in the AOF (Valkey Cluster forbids SELECT != 0) and append a
+        // valid CLUSTER SYNCSLOTS ESTABLISH / FINISH pair to exercise server.cluster init.
+        let aof_dir = cluster_dir.path().join("appendonlydir");
+        fs::remove_file(cluster_dir.path().join("dump.rdb")).unwrap();
+        let mut cluster_aof = Vec::new();
+        for cmd in [
+            vec![b"SELECT".as_slice(), b"0"],
+            vec![b"SET", b"{4L7}:s", b"val"],
+            vec![b"PEXPIREAT", b"{4L7}:s", expiry_y2k],
+            vec![b"RPUSH", b"{4L7}:l", b"x", b"y"],
+            vec![b"HSET", b"{4L7}:h", b"f1", b"v1"],
+            vec![b"SADD", b"{4L7}:set", b"m1"],
+            vec![b"ZADD", b"{4L7}:z", b"3.5", b"z1"],
+            vec![b"XADD", b"{4L7}:st", b"1000-0", b"k1", b"v1"],
+            vec![
+                b"CLUSTER",
+                b"SYNCSLOTS",
+                b"ESTABLISH",
+                b"SOURCE",
+                b"2518e77994cc10a5617f34ebfe09b854cc8682ed",
+                b"NAME",
+                b"a1ed45d69c15f58188c09fbd3993889760a8f1ab",
+                b"SLOTSRANGE",
+                b"0",
+                b"128",
+            ],
+            vec![
+                b"CLUSTER",
+                b"SYNCSLOTS",
+                b"FINISH",
+                b"STATE",
+                b"SUCCESS",
+                b"NAME",
+                b"a1ed45d69c15f58188c09fbd3993889760a8f1ab",
+                b"MESSAGE",
+                b"",
+            ],
+        ] {
+            encode_command(&cmd, &mut cluster_aof);
+        }
+        fs::write(aof_dir.join("appendonly.aof.1.base.aof"), b"").unwrap();
+        fs::write(aof_dir.join("appendonly.aof.1.incr.aof"), &cluster_aof).unwrap();
+        fs::write(
+            aof_dir.join("appendonly.aof.manifest"),
+            "file appendonly.aof.1.base.aof seq 1 type b\nfile appendonly.aof.1.incr.aof seq 1 type i\n",
+        )
+        .unwrap();
+        fs::write(
+            cluster_dir.path().join("nodes.conf"),
+            "e20d1350affbc5e18a2b6ce37d775dd95e3b76af 11.0.0.5:6379@16379 myself,master - 0 0 3 connected 5461-10922\n\
+             vars currentEpoch 3 lastVoteEpoch 0\n",
+        )
+        .unwrap();
+        let mut cluster_req = SnapshotVerifyRequest::new(cluster_dir.path(), true);
+        cluster_req.cluster_mode = true;
+        let cluster_obs = verify_snapshot(&bins, &cluster_req).unwrap();
+        assert!(
+            cluster_obs.issues.is_empty(),
+            "cluster snapshot inspection failed: {:?}",
+            cluster_obs.issues
+        );
+        let nc = cluster_obs.nodes_conf.as_ref().expect("parsed nodes.conf");
+        assert_eq!(nc.myself_id, "e20d1350affbc5e18a2b6ce37d775dd95e3b76af");
+        assert_eq!(nc.owned_slots, vec![(5461, 10922)]);
+        let cdb0 = &cluster_obs.dbs[&0];
+        assert_eq!(cdb0.len(), 6);
+        assert_eq!(
+            cdb0[b"{4L7}:s".as_slice()],
+            ObservedEntry {
+                value: ObservedValue::String(b"val".to_vec()),
+                expire_at_ms: Some(946_684_805_000),
+            }
+        );
     }
 }

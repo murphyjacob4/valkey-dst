@@ -23,7 +23,7 @@ pub use stream::{ConsumerGroupModel, PelEntry, StreamId, StreamModel};
 pub use zset::ZSetModel;
 
 use dst_schema::{ByteStr, ClientHistoryRecord, RespValue};
-use sim_client::crc16::key_hash_slot;
+pub use sim_client::crc16::key_hash_slot;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -788,12 +788,43 @@ pub fn apply_propagated_argv(
             stream::apply_propagated(state, db, &cmd_upper, args, wall_ms)
         }
 
+        // Cluster administrative commands (handle `CLUSTER FLUSHSLOT <slot> [ASYNC|SYNC]`).
+        "CLUSTER" => {
+            if args
+                .first()
+                .and_then(|a| cmd_to_upper(a.as_bytes()))
+                .as_deref()
+                == Some("FLUSHSLOT")
+            {
+                if let Some(slot_raw) = args.get(1).and_then(|a| parse_valkey_i64(a.as_bytes())) {
+                    if (0..16384).contains(&slot_raw) {
+                        let target_slot = slot_raw as SlotId;
+                        let to_del: Vec<Vec<u8>> = state
+                            .db(db)
+                            .map(|t| {
+                                t.entries()
+                                    .keys()
+                                    .filter(|k| key_hash_slot(k) == target_slot)
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(tbl) = state.db_mut(db) {
+                            for k in &to_del {
+                                tbl.remove(k);
+                            }
+                        }
+                        return Ok(to_del);
+                    }
+                }
+            }
+            Ok(Vec::new())
+        }
+
         // Non-data / administrative commands that may appear in traces/AOF safely as no-ops.
         "PING" | "PUBLISH" | "SPUBLISH" | "CONFIG" | "CLIENT" | "WAIT" | "WAITAOF" | "BGSAVE"
         | "BGREWRITEAOF" | "SAVE" | "MULTI" | "EXEC" | "DISCARD" | "REPLCONF" | "SCRIPT"
-        | "FUNCTION" | "DEBUG" | "CLUSTER" | "READONLY" | "READWRITE" | "AUTH" | "HELLO" => {
-            Ok(Vec::new())
-        }
+        | "FUNCTION" | "DEBUG" | "READONLY" | "READWRITE" | "AUTH" | "HELLO" => Ok(Vec::new()),
 
         _ => Err(ModelError::UnknownCommand(cmd_upper)),
     }
@@ -2770,5 +2801,19 @@ mod tests {
         assert!(
             check_write_reply(&prev_spop, &st, 0, b"SPOP", &bs(&["su"]), &bulk("b"), wr).is_match()
         );
+
+        // CLUSTER FLUSHSLOT deletes only keys belonging to the requested hash slot.
+        let mut cst = KvState::new(1);
+        apply(&mut cst, 0, &["SET", "{a}:k1", "v1"], 100);
+        apply(&mut cst, 0, &["SET", "{a}:k2", "v2"], 100);
+        apply(&mut cst, 0, &["SET", "{b}:k3", "v3"], 100);
+        let slot_a = key_hash_slot(b"{a}:k1");
+        assert_eq!(slot_a, key_hash_slot(b"{a}:k2"));
+        assert_ne!(slot_a, key_hash_slot(b"{b}:k3"));
+        let slot_a_str = slot_a.to_string();
+        apply(&mut cst, 0, &["CLUSTER", "FLUSHSLOT", &slot_a_str], 110);
+        assert!(cst.get(0, b"{a}:k1").is_none());
+        assert!(cst.get(0, b"{a}:k2").is_none());
+        assert!(cst.get(0, b"{b}:k3").is_some());
     }
 }

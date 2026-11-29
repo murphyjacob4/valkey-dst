@@ -45,6 +45,7 @@ fn fault_class_label(fc: FaultClass) -> &'static str {
         FaultClass::PartitionAsym => "partition_asym",
         FaultClass::ForceFullresync => "force_fullresync",
         FaultClass::RolePromotion => "role_promotion",
+        FaultClass::SlotMigration => "slot_migration",
     }
 }
 
@@ -96,6 +97,19 @@ pub fn compute_pairwise_matrix(
     });
     if !has_crash_class {
         fclasses.remove(&FaultClass::RecoveryIoError);
+    }
+    if profile.topology_mode == dst_schema::TopologyMode::Cluster {
+        fclasses.remove(&FaultClass::ForceFullresync);
+        if !profile.allow_nodes_conf_nonfsync_rename_bug {
+            fclasses.remove(&FaultClass::BackgroundSave);
+            fclasses.remove(&FaultClass::CrashUnsyncedPrefix);
+        }
+        let counts = crate::profile::effective_node_counts(profile);
+        if !counts.contains(&6) {
+            fclasses.remove(&FaultClass::RolePromotion);
+        }
+    } else {
+        fclasses.remove(&FaultClass::SlotMigration);
     }
 
     let mut bg_ops: BTreeSet<&str> = BTreeSet::new();

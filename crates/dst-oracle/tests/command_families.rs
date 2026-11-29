@@ -3275,6 +3275,7 @@ fn diff_observed_vs_expected_covers_all_types_expiry_and_streams() {
 
     let mut observed = ObservedSnapshot {
         dbs: BTreeMap::from([(0, db0)]),
+        nodes_conf: None,
         issues: vec![],
     };
 

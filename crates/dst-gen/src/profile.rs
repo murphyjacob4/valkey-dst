@@ -59,11 +59,35 @@ pub(crate) const REPLICATION_FAULT_CLASSES: &[FaultClass] = &[
     FaultClass::RolePromotion,
 ];
 
+/// All fault classes supported by Series-3 multi-shard Valkey Cluster profiles.
+pub(crate) const CLUSTER_FAULT_CLASSES: &[FaultClass] = &[
+    FaultClass::DiskStall,
+    FaultClass::DiskDelay,
+    FaultClass::DiskErrno,
+    FaultClass::CrashDrop,
+    FaultClass::CrashLand,
+    FaultClass::CrashUnsyncedPrefix,
+    FaultClass::ProcessPause,
+    FaultClass::ClockJump,
+    FaultClass::ClockSkew,
+    FaultClass::BackgroundSave,
+    FaultClass::BackgroundRewrite,
+    FaultClass::ClientChurn,
+    FaultClass::PartitionSym,
+    FaultClass::PartitionAsym,
+    FaultClass::RolePromotion,
+    FaultClass::SlotMigration,
+];
+
 /// Default `io-threads` choices when a profile leaves `io_threads_choices` empty.
 pub(crate) const DEFAULT_IO_THREADS: &[u32] = &[1, 2, 4];
 
 /// Default node-count choices for replication profiles when `node_count_choices` is empty.
 pub(crate) const DEFAULT_REPLICATION_NODE_COUNTS: &[u32] = &[2, 3];
+
+/// Default node-count choices for cluster profiles when `node_count_choices` is empty
+/// (3 = 3 primaries, 6 = 3 primaries + 3 replicas).
+pub(crate) const DEFAULT_CLUSTER_NODE_COUNTS: &[u32] = &[3, 6];
 
 /// Validates structural fields of a [`FeatureWorkloadProfile`].
 pub(crate) fn validate_profile(profile: &FeatureWorkloadProfile) -> Result<(), String> {
@@ -92,10 +116,14 @@ pub(crate) fn validate_profile(profile: &FeatureWorkloadProfile) -> Result<(), S
             }
         }
         TopologyMode::Cluster => {
-            return Err(format!(
-                "profile `{}` uses topology_mode=cluster which is reserved for Series 3",
-                profile.profile_id
-            ));
+            for &cnt in &profile.node_count_choices {
+                if cnt != 3 && cnt != 6 {
+                    return Err(format!(
+                        "cluster profile `{}` has invalid node_count_choices entry {cnt} (expected 3 or 6)",
+                        profile.profile_id
+                    ));
+                }
+            }
         }
     }
     for &threads in &profile.io_threads_choices {
@@ -165,7 +193,8 @@ pub fn load_profile_from_file(path: &Path) -> Result<FeatureWorkloadProfile, Str
 }
 
 /// Returns one of the built-in profiles (`"smoke"`, `"aof_crash"`, `"rdb_crash"`,
-/// `"hybrid_crash"`, `"persistence_single"`, `"replication_async"`, or `"replication_waitaof"`).
+/// `"hybrid_crash"`, `"persistence_single"`, `"replication_async"`, `"replication_waitaof"`,
+/// `"cluster_failover"`, or `"cluster_migrateslots"`).
 pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
     match name {
         "smoke" => Ok(FeatureWorkloadProfile {
@@ -204,6 +233,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "aof_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "aof_crash".to_owned(),
@@ -246,6 +276,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "rdb_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "rdb_crash".to_owned(),
@@ -284,6 +315,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "hybrid_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "hybrid_crash".to_owned(),
@@ -311,6 +343,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "persistence_single" => Ok(FeatureWorkloadProfile {
             profile_id: "persistence_single".to_owned(),
@@ -335,6 +368,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "replication_async" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_async".to_owned(),
@@ -364,6 +398,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "replication_waitaof" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_waitaof".to_owned(),
@@ -392,9 +427,97 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: false,
+        }),
+        "cluster_failover" => Ok(FeatureWorkloadProfile {
+            profile_id: "cluster_failover".to_owned(),
+            description: "6-node (3P+3R) Valkey Cluster swarm sweep exercising automatic and manual failover, cluster-bus and data-port partitions, nodes.conf crash durability, and multi-shard persistence.".to_owned(),
+            topology_mode: TopologyMode::Cluster,
+            node_count_choices: vec![6],
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::HybridAofRdb,
+            ],
+            fault_classes: vec![
+                FaultClass::DiskStall,
+                FaultClass::DiskDelay,
+                FaultClass::DiskErrno,
+                FaultClass::CrashDrop,
+                FaultClass::CrashLand,
+                FaultClass::ProcessPause,
+                FaultClass::ClockJump,
+                FaultClass::ClockSkew,
+                FaultClass::BackgroundRewrite,
+                FaultClass::ClientChurn,
+                FaultClass::PartitionSym,
+                FaultClass::PartitionAsym,
+                FaultClass::RolePromotion,
+            ],
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: vec!["cluster_info".to_owned()],
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: false,
+        }),
+        "cluster_migrateslots" => Ok(FeatureWorkloadProfile {
+            profile_id: "cluster_migrateslots".to_owned(),
+            description: "3- and 6-node Valkey Cluster swarm sweep combining online CLUSTER MIGRATESLOTS with mid-migration crashes, data/bus partitions, failover, and nodes.conf/AOF/RDB persistence faults.".to_owned(),
+            topology_mode: TopologyMode::Cluster,
+            node_count_choices: DEFAULT_CLUSTER_NODE_COUNTS.to_vec(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::HybridAofRdb,
+            ],
+            fault_classes: vec![
+                FaultClass::DiskStall,
+                FaultClass::DiskDelay,
+                FaultClass::DiskErrno,
+                FaultClass::CrashDrop,
+                FaultClass::CrashLand,
+                FaultClass::ProcessPause,
+                FaultClass::ClockJump,
+                FaultClass::ClockSkew,
+                FaultClass::BackgroundRewrite,
+                FaultClass::ClientChurn,
+                FaultClass::PartitionSym,
+                FaultClass::PartitionAsym,
+                FaultClass::RolePromotion,
+                FaultClass::SlotMigration,
+            ],
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: vec!["cluster_info".to_owned()],
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         _ => Err(format!(
-            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, replication_async, replication_waitaof"
+            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, replication_async, replication_waitaof, cluster_failover, cluster_migrateslots"
         )),
     }
 }
@@ -413,10 +536,10 @@ pub(crate) fn effective_persistence_modes(
 /// Returns the non-empty effective fault classes for `profile`.
 pub(crate) fn effective_fault_classes(profile: &FeatureWorkloadProfile) -> Vec<FaultClass> {
     if profile.fault_classes.is_empty() {
-        if profile.topology_mode == TopologyMode::Replication {
-            REPLICATION_FAULT_CLASSES.to_vec()
-        } else {
-            ALL_FAULT_CLASSES.to_vec()
+        match profile.topology_mode {
+            TopologyMode::Standalone => ALL_FAULT_CLASSES.to_vec(),
+            TopologyMode::Replication => REPLICATION_FAULT_CLASSES.to_vec(),
+            TopologyMode::Cluster => CLUSTER_FAULT_CLASSES.to_vec(),
         }
     } else {
         profile.fault_classes.clone()
@@ -443,6 +566,12 @@ pub(crate) fn effective_node_counts(profile: &FeatureWorkloadProfile) -> Vec<u32
                 profile.node_count_choices.clone()
             }
         }
-        TopologyMode::Cluster => vec![3],
+        TopologyMode::Cluster => {
+            if profile.node_count_choices.is_empty() {
+                DEFAULT_CLUSTER_NODE_COUNTS.to_vec()
+            } else {
+                profile.node_count_choices.clone()
+            }
+        }
     }
 }

@@ -149,6 +149,28 @@ pub struct ReplSyncRecord {
     pub durable_us: Option<u64>,
 }
 
+/// Recorded `cluster_config` lifecycle event from `node_trace.jsonl` (`nodes.conf` save or boot load).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterConfigRecord {
+    pub boot_id: u32,
+    pub seq: u64,
+    pub t_us: u64,
+    pub wall_ms: i64,
+    pub current_epoch: u64,
+    pub config_epoch: u64,
+    pub myself_id: String,
+    pub role: NodeRole,
+    pub primary_id: Option<String>,
+    pub owned_slots: Vec<(u16, u16)>,
+    pub importing_slots: Vec<(u16, String)>,
+    pub exporting_slots: Vec<(u16, String)>,
+    pub use_bio: bool,
+    pub do_fsync: bool,
+    /// Earliest simulated microsecond at which `nodes.conf` for this save became crash-durable
+    /// on `simdisk` (file `fsync` + parent dir `fsync_dir`), if any.
+    pub durable_us: Option<u64>,
+}
+
 /// Reconstructed durable state at a crash (`crash_<k>`) or end-of-run (`final`) snapshot.
 #[derive(Debug, Clone)]
 pub struct DurableSnapshot {
@@ -184,6 +206,7 @@ pub struct NodeTimeline {
     pub boots: Vec<BootRecord>,
     pub role_changes: Vec<RoleChangeRecord>,
     pub repl_syncs: Vec<ReplSyncRecord>,
+    pub cluster_configs: Vec<ClusterConfigRecord>,
     pub units: Vec<ExecutionUnit>,
     pub eu_by_id: BTreeMap<ExecutionUnitId, usize>,
     pub states: Vec<KvState>,
@@ -416,6 +439,7 @@ pub fn reconstruct_nodes(
         raw_boots: Vec<RawBoot>,
         role_changes: Vec<RoleChangeRecord>,
         repl_syncs: Vec<ReplSyncRecord>,
+        cluster_configs: Vec<ClusterConfigRecord>,
         disk: DiskReplayState,
     }
 
@@ -436,7 +460,8 @@ pub fn reconstruct_nodes(
             .get(&node_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (raw_boots, role_changes, repl_syncs) = parse_node_trace(trace_recs, &cfg);
+        let (raw_boots, role_changes, repl_syncs, cluster_configs) =
+            parse_node_trace(trace_recs, &cfg);
 
         if !cfg.appendonly_explicit
             && raw_boots.iter().any(|b| {
@@ -466,6 +491,7 @@ pub fn reconstruct_nodes(
             &raw_boots,
             &role_changes,
             &repl_syncs,
+            &cluster_configs,
             &empty_syncs,
             &empty_crashed_rdbs,
             &disk,
@@ -484,6 +510,7 @@ pub fn reconstruct_nodes(
                 raw_boots,
                 role_changes,
                 repl_syncs,
+                cluster_configs,
                 disk,
             },
         );
@@ -572,6 +599,7 @@ pub fn reconstruct_nodes(
                         &p.raw_boots,
                         &p.role_changes,
                         &p.repl_syncs,
+                        &p.cluster_configs,
                         &next_pair.0,
                         &next_pair.1,
                         &p.disk,
@@ -1071,10 +1099,16 @@ fn effective_appendonly_at(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_node_trace(
     records: &[NodeTraceRecord],
     cfg: &NodeConfig,
-) -> (Vec<RawBoot>, Vec<RoleChangeRecord>, Vec<ReplSyncRecord>) {
+) -> (
+    Vec<RawBoot>,
+    Vec<RoleChangeRecord>,
+    Vec<ReplSyncRecord>,
+    Vec<ClusterConfigRecord>,
+) {
     let mut sorted: Vec<&NodeTraceRecord> = records.iter().collect();
     sorted.sort_by_key(|r| (r.boot_id, r.seq));
 
@@ -1086,6 +1120,7 @@ fn parse_node_trace(
     let mut boots = Vec::new();
     let mut role_changes = Vec::new();
     let mut repl_syncs = Vec::new();
+    let mut cluster_configs = Vec::new();
 
     for (boot_id, recs) in by_boot {
         let mut raw_boot: Option<RawBoot> = None;
@@ -1252,6 +1287,36 @@ fn parse_node_trace(
                         durable_us: None,
                     });
                 }
+                NodeTracePayload::Lifecycle(LifecycleEvent::ClusterConfig {
+                    current_epoch,
+                    config_epoch,
+                    myself_id,
+                    role,
+                    primary_id,
+                    owned_slots,
+                    importing_slots,
+                    exporting_slots,
+                    use_bio,
+                    do_fsync,
+                }) => {
+                    cluster_configs.push(ClusterConfigRecord {
+                        boot_id,
+                        seq: rec.seq,
+                        t_us: rec.t_us,
+                        wall_ms: rec.wall_ms,
+                        current_epoch: *current_epoch,
+                        config_epoch: *config_epoch,
+                        myself_id: myself_id.clone(),
+                        role: *role,
+                        primary_id: primary_id.clone(),
+                        owned_slots: owned_slots.clone(),
+                        importing_slots: importing_slots.clone(),
+                        exporting_slots: exporting_slots.clone(),
+                        use_bio: *use_bio,
+                        do_fsync: *do_fsync,
+                        durable_us: None,
+                    });
+                }
                 NodeTracePayload::Lifecycle(_) => {}
                 NodeTracePayload::Mutate(m) => {
                     let sub = MutateSubOp {
@@ -1345,7 +1410,7 @@ fn parse_node_trace(
         boots.push(boot);
     }
 
-    (boots, role_changes, repl_syncs)
+    (boots, role_changes, repl_syncs, cluster_configs)
 }
 
 fn normalize_rel_path(raw: &str) -> String {
@@ -2376,6 +2441,7 @@ fn build_node_timeline(
     raw_boots: &[RawBoot],
     role_changes: &[RoleChangeRecord],
     repl_syncs: &[ReplSyncRecord],
+    cluster_configs: &[ClusterConfigRecord],
     full_sync_states: &BTreeMap<(u32, u64), KvState>,
     crashed_full_sync_rdb_states: &BTreeMap<(u32, u64), KvState>,
     disk: &DiskReplayState,
@@ -3004,6 +3070,24 @@ fn build_node_timeline(
         snapshots.push(dur_snap);
     }
 
+    let nodes_conf_name = run
+        .schedule
+        .topology
+        .nodes
+        .iter()
+        .find(|n| n.node_id == node_id)
+        .and_then(|n| {
+            n.valkey_config
+                .iter()
+                .find(|(k, v)| k.eq_ignore_ascii_case("cluster-config-file") && !v.is_empty())
+                .and_then(|(_, v)| v.last())
+                .map(|s| normalize_rel_path(s))
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "nodes.conf".to_owned());
+    let resolved_cluster_configs =
+        resolve_cluster_config_durability(cluster_configs, &nodes_conf_name, disk);
+
     NodeTimeline {
         node_id: node_id.to_owned(),
         dbnum: cfg.dbnum,
@@ -3014,6 +3098,7 @@ fn build_node_timeline(
         boots,
         role_changes: role_changes.to_vec(),
         repl_syncs: node_repl_syncs,
+        cluster_configs: resolved_cluster_configs,
         units,
         eu_by_id,
         states,
@@ -3022,6 +3107,83 @@ fn build_node_timeline(
         snapshots,
         disk_errors,
     }
+}
+
+fn resolve_cluster_config_durability(
+    cluster_configs: &[ClusterConfigRecord],
+    nodes_conf_name: &str,
+    disk: &DiskReplayState,
+) -> Vec<ClusterConfigRecord> {
+    let mut out = cluster_configs.to_vec();
+    if !disk.has_events || out.is_empty() {
+        return out;
+    }
+    let path_hist = disk.path_timeline.get(nodes_conf_name);
+    for idx in 0..out.len() {
+        let boot_id = out[idx].boot_id;
+        let t_us = out[idx].t_us;
+        let use_bio = out[idx].use_bio;
+        let do_fsync = out[idx].do_fsync;
+        let crash_epoch = boot_id.saturating_sub(1);
+
+        // Next cluster_config timestamp in the same boot bounds BIO saves.
+        let next_t = out
+            .get(idx + 1)
+            .filter(|n| n.boot_id == boot_id)
+            .map(|n| n.t_us);
+
+        let staged_ino = path_hist.and_then(|entries| {
+            if use_bio {
+                entries
+                    .iter()
+                    .find(|(ev_t, ep, ino)| {
+                        *ep == crash_epoch
+                            && *ev_t >= t_us
+                            && next_t.is_none_or(|nt| *ev_t <= nt)
+                            && ino.is_some()
+                    })
+                    .and_then(|(_, _, ino)| *ino)
+            } else {
+                entries
+                    .iter()
+                    .rev()
+                    .find(|(ev_t, ep, ino)| *ep == crash_epoch && *ev_t <= t_us && ino.is_some())
+                    .and_then(|(_, _, ino)| *ino)
+            }
+        });
+
+        let mut durable_us: Option<u64> = None;
+        if let Some(ino) = staged_ino {
+            let file_fsync_t = disk.inodes.get(&ino).and_then(|ri| {
+                ri.fsync_milestones
+                    .iter()
+                    .find(|(sz, _, ep)| *ep == crash_epoch && *sz > 0)
+                    .map(|(_, ft, _)| *ft)
+            });
+            let dir_pub_t = disk
+                .pub_snapshots
+                .iter()
+                .find(|ps| {
+                    ps.crash_epoch == crash_epoch
+                        && ps.root_durable_entries.get(nodes_conf_name) == Some(&ino)
+                })
+                .map(|ps| ps.t_us);
+            if let (Some(ft), Some(pt)) = (file_fsync_t, dir_pub_t) {
+                durable_us = Some(ft.max(pt));
+            }
+        } else if !use_bio && !do_fsync && crash_epoch > 0 {
+            // Boot-time observation of an already-durable `nodes.conf` loaded from disk.
+            let prev_had_nodes_conf = disk.checkpoints.iter().any(|cp| {
+                cp.crash_epoch_before + 1 == crash_epoch
+                    && cp.durable_files.contains_key(nodes_conf_name)
+            });
+            if prev_had_nodes_conf {
+                durable_us = Some(t_us);
+            }
+        }
+        out[idx].durable_us = durable_us;
+    }
+    out
 }
 
 fn parse_copy_dst(src_db: DbId, args: &[ByteStr]) -> Option<(DbId, Vec<u8>)> {

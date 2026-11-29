@@ -687,21 +687,27 @@ impl ReplicationLineageDag {
         self.eu_offsets.get(eu_id).cloned()
     }
 
-    /// Returns `true` iff `replid` was established by a primary `Boot`, `RoleChange`, or write.
+    /// Returns `true` iff `replid` was established by a primary `Boot`, `RoleChange`, write,
+    /// or reachable primary `INFO replication` sample (e.g. Q1 `createReplicationBacklog()`
+    /// replid change on a quiet primary that only emitted non-mutating `PING` heartbeats).
     pub fn is_valid_primary_replid(&self, replid: &str) -> bool {
-        !replid.is_empty() && replid != ZERO_REPLID && self.segments.contains_key(replid)
+        !replid.is_empty()
+            && replid != ZERO_REPLID
+            && (self.segments.contains_key(replid)
+                || self.max_sample_offset_by_replid.contains_key(replid))
     }
 
     /// Returns the highest known primary replication offset for `replid`, incorporating both
     /// primary trace records and reachable primary `INFO replication` samples (`PING` bytes).
     pub fn max_known_primary_offset(&self, replid: &str) -> Option<i64> {
-        let seg = self.segments.get(replid)?;
-        let sample_max = self
-            .max_sample_offset_by_replid
-            .get(replid)
-            .copied()
-            .unwrap_or(seg.end_offset);
-        Some(seg.end_offset.max(sample_max))
+        let seg_off = self.segments.get(replid).map(|s| s.end_offset);
+        let sample_off = self.max_sample_offset_by_replid.get(replid).copied();
+        match (seg_off, sample_off) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Resolves all primary `ExecutionUnitId`s whose propagated replication anchor ended at
@@ -992,6 +998,7 @@ mod tests {
             boots,
             role_changes,
             repl_syncs: vec![],
+            cluster_configs: vec![],
             units,
             eu_by_id,
             states: vec![KvState::empty()],
@@ -1511,5 +1518,64 @@ mod tests {
         );
         assert!(!dag_missing.is_offset_durable_on("n2", "repl-2", 200, 210));
         assert_eq!(dag_missing.durable_repl_offset_at("n2", 210), None);
+    }
+
+    #[test]
+    fn primary_info_sample_registers_quiet_q1_backlog_replid_but_ignores_replicas() {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "n3".into(),
+            mk_timeline(
+                "n3",
+                vec![BootRecord {
+                    boot_id: 1,
+                    t_us: 50,
+                    wall_ms: 1_000_050,
+                    mode: BootMode::Empty,
+                    run_id: "run-1-n3".into(),
+                    role: NodeRole::Primary,
+                    aof_state: TraceAofState::On,
+                    replid: "boot-replid".into(),
+                    repl_offset: 0,
+                    replid2: ZERO_REPLID.into(),
+                    second_replid_offset: -1,
+                    aof_base_file: None,
+                    aof_incr_files: vec![],
+                    crash_before: None,
+                    end_t_us: None,
+                    start_state: KvState::empty(),
+                }],
+                vec![],
+                vec![],
+            ),
+        );
+        let mk_sample = |node_id: &str, role: &str, replid: &str, off: &str| NodeSampleRecord {
+            seq: 1,
+            node_id: node_id.to_owned(),
+            invoke_us: 100,
+            t_us: 101,
+            reachable: true,
+            error: None,
+            fields: BTreeMap::from([
+                ("role".to_owned(), role.to_owned()),
+                ("master_replid".to_owned(), replid.to_owned()),
+                ("master_repl_offset".to_owned(), off.to_owned()),
+            ]),
+        };
+        let mut samples = BTreeMap::new();
+        samples.insert(
+            "n3".into(),
+            vec![mk_sample("n3", "master", "q1-backlog-replid", "70")],
+        );
+        samples.insert(
+            "n6".into(),
+            vec![mk_sample("n6", "slave", "replica-only-replid", "999")],
+        );
+
+        let dag = ReplicationLineageDag::build_with_samples(&nodes, &samples);
+        assert!(dag.is_valid_primary_replid("q1-backlog-replid"));
+        assert_eq!(dag.max_known_primary_offset("q1-backlog-replid"), Some(70));
+        assert!(!dag.is_valid_primary_replid("replica-only-replid"));
+        assert_eq!(dag.max_known_primary_offset("replica-only-replid"), None);
     }
 }

@@ -61,6 +61,8 @@ pub enum FaultClass {
     ForceFullresync,
     /// Series 2: coordinated lossless failover (`FAILOVER TO <replica>`) exercising role change.
     RolePromotion,
+    /// Series 3: atomic online slot migration (`CLUSTER MIGRATESLOTS`).
+    SlotMigration,
 }
 
 /// Declarative administrative action template attached to a [`FeatureWorkloadProfile`].
@@ -160,6 +162,13 @@ pub struct FeatureWorkloadProfile {
     /// `Invalid object type: 242`) as well as pre-PR-#5365 Stock Bug 1 (`src/bgiteration.c:1514`).
     #[serde(default)]
     pub allow_forkless_socket_close_assert_bug: bool,
+    /// Opt-in flag allowing `BGSAVE` / `RdbOnly` / disk-backed `FULLRESYNC` (`fsyncFileDir("dump.rdb")`)
+    /// in Cluster mode, which hits upstream Valkey 9.2.0 Bug #12 (`src/cluster_legacy.c:1152-1195`:
+    /// routine gossip `clusterSaveConfig(do_fsync=false)` renames an unfsynced `nodes.conf.tmp-*`
+    /// inode over durable `nodes.conf`; any subsequent `fsync_dir(".")` from `dump.rdb` publishes
+    /// the 0-byte-durable inode, annihilating `nodes.conf` to 0 bytes on power loss).
+    #[serde(default)]
+    pub allow_nodes_conf_nonfsync_rename_bug: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
