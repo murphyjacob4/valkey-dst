@@ -100,10 +100,6 @@ pub fn compute_pairwise_matrix(
     }
     if profile.topology_mode == dst_schema::TopologyMode::Cluster {
         fclasses.remove(&FaultClass::ForceFullresync);
-        if !profile.allow_nodes_conf_nonfsync_rename_bug {
-            fclasses.remove(&FaultClass::BackgroundSave);
-            fclasses.remove(&FaultClass::CrashUnsyncedPrefix);
-        }
         let counts = crate::profile::effective_node_counts(profile);
         if !counts.contains(&6) {
             fclasses.remove(&FaultClass::RolePromotion);

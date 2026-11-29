@@ -2,14 +2,15 @@
 // All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
 
-//! Unit and adversarial guardrail tests for the opt-in `cluster_v2` strict oracle plugin and
+//! Unit and adversarial guardrail tests for the built-in safe Valkey Cluster invariants
+//! (`NoPartitionedRebootWrites`, `NoSplitBrainWrites`, `CrossFailoverDurability`,
+//! `ClusterReadMonotonicity`, `ClusterReplicaConvergence`, `ClusterGossipConvergence`) and
 //! Cluster oracle edge-case fixes.
 
 use dst_oracle::durability::reconstruct_nodes;
+use dst_oracle::invariants::stock_invariants;
 use dst_oracle::lineage::ReplicationLineageDag;
-use dst_oracle::{
-    check_run_dir, default_plugin_registry, OracleConfig, OracleError, CLUSTER_V2_PLUGIN_ID,
-};
+use dst_oracle::{check_run_dir, OracleConfig, PluginRegistry};
 use dst_schema::{
     BootMode, BootstrapSpec, ByteStr, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
     ClientTrackingMode, ExplicitOpStep, ExplicitWorkerScript, FaultSchedule, InitialRole,
@@ -45,21 +46,83 @@ fn write_jsonl<T: Serialize>(path: &Path, rows: &[T]) {
     }
 }
 
-fn cluster_v2_cfg() -> OracleConfig {
-    OracleConfig {
-        valkey_bin_dir: None,
-        preload_shim_dir: None,
-        verify_snapshots: false,
-        enabled_plugins: vec![CLUSTER_V2_PLUGIN_ID.to_owned()],
-    }
-}
-
 fn stock_cfg() -> OracleConfig {
     OracleConfig {
         valkey_bin_dir: None,
         preload_shim_dir: None,
         verify_snapshots: false,
         enabled_plugins: vec![],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ok_read_op(
+    op_id: u64,
+    node_id: &str,
+    conn_id: &str,
+    wire_seq: u64,
+    invoke_us: u64,
+    complete_us: u64,
+    argv: &[&str],
+    reply: RespValue,
+) -> ClientHistoryRecord {
+    let slot = argv
+        .get(1)
+        .map(|k| dst_oracle::kv_model::key_hash_slot(k.as_bytes()));
+    ClientHistoryRecord {
+        op_id,
+        attempt: 1,
+        worker_id: 0,
+        pipe_id: None,
+        conn_id: conn_id.to_owned(),
+        wire_seq: Some(wire_seq),
+        slot,
+        target_node: node_id.to_owned(),
+        db: 0,
+        cmd: ByteStr::from(argv[0]),
+        args: argv.iter().skip(1).map(|s| ByteStr::from(*s)).collect(),
+        sub_ops: None,
+        invoke_us,
+        complete_us: Some(complete_us),
+        disconnect_us: None,
+        outcome: ClientOutcome::Ok,
+        reply: Some(reply),
+        error: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unknown_write_op(
+    op_id: u64,
+    node_id: &str,
+    conn_id: &str,
+    wire_seq: u64,
+    invoke_us: u64,
+    disconnect_us: u64,
+    argv: &[&str],
+) -> ClientHistoryRecord {
+    let slot = argv
+        .get(1)
+        .map(|k| dst_oracle::kv_model::key_hash_slot(k.as_bytes()));
+    ClientHistoryRecord {
+        op_id,
+        attempt: 1,
+        worker_id: 0,
+        pipe_id: None,
+        conn_id: conn_id.to_owned(),
+        wire_seq: Some(wire_seq),
+        slot,
+        target_node: node_id.to_owned(),
+        db: 0,
+        cmd: ByteStr::from(argv[0]),
+        args: argv.iter().skip(1).map(|s| ByteStr::from(*s)).collect(),
+        sub_ops: None,
+        invoke_us,
+        complete_us: None,
+        disconnect_us: Some(disconnect_us),
+        outcome: ClientOutcome::Unknown,
+        reply: None,
+        error: Some("timeout".to_owned()),
     }
 }
 
@@ -416,33 +479,24 @@ fn partition_heal(
 }
 
 #[test]
-fn default_plugin_registry_resolves_cluster_v2_and_rejects_unknown() {
-    let reg = default_plugin_registry();
-    let resolved = reg
-        .resolve(&[CLUSTER_V2_PLUGIN_ID.to_owned()])
-        .expect("cluster_v2 must be registered");
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].plugin_id(), "cluster_v2");
-    let inv_names: Vec<&str> = resolved[0]
-        .invariants()
-        .into_iter()
-        .map(|i| i.name())
-        .collect();
-    assert_eq!(
-        inv_names,
-        vec![
-            "NoPartitionedRebootWrites",
-            "NoSplitBrainWrites",
-            "CrossFailoverDurability",
-            "ClusterReplicaConvergence",
-            "ClusterGossipConvergence",
-        ]
-    );
-    let err = reg
-        .resolve(&["nonexistent_plugin".to_owned()])
-        .err()
-        .expect("unknown plugin must fail");
-    assert!(matches!(err, OracleError::UnknownPlugin(id) if id == "nonexistent_plugin"));
+fn stock_invariants_include_all_nine_safe_cluster_invariants() {
+    let inv_names: Vec<&str> = stock_invariants().into_iter().map(|i| i.name()).collect();
+    for expected in [
+        "ClusterConfigDurability",
+        "ClusterSlotConsistency",
+        "SlotMigrationIntegrity",
+        "NoPartitionedRebootWrites",
+        "NoSplitBrainWrites",
+        "CrossFailoverDurability",
+        "ClusterReadMonotonicity",
+        "ClusterReplicaConvergence",
+        "ClusterGossipConvergence",
+    ] {
+        assert!(
+            inv_names.contains(&expected),
+            "missing built-in safe-cluster invariant `{expected}` in stock_invariants()"
+        );
+    }
 }
 
 const KEY_N1_A: &str = "{b}:k1"; // "b" hashes to slot 3300 (in [0, 5460])
@@ -581,7 +635,7 @@ fn cluster_v2_clean_run_passes_all_five_invariants() {
         ],
     );
 
-    let report = check_run_dir(dir.path(), &cluster_v2_cfg(), &default_plugin_registry()).unwrap();
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
     assert!(
         report.ok,
         "clean Cluster v2 run must pass, got: {:?}",
@@ -716,7 +770,7 @@ fn no_partitioned_reboot_writes_flags_isolated_cluster_state_ok_and_acked_write(
         ],
     );
 
-    let report = check_run_dir(dir.path(), &cluster_v2_cfg(), &default_plugin_registry()).unwrap();
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
     let v: Vec<_> = report
         .violations
         .iter()
@@ -729,7 +783,7 @@ fn no_partitioned_reboot_writes_flags_isolated_cluster_state_ok_and_acked_write(
         report.violations
     );
     assert_eq!(
-        report.reachability.get("cluster_v2_partitioned_reboots"),
+        report.reachability.get("cluster_partitioned_reboots"),
         Some(&1)
     );
 }
@@ -858,7 +912,7 @@ fn no_partitioned_reboot_writes_allows_writes_after_heal() {
         ],
     );
 
-    let report = check_run_dir(dir.path(), &cluster_v2_cfg(), &default_plugin_registry()).unwrap();
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
     assert!(
         report.ok,
         "properly fenced reboot that waits for heal must pass, got: {:?}",
@@ -1114,7 +1168,7 @@ fn no_split_brain_and_cross_failover_durability_catch_dual_primary_and_lost_writ
         ],
     );
 
-    let report = check_run_dir(dir.path(), &cluster_v2_cfg(), &default_plugin_registry()).unwrap();
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
     let split_reasons: Vec<&str> = report
         .violations
         .iter()
@@ -1271,7 +1325,7 @@ fn replica_and_gossip_convergence_flag_post_quiesce_divergence() {
         ],
     );
 
-    let report = check_run_dir(dir.path(), &cluster_v2_cfg(), &default_plugin_registry()).unwrap();
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
     assert!(
         report
             .violations
@@ -1384,6 +1438,18 @@ fn edge_case_fixes_replica_config_epoch_and_peer_corroborated_unlink_and_quiet_l
                 0,
                 vec![],
             ),
+            // Replica n1 converges to primary n2's state after reboot.
+            mutate_rec(
+                "n1",
+                2,
+                3,
+                3_050_000,
+                MutateCause::Repl,
+                None,
+                None,
+                &["SET", k_mig, "v_mig"],
+                None,
+            ),
         ],
     );
     write_jsonl(
@@ -1470,10 +1536,640 @@ fn edge_case_fixes_replica_config_epoch_and_peer_corroborated_unlink_and_quiet_l
     let loaded = dst_oracle::loader::load_run_dir(dir.path()).unwrap();
     let _ = reconstruct_nodes(&loaded, &dst_oracle::clock::ClockModel::default(), &[]);
 
-    let report = check_run_dir(dir.path(), &stock_cfg(), &default_plugin_registry()).unwrap();
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
     assert!(
         report.ok,
         "replica configEpoch=0 reboot and peer-corroborated UNLINK must pass cleanly, got: {:?}",
+        report.violations
+    );
+}
+
+const KEY_N1_C: &str = "{b}:k3"; // same hash tag -> slot 3300 (in [0, 5460])
+
+#[test]
+fn cluster_read_monotonicity_catches_stale_failover_ryw_and_non_monotonic_read() {
+    let dir = TempDir::new().unwrap();
+    build_cluster_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None),
+            ("n2", InitialRole::Primary, None),
+            ("n3", InitialRole::Primary, None),
+            ("n4", InitialRole::Replica, Some("n1")),
+        ],
+    );
+
+    // 1. Before failover, n1 seeds KEY_N1_A="v0", KEY_N1_B="alive", KEY_N1_C="old" (all replicated to n4).
+    // 2. Before failover, n1 executes:
+    //    - Acked SET KEY_N1_A "v1" (missed by n4!) -> Part A stale read on n4
+    //    - Acked DEL KEY_N1_B (missed by n4!) -> Part A delete resurrection read on n4
+    //    - Unknown-outcome SET KEY_N1_C "fresh", then GET KEY_N1_C -> "fresh" on n1 (R1)
+    // 3. n4 promotes at t=3_000_000 WITHOUT those 3 writes.
+    // 4. Client reads KEY_N1_A -> "v0", KEY_N1_B -> "alive", and KEY_N1_C -> "old" (R2) on n4!
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1),
+            cc_rec(
+                "n1",
+                1,
+                2,
+                110_000,
+                CID_1,
+                NodeRole::Primary,
+                None,
+                3,
+                1,
+                vec![(0, 5460)],
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                3,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                &["SET", KEY_N1_A, "v0"],
+                Some((REPLID_1, 30)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                4,
+                1_050_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(2),
+                &["SET", KEY_N1_B, "alive"],
+                Some((REPLID_1, 60)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                5,
+                1_100_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(3),
+                &["SET", KEY_N1_C, "old"],
+                Some((REPLID_1, 90)),
+            ),
+            // Unreplicated writes on n1 before failover:
+            mutate_rec(
+                "n1",
+                1,
+                6,
+                2_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(4),
+                &["SET", KEY_N1_A, "v1"],
+                Some((REPLID_1, 130)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                7,
+                2_100_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(5),
+                &["DEL", KEY_N1_B],
+                Some((REPLID_1, 160)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                8,
+                2_200_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(6),
+                &["SET", KEY_N1_C, "fresh"],
+                Some((REPLID_1, 200)),
+            ),
+            // Later n1 demotes to replica of n4.
+            cc_rec(
+                "n1",
+                1,
+                9,
+                6_000_000,
+                CID_1,
+                NodeRole::Replica,
+                Some(CID_4),
+                4,
+                0,
+                vec![],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n2",
+                1,
+                2,
+                110_000,
+                CID_2,
+                NodeRole::Primary,
+                None,
+                3,
+                2,
+                vec![(5461, 10922)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n3/node_trace.jsonl"),
+        &[
+            boot_rec("n3", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n3",
+                1,
+                2,
+                110_000,
+                CID_3,
+                NodeRole::Primary,
+                None,
+                3,
+                3,
+                vec![(10923, 16383)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n4/node_trace.jsonl"),
+        &[
+            boot_rec("n4", 1, 1, 100_000, NodeRole::Replica, REPLID_1),
+            cc_rec(
+                "n4",
+                1,
+                2,
+                110_000,
+                CID_4,
+                NodeRole::Replica,
+                Some(CID_1),
+                3,
+                0,
+                vec![],
+            ),
+            mutate_rec(
+                "n4",
+                1,
+                3,
+                1_010_000,
+                MutateCause::Repl,
+                None,
+                None,
+                &["SET", KEY_N1_A, "v0"],
+                Some((REPLID_1, 30)),
+            ),
+            mutate_rec(
+                "n4",
+                1,
+                4,
+                1_060_000,
+                MutateCause::Repl,
+                None,
+                None,
+                &["SET", KEY_N1_B, "alive"],
+                Some((REPLID_1, 60)),
+            ),
+            mutate_rec(
+                "n4",
+                1,
+                5,
+                1_110_000,
+                MutateCause::Repl,
+                None,
+                None,
+                &["SET", KEY_N1_C, "old"],
+                Some((REPLID_1, 90)),
+            ),
+            NodeTraceRecord {
+                node_id: "n4".to_owned(),
+                boot_id: 1,
+                seq: 6,
+                t_us: 3_000_000,
+                wall_ms: 1_003_000,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::RoleChange {
+                    role: NodeRole::Primary,
+                    replid: REPLID_4.to_owned(),
+                    repl_offset: 90,
+                    replid2: REPLID_1.to_owned(),
+                    second_replid_offset: 91,
+                    primary_host: None,
+                    primary_port: None,
+                }),
+            },
+            cc_rec(
+                "n4",
+                1,
+                7,
+                3_010_000,
+                CID_4,
+                NodeRole::Primary,
+                None,
+                4,
+                4,
+                vec![(0, 5460)],
+            ),
+        ],
+    );
+
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_client_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                990_000,
+                1_005_000,
+                &["SET", KEY_N1_A, "v0"],
+            ),
+            ok_client_op(
+                2,
+                "n1",
+                "c1",
+                2,
+                1_040_000,
+                1_055_000,
+                &["SET", KEY_N1_B, "alive"],
+            ),
+            ok_client_op(
+                3,
+                "n1",
+                "c1",
+                3,
+                1_090_000,
+                1_105_000,
+                &["SET", KEY_N1_C, "old"],
+            ),
+            ok_client_op(
+                4,
+                "n1",
+                "c1",
+                4,
+                1_990_000,
+                2_005_000,
+                &["SET", KEY_N1_A, "v1"],
+            ),
+            ok_client_op(5, "n1", "c1", 5, 2_090_000, 2_105_000, &["DEL", KEY_N1_B]),
+            // Unknown write on KEY_N1_C (timed out at 2_220_000), followed by R1 reading "fresh" on n1!
+            unknown_write_op(
+                6,
+                "n1",
+                "c1",
+                6,
+                2_190_000,
+                2_220_000,
+                &["SET", KEY_N1_C, "fresh"],
+            ),
+            ok_read_op(
+                7,
+                "n1",
+                "c1_r",
+                1,
+                2_300_000,
+                2_310_000,
+                &["GET", KEY_N1_C],
+                RespValue::Bulk {
+                    val: ByteStr::from("fresh"),
+                },
+            ),
+            // Post-failover stale reads on promoted primary n4:
+            ok_read_op(
+                8,
+                "n4",
+                "c4",
+                1,
+                3_200_000,
+                3_210_000,
+                &["GET", KEY_N1_A],
+                RespValue::Bulk {
+                    val: ByteStr::from("v0"),
+                },
+            ),
+            ok_read_op(
+                9,
+                "n4",
+                "c4",
+                2,
+                3_250_000,
+                3_260_000,
+                &["GET", KEY_N1_B],
+                RespValue::Bulk {
+                    val: ByteStr::from("alive"),
+                },
+            ),
+            ok_read_op(
+                10,
+                "n4",
+                "c4",
+                3,
+                3_300_000,
+                3_310_000,
+                &["GET", KEY_N1_C],
+                RespValue::Bulk {
+                    val: ByteStr::from("old"),
+                },
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            cluster_sample(1, "n1", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(2, "n2", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(3, "n3", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(4, "n4", 8_500_000, "ok", "4", "16384", "0"),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    let mono_kinds: Vec<&str> = report
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "ClusterReadMonotonicity")
+        .filter_map(|v| v.evidence.get("kind").and_then(|k| k.as_str()))
+        .collect();
+    assert!(
+        mono_kinds.contains(&"cross_node_stale_read_after_write"),
+        "expected cross_node_stale_read_after_write, got {mono_kinds:?}"
+    );
+    assert!(
+        mono_kinds.contains(&"cross_node_non_monotonic_read"),
+        "expected cross_node_non_monotonic_read, got {mono_kinds:?}"
+    );
+    let ryw_v = report
+        .violations
+        .iter()
+        .find(|v| {
+            v.invariant == "ClusterReadMonotonicity"
+                && v.evidence.get("kind").and_then(|k| k.as_str())
+                    == Some("cross_node_stale_read_after_write")
+        })
+        .unwrap();
+    assert_eq!(
+        ryw_v
+            .evidence
+            .get("stale_read_count")
+            .and_then(|n| n.as_u64()),
+        Some(2),
+        "expected both stale GET KEY_N1_A and resurrected GET KEY_N1_B counted"
+    );
+}
+
+#[test]
+fn cluster_read_monotonicity_passes_clean_failover_and_overlapping_exists() {
+    let dir = TempDir::new().unwrap();
+    build_cluster_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None),
+            ("n2", InitialRole::Primary, None),
+            ("n3", InitialRole::Primary, None),
+            ("n4", InitialRole::Replica, Some("n1")),
+        ],
+    );
+
+    // Clean quorum failover: n1 writes KEY_N1_A="v0" then "v1"; n4 replicates BOTH before
+    // promoting; post-failover GET returns "v1" and EXISTS overlapping repl returns 1 -> PASS!
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1),
+            cc_rec(
+                "n1",
+                1,
+                2,
+                110_000,
+                CID_1,
+                NodeRole::Primary,
+                None,
+                3,
+                1,
+                vec![(0, 5460)],
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                3,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                &["SET", KEY_N1_A, "v0"],
+                Some((REPLID_1, 40)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                4,
+                2_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(2),
+                &["SET", KEY_N1_A, "v1"],
+                Some((REPLID_1, 80)),
+            ),
+            cc_rec(
+                "n1",
+                1,
+                5,
+                6_000_000,
+                CID_1,
+                NodeRole::Replica,
+                Some(CID_4),
+                4,
+                0,
+                vec![],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n2",
+                1,
+                2,
+                110_000,
+                CID_2,
+                NodeRole::Primary,
+                None,
+                3,
+                2,
+                vec![(5461, 10922)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n3/node_trace.jsonl"),
+        &[
+            boot_rec("n3", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n3",
+                1,
+                2,
+                110_000,
+                CID_3,
+                NodeRole::Primary,
+                None,
+                3,
+                3,
+                vec![(10923, 16383)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n4/node_trace.jsonl"),
+        &[
+            boot_rec("n4", 1, 1, 100_000, NodeRole::Replica, REPLID_1),
+            cc_rec(
+                "n4",
+                1,
+                2,
+                110_000,
+                CID_4,
+                NodeRole::Replica,
+                Some(CID_1),
+                3,
+                0,
+                vec![],
+            ),
+            mutate_rec(
+                "n4",
+                1,
+                3,
+                1_010_000,
+                MutateCause::Repl,
+                None,
+                None,
+                &["SET", KEY_N1_A, "v0"],
+                Some((REPLID_1, 40)),
+            ),
+            mutate_rec(
+                "n4",
+                1,
+                4,
+                2_020_000,
+                MutateCause::Repl,
+                None,
+                None,
+                &["SET", KEY_N1_A, "v1"],
+                Some((REPLID_1, 80)),
+            ),
+            NodeTraceRecord {
+                node_id: "n4".to_owned(),
+                boot_id: 1,
+                seq: 5,
+                t_us: 3_000_000,
+                wall_ms: 1_003_000,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::RoleChange {
+                    role: NodeRole::Primary,
+                    replid: REPLID_4.to_owned(),
+                    repl_offset: 80,
+                    replid2: REPLID_1.to_owned(),
+                    second_replid_offset: 81,
+                    primary_host: None,
+                    primary_port: None,
+                }),
+            },
+            cc_rec(
+                "n4",
+                1,
+                6,
+                3_010_000,
+                CID_4,
+                NodeRole::Primary,
+                None,
+                4,
+                4,
+                vec![(0, 5460)],
+            ),
+        ],
+    );
+
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_client_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                990_000,
+                1_005_000,
+                &["SET", KEY_N1_A, "v0"],
+            ),
+            ok_client_op(
+                2,
+                "n1",
+                "c1",
+                2,
+                1_990_000,
+                2_005_000,
+                &["SET", KEY_N1_A, "v1"],
+            ),
+            ok_read_op(
+                3,
+                "n1",
+                "c1_r",
+                1,
+                2_010_000,
+                2_015_000,
+                &["GET", KEY_N1_A],
+                RespValue::Bulk {
+                    val: ByteStr::from("v1"),
+                },
+            ),
+            // EXISTS overlapping n4's replication of "v1" at 2_020_000 must NOT false-positive!
+            ok_read_op(
+                4,
+                "n4",
+                "c4",
+                1,
+                2_016_000,
+                2_030_000,
+                &["EXISTS", KEY_N1_A],
+                RespValue::Int { val: 1 },
+            ),
+            // Post-failover GET on n4 returns "v1" -> clean!
+            ok_read_op(
+                5,
+                "n4",
+                "c4",
+                2,
+                3_200_000,
+                3_210_000,
+                &["GET", KEY_N1_A],
+                RespValue::Bulk {
+                    val: ByteStr::from("v1"),
+                },
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            cluster_sample(1, "n1", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(2, "n2", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(3, "n3", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(4, "n4", 8_500_000, "ok", "4", "16384", "0"),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report.ok,
+        "clean failover and overlapping EXISTS must pass all 9 cluster invariants, got: {:?}",
         report.violations
     );
 }

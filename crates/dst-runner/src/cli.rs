@@ -66,8 +66,8 @@ Subcommands (flag aliases shown in parentheses):
       (alias: --neg-controls ...)
   regressions [--regression <name>] [--expect-violation <inv>]*
       (aliases: --regressions, --regression <name> ...)
-  cluster-suite [--mode conformance|neg-controls|regressions|all] [--only <id>] [--out-dir <dir>]
-      Run the optional Valkey Cluster / Cluster v2 conformance suite under `suites/cluster/`
+  cluster-suite [--mode conformance|neg-controls|all] [--neg-controls] [--only <id>] [--out-dir <dir>]
+      Run the optional safe-cluster conformance suite under `suites/cluster/`
       (alias: --cluster-suite ...)
   minimise (--run-dir <dir> | --bundle <path.json>) --out-dir <dir>
       [--jobs <J>] [--no-shrink-ops] [--max-evals <N>]
@@ -152,7 +152,6 @@ pub enum ClusterSuiteMode {
     #[default]
     Conformance,
     NegControls,
-    Regressions,
     All,
 }
 
@@ -932,10 +931,9 @@ fn parse_cluster_suite_mode(raw: &str) -> Result<ClusterSuiteMode, String> {
     match raw {
         "conformance" => Ok(ClusterSuiteMode::Conformance),
         "neg-controls" | "neg_controls" => Ok(ClusterSuiteMode::NegControls),
-        "regressions" => Ok(ClusterSuiteMode::Regressions),
         "all" => Ok(ClusterSuiteMode::All),
         _ => Err(format!(
-            "invalid `--mode` value `{raw}` for `cluster-suite` (expected `conformance`, `neg-controls`, `regressions`, or `all`)"
+            "invalid `--mode` value `{raw}` for `cluster-suite` (expected `conformance`, `neg-controls`, or `all`)"
         )),
     }
 }
@@ -953,6 +951,9 @@ fn parse_cluster_suite_args(args: &[OsString]) -> Result<CliCommand, String> {
             }
             Some(s) if s.starts_with("--mode=") => {
                 mode = parse_cluster_suite_mode(&s["--mode=".len()..])?;
+            }
+            Some("--neg-controls") => {
+                mode = ClusterSuiteMode::NegControls;
             }
             Some("--only") => {
                 only = Some(take_str(args, &mut i, "--only")?);
@@ -2177,14 +2178,6 @@ fn cmd_cluster_suite(
                 false,
             )?;
         }
-        ClusterSuiteMode::Regressions => {
-            run_section(
-                "cluster-regression",
-                paths.list_cluster_regression_bundles()?,
-                false,
-                false,
-            )?;
-        }
         ClusterSuiteMode::All => {
             run_section(
                 "cluster-conformance",
@@ -2198,16 +2191,10 @@ fn cmd_cluster_suite(
                 true,
                 false,
             )?;
-            run_section(
-                "cluster-regression",
-                paths.list_cluster_regression_bundles()?,
-                false,
-                false,
-            )?;
             if total == 0 {
                 if let Some(filter) = only {
                     return Err(format!(
-                        "no cluster suite bundle matched `{filter}` across conformance/neg-controls/regressions"
+                        "no cluster suite bundle matched `{filter}` across conformance/neg-controls"
                     ));
                 }
             }
@@ -2217,7 +2204,6 @@ fn cmd_cluster_suite(
     let mode_name = match mode {
         ClusterSuiteMode::Conformance => "conformance",
         ClusterSuiteMode::NegControls => "neg-controls",
-        ClusterSuiteMode::Regressions => "regressions",
         ClusterSuiteMode::All => "all",
     };
     println!("cluster-suite ({mode_name}): {passed_count}/{total} passed, {failed_count} failed");
@@ -2683,17 +2669,27 @@ mod tests {
             "--cluster-suite",
             "--mode=all",
             "--only",
-            "cv2_no_partitioned_reboot_writes",
+            "cluster_no_partitioned_reboot_writes",
             "--out-dir",
-            "/tmp/cv2-out",
+            "/tmp/cluster-out",
         ]))
         .unwrap();
         assert_eq!(
             cs_alias.command,
             CliCommand::ClusterSuite {
                 mode: ClusterSuiteMode::All,
-                only: Some("cv2_no_partitioned_reboot_writes".to_owned()),
-                out_dir: Some(PathBuf::from("/tmp/cv2-out")),
+                only: Some("cluster_no_partitioned_reboot_writes".to_owned()),
+                out_dir: Some(PathBuf::from("/tmp/cluster-out")),
+            }
+        );
+
+        let cs_neg = parse_args(&os_args(&["cluster-suite", "--neg-controls"])).unwrap();
+        assert_eq!(
+            cs_neg.command,
+            CliCommand::ClusterSuite {
+                mode: ClusterSuiteMode::NegControls,
+                only: None,
+                out_dir: None,
             }
         );
     }

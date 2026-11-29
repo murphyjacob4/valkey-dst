@@ -194,7 +194,7 @@ pub fn load_profile_from_file(path: &Path) -> Result<FeatureWorkloadProfile, Str
 
 /// Returns one of the built-in profiles (`"smoke"`, `"aof_crash"`, `"rdb_crash"`,
 /// `"hybrid_crash"`, `"persistence_single"`, `"replication_async"`, `"replication_waitaof"`,
-/// `"cluster_failover"`, or `"cluster_migrateslots"`).
+/// or `"cluster"`).
 pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
     match name {
         "smoke" => Ok(FeatureWorkloadProfile {
@@ -233,7 +233,6 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "aof_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "aof_crash".to_owned(),
@@ -276,7 +275,6 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "rdb_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "rdb_crash".to_owned(),
@@ -315,7 +313,6 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "hybrid_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "hybrid_crash".to_owned(),
@@ -343,7 +340,6 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "persistence_single" => Ok(FeatureWorkloadProfile {
             profile_id: "persistence_single".to_owned(),
@@ -368,7 +364,6 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "replication_async" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_async".to_owned(),
@@ -398,7 +393,6 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
         "replication_waitaof" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_waitaof".to_owned(),
@@ -427,102 +421,14 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: false,
         }),
-        "cluster_failover" => Ok(FeatureWorkloadProfile {
-            profile_id: "cluster_failover".to_owned(),
-            description: "6-node (3P+3R) Valkey Cluster swarm sweep exercising automatic and manual failover, cluster-bus and data-port partitions, nodes.conf crash durability, and multi-shard persistence.".to_owned(),
-            topology_mode: TopologyMode::Cluster,
-            node_count_choices: vec![6],
-            enable_wait_commands: false,
-            plugins: Vec::new(),
-            persistence_modes: vec![
-                PersistenceMode::AofAlways,
-                PersistenceMode::AofEverysec,
-                PersistenceMode::HybridAofRdb,
-            ],
-            fault_classes: vec![
-                FaultClass::DiskStall,
-                FaultClass::DiskDelay,
-                FaultClass::DiskErrno,
-                FaultClass::CrashDrop,
-                FaultClass::CrashLand,
-                FaultClass::ProcessPause,
-                FaultClass::ClockJump,
-                FaultClass::ClockSkew,
-                FaultClass::BackgroundRewrite,
-                FaultClass::ClientChurn,
-                FaultClass::PartitionSym,
-                FaultClass::PartitionAsym,
-                FaultClass::RolePromotion,
-            ],
-            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
-            server_conf_overrides: BTreeMap::new(),
-            extra_info_sections: vec!["cluster_info".to_owned()],
-            extra_command_templates: Vec::new(),
-            extra_director_actions: Vec::new(),
-            allow_fsync_dir_eio_during_bgrewrite: false,
-            allow_io_threads_fsync_always_bug: false,
-            allow_manifest_stat_eio_bug: false,
-            allow_aof_off_rewrite_stale_incr_bug: false,
-            allow_resp_aof_stream_pel_loss_bug: false,
-            allow_everysec_fsync_discard_dirty_bug: false,
-            allow_everysec_bgrewrite_torn_incr_bug: false,
-            allow_everysec_fsync_misconf_deadlock_bug: false,
-            allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: false,
-        }),
-        "cluster_migrateslots" => Ok(FeatureWorkloadProfile {
-            profile_id: "cluster_migrateslots".to_owned(),
-            description: "3- and 6-node Valkey Cluster swarm sweep combining online CLUSTER MIGRATESLOTS with mid-migration crashes, data/bus partitions, failover, and nodes.conf/AOF/RDB persistence faults.".to_owned(),
+        "cluster" => Ok(FeatureWorkloadProfile {
+            profile_id: "cluster".to_owned(),
+            description: "Unified strict optional Valkey Cluster sweep across 3- and 6-node topologies exercising failover, partitions, online CLUSTER MIGRATESLOTS, and full crash/disk/AOF/RDB faults under all safe-cluster invariants (expected to fail on stock gossip Cluster v1 and pass on safe Cluster v2).".to_owned(),
             topology_mode: TopologyMode::Cluster,
             node_count_choices: DEFAULT_CLUSTER_NODE_COUNTS.to_vec(),
             enable_wait_commands: false,
             plugins: Vec::new(),
-            persistence_modes: vec![
-                PersistenceMode::AofAlways,
-                PersistenceMode::AofEverysec,
-                PersistenceMode::HybridAofRdb,
-            ],
-            fault_classes: vec![
-                FaultClass::DiskStall,
-                FaultClass::DiskDelay,
-                FaultClass::DiskErrno,
-                FaultClass::CrashDrop,
-                FaultClass::CrashLand,
-                FaultClass::ProcessPause,
-                FaultClass::ClockJump,
-                FaultClass::ClockSkew,
-                FaultClass::BackgroundRewrite,
-                FaultClass::ClientChurn,
-                FaultClass::PartitionSym,
-                FaultClass::PartitionAsym,
-                FaultClass::RolePromotion,
-                FaultClass::SlotMigration,
-            ],
-            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
-            server_conf_overrides: BTreeMap::new(),
-            extra_info_sections: vec!["cluster_info".to_owned()],
-            extra_command_templates: Vec::new(),
-            extra_director_actions: Vec::new(),
-            allow_fsync_dir_eio_during_bgrewrite: false,
-            allow_io_threads_fsync_always_bug: false,
-            allow_manifest_stat_eio_bug: false,
-            allow_aof_off_rewrite_stale_incr_bug: false,
-            allow_resp_aof_stream_pel_loss_bug: false,
-            allow_everysec_fsync_discard_dirty_bug: false,
-            allow_everysec_bgrewrite_torn_incr_bug: false,
-            allow_everysec_fsync_misconf_deadlock_bug: false,
-            allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: false,
-        }),
-        "cluster_v2_strict" => Ok(FeatureWorkloadProfile {
-            profile_id: "cluster_v2_strict".to_owned(),
-            description: "Strict optional Cluster v2 conformance sweep enabling the `cluster_v2` oracle plugin (NoPartitionedRebootWrites, NoSplitBrainWrites, CrossFailoverDurability, ClusterReplicaConvergence, ClusterGossipConvergence) and full crash/migration/save faults (expected to fail on stock gossip Cluster v1 and pass on Cluster v2).".to_owned(),
-            topology_mode: TopologyMode::Cluster,
-            node_count_choices: DEFAULT_CLUSTER_NODE_COUNTS.to_vec(),
-            enable_wait_commands: false,
-            plugins: vec!["cluster_v2".to_owned()],
             persistence_modes: vec![
                 PersistenceMode::AofAlways,
                 PersistenceMode::AofEverysec,
@@ -543,10 +449,9 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_everysec_bgrewrite_torn_incr_bug: false,
             allow_everysec_fsync_misconf_deadlock_bug: false,
             allow_forkless_socket_close_assert_bug: false,
-            allow_nodes_conf_nonfsync_rename_bug: true,
         }),
         _ => Err(format!(
-            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, replication_async, replication_waitaof, cluster_failover, cluster_migrateslots, cluster_v2_strict"
+            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, replication_async, replication_waitaof, cluster"
         )),
     }
 }

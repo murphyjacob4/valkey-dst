@@ -1,38 +1,44 @@
-# Optional Valkey Cluster & Cluster v2 Conformance Suite
+# Optional Safe Valkey Cluster Suite
 
-Clustering suites are intentionally separated under `suites/cluster/` so the default
-non-clustering suites (`smoke`, `neg-controls`, `regressions`, `suites/profiles/`) remain fast
-and focused on standalone and primary/replica persistence & replication.
+All Valkey Cluster testing lives in this single optional suite under `suites/cluster/`, so the
+default non-clustering suites (`smoke`, `neg-controls`, `regressions`, `suites/profiles/`) stay
+fast and focused on standalone and primary/replica persistence & replication.
+
+Whenever `topology.mode == "cluster"`, `dst-oracle` automatically enforces the full safe-cluster
+contract (all 9 Cluster invariants + all stock persistence, linearizability, crash, and liveness
+checks):
+
+1. `ClusterConfigDurability` — atomic durable cluster metadata and monotonic identity/epochs
+2. `ClusterSlotConsistency` — no same-epoch split-brain, disjoint full 16,384-slot coverage, no orphaned keys
+3. `SlotMigrationIntegrity` — lossless value-preserving slot handover and aborted-import cleanup
+4. `NoPartitionedRebootWrites` — isolated rebooted nodes cannot declare `cluster_state:ok` or accept writes
+5. `NoSplitBrainWrites` — no concurrent, disconnected-partition, or stale-epoch dual-primary writes per slot
+6. `CrossFailoverDurability` — no acknowledged writes dropped across failover, resync, or migration
+7. `ClusterReadMonotonicity` — global real-time read-your-writes and cross-node monotonic reads across failovers and slot handovers
+8. `ClusterReplicaConvergence` — post-quiesce replica DB 0 converges to primary DB 0
+9. `ClusterGossipConvergence` — post-quiesce agreement on membership, epoch, and healthy `CLUSTER INFO`
 
 ## Layout
 
-- `conformance/` — Strict Cluster v2 conformance scenarios enforcing **zero violations** with the
-  opt-in `cluster_v2` oracle plugin (`NoPartitionedRebootWrites`, `NoSplitBrainWrites`,
-  `CrossFailoverDurability`, `ClusterReplicaConvergence`, `ClusterGossipConvergence`) alongside
-  all stock persistence, linearizability, and cluster invariants.
-  - **Expected behavior:** Stock gossip Cluster v1 fails these scenarios by design (partitioned
-    reboot writability, split-brain / lost failover writes, non-fsynced `nodes.conf` rename,
-    `BGREWRITEAOF` dropping importing slots, `best-effort` config save race). Consensus-backed
-    Cluster v2 implementations should pass all of them.
-- `negative_controls/` — Cluster-specific oracle negative controls (`negctl_cluster_*`).
-- `regressions/` — Curated Cluster v1 bug reproducers (`stock_bug12_*`).
-- `profiles/` — Randomized Cluster sweep profiles (`cluster_failover`, `cluster_migrateslots`,
-  and strict `cluster_v2_strict`).
+- `conformance/` — 6 curated safe-cluster acceptance scenarios asserting **zero violations**
+  (expected to fail on stock gossip Cluster v1 and pass on consensus-backed Cluster v2).
+- `profiles/cluster.json` — unified strict randomized sweep profile across 3- and 6-node cluster
+  topologies (failover, partitions, `CLUSTER MIGRATESLOTS`, and all crash/disk/AOF/RDB faults).
+- `negative_controls/` — 2 Cluster oracle self-tests proving the cluster oracle trips on sabotaged
+  metadata fsync and permanent majority partitions.
 
 ## Running
 
 ```bash
-# Run strict Cluster v2 conformance scenarios (expected to fail on gossip Cluster v1, pass on Cluster v2):
+# Run the safe-cluster conformance suite (expected to fail on gossip Cluster v1, pass on Cluster v2):
 ./runtest-dst cluster-suite
 
 # Run a single conformance scenario and keep artifacts:
-./runtest-dst cluster-suite --only cv2_no_partitioned_reboot_writes --out-dir /tmp/cv2-run
+./runtest-dst cluster-suite --only cluster_read_your_writes_on_failover --out-dir /tmp/cluster-run
 
-# Run Cluster negative controls or Cluster regressions:
-./runtest-dst cluster-suite --mode neg-controls
-./runtest-dst cluster-suite --mode regressions
-./runtest-dst cluster-suite --mode all
+# Run the Cluster oracle negative controls:
+./runtest-dst cluster-suite --neg-controls
 
-# Run a randomized strict Cluster v2 sweep:
-./runtest-dst sweep --profile cluster_v2_strict --seeds 50 --jobs 4
+# Run a randomized strict Cluster sweep:
+./runtest-dst sweep --profile cluster --seeds 50 --jobs 4
 ```

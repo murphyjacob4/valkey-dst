@@ -1,8 +1,8 @@
 {
-  "profile_id": "cluster_failover",
-  "description": "6-node (3P+3R) Valkey Cluster swarm sweep exercising automatic and manual failover, cluster-bus and data-port partitions, nodes.conf crash durability, and multi-shard persistence.",
+  "profile_id": "cluster",
+  "description": "Unified strict optional Valkey Cluster sweep across 3- and 6-node topologies exercising failover, partitions, online CLUSTER MIGRATESLOTS, and full crash/disk/AOF/RDB faults under all safe-cluster invariants (expected to fail on stock gossip Cluster v1 and pass on safe Cluster v2).",
   "topology_mode": "cluster",
-  "node_count_choices": [6],
+  "node_count_choices": [3, 6],
   "enable_wait_commands": false,
   "plugins": [],
   "persistence_modes": [
@@ -16,14 +16,17 @@
     "disk_errno",
     "crash_drop",
     "crash_land",
+    "crash_unsynced_prefix",
     "process_pause",
     "clock_jump",
     "clock_skew",
+    "background_save",
     "background_rewrite",
     "client_churn",
     "partition_sym",
     "partition_asym",
-    "role_promotion"
+    "role_promotion",
+    "slot_migration"
   ],
   "io_threads_choices": [1, 2, 4],
   "server_conf_overrides": {},

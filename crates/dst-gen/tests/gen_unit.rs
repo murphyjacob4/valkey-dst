@@ -571,12 +571,13 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         ))
     );
 
-    // 4. Optional Cluster suite (`suites/cluster/{profiles,conformance,negative_controls,regressions}`).
+    // 4. Optional unified Cluster suite (`suites/cluster/{profiles,conformance,negative_controls}`).
     let cluster_root = root.join("cluster");
     let cluster_profile_files = json_files_in(&cluster_root.join("profiles"));
-    assert!(
-        cluster_profile_files.len() >= 3,
-        "expected >= 3 cluster profile JSON files, found {}",
+    assert_eq!(
+        cluster_profile_files.len(),
+        1,
+        "expected unified cluster.json profile under suites/cluster/profiles/, found {}",
         cluster_profile_files.len()
     );
     let mut loaded_cluster_profiles: BTreeSet<String> = BTreeSet::new();
@@ -584,15 +585,14 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         let prof = load_profile_from_file(path)
             .unwrap_or_else(|e| panic!("failed to load cluster profile `{}`: {e}", path.display()));
         assert_eq!(prof.topology_mode, dst_schema::TopologyMode::Cluster);
-        if let Ok(builtin) = builtin_profile(&prof.profile_id) {
-            assert_eq!(
-                prof,
-                builtin,
-                "cluster profile JSON `{}` diverged from builtin_profile(\"{}\")",
-                path.display(),
-                prof.profile_id
-            );
-        }
+        let builtin = builtin_profile(&prof.profile_id).expect("builtin cluster profile");
+        assert_eq!(
+            prof,
+            builtin,
+            "cluster profile JSON `{}` diverged from builtin_profile(\"{}\")",
+            path.display(),
+            prof.profile_id
+        );
         for seed in [1u64, 7] {
             let run = generate_run(&GenOptions {
                 seed,
@@ -610,27 +610,21 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         }
         loaded_cluster_profiles.insert(prof.profile_id);
     }
-    for required in [
-        "cluster_failover",
-        "cluster_migrateslots",
-        "cluster_v2_strict",
-    ] {
-        assert!(
-            loaded_cluster_profiles.contains(required),
-            "missing cluster profile JSON `{required}.json`"
-        );
-    }
+    assert!(
+        loaded_cluster_profiles.contains("cluster"),
+        "missing unified cluster profile JSON `cluster.json`"
+    );
 
     let cluster_conformance_files = json_files_in(&cluster_root.join("conformance"));
     assert!(
-        cluster_conformance_files.len() >= 5,
-        "expected >= 5 Cluster v2 conformance bundles, found {}",
+        cluster_conformance_files.len() >= 6,
+        "expected >= 6 safe-cluster conformance bundles, found {}",
         cluster_conformance_files.len()
     );
     for path in &cluster_conformance_files {
         let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
             panic!(
-                "failed to load Cluster v2 conformance bundle `{}`: {e}",
+                "failed to load safe-cluster conformance bundle `{}`: {e}",
                 path.display()
             )
         });
@@ -639,13 +633,13 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             dst_schema::TopologyMode::Cluster
         );
         assert!(
-            bundle.plugins.iter().any(|p| p == "cluster_v2"),
-            "conformance bundle `{}` must enable plugin `cluster_v2`",
+            bundle.plugins.is_empty(),
+            "safe-cluster invariants are built-in for Cluster runs; `{}` does not need plugins",
             bundle.id
         );
         assert!(
             bundle.required_violations.is_empty() && bundle.schedule.expected_violations.is_empty(),
-            "conformance bundle `{}` represents Cluster v2 PASS criteria and must have empty required/expected violations",
+            "conformance bundle `{}` represents safe-cluster PASS criteria and must have empty required/expected violations",
             bundle.id
         );
     }
@@ -674,27 +668,6 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     assert_eq!(
         loaded_cluster_negctls.get("negctl_cluster_majority_partition_stall"),
         Some(&(None, vec!["RecoveryLiveness".to_owned()]))
-    );
-
-    let cluster_reg_files = json_files_in(&cluster_root.join("regressions"));
-    let mut loaded_cluster_regs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for path in &cluster_reg_files {
-        let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
-            panic!(
-                "failed to load cluster regression `{}`: {e}",
-                path.display()
-            )
-        });
-        assert!(!bundle.required_violations.is_empty());
-        assert!(!bundle.schedule.expected_violations.is_empty());
-        loaded_cluster_regs.insert(bundle.id, bundle.required_violations);
-    }
-    assert_eq!(
-        loaded_cluster_regs.get("stock_bug12_nodes_conf_nonfsync_rename_zero_byte"),
-        Some(&vec![
-            "ClusterConfigDurability".to_owned(),
-            "PersistenceIntegrity".to_owned()
-        ])
     );
 
     // Ensure FaultClass Ord covers all 14 variants deterministically.
@@ -1582,49 +1555,56 @@ fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof(
 }
 
 #[test]
-fn s3_4_cluster_profiles_generate_valid_3_and_6_node_topologies_and_migrations() {
+fn s3_4_cluster_profile_generates_valid_3_and_6_node_topologies_failover_and_migrations() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let profiles_dir = manifest_dir.join("../../suites/cluster/profiles");
 
-    for name in [
-        "cluster_failover",
-        "cluster_migrateslots",
-        "cluster_v2_strict",
-    ] {
-        let from_file = load_profile_from_file(&profiles_dir.join(format!("{name}.json")))
-            .expect("load cluster profile json");
-        let builtin = builtin_profile(name).expect("builtin cluster profile");
-        assert_eq!(from_file, builtin, "profile `{name}` JSON != builtin");
-    }
+    let from_file = load_profile_from_file(&profiles_dir.join("cluster.json"))
+        .expect("load unified cluster profile json");
+    let cluster_prof = builtin_profile("cluster").expect("builtin cluster profile");
+    assert_eq!(from_file, cluster_prof, "profile `cluster` JSON != builtin");
 
-    // 1. cluster_failover: 6-node (3P+3R) with failover, bus/data partitions, and nodes.conf faults.
-    let failover_prof = builtin_profile("cluster_failover").unwrap();
+    let mut saw_3_node = false;
+    let mut saw_6_node = false;
     let mut saw_cluster_failover = false;
+    let mut saw_migrateslots = false;
+    let mut saw_mid_migration_crash = false;
     let mut saw_bus_partition = false;
     let mut saw_nodes_conf_fault = false;
     let mut saw_best_effort_save = false;
+    let mut saw_bgsave = false;
+    let mut saw_unsynced_prefix = false;
 
-    for seed in 1u64..=60 {
+    for seed in 1u64..=100 {
         let run = generate_run(&GenOptions {
             seed,
-            profile: failover_prof.clone(),
+            profile: cluster_prof.clone(),
             io_threads_override: None,
             duration_ms_override: None,
         })
-        .expect("generate cluster_failover run");
-        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster_failover");
+        .expect("generate cluster run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster");
 
         assert_eq!(
             run.schedule.topology.mode,
             dst_schema::TopologyMode::Cluster
         );
-        assert_eq!(run.schedule.topology.nodes.len(), 6);
         assert!(run.workload.bootstrap.wait_cluster_ok);
-        assert!(run.workload.bootstrap.wait_repl_connected);
         assert_eq!(
             run.workload.redirect_policy.mode,
             dst_schema::RedirectMode::FollowMovedAsk
         );
+        match run.schedule.topology.nodes.len() {
+            3 => {
+                saw_3_node = true;
+                assert!(!run.workload.bootstrap.wait_repl_connected);
+            }
+            6 => {
+                saw_6_node = true;
+                assert!(run.workload.bootstrap.wait_repl_connected);
+            }
+            other => panic!("unexpected cluster node count {other}"),
+        }
         for (i, n) in run.schedule.topology.nodes.iter().enumerate() {
             assert_eq!(n.cluster_bus_port, Some(16379));
             if i < 3 {
@@ -1660,6 +1640,7 @@ fn s3_4_cluster_profiles_generate_valid_3_and_6_node_topologies_and_migrations()
             .iter()
             .all(|t| t.id != "str_copy_other_db"));
 
+        let mut mig_atom_id: Option<u32> = None;
         for atom in &run.schedule.atoms {
             match &atom.action {
                 FaultAction::ValkeyAdmin { pipeline, .. } => {
@@ -1669,6 +1650,29 @@ fn s3_4_cluster_profiles_generate_valid_3_and_6_node_topologies_and_migrations()
                     {
                         saw_cluster_failover = true;
                     }
+                    if pipeline.iter().any(|c| {
+                        c.len() >= 7
+                            && c[0] == "CLUSTER"
+                            && c[1] == "MIGRATESLOTS"
+                            && c[2] == "SLOTSRANGE"
+                            && c[5] == "NODE"
+                            && c[6].starts_with("@cluster_id:")
+                    }) {
+                        saw_migrateslots = true;
+                        mig_atom_id = Some(atom.id);
+                    }
+                    if pipeline
+                        .iter()
+                        .any(|c| c.first().is_some_and(|s| s == "BGSAVE"))
+                    {
+                        saw_bgsave = true;
+                    }
+                }
+                FaultAction::Crash {
+                    crash_policy: dst_schema::CrashPolicy::UnsyncedPrefix,
+                    ..
+                } => {
+                    saw_unsynced_prefix = true;
                 }
                 FaultAction::NetworkPartition { links, .. } => {
                     if links
@@ -1700,60 +1704,6 @@ fn s3_4_cluster_profiles_generate_valid_3_and_6_node_topologies_and_migrations()
                 _ => {}
             }
         }
-    }
-
-    assert!(saw_cluster_failover, "expected CLUSTER FAILOVER seeds");
-    assert!(saw_bus_partition, "expected ClusterBusPort partition seeds");
-    assert!(saw_nodes_conf_fault, "expected nodes.conf disk fault seeds");
-    assert!(
-        saw_best_effort_save,
-        "expected cluster-config-save-behavior=best-effort seeds"
-    );
-
-    // 2. cluster_migrateslots: both 3-node and 6-node topologies, CLUSTER MIGRATESLOTS on every seed.
-    let mig_prof = builtin_profile("cluster_migrateslots").unwrap();
-    let mut saw_3_node = false;
-    let mut saw_6_node = false;
-    let mut saw_mid_migration_crash = false;
-    for seed in 1u64..=60 {
-        let run = generate_run(&GenOptions {
-            seed,
-            profile: mig_prof.clone(),
-            io_threads_override: None,
-            duration_ms_override: None,
-        })
-        .expect("generate cluster_migrateslots run");
-        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster_migrateslots");
-
-        match run.schedule.topology.nodes.len() {
-            3 => {
-                saw_3_node = true;
-                assert!(!run.workload.bootstrap.wait_repl_connected);
-            }
-            6 => {
-                saw_6_node = true;
-                assert!(run.workload.bootstrap.wait_repl_connected);
-            }
-            other => panic!("unexpected cluster node count {other}"),
-        }
-
-        let mig_atom_id = run.schedule.atoms.iter().find_map(|a| {
-            matches!(
-                &a.action,
-                FaultAction::ValkeyAdmin { pipeline, .. }
-                    if pipeline.iter().any(|c| c.len() >= 7
-                        && c[0] == "CLUSTER"
-                        && c[1] == "MIGRATESLOTS"
-                        && c[2] == "SLOTSRANGE"
-                        && c[5] == "NODE"
-                        && c[6].starts_with("@cluster_id:"))
-            )
-            .then_some(a.id)
-        });
-        assert!(
-            mig_atom_id.is_some(),
-            "seed {seed} cluster_migrateslots must schedule CLUSTER MIGRATESLOTS"
-        );
         if let Some(mid) = mig_atom_id {
             if run.schedule.atoms.iter().any(|a| {
                 matches!(a.action, FaultAction::Crash { .. })
@@ -1769,26 +1719,43 @@ fn s3_4_cluster_profiles_generate_valid_3_and_6_node_topologies_and_migrations()
             }
         }
     }
+
     assert!(
         saw_3_node && saw_6_node,
         "expected both 3-node and 6-node cluster seeds"
     );
+    assert!(saw_cluster_failover, "expected CLUSTER FAILOVER seeds");
+    assert!(saw_migrateslots, "expected CLUSTER MIGRATESLOTS seeds");
     assert!(
         saw_mid_migration_crash,
         "expected mid-migration crash chaining onto SlotMigration"
     );
+    assert!(saw_bus_partition, "expected ClusterBusPort partition seeds");
+    assert!(saw_nodes_conf_fault, "expected nodes.conf disk fault seeds");
+    assert!(
+        saw_best_effort_save,
+        "expected cluster-config-save-behavior=best-effort seeds"
+    );
+    assert!(
+        saw_bgsave,
+        "expected BGSAVE seeds in unified strict cluster profile"
+    );
+    assert!(
+        saw_unsynced_prefix,
+        "expected CrashUnsyncedPrefix seeds in unified strict cluster profile"
+    );
 
-    // 3. Deterministic byte-identical generation for cluster profiles.
+    // Deterministic byte-identical generation for the unified cluster profile.
     let a = generate_run(&GenOptions {
         seed: 3030,
-        profile: mig_prof.clone(),
+        profile: cluster_prof.clone(),
         io_threads_override: Some(2),
         duration_ms_override: None,
     })
     .unwrap();
     let b = generate_run(&GenOptions {
         seed: 3030,
-        profile: mig_prof,
+        profile: cluster_prof,
         io_threads_override: Some(2),
         duration_ms_override: None,
     })

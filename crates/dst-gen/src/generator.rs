@@ -450,17 +450,7 @@ fn build_topology_choice(opts: &GenOptions, rng: &mut ChaCha8Rng) -> Result<Topo
         cfg.insert("repl-diskless-sync-delay".to_owned(), vec!["0".to_owned()]);
 
         let sync_mode_roll = rng_below(rng, 100);
-        if opts.profile.topology_mode == TopologyMode::Cluster
-            && !opts.profile.allow_nodes_conf_nonfsync_rename_bug
-        {
-            // Guard clean Cluster sweeps against upstream Valkey 9.2.0 Bug #12
-            // (`src/cluster_legacy.c:1152-1195`): routine gossip `clusterSaveConfig(do_fsync=false)`
-            // renames an unfsynced `nodes.conf.tmp-*` inode over durable `nodes.conf`, so any
-            // unrelated `fsyncFileDir("dump.rdb")` (disk FULLRESYNC or BGSAVE) commits a 0-byte
-            // durable `nodes.conf` to disk. Use diskless socket sync + `swapdb` load until fixed.
-            cfg.insert("repl-diskless-sync".to_owned(), vec!["yes".to_owned()]);
-            cfg.insert("repl-diskless-load".to_owned(), vec!["swapdb".to_owned()]);
-        } else if sync_mode_roll < 40 {
+        if sync_mode_roll < 40 {
             // Disk-backed FULLRESYNC (forked RDB -> dump.rdb -> restartAOFWithSyncRdb).
             cfg.insert("repl-diskless-sync".to_owned(), vec!["no".to_owned()]);
             cfg.insert("repl-diskless-load".to_owned(), vec!["disabled".to_owned()]);
@@ -580,14 +570,6 @@ fn build_fault_plan(
         if fc == FaultClass::BackgroundRewrite && !topo.initial_appendonly {
             continue;
         }
-        if matches!(
-            fc,
-            FaultClass::BackgroundSave | FaultClass::CrashUnsyncedPrefix
-        ) && is_cluster
-            && !profile.allow_nodes_conf_nonfsync_rename_bug
-        {
-            continue;
-        }
         if fc == FaultClass::ForceFullresync && !is_repl {
             continue;
         }
@@ -638,7 +620,7 @@ fn build_fault_plan(
     if is_cluster
         && allowed.contains(&FaultClass::SlotMigration)
         && chosen.len() < target_count
-        && (profile.profile_id == "cluster_migrateslots" || rng_pct(rng, 70))
+        && rng_pct(rng, 70)
     {
         chosen.push(FaultClass::SlotMigration);
         chosen_set.insert(FaultClass::SlotMigration);
@@ -1895,21 +1877,14 @@ fn build_fault_plan(
                                 port_filter: node_port_filter.clone(),
                             })
                             .collect();
-                        let is_strict_cluster_v2 =
-                            profile.plugins.iter().any(|p| p == "cluster_v2");
-                        let iso_dur = if is_strict_cluster_v2 {
-                            // Exceed Valkey's 2000ms CLUSTER_WRITABLE_DELAY so strict Cluster v2
-                            // sweeps also probe partitioned-reboot writability and split-brain.
-                            let max_fit = timing
-                                .fault_stop_ms
-                                .saturating_sub(timing.fault_start_ms)
-                                .saturating_sub(500)
-                                .max(2200);
-                            rng_range_u64(rng, 2200, max_fit.min(3400))
-                        } else {
-                            rng_range_u64(rng, 1300, 2100)
-                        };
-                        (links, iso_dur)
+                        // Exceed Valkey's 2000ms CLUSTER_WRITABLE_DELAY so Cluster sweeps also
+                        // probe partitioned-reboot writability, split-brain, and failover reads.
+                        let max_fit = timing
+                            .fault_stop_ms
+                            .saturating_sub(timing.fault_start_ms)
+                            .saturating_sub(500)
+                            .max(2200);
+                        (links, rng_range_u64(rng, 2200, max_fit.min(3400)))
                     } else if mode_roll < isolate_pct + 35 {
                         // Partition a pair of primaries (preferring active SlotMigration endpoints).
                         let (a_id, b_id) = if let Some((_, ref src, ref dst)) = slot_migration_info

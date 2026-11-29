@@ -9,6 +9,9 @@
   ],
   "allowed_extra_violations": [
     "ClusterSlotConsistency",
+    "ClusterGossipConvergence",
+    "CrossFailoverDurability",
+    "ClusterReadMonotonicity",
     "RecoveryLiveness",
     "PersistenceIntegrity",
     "ProcessCrash",

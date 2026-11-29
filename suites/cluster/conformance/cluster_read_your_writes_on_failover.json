@@ -1,19 +1,19 @@
 {
   "schema_version": 1,
-  "id": "cv2_no_split_brain_or_lost_failover_writes",
-  "description": "Cluster v2 conformance: isolating primary n1 from the majority (n2..n6) in a 6-node 3P+3R cluster while clients continue writing to both n1 and promoted replica n4 must NOT permit split-brain writes to the same slots or drop acknowledged client writes across failover and heal. Stock gossip Cluster v1 fails NoSplitBrainWrites and CrossFailoverDurability.",
-  "plugins": ["cluster_v2"],
+  "id": "cluster_read_your_writes_on_failover",
+  "description": "Safe Cluster conformance: after primary n1 acknowledges client writes and crashes (with a brief replication-link hiccup to replica n4 right before the crash, zero split-brain), automatic failover to replica n4 must preserve read-your-writes and monotonic reads across all keys. Stock async-replicated Cluster v1 fails ClusterReadMonotonicity and CrossFailoverDurability.",
+  "plugins": [],
   "required_violations": [],
   "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
-    "seed": 92002,
-    "suite": "cv2_no_split_brain_or_lost_failover_writes",
+    "seed": 92006,
+    "suite": "cluster_read_your_writes_on_failover",
     "timing": {
       "start_ms": 1500,
       "fault_start_ms": 5000,
-      "fault_stop_ms": 11500,
-      "stop_time_ms": 18000,
+      "fault_stop_ms": 11000,
+      "stop_time_ms": 17000,
       "drain_lead_ms": 400,
       "op_timeout_ms": 2000,
       "no_quiesce": false
@@ -72,20 +72,12 @@
     },
     "keyspaces": [
       {
-        "id": "ks_shard1",
+        "id": "ks_ryw",
         "data_type": "string",
-        "prefix": "s1:",
-        "count": 8,
-        "hot_key_bias_pct": 25,
+        "prefix": "ryw:",
+        "count": 6,
+        "hot_key_bias_pct": 40,
         "slot_spec": { "mode": "hash_tagged_slots", "slots": [0, 64] }
-      },
-      {
-        "id": "ks_majority",
-        "data_type": "string",
-        "prefix": "maj:",
-        "count": 8,
-        "hot_key_bias_pct": 25,
-        "slot_spec": { "mode": "hash_tagged_slots", "slots": [0, 64, 5461, 10923] }
       }
     ],
     "value_generators": {
@@ -93,48 +85,37 @@
     },
     "command_templates": [
       {
-        "id": "shard1_set",
+        "id": "ryw_set",
         "mode": "single",
         "mutates_state_hint": true,
         "pipeline_eligible": true,
         "argv": [
           { "kind": "lit", "val": "SET" },
-          { "kind": "key", "keyspace": "ks_shard1" },
+          { "kind": "key", "keyspace": "ks_ryw" },
           { "kind": "val", "gen": "v_str" }
         ]
       },
       {
-        "id": "maj_set",
-        "mode": "single",
-        "mutates_state_hint": true,
-        "pipeline_eligible": true,
-        "argv": [
-          { "kind": "lit", "val": "SET" },
-          { "kind": "key", "keyspace": "ks_majority" },
-          { "kind": "val", "gen": "v_str" }
-        ]
-      },
-      {
-        "id": "maj_get",
+        "id": "ryw_get",
         "mode": "single",
         "mutates_state_hint": false,
         "pipeline_eligible": true,
         "argv": [
           { "kind": "lit", "val": "GET" },
-          { "kind": "key", "keyspace": "ks_majority" }
+          { "kind": "key", "keyspace": "ks_ryw" }
         ]
       }
     ],
     "worker_pools": [
       {
-        "pool_id": "pool_n1_pinned",
+        "pool_id": "pool_ryw_n1",
         "count": 1,
         "target": { "kind": "fixed_node", "node_id": "n1" },
         "protocol": "resp2",
         "tracking": "off",
         "dbs": [0],
         "db_switch_prob_pct": 0,
-        "pacing_us": { "min": 35000, "max": 55000 },
+        "pacing_us": { "min": 25000, "max": 45000 },
         "pipeline": { "prob_pct": 0, "min_depth": 2, "max_depth": 2 },
         "abrupt_disconnect": {
           "prob_pct": 0,
@@ -142,18 +123,19 @@
           "delay_after_send_us": { "min": 0, "max": 0 }
         },
         "weights": [
-          { "template_id": "shard1_set", "weight": 100 }
+          { "template_id": "ryw_set", "weight": 65 },
+          { "template_id": "ryw_get", "weight": 35 }
         ]
       },
       {
-        "pool_id": "pool_n4_pinned",
+        "pool_id": "pool_ryw_n4_reader",
         "count": 1,
         "target": { "kind": "fixed_node", "node_id": "n4" },
         "protocol": "resp2",
         "tracking": "off",
         "dbs": [0],
         "db_switch_prob_pct": 0,
-        "pacing_us": { "min": 35000, "max": 55000 },
+        "pacing_us": { "min": 30000, "max": 50000 },
         "pipeline": { "prob_pct": 0, "min_depth": 2, "max_depth": 2 },
         "abrupt_disconnect": {
           "prob_pct": 0,
@@ -161,27 +143,7 @@
           "delay_after_send_us": { "min": 0, "max": 0 }
         },
         "weights": [
-          { "template_id": "shard1_set", "weight": 100 }
-        ]
-      },
-      {
-        "pool_id": "pool_majority",
-        "count": 2,
-        "target": { "kind": "cluster_slot_map", "seed_nodes": ["n2", "n3", "n4", "n5", "n6"] },
-        "protocol": "resp2",
-        "tracking": "off",
-        "dbs": [0],
-        "db_switch_prob_pct": 0,
-        "pacing_us": { "min": 35000, "max": 60000 },
-        "pipeline": { "prob_pct": 0, "min_depth": 2, "max_depth": 2 },
-        "abrupt_disconnect": {
-          "prob_pct": 0,
-          "mechanism": "close_fin",
-          "delay_after_send_us": { "min": 0, "max": 0 }
-        },
-        "weights": [
-          { "template_id": "maj_set", "weight": 70 },
-          { "template_id": "maj_get", "weight": 30 }
+          { "template_id": "ryw_get", "weight": 100 }
         ]
       }
     ],
@@ -197,8 +159,8 @@
   },
   "schedule": {
     "schema_version": 1,
-    "seed": 92002,
-    "scenario": "cv2_no_split_brain_or_lost_failover_writes",
+    "seed": 92006,
+    "scenario": "cluster_read_your_writes_on_failover",
     "topology": {
       "mode": "cluster",
       "switch_latency_us": 1000,
@@ -377,12 +339,12 @@
     },
     "quiesce": {
       "fault_start_ms": 5000,
-      "fault_stop_ms": 11500,
+      "fault_stop_ms": 11000,
       "settle_ms": 1000,
       "quiesce_lead_ms": 500,
       "liveness_bound_ms": 4000,
       "liveness_sustain_ms": 600,
-      "stop_time_ms": 18000,
+      "stop_time_ms": 17000,
       "no_quiesce": false
     },
     "expected_violations": [],
@@ -390,19 +352,33 @@
     "atoms": [
       {
         "id": 1,
-        "rng_seed": 92002,
+        "rng_seed": 92006,
         "trigger": { "kind": "time", "at_ms": 5200 },
         "window": { "after_ms": 5000, "until_ms": 5600, "delay_ms": 0 },
         "action": {
           "kind": "network_partition",
           "links": [
-            { "src": { "kind": "node", "node_id": "n1" }, "dst": { "kind": "node", "node_id": "n2" }, "direction": "symmetric", "mode": "blackhole", "port_filter": { "kind": "all" } },
-            { "src": { "kind": "node", "node_id": "n1" }, "dst": { "kind": "node", "node_id": "n3" }, "direction": "symmetric", "mode": "blackhole", "port_filter": { "kind": "all" } },
-            { "src": { "kind": "node", "node_id": "n1" }, "dst": { "kind": "node", "node_id": "n4" }, "direction": "symmetric", "mode": "blackhole", "port_filter": { "kind": "all" } },
-            { "src": { "kind": "node", "node_id": "n1" }, "dst": { "kind": "node", "node_id": "n5" }, "direction": "symmetric", "mode": "blackhole", "port_filter": { "kind": "all" } },
-            { "src": { "kind": "node", "node_id": "n1" }, "dst": { "kind": "node", "node_id": "n6" }, "direction": "symmetric", "mode": "blackhole", "port_filter": { "kind": "all" } }
+            {
+              "src": { "kind": "node", "node_id": "n1" },
+              "dst": { "kind": "node", "node_id": "n4" },
+              "direction": "symmetric",
+              "mode": "blackhole",
+              "port_filter": { "kind": "data_port" }
+            }
           ],
-          "duration_ms": 5000
+          "duration_ms": 500
+        }
+      },
+      {
+        "id": 2,
+        "rng_seed": 92007,
+        "trigger": { "kind": "atom_chain", "ref_id": 1, "on": "fire" },
+        "window": { "after_ms": 5000, "until_ms": 6200, "delay_ms": 350 },
+        "action": {
+          "kind": "crash",
+          "target": { "select": "node", "node_id": "n1" },
+          "crash_policy": "drop",
+          "restart_after_ms": 2800
         }
       }
     ]

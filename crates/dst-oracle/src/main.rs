@@ -7,8 +7,8 @@
 //! CLI binary `dst-oracle`: offline post-run correctness checker for Valkey DST runs.
 
 use dst_oracle::{
-    check_run_dir_with_projection, default_plugin_registry, emit_protocol_events, CheckReport,
-    OracleConfig, OracleError,
+    check_run_dir_with_projection, emit_protocol_events, CheckReport, OracleConfig, OracleError,
+    PluginRegistry,
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -75,7 +75,7 @@ fn run() -> Result<ExitCode, OracleError> {
             emit_protocol_events,
             json,
         } => {
-            let registry = default_plugin_registry();
+            let registry = PluginRegistry::new();
             let (report, _) = check_run_dir_with_projection(
                 &run_dir,
                 &config,

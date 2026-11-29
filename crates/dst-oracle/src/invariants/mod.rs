@@ -8,7 +8,7 @@
 
 pub mod acked_durable;
 pub mod cluster;
-pub mod cluster_v2;
+pub mod cluster_safety;
 pub mod history_integrity;
 pub mod linearizable;
 pub mod multi_atomic;
@@ -21,7 +21,8 @@ pub mod wait_durability;
 
 use crate::plugin::Invariant;
 
-/// Returns all 13 built-in stock Valkey invariants in deterministic order.
+/// Returns all 19 built-in invariants in deterministic order (including all 9 Cluster invariants
+/// gated automatically on `TopologyMode::Cluster`).
 pub fn stock_invariants() -> Vec<Box<dyn Invariant>> {
     vec![
         Box::new(history_integrity::HistoryIntegrity),
@@ -36,6 +37,12 @@ pub fn stock_invariants() -> Vec<Box<dyn Invariant>> {
         Box::new(cluster::ClusterConfigDurability),
         Box::new(cluster::ClusterSlotConsistency),
         Box::new(cluster::SlotMigrationIntegrity),
+        Box::new(cluster_safety::NoPartitionedRebootWrites),
+        Box::new(cluster_safety::NoSplitBrainWrites),
+        Box::new(cluster_safety::CrossFailoverDurability),
+        Box::new(cluster_safety::ClusterReadMonotonicity),
+        Box::new(cluster_safety::ClusterReplicaConvergence),
+        Box::new(cluster_safety::ClusterGossipConvergence),
         Box::new(recovery_liveness::RecoveryLiveness),
     ]
 }

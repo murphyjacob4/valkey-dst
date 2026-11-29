@@ -11,7 +11,7 @@ use crate::paths::{RunnerPaths, ValidatedShadowBins};
 use crate::shadow_yaml::{render_shadow_yaml, render_valkey_conf_for_topology, ShadowRunSpec};
 use crate::sometimes::{evaluate_run_observations, RunSometimesInput, StoredOracleReport};
 use dst_minimise::{CandidateEvaluator, EvalOutcome};
-use dst_oracle::{check_run_dir, default_plugin_registry, CheckReport, OracleConfig};
+use dst_oracle::{check_run_dir, CheckReport, OracleConfig, PluginRegistry};
 use dst_schema::{
     validate_pair, ClientHistoryRecord, DirectorEventKind, FaultSchedule, SimDiskPhase,
     WorkloadSpec, SCHEMA_VERSION_V1,
@@ -156,7 +156,7 @@ pub fn execute_shadow_run(
         verify_snapshots: true,
         enabled_plugins: req.plugins.clone(),
     };
-    let registry = default_plugin_registry();
+    let registry = PluginRegistry::new();
     let report = match check_run_dir(work_root, &oracle_cfg, &registry) {
         Ok(rep) => rep,
         Err(err) => {

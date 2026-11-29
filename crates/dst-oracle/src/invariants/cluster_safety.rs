@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-//! Opt-in `cluster_v2` feature plugin enforcing strict consensus-grade Cluster v2 guarantees:
+//! Strict safe-cluster invariants automatically enabled whenever `TopologyMode::Cluster`:
 //!
 //! 1. [`NoPartitionedRebootWrites`] (`Safety`): a node that reboots while isolated from a
 //!    majority of cluster primaries must not declare `cluster_state:ok` or execute acknowledged
@@ -15,21 +15,24 @@
 //! 3. [`CrossFailoverDurability`] (`Safety`): acknowledged client writes must survive failover,
 //!    partition-heal resync, and slot migration onto the final post-quiesce slot primary (both at
 //!    the replication-lineage level and the final DB 0 value level).
-//! 4. [`ClusterReplicaConvergence`] (`Liveness`): after quiesce, every live replica must follow
+//! 4. [`ClusterReadMonotonicity`] (`Safety`): enforces global real-time read-your-writes and
+//!    cross-node monotonic reads across failovers, partitions, and slot handovers.
+//! 5. [`ClusterReplicaConvergence`] (`Liveness`): after quiesce, every live replica must follow
 //!    a live primary and converge to identical DB 0 state.
-//! 5. [`ClusterGossipConvergence`] (`Liveness`): after quiesce, all live nodes must agree on
+//! 6. [`ClusterGossipConvergence`] (`Liveness`): after quiesce, all live nodes must agree on
 //!    cluster membership (`known_node_ids`), `cluster_current_epoch`, and healthy cluster state
 //!    (`cluster_state:ok`, `16384` slots ok, `0` failed slots/nodes).
 //!
 //! Stock gossip Cluster v1 is expected to fail several of these checks (for example, partitioned
-//! reboot writes and split-brain/lost failover writes); Cluster v2 / consensus-backed cluster
-//! designs should satisfy all of them.
+//! reboot writes, split-brain/lost failover writes, and stale reads across failovers); consensus-
+//! backed Cluster v2 designs should satisfy all of them.
 
 use crate::durability::{ExecutionUnit, NodeTimeline};
-use crate::kv_model::{key_hash_slot, ExecutionUnitId, KvState, KvValue, SlotId};
-use crate::plugin::{
-    CheckContext, FeaturePlugin, Invariant, InvariantCategory, Violation, ViolationSink,
+use crate::kv_model::{
+    check_read_reply, extract_op_keys, key_hash_slot, ExecutionUnitId, KeyAccess, KvState, KvValue,
+    SlotId,
 };
+use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use crate::snapshot_verifier::ObservedNodesConf;
 use dst_schema::{
     ByteStr, ClientOutcome, DirectorEventKind, FaultAction, InitialRole, LinkDirection,
@@ -37,75 +40,136 @@ use dst_schema::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Plugin ID used in `--plugin cluster_v2` and suite `"plugins": ["cluster_v2"]`.
-pub const CLUSTER_V2_PLUGIN_ID: &str = "cluster_v2";
-
 const CLUSTER_SLOTS: usize = 16_384;
 const TTL_EXPIRY_MARGIN_MS: i64 = 5_000;
 
-/// Opt-in feature plugin enforcing strict Cluster v2 safety and liveness invariants.
-pub struct ClusterV2Plugin;
-
-impl FeaturePlugin for ClusterV2Plugin {
-    fn plugin_id(&self) -> &'static str {
-        CLUSTER_V2_PLUGIN_ID
+/// Computes Cluster safety reachability counters for `TopologyMode::Cluster` runs.
+pub fn cluster_safety_reachability_counters(ctx: &CheckContext<'_>) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    if ctx.schedule.topology.mode != TopologyMode::Cluster {
+        return out;
     }
+    let intervals = build_peer_partition_intervals(ctx);
+    let bus_intervals: Vec<&PeerPartitionInterval> =
+        intervals.iter().filter(|i| i.blocks_bus).collect();
+    out.insert(
+        "cluster_peer_partition_intervals".to_owned(),
+        bus_intervals.len() as u64,
+    );
 
-    fn invariants(&self) -> Vec<Box<dyn Invariant>> {
-        vec![
-            Box::new(NoPartitionedRebootWrites),
-            Box::new(NoSplitBrainWrites),
-            Box::new(CrossFailoverDurability),
-            Box::new(ClusterReplicaConvergence),
-            Box::new(ClusterGossipConvergence),
-        ]
-    }
-
-    fn reachability_counters(&self, ctx: &CheckContext<'_>) -> BTreeMap<String, u64> {
-        let mut out = BTreeMap::new();
-        if ctx.schedule.topology.mode != TopologyMode::Cluster {
-            return out;
+    let mut partitioned_reboots = 0u64;
+    for (node_id, tl) in ctx.nodes {
+        for boot in &tl.boots {
+            if boot.boot_id <= 1 {
+                continue;
+            }
+            let primaries = primaries_at(ctx, boot.t_us);
+            if primaries.len() >= 2 {
+                let quorum = primaries.len() / 2 + 1;
+                if reachable_primary_count(node_id, &primaries, &bus_intervals, boot.t_us) < quorum
+                {
+                    partitioned_reboots += 1;
+                }
+            }
         }
-        let intervals = build_peer_partition_intervals(ctx);
-        let bus_intervals: Vec<&PeerPartitionInterval> =
-            intervals.iter().filter(|i| i.blocks_bus).collect();
-        out.insert(
-            "cluster_v2_peer_partition_intervals".to_owned(),
-            bus_intervals.len() as u64,
-        );
+    }
+    out.insert(
+        "cluster_partitioned_reboots".to_owned(),
+        partitioned_reboots,
+    );
 
-        let mut partitioned_reboots = 0u64;
-        for (node_id, tl) in ctx.nodes {
-            for boot in &tl.boots {
-                if boot.boot_id <= 1 {
+    let promotions: u64 = ctx
+        .nodes
+        .values()
+        .flat_map(|tl| tl.role_changes.iter())
+        .filter(|rc| rc.role == NodeRole::Primary)
+        .count() as u64;
+    out.insert("cluster_failover_promotions".to_owned(), promotions);
+
+    out
+}
+
+fn has_cluster_replicas(ctx: &CheckContext<'_>) -> bool {
+    ctx.schedule
+        .topology
+        .nodes
+        .iter()
+        .any(|n| n.initial_role == InitialRole::Replica)
+}
+
+fn node_role_at(ctx: &CheckContext<'_>, node_id: &str, t_us: u64) -> NodeRole {
+    let fallback = ctx
+        .schedule
+        .topology
+        .nodes
+        .iter()
+        .find(|n| n.node_id == node_id)
+        .map(|n| match n.initial_role {
+            InitialRole::Primary => NodeRole::Primary,
+            InitialRole::Replica => NodeRole::Replica,
+        })
+        .unwrap_or(NodeRole::Primary);
+    ctx.nodes
+        .get(node_id)
+        .and_then(|tl| tl.cluster_configs.iter().rfind(|cc| cc.t_us <= t_us))
+        .map(|cc| cc.role)
+        .unwrap_or(fallback)
+}
+
+fn boot_id_at(tl: &NodeTimeline, t_us: u64) -> u32 {
+    tl.boots
+        .iter()
+        .rfind(|b| b.t_us <= t_us)
+        .map(|b| b.boot_id)
+        .unwrap_or(1)
+}
+
+fn collect_evict_times_by_db0_key(ctx: &CheckContext<'_>) -> BTreeMap<Vec<u8>, Vec<u64>> {
+    let mut out: BTreeMap<Vec<u8>, Vec<u64>> = BTreeMap::new();
+    for tl in ctx.nodes.values() {
+        if tl.maxmemory == 0 {
+            continue;
+        }
+        for eu in &tl.units {
+            for sub in &eu.records {
+                if sub.cause != MutateCause::Internal || sub.db != 0 {
                     continue;
                 }
-                let primaries = primaries_at(ctx, boot.t_us);
-                if primaries.len() >= 2 {
-                    let quorum = primaries.len() / 2 + 1;
-                    if reachable_primary_count(node_id, &primaries, &bus_intervals, boot.t_us)
-                        < quorum
-                    {
-                        partitioned_reboots += 1;
+                let is_del = sub.argv.first().and_then(ByteStr::as_str).is_some_and(|c| {
+                    c.eq_ignore_ascii_case("DEL") || c.eq_ignore_ascii_case("UNLINK")
+                });
+                if is_del {
+                    for k in sub.argv.iter().skip(1) {
+                        out.entry(k.as_bytes().to_vec()).or_default().push(eu.t_us);
                     }
                 }
             }
         }
-        out.insert(
-            "cluster_v2_partitioned_reboots".to_owned(),
-            partitioned_reboots,
-        );
-
-        let promotions: u64 = ctx
-            .nodes
-            .values()
-            .flat_map(|tl| tl.role_changes.iter())
-            .filter(|rc| rc.role == NodeRole::Primary)
-            .count() as u64;
-        out.insert("cluster_v2_failover_promotions".to_owned(), promotions);
-
-        out
     }
+    for v in out.values_mut() {
+        v.sort_unstable();
+    }
+    out
+}
+
+fn collect_db0_flush_times(ctx: &CheckContext<'_>) -> Vec<u64> {
+    let mut times: Vec<u64> = ctx
+        .nodes
+        .values()
+        .flat_map(|tl| tl.units.iter())
+        .filter(|eu| eu.touched_all_dbs || eu.touched_all_in_db.contains(&0))
+        .map(|eu| eu.t_us)
+        .collect();
+    times.sort_unstable();
+    times
+}
+
+fn any_time_in_range(sorted_times: &[u64], lo: u64, hi: u64) -> bool {
+    if lo > hi {
+        return false;
+    }
+    let idx = sorted_times.partition_point(|&t| t < lo);
+    sorted_times.get(idx).is_some_and(|&t| t <= hi)
 }
 
 // ---------------------------------------------------------------------------
@@ -1268,6 +1332,7 @@ impl Invariant for CrossFailoverDurability {
             }
         }
 
+        let has_replicas = has_cluster_replicas(ctx);
         let mut reported_keys: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
         for op in ctx.client_ops {
             if op.outcome != ClientOutcome::Ok {
@@ -1288,6 +1353,10 @@ impl Invariant for CrossFailoverDurability {
             if eu.cause != MutateCause::Client || eu.touched_keys.is_empty() {
                 continue;
             }
+            let comp_us = op.complete_us.unwrap_or(eu.t_us);
+            let is_locally_durable = (eu.appendonly_on && eu.appendfsync_mode == "always")
+                || eu.durable_us.is_some_and(|d| d <= comp_us);
+            let src_rebooted_after = src_tl.boots.iter().any(|b| b.boot_id > eu_id.boot_id);
             if latest_flush.is_some_and(|ft| ft >= eu.t_us) {
                 continue;
             }
@@ -1310,6 +1379,15 @@ impl Invariant for CrossFailoverDurability {
                 let Some(owner_id) = final_slot_owner[slot as usize].as_ref() else {
                     continue;
                 };
+                // In a 0-replica shard (no peer to quorum-replicate to), losing an unfsynced
+                // non-always write across a single-node crash on the same owner is expected.
+                if !has_replicas
+                    && owner_id == &eu_id.node_id
+                    && !is_locally_durable
+                    && src_rebooted_after
+                {
+                    continue;
+                }
                 let Some(owner_tl) = ctx.nodes.get(owner_id) else {
                     continue;
                 };
@@ -1392,7 +1470,571 @@ impl Invariant for CrossFailoverDurability {
 }
 
 // ---------------------------------------------------------------------------
-// 4. ClusterReplicaConvergence
+// 4. ClusterReadMonotonicity
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct ClientKeyWrite {
+    node_id: String,
+    eu_id: ExecutionUnitId,
+    eu_t_us: u64,
+    op_id: Option<u64>,
+    invoke_us: u64,
+    complete_us: Option<u64>,
+    op_end_us: u64,
+    val_after: Option<KvValue>,
+    expire_at_ms: Option<i64>,
+    is_locally_durable: bool,
+}
+
+#[derive(Clone, Debug)]
+struct KeyReadOp {
+    op_id: u64,
+    node_id: String,
+    boot_id: u32,
+    invoke_us: u64,
+    complete_us: u64,
+    wall_hi: i64,
+    feasible_entries: Vec<(Option<KvValue>, Option<i64>)>,
+}
+
+/// Verifies global real-time read-your-writes and cross-node monotonic reads across failovers,
+/// partitions, and slot handovers.
+pub struct ClusterReadMonotonicity;
+
+impl Invariant for ClusterReadMonotonicity {
+    fn name(&self) -> &'static str {
+        "ClusterReadMonotonicity"
+    }
+
+    fn category(&self) -> InvariantCategory {
+        InvariantCategory::Safety
+    }
+
+    fn is_enabled(&self, ctx: &CheckContext<'_>) -> bool {
+        ctx.schedule.topology.mode == TopologyMode::Cluster
+    }
+
+    fn check(&self, ctx: &CheckContext<'_>, out: &mut ViolationSink) {
+        let has_replicas = has_cluster_replicas(ctx);
+        let flush_times = collect_db0_flush_times(ctx);
+        let evict_times_by_key = collect_evict_times_by_db0_key(ctx);
+
+        // Map matched EUs back to their client op metadata so every write knows its real-time
+        // invocation/completion envelope `[invoke_us, op_end_us]`.
+        struct MatchedOpInfo {
+            op_id: u64,
+            invoke_us: u64,
+            complete_us: Option<u64>,
+            op_end_us: u64,
+        }
+        let mut op_by_eu: BTreeMap<ExecutionUnitId, MatchedOpInfo> = BTreeMap::new();
+        for op in ctx.client_ops {
+            let Some(eu_id) = ctx
+                .matched_eu_for_attempt(op.op_id, op.attempt)
+                .or_else(|| ctx.matched_eu(op.op_id))
+            else {
+                continue;
+            };
+            let complete_us =
+                (op.outcome == ClientOutcome::Ok).then(|| op.complete_us.unwrap_or(op.invoke_us));
+            let op_end_us = op.complete_us.or(op.disconnect_us).unwrap_or(u64::MAX);
+            // Prefer an `Ok` attempt if multiple attempts mapped to the same EU.
+            let replace = op_by_eu
+                .get(&eu_id)
+                .is_none_or(|prev| prev.complete_us.is_none() && complete_us.is_some());
+            if replace {
+                op_by_eu.insert(
+                    eu_id,
+                    MatchedOpInfo {
+                        op_id: op.op_id,
+                        invoke_us: op.invoke_us,
+                        complete_us,
+                        op_end_us,
+                    },
+                );
+            }
+        }
+
+        // Index all executed `cause=client` writes touching DB 0 keys.
+        let mut writes_by_key: BTreeMap<Vec<u8>, Vec<ClientKeyWrite>> = BTreeMap::new();
+        for (node_id, tl) in ctx.nodes {
+            for eu in &tl.units {
+                if eu.cause != MutateCause::Client || eu.touched_keys.is_empty() {
+                    continue;
+                }
+                let state_after = tl.state_after(&eu.id);
+                let matched = op_by_eu.get(&eu.id);
+                let invoke_us = matched.map_or(eu.t_us, |m| m.invoke_us.min(eu.t_us));
+                let complete_us = matched.and_then(|m| m.complete_us);
+                let op_end_us = matched.map_or(eu.t_us, |m| m.op_end_us.max(eu.t_us));
+                let comp_ref = complete_us.unwrap_or(eu.t_us);
+                let is_locally_durable = (eu.appendonly_on && eu.appendfsync_mode == "always")
+                    || eu.durable_us.is_some_and(|d| d <= comp_ref);
+
+                let mut seen_keys: BTreeSet<&[u8]> = BTreeSet::new();
+                for (db, key) in &eu.touched_keys {
+                    if *db != 0 || !seen_keys.insert(key.as_slice()) {
+                        continue;
+                    }
+                    let entry = state_after.and_then(|s| s.get(0, key));
+                    writes_by_key
+                        .entry(key.clone())
+                        .or_default()
+                        .push(ClientKeyWrite {
+                            node_id: node_id.clone(),
+                            eu_id: eu.id.clone(),
+                            eu_t_us: eu.t_us,
+                            op_id: matched.and_then(|m| m.complete_us.map(|_| m.op_id)),
+                            invoke_us,
+                            complete_us,
+                            op_end_us,
+                            val_after: entry.map(|e| e.value.clone()),
+                            expire_at_ms: entry.and_then(|e| e.expire_at_ms),
+                            is_locally_durable,
+                        });
+                }
+            }
+        }
+        for list in writes_by_key.values_mut() {
+            list.sort_by_key(|w| (w.eu_t_us, w.invoke_us, w.op_id.unwrap_or(u64::MAX)));
+        }
+
+        // Index all completed pure DB 0 reads with their exact feasible reply-matching entries.
+        let allow_eventual_replica_reads = ctx.workload.redirect_policy.send_readonly_on_replica;
+        let mut reads_by_key: BTreeMap<Vec<u8>, Vec<KeyReadOp>> = BTreeMap::new();
+        for op in ctx.client_ops {
+            if op.outcome != ClientOutcome::Ok || op.db != 0 {
+                continue;
+            }
+            let Some(reply) = &op.reply else {
+                continue;
+            };
+            if ctx
+                .matched_eu_for_attempt(op.op_id, op.attempt)
+                .or_else(|| ctx.matched_eu(op.op_id))
+                .is_some()
+            {
+                continue;
+            }
+            let KeyAccess::ReadKeys(keys) = extract_op_keys(op.cmd.as_bytes(), &op.args) else {
+                continue;
+            };
+            if keys.is_empty() {
+                continue;
+            }
+            if allow_eventual_replica_reads
+                && node_role_at(ctx, &op.target_node, op.invoke_us) == NodeRole::Replica
+            {
+                continue;
+            }
+            let Some(tl) = ctx.nodes.get(&op.target_node) else {
+                continue;
+            };
+            let complete_us = op.complete_us.unwrap_or(op.invoke_us).max(op.invoke_us);
+            let bounds = ctx
+                .lin
+                .feasible_bounds_by_attempt
+                .get(&(op.op_id, op.attempt))
+                .copied()
+                .or_else(|| {
+                    ctx.lin
+                        .lin_point_by_attempt
+                        .get(&(op.op_id, op.attempt))
+                        .map(|&idx| (idx, idx))
+                });
+            let Some((lo_raw, hi_raw)) = bounds else {
+                continue;
+            };
+            let max_idx = tl.states.len().saturating_sub(1);
+            let lo_idx = lo_raw.min(max_idx);
+            let hi_idx = hi_raw.min(max_idx);
+            if lo_idx > hi_idx {
+                continue;
+            }
+
+            let wall_range =
+                ctx.clock
+                    .wall_clock_range_ms(&op.target_node, op.invoke_us, complete_us);
+
+            // Collect candidate state indices in `lo_idx..=hi_idx` (every index if window <= 128,
+            // else endpoints + solved lin_point + every state where any read key changed).
+            let mut candidate_indices: Vec<usize> = Vec::new();
+            if hi_idx - lo_idx <= 128 {
+                candidate_indices.extend(lo_idx..=hi_idx);
+            } else {
+                let mut idx_set: BTreeSet<usize> = BTreeSet::new();
+                idx_set.insert(lo_idx);
+                idx_set.insert(hi_idx);
+                if let Some(&lin_idx) = ctx.lin.lin_point_by_attempt.get(&(op.op_id, op.attempt)) {
+                    if lin_idx >= lo_idx && lin_idx <= hi_idx {
+                        idx_set.insert(lin_idx);
+                    }
+                }
+                let key_set: BTreeSet<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+                for eu in &tl.units {
+                    if eu.timeline_idx < lo_idx || eu.timeline_idx > hi_idx {
+                        continue;
+                    }
+                    let touches = eu.touched_all_dbs
+                        || eu.touched_all_in_db.contains(&0)
+                        || eu
+                            .touched_keys
+                            .iter()
+                            .any(|(d, k)| *d == 0 && key_set.contains(k.as_slice()));
+                    if touches {
+                        idx_set.insert(eu.timeline_idx);
+                        if eu.timeline_idx > lo_idx {
+                            idx_set.insert(eu.timeline_idx - 1);
+                        }
+                    }
+                }
+                for &b_idx in tl.boot_start_state_idx.values() {
+                    if b_idx >= lo_idx && b_idx <= hi_idx {
+                        idx_set.insert(b_idx);
+                    }
+                }
+                for &fs_idx in tl.full_sync_state_indices.values() {
+                    if fs_idx >= lo_idx && fs_idx <= hi_idx {
+                        idx_set.insert(fs_idx);
+                    }
+                }
+                candidate_indices.extend(idx_set);
+            }
+
+            let matching_states: Vec<usize> = candidate_indices
+                .into_iter()
+                .filter(|&s_idx| {
+                    check_read_reply(
+                        &tl.states[s_idx],
+                        0,
+                        op.cmd.as_bytes(),
+                        &op.args,
+                        reply,
+                        wall_range,
+                    )
+                    .is_match()
+                })
+                .collect();
+            if matching_states.is_empty() {
+                continue;
+            }
+
+            let boot_id = boot_id_at(tl, op.invoke_us);
+            let mut seen_keys: BTreeSet<&[u8]> = BTreeSet::new();
+            for key in &keys {
+                if !seen_keys.insert(key.as_slice()) {
+                    continue;
+                }
+                let mut feasible_entries: Vec<(Option<KvValue>, Option<i64>)> = Vec::new();
+                for &s_idx in &matching_states {
+                    let entry = tl.states[s_idx].get(0, key);
+                    let pair = (
+                        entry.map(|e| e.value.clone()),
+                        entry.and_then(|e| e.expire_at_ms),
+                    );
+                    if !feasible_entries.contains(&pair) {
+                        feasible_entries.push(pair);
+                    }
+                }
+                reads_by_key
+                    .entry(key.clone())
+                    .or_default()
+                    .push(KeyReadOp {
+                        op_id: op.op_id,
+                        node_id: op.target_node.clone(),
+                        boot_id,
+                        invoke_us: op.invoke_us,
+                        complete_us,
+                        wall_hi: wall_range.1,
+                        feasible_entries,
+                    });
+            }
+        }
+        for list in reads_by_key.values_mut() {
+            list.sort_by_key(|r| (r.invoke_us, r.complete_us, r.op_id));
+        }
+
+        // Part A: Real-time Read-Your-Writes across failovers, partitions, and slot handovers.
+        // Deduplicate per `(write_node, read_node)` pair while recording total stale read count
+        // and the first concrete witness `(write_op, read_op, key)`.
+        struct StaleReadWitness {
+            kind: &'static str,
+            first_key: Vec<u8>,
+            first_slot: SlotId,
+            first_read_op_id: u64,
+            first_read_invoke_us: u64,
+            first_read_complete_us: u64,
+            first_observed_type: Option<&'static str>,
+            ref_op_id: u64,
+            ref_eu_id: Option<ExecutionUnitId>,
+            ref_complete_us: u64,
+            ref_expected_type: Option<&'static str>,
+            stale_count: usize,
+            keys_affected: BTreeSet<Vec<u8>>,
+        }
+        let mut ryw_findings: BTreeMap<(String, String), StaleReadWitness> = BTreeMap::new();
+        let mut mono_findings: BTreeMap<(String, String), StaleReadWitness> = BTreeMap::new();
+
+        for (key, reads) in &reads_by_key {
+            let slot = key_hash_slot(key);
+            let writes = writes_by_key.get(key).map(Vec::as_slice).unwrap_or(&[]);
+            let evicts = evict_times_by_key
+                .get(key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            // Part A: compare each read `r` against the latest acknowledged write `w` with
+            // `w.complete_us < r.invoke_us`.
+            if !writes.is_empty() {
+                for r in reads {
+                    let latest_w = writes
+                        .iter()
+                        .filter(|w| w.complete_us.is_some_and(|wc| wc < r.invoke_us))
+                        .max_by_key(|w| (w.complete_us.unwrap_or(0), w.eu_t_us));
+                    let Some(w) = latest_w else {
+                        continue;
+                    };
+                    let w_comp = w.complete_us.expect("filtered Some");
+                    if !has_replicas
+                        && r.node_id == w.node_id
+                        && !w.is_locally_durable
+                        && r.boot_id > w.eu_id.boot_id
+                    {
+                        continue;
+                    }
+
+                    let mut allowed: Vec<Option<KvValue>> = vec![w.val_after.clone()];
+                    let maybe_expired = w
+                        .expire_at_ms
+                        .is_some_and(|exp| exp <= r.wall_hi.saturating_add(1));
+                    let maybe_flushed = any_time_in_range(&flush_times, w.invoke_us, r.complete_us);
+                    let maybe_evicted = any_time_in_range(evicts, w.eu_t_us, r.complete_us);
+                    if (maybe_expired || maybe_flushed || maybe_evicted) && !allowed.contains(&None)
+                    {
+                        allowed.push(None);
+                    }
+                    for u2 in writes {
+                        if u2.eu_id == w.eu_id {
+                            continue;
+                        }
+                        let can_linearize_with_or_after_w = u2.invoke_us <= r.complete_us
+                            && u2.eu_t_us <= r.complete_us
+                            && (u2.eu_t_us >= w.invoke_us || u2.op_end_us >= w.invoke_us);
+                        if can_linearize_with_or_after_w && !allowed.contains(&u2.val_after) {
+                            allowed.push(u2.val_after.clone());
+                        }
+                    }
+
+                    let ok = r
+                        .feasible_entries
+                        .iter()
+                        .any(|(val, _)| allowed.contains(val));
+                    if !ok {
+                        let kind = if r.node_id != w.node_id {
+                            "cross_node_stale_read_after_write"
+                        } else {
+                            "stale_read_after_write"
+                        };
+                        let pair = (w.node_id.clone(), r.node_id.clone());
+                        ryw_findings
+                            .entry(pair)
+                            .and_modify(|e| {
+                                e.stale_count += 1;
+                                e.keys_affected.insert(key.clone());
+                            })
+                            .or_insert_with(|| {
+                                let mut keys_affected = BTreeSet::new();
+                                keys_affected.insert(key.clone());
+                                StaleReadWitness {
+                                    kind,
+                                    first_key: key.clone(),
+                                    first_slot: slot,
+                                    first_read_op_id: r.op_id,
+                                    first_read_invoke_us: r.invoke_us,
+                                    first_read_complete_us: r.complete_us,
+                                    first_observed_type: r
+                                        .feasible_entries
+                                        .first()
+                                        .and_then(|(v, _)| v.as_ref().map(KvValue::type_name)),
+                                    ref_op_id: w.op_id.unwrap_or(0),
+                                    ref_eu_id: Some(w.eu_id.clone()),
+                                    ref_complete_us: w_comp,
+                                    ref_expected_type: w.val_after.as_ref().map(KvValue::type_name),
+                                    stale_count: 1,
+                                    keys_affected,
+                                }
+                            });
+                    }
+                }
+            }
+
+            // Part B: Cross-node monotonic reads (`r1` on `n1` completed strictly before `r2` on
+            // `n2 != n1` started -> `r2` cannot roll back to a value strictly older than `r1`).
+            for (idx2, r2) in reads.iter().enumerate() {
+                // Check against the latest completed read `r1` on each distinct node `n1 != r2.node_id`.
+                let mut latest_by_other_node: BTreeMap<&str, &KeyReadOp> = BTreeMap::new();
+                for r1 in &reads[..idx2] {
+                    if r1.node_id == r2.node_id || r1.complete_us >= r2.invoke_us {
+                        continue;
+                    }
+                    let replace = latest_by_other_node
+                        .get(r1.node_id.as_str())
+                        .is_none_or(|prev| r1.complete_us >= prev.complete_us);
+                    if replace {
+                        latest_by_other_node.insert(r1.node_id.as_str(), r1);
+                    }
+                }
+
+                for r1 in latest_by_other_node.into_values() {
+                    let mut allowed: Vec<Option<KvValue>> = Vec::new();
+                    let mut r1_maybe_expired = false;
+                    for (val, exp) in &r1.feasible_entries {
+                        if !allowed.contains(val) {
+                            allowed.push(val.clone());
+                        }
+                        if exp.is_some_and(|e| e <= r2.wall_hi.saturating_add(1)) {
+                            r1_maybe_expired = true;
+                        }
+                    }
+                    let maybe_flushed =
+                        any_time_in_range(&flush_times, r1.invoke_us, r2.complete_us);
+                    let maybe_evicted = any_time_in_range(evicts, r1.invoke_us, r2.complete_us);
+                    if (r1_maybe_expired || maybe_flushed || maybe_evicted)
+                        && !allowed.contains(&None)
+                    {
+                        allowed.push(None);
+                    }
+                    for u2 in writes {
+                        let can_linearize_after_r1 = u2.invoke_us <= r2.complete_us
+                            && u2.eu_t_us <= r2.complete_us
+                            && (u2.eu_t_us >= r1.invoke_us || u2.op_end_us >= r1.invoke_us);
+                        if can_linearize_after_r1 && !allowed.contains(&u2.val_after) {
+                            allowed.push(u2.val_after.clone());
+                        }
+                    }
+
+                    let ok = r2
+                        .feasible_entries
+                        .iter()
+                        .any(|(val, _)| allowed.contains(val));
+                    if !ok {
+                        let pair = (r1.node_id.clone(), r2.node_id.clone());
+                        mono_findings
+                            .entry(pair)
+                            .and_modify(|e| {
+                                e.stale_count += 1;
+                                e.keys_affected.insert(key.clone());
+                            })
+                            .or_insert_with(|| {
+                                let mut keys_affected = BTreeSet::new();
+                                keys_affected.insert(key.clone());
+                                StaleReadWitness {
+                                    kind: "cross_node_non_monotonic_read",
+                                    first_key: key.clone(),
+                                    first_slot: slot,
+                                    first_read_op_id: r2.op_id,
+                                    first_read_invoke_us: r2.invoke_us,
+                                    first_read_complete_us: r2.complete_us,
+                                    first_observed_type: r2
+                                        .feasible_entries
+                                        .first()
+                                        .and_then(|(v, _)| v.as_ref().map(KvValue::type_name)),
+                                    ref_op_id: r1.op_id,
+                                    ref_eu_id: None,
+                                    ref_complete_us: r1.complete_us,
+                                    ref_expected_type: r1
+                                        .feasible_entries
+                                        .first()
+                                        .and_then(|(v, _)| v.as_ref().map(KvValue::type_name)),
+                                    stale_count: 1,
+                                    keys_affected,
+                                }
+                            });
+                    }
+                }
+            }
+        }
+
+        for ((src_node, read_node), w) in ryw_findings {
+            out.emit(Violation {
+                invariant: self.name(),
+                category: self.category(),
+                message: format!(
+                    "read-your-writes violation ({}): {} stale read(s) across {} key(s) on `{read_node}` (first read op_id={} invoked at {}us missed acked write op_id={} on `{src_node}` completed at {}us for key `{}` in slot {})",
+                    w.kind,
+                    w.stale_count,
+                    w.keys_affected.len(),
+                    w.first_read_op_id,
+                    w.first_read_invoke_us,
+                    w.ref_op_id,
+                    w.ref_complete_us,
+                    ByteStr::from(w.first_key.as_slice()).to_lossy_string(),
+                    w.first_slot
+                ),
+                node_id: Some(read_node.clone()),
+                op_id: Some(w.first_read_op_id),
+                eu_id: w.ref_eu_id.clone(),
+                evidence: serde_json::json!({
+                    "kind": w.kind,
+                    "write_node": src_node,
+                    "read_node": read_node,
+                    "stale_read_count": w.stale_count,
+                    "affected_key_count": w.keys_affected.len(),
+                    "first_key": ByteStr::from(w.first_key.as_slice()),
+                    "first_slot": w.first_slot,
+                    "write_op_id": w.ref_op_id,
+                    "write_complete_us": w.ref_complete_us,
+                    "read_op_id": w.first_read_op_id,
+                    "read_invoke_us": w.first_read_invoke_us,
+                    "read_complete_us": w.first_read_complete_us,
+                    "expected_type": w.ref_expected_type,
+                    "observed_type": w.first_observed_type,
+                }),
+            });
+        }
+
+        for ((r1_node, r2_node), w) in mono_findings {
+            out.emit(Violation {
+                invariant: self.name(),
+                category: self.category(),
+                message: format!(
+                    "cross-node monotonic-read violation: {} regressed read(s) across {} key(s) on `{r2_node}` (first read op_id={} invoked at {}us rolled back behind earlier read op_id={} on `{r1_node}` completed at {}us for key `{}` in slot {})",
+                    w.stale_count,
+                    w.keys_affected.len(),
+                    w.first_read_op_id,
+                    w.first_read_invoke_us,
+                    w.ref_op_id,
+                    w.ref_complete_us,
+                    ByteStr::from(w.first_key.as_slice()).to_lossy_string(),
+                    w.first_slot
+                ),
+                node_id: Some(r2_node.clone()),
+                op_id: Some(w.first_read_op_id),
+                eu_id: None,
+                evidence: serde_json::json!({
+                    "kind": w.kind,
+                    "earlier_read_node": r1_node,
+                    "later_read_node": r2_node,
+                    "regressed_read_count": w.stale_count,
+                    "affected_key_count": w.keys_affected.len(),
+                    "first_key": ByteStr::from(w.first_key.as_slice()),
+                    "first_slot": w.first_slot,
+                    "earlier_read_op_id": w.ref_op_id,
+                    "earlier_read_complete_us": w.ref_complete_us,
+                    "later_read_op_id": w.first_read_op_id,
+                    "later_read_invoke_us": w.first_read_invoke_us,
+                    "later_read_complete_us": w.first_read_complete_us,
+                    "earlier_observed_type": w.ref_expected_type,
+                    "later_observed_type": w.first_observed_type,
+                }),
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ClusterReplicaConvergence
 // ---------------------------------------------------------------------------
 
 /// Verifies that after quiesce every live replica follows a live primary and converges to

@@ -42,7 +42,7 @@ Subcommands (requires Shadow v3.3.0; set VALKEY_DST_SHADOW_BIN or put `shadow` o
   verify-determinism     Prove dual-run SHA-256 byte-identity + distinct-seed divergence across io-threads
   neg-controls           Run non-clustering stock Valkey negative-control suite (must trip expected invariants)
   regressions            Run non-clustering curated regression reproducers (e.g. stock_bug2_manifest_fsync_dir_eio)
-  cluster-suite          Run optional Cluster v2 conformance / cluster suite (`--mode conformance|neg-controls|regressions|all`)
+  cluster-suite          Run optional safe-cluster conformance suite (`--neg-controls` for cluster oracle self-tests)
   minimise               Shrink a failing run with clean-room hierarchical ddmin (dst-minimise)
 
 Flag aliases:

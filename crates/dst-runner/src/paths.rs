@@ -285,19 +285,15 @@ impl RunnerPaths {
         list_sorted_json_files(&self.suites_dir.join("regressions"))
     }
 
-    /// Returns sorted `.json` Cluster v2 conformance bundles under `suites/cluster/conformance/`.
+    /// Returns sorted `.json` safe-cluster conformance bundles under `suites/cluster/conformance/`.
     pub fn list_cluster_conformance_bundles(&self) -> Result<Vec<PathBuf>, String> {
         list_sorted_json_files(&self.suites_dir.join("cluster/conformance"))
     }
 
-    /// Returns sorted `.json` Cluster negative-control bundles under `suites/cluster/negative_controls/`.
+    /// Returns sorted `.json` Cluster oracle negative-control bundles under
+    /// `suites/cluster/negative_controls/`.
     pub fn list_cluster_negative_control_bundles(&self) -> Result<Vec<PathBuf>, String> {
         list_sorted_json_files(&self.suites_dir.join("cluster/negative_controls"))
-    }
-
-    /// Returns sorted `.json` Cluster regression bundles under `suites/cluster/regressions/`.
-    pub fn list_cluster_regression_bundles(&self) -> Result<Vec<PathBuf>, String> {
-        list_sorted_json_files(&self.suites_dir.join("cluster/regressions"))
     }
 
     /// Root directory of the `valkey-dst` workspace (`Cargo.toml`, `Makefile`, `c/`, `suites/`).

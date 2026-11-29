@@ -1,19 +1,19 @@
 {
   "schema_version": 1,
-  "id": "cv2_nodes_conf_crash_durability",
-  "description": "Cluster v2 conformance: cluster metadata persistence must survive crash after routine config save + SAVE without truncating or corrupting nodes.conf (Stock Bug #12: src/cluster_legacy.c:1152-1195 non-fsynced rename over durable nodes.conf).",
-  "plugins": ["cluster_v2"],
+  "id": "cluster_best_effort_migrateslots_crash",
+  "description": "Cluster v2 conformance: crashing the slot-migration target during/immediately after CLUSTER MIGRATESLOTS under cluster-config-save-behavior=best-effort must NOT leave unassigned or overlapping slots (Stock Bug #15 Case A: src/cluster_legacy.c:7173-7185 broadcasts ownership before async BIO_CLUSTER_SAVE completes).",
+  "plugins": [],
   "required_violations": [],
   "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
-    "seed": 92003,
-    "suite": "cv2_nodes_conf_crash_durability",
+    "seed": 92005,
+    "suite": "cluster_best_effort_migrateslots_crash",
     "timing": {
       "start_ms": 1200,
       "fault_start_ms": 4000,
-      "fault_stop_ms": 7500,
-      "stop_time_ms": 12500,
+      "fault_stop_ms": 8500,
+      "stop_time_ms": 14000,
       "drain_lead_ms": 400,
       "op_timeout_ms": 2000,
       "no_quiesce": false
@@ -66,9 +66,9 @@
         "id": "ks_str",
         "data_type": "string",
         "prefix": "s:",
-        "count": 8,
+        "count": 12,
         "hot_key_bias_pct": 25,
-        "slot_spec": { "mode": "hash_tagged_slots", "slots": [0, 64, 5461, 5500, 10923, 11000] }
+        "slot_spec": { "mode": "hash_tagged_slots", "slots": [0, 32, 64, 128, 5461, 10923] }
       }
     ],
     "value_generators": {
@@ -131,8 +131,8 @@
   },
   "schedule": {
     "schema_version": 1,
-    "seed": 92003,
-    "scenario": "cv2_nodes_conf_crash_durability",
+    "seed": 92005,
+    "scenario": "cluster_best_effort_migrateslots_crash",
     "topology": {
       "mode": "cluster",
       "switch_latency_us": 1000,
@@ -148,13 +148,13 @@
           "initial_role": "primary",
           "initial_slots": [[0, 5460]],
           "simdisk_enabled": true,
-          "auto_restart_ms": 600,
+          "auto_restart_ms": 500,
           "valkey_config": {
             "appendfsync": ["always"],
             "appendonly": ["yes"],
             "auto-aof-rewrite-percentage": ["0"],
             "cluster-config-file": ["nodes.conf"],
-            "cluster-config-save-behavior": ["sync"],
+            "cluster-config-save-behavior": ["best-effort"],
             "cluster-enabled": ["yes"],
             "cluster-node-timeout": ["1000"],
             "crash-memcheck-enabled": ["no"],
@@ -171,13 +171,13 @@
           "initial_role": "primary",
           "initial_slots": [[5461, 10922]],
           "simdisk_enabled": true,
-          "auto_restart_ms": 600,
+          "auto_restart_ms": 500,
           "valkey_config": {
             "appendfsync": ["always"],
             "appendonly": ["yes"],
             "auto-aof-rewrite-percentage": ["0"],
             "cluster-config-file": ["nodes.conf"],
-            "cluster-config-save-behavior": ["sync"],
+            "cluster-config-save-behavior": ["best-effort"],
             "cluster-enabled": ["yes"],
             "cluster-node-timeout": ["1000"],
             "crash-memcheck-enabled": ["no"],
@@ -194,13 +194,13 @@
           "initial_role": "primary",
           "initial_slots": [[10923, 16383]],
           "simdisk_enabled": true,
-          "auto_restart_ms": 600,
+          "auto_restart_ms": 500,
           "valkey_config": {
             "appendfsync": ["always"],
             "appendonly": ["yes"],
             "auto-aof-rewrite-percentage": ["0"],
             "cluster-config-file": ["nodes.conf"],
-            "cluster-config-save-behavior": ["sync"],
+            "cluster-config-save-behavior": ["best-effort"],
             "cluster-enabled": ["yes"],
             "cluster-node-timeout": ["1000"],
             "crash-memcheck-enabled": ["no"],
@@ -212,12 +212,12 @@
     },
     "quiesce": {
       "fault_start_ms": 4000,
-      "fault_stop_ms": 7500,
+      "fault_stop_ms": 8500,
       "settle_ms": 1000,
       "quiesce_lead_ms": 500,
       "liveness_bound_ms": 3000,
       "liveness_sustain_ms": 600,
-      "stop_time_ms": 12500,
+      "stop_time_ms": 14000,
       "no_quiesce": false
     },
     "expected_violations": [],
@@ -225,43 +225,44 @@
     "atoms": [
       {
         "id": 1,
-        "rng_seed": 92003,
-        "trigger": { "kind": "time", "at_ms": 4200 },
-        "window": { "after_ms": 4000, "until_ms": 4800, "delay_ms": 0 },
+        "rng_seed": 92005,
+        "trigger": { "kind": "time", "at_ms": 4100 },
+        "window": { "after_ms": 4000, "until_ms": 4500, "delay_ms": 0 },
+        "action": {
+          "kind": "disk_stall",
+          "target": { "select": "node", "node_id": "n2" },
+          "ops": ["write", "fsync", "fdatasync"],
+          "path_glob": "nodes.conf.tmp-*",
+          "release_ms": 600,
+          "release_order": "fifo",
+          "permanent": false
+        }
+      },
+      {
+        "id": 2,
+        "rng_seed": 92006,
+        "trigger": { "kind": "atom_chain", "ref_id": 1, "on": "fire" },
+        "window": { "after_ms": 4000, "until_ms": 4800, "delay_ms": 50 },
         "action": {
           "kind": "valkey_admin",
           "target": { "select": "node", "node_id": "n1" },
           "settle_sensitive": false,
           "bind_to_current_run_id": false,
           "pipeline": [
-            ["CLUSTER", "SETSLOT", "1", "MIGRATING", "@cluster_id:n2"],
-            ["CLUSTER", "SETSLOT", "1", "STABLE"]
+            ["CLUSTER", "MIGRATESLOTS", "SLOTSRANGE", "0", "128", "NODE", "@cluster_id:n2"]
           ]
         }
       },
       {
-        "id": 2,
-        "rng_seed": 92004,
-        "trigger": { "kind": "atom_chain", "ref_id": 1, "on": "fire" },
-        "window": { "after_ms": 4000, "until_ms": 5800, "delay_ms": 200 },
-        "action": {
-          "kind": "valkey_admin",
-          "target": { "select": "node", "node_id": "n1" },
-          "settle_sensitive": false,
-          "bind_to_current_run_id": false,
-          "pipeline": [["SAVE"]]
-        }
-      },
-      {
         "id": 3,
-        "rng_seed": 92005,
+        "rng_seed": 92007,
         "trigger": { "kind": "atom_chain", "ref_id": 2, "on": "fire" },
-        "window": { "after_ms": 4000, "until_ms": 6000, "delay_ms": 100 },
+        "window": { "after_ms": 4000, "until_ms": 6000, "delay_ms": 250 },
         "action": {
           "kind": "crash",
-          "target": { "select": "node", "node_id": "n1" },
+          "target": { "select": "node", "node_id": "n2" },
           "crash_policy": "drop",
-          "restart_after_ms": 500
+          "restart_after_ms": 400
         }
       }
     ]
