@@ -243,27 +243,34 @@ impl RunnerPaths {
     /// Lookup order:
     /// 1. Direct file path if `profile` exists on disk.
     /// 2. `<suites_dir>/profiles/<profile>.json` (or `<profile>` if it ends with `.json`).
-    /// 3. Built-in profile via `dst_gen::builtin_profile`.
+    /// 3. `<suites_dir>/cluster/profiles/<profile>.json`.
+    /// 4. Built-in profile via `dst_gen::builtin_profile`.
     pub fn load_profile(&self, profile: &str) -> Result<FeatureWorkloadProfile, String> {
         let direct = Path::new(profile);
         if direct.is_file() {
             return dst_gen::load_profile_from_file(direct);
         }
 
-        let profiles_dir = self.suites_dir.join("profiles");
-        let candidate_json = if profile.ends_with(".json") {
-            profiles_dir.join(profile)
+        let file_name = if profile.ends_with(".json") {
+            profile.to_owned()
         } else {
-            profiles_dir.join(format!("{profile}.json"))
+            format!("{profile}.json")
         };
+        let candidate_json = self.suites_dir.join("profiles").join(&file_name);
         if candidate_json.is_file() {
             return dst_gen::load_profile_from_file(&candidate_json);
         }
 
+        let cluster_candidate = self.suites_dir.join("cluster/profiles").join(&file_name);
+        if cluster_candidate.is_file() {
+            return dst_gen::load_profile_from_file(&cluster_candidate);
+        }
+
         dst_gen::builtin_profile(profile).map_err(|builtin_err| {
             format!(
-                "could not load profile `{profile}` (not found at `{}` and builtin lookup failed: {builtin_err})",
-                candidate_json.display()
+                "could not load profile `{profile}` (not found at `{}` or `{}` and builtin lookup failed: {builtin_err})",
+                candidate_json.display(),
+                cluster_candidate.display()
             )
         })
     }
@@ -276,6 +283,21 @@ impl RunnerPaths {
     /// Returns sorted `.json` regression scenario bundles under `suites/regressions/`.
     pub fn list_regression_bundles(&self) -> Result<Vec<PathBuf>, String> {
         list_sorted_json_files(&self.suites_dir.join("regressions"))
+    }
+
+    /// Returns sorted `.json` Cluster v2 conformance bundles under `suites/cluster/conformance/`.
+    pub fn list_cluster_conformance_bundles(&self) -> Result<Vec<PathBuf>, String> {
+        list_sorted_json_files(&self.suites_dir.join("cluster/conformance"))
+    }
+
+    /// Returns sorted `.json` Cluster negative-control bundles under `suites/cluster/negative_controls/`.
+    pub fn list_cluster_negative_control_bundles(&self) -> Result<Vec<PathBuf>, String> {
+        list_sorted_json_files(&self.suites_dir.join("cluster/negative_controls"))
+    }
+
+    /// Returns sorted `.json` Cluster regression bundles under `suites/cluster/regressions/`.
+    pub fn list_cluster_regression_bundles(&self) -> Result<Vec<PathBuf>, String> {
+        list_sorted_json_files(&self.suites_dir.join("cluster/regressions"))
     }
 
     /// Root directory of the `valkey-dst` workspace (`Cargo.toml`, `Makefile`, `c/`, `suites/`).

@@ -8,6 +8,7 @@
 
 pub mod acked_durable;
 pub mod cluster;
+pub mod cluster_v2;
 pub mod history_integrity;
 pub mod linearizable;
 pub mod multi_atomic;

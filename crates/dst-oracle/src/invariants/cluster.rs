@@ -171,7 +171,14 @@ impl Invariant for ClusterConfigDurability {
                     .map(|cc| cc.current_epoch)
                     .max()
                     .unwrap_or(0);
-                let max_cfg_epoch = promised.iter().map(|cc| cc.config_epoch).max().unwrap_or(0);
+                // Valkey intentionally resets `replica.configEpoch = 0` on `nodes.conf` reload
+                // (`cluster_legacy.c:992`), so `configEpoch` monotonicity applies to Primary saves.
+                let max_primary_cfg_epoch = promised
+                    .iter()
+                    .filter(|cc| cc.role == NodeRole::Primary)
+                    .map(|cc| cc.config_epoch)
+                    .max()
+                    .unwrap_or(0);
 
                 if has_simdisk && !snap.durable_files.contains_key(&nc_file) {
                     out.emit(Violation {
@@ -189,7 +196,7 @@ impl Invariant for ClusterConfigDurability {
                             "snap_t_us": snap.t_us,
                             "expected_myself_id": expected_myself,
                             "expected_min_current_epoch": max_cur_epoch,
-                            "expected_min_config_epoch": max_cfg_epoch,
+                            "expected_min_config_epoch": max_primary_cfg_epoch,
                         }),
                     });
                     continue;
@@ -232,12 +239,14 @@ impl Invariant for ClusterConfigDurability {
                             }),
                         });
                     }
-                    if obs_nc.config_epoch < max_cfg_epoch {
+                    if obs_nc.role == NodeRole::Primary
+                        && obs_nc.config_epoch < max_primary_cfg_epoch
+                    {
                         out.emit(Violation {
                             invariant: self.name(),
                             category: self.category(),
                             message: format!(
-                                "node `{node_id}` snapshot `{}` configEpoch regressed from durable {max_cfg_epoch} to {}",
+                                "node `{node_id}` snapshot `{}` configEpoch regressed from durable {max_primary_cfg_epoch} to {}",
                                 snap.snap_id, obs_nc.config_epoch
                             ),
                             node_id: Some(node_id.clone()),
@@ -245,7 +254,7 @@ impl Invariant for ClusterConfigDurability {
                             eu_id: None,
                             evidence: serde_json::json!({
                                 "snap_id": snap.snap_id,
-                                "expected_min_config_epoch": max_cfg_epoch,
+                                "expected_min_config_epoch": max_primary_cfg_epoch,
                                 "observed_config_epoch": obs_nc.config_epoch,
                             }),
                         });
@@ -254,11 +263,11 @@ impl Invariant for ClusterConfigDurability {
             }
 
             // 4. Across reboots, the first `cluster_config` loaded on boot `b > 1` must not
-            //    regress `myself_id`, `current_epoch`, or `config_epoch` below any prior boot's
-            //    durable save.
+            //    regress `myself_id`, `current_epoch`, or (for Primary boots) `config_epoch`
+            //    below any prior boot's durable save.
             let mut prev_durable_myself: Option<String> = None;
             let mut prev_durable_cur_epoch: u64 = 0;
-            let mut prev_durable_cfg_epoch: u64 = 0;
+            let mut prev_durable_primary_cfg_epoch: u64 = 0;
 
             let mut by_boot: BTreeMap<u32, Vec<&ClusterConfigRecord>> = BTreeMap::new();
             for cc in &timeline.cluster_configs {
@@ -303,12 +312,14 @@ impl Invariant for ClusterConfigDurability {
                                 }),
                             });
                         }
-                        if first.config_epoch < prev_durable_cfg_epoch {
+                        if first.role == NodeRole::Primary
+                            && first.config_epoch < prev_durable_primary_cfg_epoch
+                        {
                             out.emit(Violation {
                                 invariant: self.name(),
                                 category: self.category(),
                                 message: format!(
-                                    "node `{node_id}` boot {boot_id} reloaded configEpoch {} < prior durable {prev_durable_cfg_epoch}",
+                                    "node `{node_id}` boot {boot_id} reloaded configEpoch {} < prior durable {prev_durable_primary_cfg_epoch}",
                                     first.config_epoch
                                 ),
                                 node_id: Some(node_id.clone()),
@@ -316,7 +327,7 @@ impl Invariant for ClusterConfigDurability {
                                 eu_id: None,
                                 evidence: serde_json::json!({
                                     "boot_id": boot_id,
-                                    "expected_min_config_epoch": prev_durable_cfg_epoch,
+                                    "expected_min_config_epoch": prev_durable_primary_cfg_epoch,
                                     "observed_config_epoch": first.config_epoch,
                                 }),
                             });
@@ -330,7 +341,10 @@ impl Invariant for ClusterConfigDurability {
                             prev_durable_myself = Some(cc.myself_id.clone());
                         }
                         prev_durable_cur_epoch = prev_durable_cur_epoch.max(cc.current_epoch);
-                        prev_durable_cfg_epoch = prev_durable_cfg_epoch.max(cc.config_epoch);
+                        if cc.role == NodeRole::Primary {
+                            prev_durable_primary_cfg_epoch =
+                                prev_durable_primary_cfg_epoch.max(cc.config_epoch);
+                        }
                     }
                 }
             }
@@ -685,10 +699,17 @@ impl Invariant for SlotMigrationIntegrity {
                 };
                 for &slot in imported_slots {
                     if cur_owned[slot as usize] && !prev_owned[slot as usize] {
-                        // Find most recent distinct primary `A` that owned `slot` prior to `cc.t_us`.
-                        if let Some(src_id) =
-                            find_prior_slot_owner(ctx, target_id, &cc.myself_id, slot, cc.t_us)
-                        {
+                        // Find most recent distinct primary `A` that owned `slot` at a strictly
+                        // lower `config_epoch` prior to `cc.t_us` (ignoring stale lower-epoch
+                        // reboot reloads of an old `nodes.conf`).
+                        if let Some(src_id) = find_prior_slot_owner(
+                            ctx,
+                            target_id,
+                            &cc.myself_id,
+                            slot,
+                            cc.t_us,
+                            cc.config_epoch,
+                        ) {
                             handovers.push((src_id, target_id.clone(), slot, cc.t_us, cc.wall_ms));
                         }
                     }
@@ -750,11 +771,12 @@ impl Invariant for SlotMigrationIntegrity {
                     {
                         continue;
                     }
-                    if dst_state.get(0, key).is_some() {
+                    let dst_entry = dst_state.get(0, key);
+                    if dst_entry.is_some_and(|de| de.value == src_entry.value) {
                         continue;
                     }
                     // Also allow if `dst` already received a subsequent client/internal write/del/expire
-                    // on `key` at or after `eu.t_us` (e.g., immediate client DEL right after handover).
+                    // on `key` at or after `eu.t_us` (e.g., immediate client write/DEL right after handover).
                     let dst_had_post_key_op = dst_tl.units.iter().any(|u| {
                         u.t_us >= eu.t_us
                             && u.cause != MutateCause::SlotImport
@@ -771,17 +793,23 @@ impl Invariant for SlotMigrationIntegrity {
                     )) {
                         continue;
                     }
+                    let reason = if dst_entry.is_none() {
+                        "missing_on_target"
+                    } else {
+                        "value_mismatch_on_target"
+                    };
                     out.emit(Violation {
                         invariant: self.name(),
                         category: self.category(),
                         message: format!(
-                            "acknowledged durable key `{}` in migrated slot {slot} was live on `{src_id}` before handover at {t_handover}us but missing on target `{dst_id}` after handover",
+                            "acknowledged durable key `{}` in migrated slot {slot} was live on `{src_id}` before handover at {t_handover}us but {reason} `{dst_id}` after handover",
                             ByteStr::from(key.as_slice()).to_lossy_string()
                         ),
                         node_id: Some(dst_id.clone()),
                         op_id: Some(op.op_id),
                         eu_id: Some(eu_id.clone()),
                         evidence: serde_json::json!({
+                            "reason": reason,
                             "source_node": src_id,
                             "target_node": dst_id,
                             "slot": slot,
@@ -864,6 +892,7 @@ fn find_prior_slot_owner(
     target_myself_id: &str,
     slot: SlotId,
     before_t_us: u64,
+    target_config_epoch: u64,
 ) -> Option<String> {
     let mut best: Option<(u64, u64, String)> = None;
     for (nid, tl) in ctx.nodes {
@@ -885,7 +914,13 @@ fn find_prior_slot_owner(
             }
         }
     }
-    best.map(|(_, _, nid)| nid)
+    best.and_then(|(prior_epoch, _, nid)| {
+        if target_config_epoch > prior_epoch {
+            Some(nid)
+        } else {
+            None
+        }
+    })
 }
 
 fn state_at_or_before(tl: &NodeTimeline, t_us: u64) -> Option<&KvState> {

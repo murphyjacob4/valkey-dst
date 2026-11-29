@@ -1895,7 +1895,21 @@ fn build_fault_plan(
                                 port_filter: node_port_filter.clone(),
                             })
                             .collect();
-                        (links, rng_range_u64(rng, 1300, 2100))
+                        let is_strict_cluster_v2 =
+                            profile.plugins.iter().any(|p| p == "cluster_v2");
+                        let iso_dur = if is_strict_cluster_v2 {
+                            // Exceed Valkey's 2000ms CLUSTER_WRITABLE_DELAY so strict Cluster v2
+                            // sweeps also probe partitioned-reboot writability and split-brain.
+                            let max_fit = timing
+                                .fault_stop_ms
+                                .saturating_sub(timing.fault_start_ms)
+                                .saturating_sub(500)
+                                .max(2200);
+                            rng_range_u64(rng, 2200, max_fit.min(3400))
+                        } else {
+                            rng_range_u64(rng, 1300, 2100)
+                        };
+                        (links, iso_dur)
                     } else if mode_roll < isolate_pct + 35 {
                         // Partition a pair of primaries (preferring active SlotMigration endpoints).
                         let (a_id, b_id) = if let Some((_, ref src, ref dst)) = slot_migration_info

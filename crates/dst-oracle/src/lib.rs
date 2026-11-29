@@ -17,12 +17,21 @@ pub mod loader;
 pub mod plugin;
 pub mod snapshot_verifier;
 
+pub use crate::invariants::cluster_v2::{ClusterV2Plugin, CLUSTER_V2_PLUGIN_ID};
 pub use crate::loader::OracleError;
 pub use crate::plugin::{
     CheckContext, CustomCommandModel, CustomOpBehavior, FeaturePlugin, Invariant,
     InvariantCategory, PluginRegistry, SnapshotCheckOutcome, SnapshotStateDiff, Violation,
     ViolationSink,
 };
+
+/// Builds a [`PluginRegistry`] pre-populated with all built-in opt-in feature plugins
+/// (currently [`ClusterV2Plugin`] under `"cluster_v2"`).
+pub fn default_plugin_registry() -> PluginRegistry {
+    let mut registry = PluginRegistry::new();
+    registry.register(Box::new(ClusterV2Plugin));
+    registry
+}
 
 use crate::clock::ClockModel;
 use crate::durability::NodeTimeline;

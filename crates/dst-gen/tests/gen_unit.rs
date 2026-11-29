@@ -391,6 +391,12 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     for path in &profile_files {
         let prof = load_profile_from_file(path)
             .unwrap_or_else(|e| panic!("failed to load profile `{}`: {e}", path.display()));
+        assert_ne!(
+            prof.topology_mode,
+            dst_schema::TopologyMode::Cluster,
+            "cluster profile `{}` belongs under suites/cluster/profiles/",
+            path.display()
+        );
         loaded_profiles.insert(prof.profile_id.clone());
 
         // Built-in parity check + run generation check.
@@ -432,6 +438,12 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     for path in &regression_files {
         let bundle = load_scenario_bundle(path)
             .unwrap_or_else(|e| panic!("failed to load regression `{}`: {e}", path.display()));
+        assert_ne!(
+            bundle.schedule.topology.mode,
+            dst_schema::TopologyMode::Cluster,
+            "cluster regression `{}` belongs under suites/cluster/regressions/",
+            path.display()
+        );
         assert!(!bundle.required_violations.is_empty());
         assert!(!bundle.schedule.expected_violations.is_empty());
         loaded_regressions.insert(bundle.id, bundle.required_violations);
@@ -505,15 +517,8 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             "Linearizable".to_owned()
         ])
     );
-    assert_eq!(
-        loaded_regressions.get("stock_bug12_nodes_conf_nonfsync_rename_zero_byte"),
-        Some(&vec![
-            "ClusterConfigDurability".to_owned(),
-            "PersistenceIntegrity".to_owned()
-        ])
-    );
 
-    // 3. Negative controls.
+    // 3. Non-clustering negative controls.
     let negctl_files = json_files_in(&root.join("negative_controls"));
     assert!(
         negctl_files.len() >= 5,
@@ -525,6 +530,12 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
             panic!("failed to load negative control `{}`: {e}", path.display())
         });
+        assert_ne!(
+            bundle.schedule.topology.mode,
+            dst_schema::TopologyMode::Cluster,
+            "cluster negative control `{}` belongs under suites/cluster/negative_controls/",
+            path.display()
+        );
         assert!(!bundle.required_violations.is_empty());
         assert!(!bundle.schedule.expected_violations.is_empty());
         loaded_negctls.insert(bundle.id, (bundle.planted_bug, bundle.required_violations));
@@ -559,16 +570,131 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             vec!["AckedDurable".to_owned()]
         ))
     );
+
+    // 4. Optional Cluster suite (`suites/cluster/{profiles,conformance,negative_controls,regressions}`).
+    let cluster_root = root.join("cluster");
+    let cluster_profile_files = json_files_in(&cluster_root.join("profiles"));
+    assert!(
+        cluster_profile_files.len() >= 3,
+        "expected >= 3 cluster profile JSON files, found {}",
+        cluster_profile_files.len()
+    );
+    let mut loaded_cluster_profiles: BTreeSet<String> = BTreeSet::new();
+    for path in &cluster_profile_files {
+        let prof = load_profile_from_file(path)
+            .unwrap_or_else(|e| panic!("failed to load cluster profile `{}`: {e}", path.display()));
+        assert_eq!(prof.topology_mode, dst_schema::TopologyMode::Cluster);
+        if let Ok(builtin) = builtin_profile(&prof.profile_id) {
+            assert_eq!(
+                prof,
+                builtin,
+                "cluster profile JSON `{}` diverged from builtin_profile(\"{}\")",
+                path.display(),
+                prof.profile_id
+            );
+        }
+        for seed in [1u64, 7] {
+            let run = generate_run(&GenOptions {
+                seed,
+                profile: prof.clone(),
+                io_threads_override: None,
+                duration_ms_override: None,
+            })
+            .unwrap_or_else(|e| {
+                panic!(
+                    "cluster profile `{}` seed {seed} failed: {e}",
+                    prof.profile_id
+                )
+            });
+            validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster profile");
+        }
+        loaded_cluster_profiles.insert(prof.profile_id);
+    }
+    for required in [
+        "cluster_failover",
+        "cluster_migrateslots",
+        "cluster_v2_strict",
+    ] {
+        assert!(
+            loaded_cluster_profiles.contains(required),
+            "missing cluster profile JSON `{required}.json`"
+        );
+    }
+
+    let cluster_conformance_files = json_files_in(&cluster_root.join("conformance"));
+    assert!(
+        cluster_conformance_files.len() >= 5,
+        "expected >= 5 Cluster v2 conformance bundles, found {}",
+        cluster_conformance_files.len()
+    );
+    for path in &cluster_conformance_files {
+        let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
+            panic!(
+                "failed to load Cluster v2 conformance bundle `{}`: {e}",
+                path.display()
+            )
+        });
+        assert_eq!(
+            bundle.schedule.topology.mode,
+            dst_schema::TopologyMode::Cluster
+        );
+        assert!(
+            bundle.plugins.iter().any(|p| p == "cluster_v2"),
+            "conformance bundle `{}` must enable plugin `cluster_v2`",
+            bundle.id
+        );
+        assert!(
+            bundle.required_violations.is_empty() && bundle.schedule.expected_violations.is_empty(),
+            "conformance bundle `{}` represents Cluster v2 PASS criteria and must have empty required/expected violations",
+            bundle.id
+        );
+    }
+
+    let cluster_negctl_files = json_files_in(&cluster_root.join("negative_controls"));
+    let mut loaded_cluster_negctls: BTreeMap<String, (Option<String>, Vec<String>)> =
+        BTreeMap::new();
+    for path in &cluster_negctl_files {
+        let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
+            panic!(
+                "failed to load cluster negative control `{}`: {e}",
+                path.display()
+            )
+        });
+        assert!(!bundle.required_violations.is_empty());
+        assert!(!bundle.schedule.expected_violations.is_empty());
+        loaded_cluster_negctls.insert(bundle.id, (bundle.planted_bug, bundle.required_violations));
+    }
     assert_eq!(
-        loaded_negctls.get("negctl_cluster_skip_nodes_conf_fsync"),
+        loaded_cluster_negctls.get("negctl_cluster_skip_nodes_conf_fsync"),
         Some(&(
             Some("skip_nodes_conf_fsync".to_owned()),
             vec!["ClusterConfigDurability".to_owned()]
         ))
     );
     assert_eq!(
-        loaded_negctls.get("negctl_cluster_majority_partition_stall"),
+        loaded_cluster_negctls.get("negctl_cluster_majority_partition_stall"),
         Some(&(None, vec!["RecoveryLiveness".to_owned()]))
+    );
+
+    let cluster_reg_files = json_files_in(&cluster_root.join("regressions"));
+    let mut loaded_cluster_regs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for path in &cluster_reg_files {
+        let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
+            panic!(
+                "failed to load cluster regression `{}`: {e}",
+                path.display()
+            )
+        });
+        assert!(!bundle.required_violations.is_empty());
+        assert!(!bundle.schedule.expected_violations.is_empty());
+        loaded_cluster_regs.insert(bundle.id, bundle.required_violations);
+    }
+    assert_eq!(
+        loaded_cluster_regs.get("stock_bug12_nodes_conf_nonfsync_rename_zero_byte"),
+        Some(&vec![
+            "ClusterConfigDurability".to_owned(),
+            "PersistenceIntegrity".to_owned()
+        ])
     );
 
     // Ensure FaultClass Ord covers all 14 variants deterministically.
@@ -1458,9 +1584,13 @@ fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof(
 #[test]
 fn s3_4_cluster_profiles_generate_valid_3_and_6_node_topologies_and_migrations() {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let profiles_dir = manifest_dir.join("../../suites/profiles");
+    let profiles_dir = manifest_dir.join("../../suites/cluster/profiles");
 
-    for name in ["cluster_failover", "cluster_migrateslots"] {
+    for name in [
+        "cluster_failover",
+        "cluster_migrateslots",
+        "cluster_v2_strict",
+    ] {
         let from_file = load_profile_from_file(&profiles_dir.join(format!("{name}.json")))
             .expect("load cluster profile json");
         let builtin = builtin_profile(name).expect("builtin cluster profile");

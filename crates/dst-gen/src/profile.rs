@@ -516,8 +516,37 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             allow_forkless_socket_close_assert_bug: false,
             allow_nodes_conf_nonfsync_rename_bug: false,
         }),
+        "cluster_v2_strict" => Ok(FeatureWorkloadProfile {
+            profile_id: "cluster_v2_strict".to_owned(),
+            description: "Strict optional Cluster v2 conformance sweep enabling the `cluster_v2` oracle plugin (NoPartitionedRebootWrites, NoSplitBrainWrites, CrossFailoverDurability, ClusterReplicaConvergence, ClusterGossipConvergence) and full crash/migration/save faults (expected to fail on stock gossip Cluster v1 and pass on Cluster v2).".to_owned(),
+            topology_mode: TopologyMode::Cluster,
+            node_count_choices: DEFAULT_CLUSTER_NODE_COUNTS.to_vec(),
+            enable_wait_commands: false,
+            plugins: vec!["cluster_v2".to_owned()],
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::HybridAofRdb,
+            ],
+            fault_classes: CLUSTER_FAULT_CLASSES.to_vec(),
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: vec!["cluster_info".to_owned()],
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+            allow_nodes_conf_nonfsync_rename_bug: true,
+        }),
         _ => Err(format!(
-            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, replication_async, replication_waitaof, cluster_failover, cluster_migrateslots"
+            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, replication_async, replication_waitaof, cluster_failover, cluster_migrateslots, cluster_v2_strict"
         )),
     }
 }

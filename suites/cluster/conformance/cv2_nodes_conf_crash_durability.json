@@ -1,0 +1,269 @@
+{
+  "schema_version": 1,
+  "id": "cv2_nodes_conf_crash_durability",
+  "description": "Cluster v2 conformance: cluster metadata persistence must survive crash after routine config save + SAVE without truncating or corrupting nodes.conf (Stock Bug #12: src/cluster_legacy.c:1152-1195 non-fsynced rename over durable nodes.conf).",
+  "plugins": ["cluster_v2"],
+  "required_violations": [],
+  "allowed_extra_violations": [],
+  "workload": {
+    "schema_version": 1,
+    "seed": 92003,
+    "suite": "cv2_nodes_conf_crash_durability",
+    "timing": {
+      "start_ms": 1200,
+      "fault_start_ms": 4000,
+      "fault_stop_ms": 7500,
+      "stop_time_ms": 12500,
+      "drain_lead_ms": 400,
+      "op_timeout_ms": 2000,
+      "no_quiesce": false
+    },
+    "nodes": [
+      { "node_id": "n1", "ip": "11.0.0.1", "port": 6379, "role_hint": "primary" },
+      { "node_id": "n2", "ip": "11.0.0.2", "port": 6379, "role_hint": "primary" },
+      { "node_id": "n3", "ip": "11.0.0.3", "port": 6379, "role_hint": "primary" }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 7000,
+      "wait_repl_connected": false,
+      "wait_cluster_ok": true,
+      "init_commands": [
+        { "target": { "kind": "all_nodes" }, "argv": ["SAVE"], "reapply_on_run_id_change": false },
+        { "target": { "kind": "node", "node_id": "n2" }, "argv": ["CLUSTER", "MEET", "11.0.0.1", "6379"], "reapply_on_run_id_change": false },
+        { "target": { "kind": "node", "node_id": "n3" }, "argv": ["CLUSTER", "MEET", "11.0.0.1", "6379"], "reapply_on_run_id_change": false },
+        { "target": { "kind": "node", "node_id": "n3" }, "argv": ["CLUSTER", "MEET", "11.0.0.2", "6379"], "reapply_on_run_id_change": false },
+        { "target": { "kind": "node", "node_id": "n1" }, "argv": ["CLUSTER", "ADDSLOTSRANGE", "0", "5460"], "reapply_on_run_id_change": false },
+        { "target": { "kind": "node", "node_id": "n2" }, "argv": ["CLUSTER", "ADDSLOTSRANGE", "5461", "10922"], "reapply_on_run_id_change": false },
+        { "target": { "kind": "node", "node_id": "n3" }, "argv": ["CLUSTER", "ADDSLOTSRANGE", "10923", "16383"], "reapply_on_run_id_change": false }
+      ]
+    },
+    "preload": {
+      "enabled": true,
+      "target_node": "by_slot",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 6,
+      "hash_tag_mode": { "mode": "uniform_slots", "slot_buckets": 6 },
+      "value_bytes": 32,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "follow_moved_ask",
+      "max_hops": 6,
+      "update_slot_table_on_moved": true,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING", "READONLY", "MASTERDOWN", "MOVED", "ASK", "TRYAGAIN",
+        "CROSSSLOT", "CLUSTERDOWN", "NOREPLICAS", "MISCONF", "BUSY",
+        "EXECABORT", "NOSCRIPT", "NOPERM", "NOAUTH", "WRONGPASS", "UNBLOCKED"
+      ],
+      "single_command_codes": ["OOM"]
+    },
+    "keyspaces": [
+      {
+        "id": "ks_str",
+        "data_type": "string",
+        "prefix": "s:",
+        "count": 8,
+        "hot_key_bias_pct": 25,
+        "slot_spec": { "mode": "hash_tagged_slots", "slots": [0, 64, 5461, 5500, 10923, 11000] }
+      }
+    ],
+    "value_generators": {
+      "v_str": { "kind": "tagged_ascii", "min_bytes": 24, "max_bytes": 48 }
+    },
+    "command_templates": [
+      {
+        "id": "str_set",
+        "mode": "single",
+        "mutates_state_hint": true,
+        "pipeline_eligible": true,
+        "argv": [
+          { "kind": "lit", "val": "SET" },
+          { "kind": "key", "keyspace": "ks_str" },
+          { "kind": "val", "gen": "v_str" }
+        ]
+      },
+      {
+        "id": "str_get",
+        "mode": "single",
+        "mutates_state_hint": false,
+        "pipeline_eligible": true,
+        "argv": [
+          { "kind": "lit", "val": "GET" },
+          { "kind": "key", "keyspace": "ks_str" }
+        ]
+      }
+    ],
+    "worker_pools": [
+      {
+        "pool_id": "pool_writers",
+        "count": 2,
+        "target": { "kind": "cluster_slot_map", "seed_nodes": ["n1", "n2", "n3"] },
+        "protocol": "resp2",
+        "tracking": "off",
+        "dbs": [0],
+        "db_switch_prob_pct": 0,
+        "pacing_us": { "min": 25000, "max": 50000 },
+        "pipeline": { "prob_pct": 0, "min_depth": 2, "max_depth": 2 },
+        "abrupt_disconnect": {
+          "prob_pct": 0,
+          "mechanism": "close_fin",
+          "delay_after_send_us": { "min": 0, "max": 0 }
+        },
+        "weights": [
+          { "template_id": "str_set", "weight": 70 },
+          { "template_id": "str_get", "weight": 30 }
+        ]
+      }
+    ],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": { "kind": "all_nodes" },
+        "interval_ms": 100,
+        "sections": ["server", "persistence", "replication", "stats", "cluster_info"]
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 92003,
+    "scenario": "cv2_nodes_conf_crash_durability",
+    "topology": {
+      "mode": "cluster",
+      "switch_latency_us": 1000,
+      "simdisk": { "ip": "11.0.0.100", "data_port": 19001, "ctrl_port": 19002 },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "cluster_bus_port": 16379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "initial_slots": [[0, 5460]],
+          "simdisk_enabled": true,
+          "auto_restart_ms": 600,
+          "valkey_config": {
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "cluster-config-file": ["nodes.conf"],
+            "cluster-config-save-behavior": ["sync"],
+            "cluster-enabled": ["yes"],
+            "cluster-node-timeout": ["1000"],
+            "crash-memcheck-enabled": ["no"],
+            "io-threads": ["1"],
+            "save": [""]
+          }
+        },
+        {
+          "node_id": "n2",
+          "ip": "11.0.0.2",
+          "port": 6379,
+          "cluster_bus_port": 16379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "initial_slots": [[5461, 10922]],
+          "simdisk_enabled": true,
+          "auto_restart_ms": 600,
+          "valkey_config": {
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "cluster-config-file": ["nodes.conf"],
+            "cluster-config-save-behavior": ["sync"],
+            "cluster-enabled": ["yes"],
+            "cluster-node-timeout": ["1000"],
+            "crash-memcheck-enabled": ["no"],
+            "io-threads": ["1"],
+            "save": [""]
+          }
+        },
+        {
+          "node_id": "n3",
+          "ip": "11.0.0.3",
+          "port": 6379,
+          "cluster_bus_port": 16379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "initial_slots": [[10923, 16383]],
+          "simdisk_enabled": true,
+          "auto_restart_ms": 600,
+          "valkey_config": {
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "cluster-config-file": ["nodes.conf"],
+            "cluster-config-save-behavior": ["sync"],
+            "cluster-enabled": ["yes"],
+            "cluster-node-timeout": ["1000"],
+            "crash-memcheck-enabled": ["no"],
+            "io-threads": ["1"],
+            "save": [""]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 4000,
+      "fault_stop_ms": 7500,
+      "settle_ms": 1000,
+      "quiesce_lead_ms": 500,
+      "liveness_bound_ms": 3000,
+      "liveness_sustain_ms": 600,
+      "stop_time_ms": 12500,
+      "no_quiesce": false
+    },
+    "expected_violations": [],
+    "sometimes_assertions": [],
+    "atoms": [
+      {
+        "id": 1,
+        "rng_seed": 92003,
+        "trigger": { "kind": "time", "at_ms": 4200 },
+        "window": { "after_ms": 4000, "until_ms": 4800, "delay_ms": 0 },
+        "action": {
+          "kind": "valkey_admin",
+          "target": { "select": "node", "node_id": "n1" },
+          "settle_sensitive": false,
+          "bind_to_current_run_id": false,
+          "pipeline": [
+            ["CLUSTER", "SETSLOT", "1", "MIGRATING", "@cluster_id:n2"],
+            ["CLUSTER", "SETSLOT", "1", "STABLE"]
+          ]
+        }
+      },
+      {
+        "id": 2,
+        "rng_seed": 92004,
+        "trigger": { "kind": "atom_chain", "ref_id": 1, "on": "fire" },
+        "window": { "after_ms": 4000, "until_ms": 5800, "delay_ms": 200 },
+        "action": {
+          "kind": "valkey_admin",
+          "target": { "select": "node", "node_id": "n1" },
+          "settle_sensitive": false,
+          "bind_to_current_run_id": false,
+          "pipeline": [["SAVE"]]
+        }
+      },
+      {
+        "id": 3,
+        "rng_seed": 92005,
+        "trigger": { "kind": "atom_chain", "ref_id": 2, "on": "fire" },
+        "window": { "after_ms": 4000, "until_ms": 6000, "delay_ms": 100 },
+        "action": {
+          "kind": "crash",
+          "target": { "select": "node", "node_id": "n1" },
+          "crash_policy": "drop",
+          "restart_after_ms": 500
+        }
+      }
+    ]
+  }
+}

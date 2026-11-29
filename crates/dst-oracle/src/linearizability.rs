@@ -798,6 +798,7 @@ pub fn solve_linearizability(
                             is_cluster,
                             &timeline.cluster_configs,
                             &timeline.units,
+                            nodes,
                             eu,
                             sub,
                             &rolling,
@@ -2342,6 +2343,7 @@ fn check_internal_sub_op_corroboration(
     is_cluster: bool,
     cluster_configs: &[crate::durability::ClusterConfigRecord],
     node_units: &[ExecutionUnit],
+    all_nodes: &BTreeMap<String, NodeTimeline>,
     eu: &ExecutionUnit,
     sub: &crate::durability::MutateSubOp,
     prev_state: &KvState,
@@ -2363,7 +2365,9 @@ fn check_internal_sub_op_corroboration(
             |ranges: &[(u16, u16)]| ranges.iter().any(|&(lo, hi)| slot >= lo && slot <= hi);
         // Corroborate `delKeysInSlot()` / `delKeysNotOwnedByMyself()` / aborted slot-import
         // cleanup: slot is not owned in the closest preceding or following ClusterConfig of this
-        // boot, OR this node ever received `cause=slot_import` mutations for `slot` in this boot.
+        // boot, OR this node ever received `cause=slot_import` mutations for `slot` in this boot,
+        // OR a peer node imported or took higher-epoch primary ownership of `slot` (covers source
+        // `delKeysInSlot()` firing right before `beforeSleep()` logs the source's `cluster_config`).
         let prev_cc = cluster_configs
             .iter()
             .rfind(|cc| cc.boot_id == eu.id.boot_id && cc.t_us <= eu.t_us);
@@ -2375,12 +2379,36 @@ fn check_internal_sub_op_corroboration(
         if unowned_around {
             return true;
         }
-        node_units.iter().any(|u| {
+        let self_imported = node_units.iter().any(|u| {
             u.id.boot_id == eu.id.boot_id
                 && u.cause == MutateCause::SlotImport
                 && u.touched_keys
                     .iter()
                     .any(|(d, k)| *d == 0 && crate::kv_model::key_hash_slot(k) == slot)
+        });
+        if self_imported {
+            return true;
+        }
+        let prev_epoch = prev_cc.map(|cc| cc.config_epoch).unwrap_or(0);
+        all_nodes.iter().any(|(peer_id, peer_tl)| {
+            if peer_id == node_id {
+                return false;
+            }
+            let peer_higher_owner = peer_tl.cluster_configs.iter().any(|pcc| {
+                pcc.role == dst_schema::NodeRole::Primary
+                    && pcc.config_epoch > prev_epoch
+                    && slot_in(&pcc.owned_slots)
+            });
+            if peer_higher_owner {
+                return true;
+            }
+            peer_tl.units.iter().any(|pu| {
+                pu.cause == MutateCause::SlotImport
+                    && pu
+                        .touched_keys
+                        .iter()
+                        .any(|(d, k)| *d == 0 && crate::kv_model::key_hash_slot(k) == slot)
+            })
         })
     };
 

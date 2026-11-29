@@ -75,6 +75,12 @@ VALKEY_DST_REQUIRE_LIVE_BINS=1 VALKEY_BIN_DIR=../valkey/src make test
 
 # 9. Inspect k=2 pairwise feature coverage across seeds (no Shadow required)
 ./runtest-dst matrix-report --profile persistence_single --seeds 0..250
+
+# 10. Optional Cluster v2 conformance & Cluster suite (under suites/cluster/; expected to fail on gossip Cluster v1, pass on Cluster v2)
+./runtest-dst cluster-suite
+./runtest-dst cluster-suite --mode neg-controls
+./runtest-dst cluster-suite --mode regressions
+./runtest-dst sweep --profile cluster_v2_strict --seeds 1..51 --jobs 4
 ```
 
 ## Adding Coverage for a New Valkey Feature

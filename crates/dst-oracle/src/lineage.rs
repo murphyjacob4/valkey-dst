@@ -483,6 +483,11 @@ impl ReplicationLineageDag {
                 break;
             }
             let Some(seg) = self.segments.get(cur_r) else {
+                // Quiet primary replids observed only via INFO samples (no mutations, e.g. PING
+                // heartbeats only) are valid primary lineages with max mutating offset 0.
+                if self.max_sample_offset_by_replid.contains_key(cur_r) {
+                    saw_known = true;
+                }
                 break;
             };
             saw_known = true;
