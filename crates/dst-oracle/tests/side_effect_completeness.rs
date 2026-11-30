@@ -253,6 +253,7 @@ fn build_skeleton(dir: &Path, mode: TopologyMode, nodes: &[(&str, InitialRole, O
             node_id: nid.to_owned(),
             ip,
             port: 6379,
+            tls_port: None,
             role_hint: match role {
                 InitialRole::Primary => NodeRoleHint::Primary,
                 InitialRole::Replica => NodeRoleHint::Replica,
@@ -333,6 +334,8 @@ fn build_skeleton(dir: &Path, mode: TopologyMode, nodes: &[(&str, InitialRole, O
         command_templates: vec![],
         worker_pools: vec![],
         observer_pools: vec![],
+        tls: None,
+        tls_fault_pools: vec![],
         explicit_worker_ops: Some(vec![ExplicitWorkerScript {
             worker_id: 0,
             target_node: nodes[0].0.to_owned(),
@@ -3851,5 +3854,287 @@ fn tracking_completeness_noloop_self_lazy_expiry_during_mget_positive_and_non_no
         }),
         "NOLOOP observer dropping post-rearm external write must still fail: {:?}",
         optin_miss.violations
+    );
+}
+
+#[test]
+fn tracking_completeness_smove_skips_dst_when_member_already_present_and_catches_new_member_drop() {
+    // Regression for `smoveCommand()` (`src/t_set.c:691-699`):
+    // - Always signals `src`.
+    // - Signals `dst` ONLY when `setTypeAdd(dstset, ele)` returns 1 (element was not already in `dst`).
+    // Verifies both single-command `SMOVE` and multi-sub-op `MULTI` (`SADD dst m3; SMOVE src dst m3`)
+    // plus a negative control where `SMOVE` adds a new member `m2` to `dst` and drops `dst`'s invalidation.
+    let run_case = |drop_new_member_dst_invalidation: bool| {
+        let dir = TempDir::new().unwrap();
+        build_skeleton(
+            dir.path(),
+            TopologyMode::Standalone,
+            &[("n1", InitialRole::Primary, None)],
+        );
+        let mut multi_sub1 = mutate_rec(
+            "n1",
+            1,
+            6,
+            5_000_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(5),
+            0,
+            &["SADD", "set:9", "m3"],
+            None,
+        );
+        if let NodeTracePayload::Mutate(m) = &mut multi_sub1.payload {
+            m.tx_index = 0;
+        }
+        let mut multi_sub2 = mutate_rec(
+            "n1",
+            1,
+            7,
+            5_000_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(5),
+            0,
+            &["SMOVE", "set:2", "set:9", "m3"],
+            None,
+        );
+        if let NodeTracePayload::Mutate(m) = &mut multi_sub2.payload {
+            m.tx_index = 1;
+        }
+
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                // Seed `set:2 = {m1, m2, m3}` and `set:8 = {m1}` BEFORE BCAST arming.
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    500_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SADD", "set:2", "m1", "m2", "m3"],
+                    None,
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    600_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["SADD", "set:8", "m1"],
+                    None,
+                ),
+                // 1) `SMOVE set:2 set:8 m1`: `m1` already in `set:8` -> Valkey signals ONLY `set:2`.
+                mutate_rec(
+                    "n1",
+                    1,
+                    4,
+                    3_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    0,
+                    &["SMOVE", "set:2", "set:8", "m1"],
+                    None,
+                ),
+                // 2) `SMOVE set:2 set:8 m2`: `m2` NOT in `set:8` -> Valkey signals BOTH `set:2` and `set:8`.
+                mutate_rec(
+                    "n1",
+                    1,
+                    5,
+                    4_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(4),
+                    0,
+                    &["SMOVE", "set:2", "set:8", "m2"],
+                    None,
+                ),
+                // 3) MULTI: `SADD set:9 m3` then `SMOVE set:2 set:9 m3` (signals `set:9` from SADD + `set:2` from SMOVE).
+                multi_sub1,
+                multi_sub2,
+            ],
+        );
+
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    490_000,
+                    505_000,
+                    &["SADD", "set:2", "m1", "m2", "m3"],
+                    RespValue::Int { val: 3 },
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    590_000,
+                    605_000,
+                    &["SADD", "set:8", "m1"],
+                    RespValue::Int { val: 1 },
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    0,
+                    2_990_000,
+                    3_005_000,
+                    &["SMOVE", "set:2", "set:8", "m1"],
+                    RespValue::Int { val: 1 },
+                ),
+                ok_op(
+                    4,
+                    "n1",
+                    "c1",
+                    4,
+                    0,
+                    3_990_000,
+                    4_005_000,
+                    &["SMOVE", "set:2", "set:8", "m2"],
+                    RespValue::Int { val: 1 },
+                ),
+                ClientHistoryRecord {
+                    op_id: 5,
+                    attempt: 1,
+                    worker_id: 0,
+                    pipe_id: None,
+                    target_node: "n1".to_owned(),
+                    conn_id: "c1".to_owned(),
+                    wire_seq: Some(5),
+                    slot: None,
+                    db: 0,
+                    cmd: bs("MULTI"),
+                    args: vec![],
+                    sub_ops: Some(vec![
+                        SubOpRecord {
+                            wire_seq: 5,
+                            cmd: bs("SADD"),
+                            args: vec![bs("set:9"), bs("m3")],
+                            slot: None,
+                            queue_reply: Some(RespValue::Status { val: bs("QUEUED") }),
+                        },
+                        SubOpRecord {
+                            wire_seq: 6,
+                            cmd: bs("SMOVE"),
+                            args: vec![bs("set:2"), bs("set:9"), bs("m3")],
+                            slot: None,
+                            queue_reply: Some(RespValue::Status { val: bs("QUEUED") }),
+                        },
+                    ]),
+                    outcome: ClientOutcome::Ok,
+                    error: None,
+                    reply: Some(RespValue::Array {
+                        elements: vec![RespValue::Int { val: 1 }, RespValue::Int { val: 1 }],
+                    }),
+                    invoke_us: 4_990_000,
+                    complete_us: Some(5_005_000),
+                    disconnect_us: None,
+                },
+            ],
+        );
+
+        let side_effects = vec![
+            se_rec(
+                1,
+                1_000_000,
+                "obs_tracking",
+                "n1",
+                "obs11",
+                SideEffectKind::TrackingArm {
+                    mode: TrackingInvalidationMode::Bcast,
+                    db: 0,
+                    keys: vec![],
+                    prefixes: vec![bs("set:")],
+                    noloop: false,
+                    optin: false,
+                },
+            ),
+            // EU #1 (`SMOVE set:2 set:8 m1`): ONLY `set:2` invalidated (no `set:8`!).
+            se_rec(
+                2,
+                3_002_000,
+                "obs_tracking",
+                "n1",
+                "obs11",
+                SideEffectKind::TrackingInvalidation {
+                    mode: TrackingInvalidationMode::Bcast,
+                    flush: false,
+                    keys: Some(vec![bs("set:2")]),
+                },
+            ),
+            // EU #2 (`SMOVE set:2 set:8 m2`): `set:2` always invalidated; `set:8` only unless dropped.
+            se_rec(
+                3,
+                4_002_000,
+                "obs_tracking",
+                "n1",
+                "obs11",
+                SideEffectKind::TrackingInvalidation {
+                    mode: TrackingInvalidationMode::Bcast,
+                    flush: false,
+                    keys: Some(if drop_new_member_dst_invalidation {
+                        vec![bs("set:2")]
+                    } else {
+                        vec![bs("set:2"), bs("set:8")]
+                    }),
+                },
+            ),
+            // EU #3 (MULTI `SADD set:9 m3` + `SMOVE set:2 set:9 m3`): `set:9` and `set:2` invalidated.
+            se_rec(
+                4,
+                5_002_000,
+                "obs_tracking",
+                "n1",
+                "obs11",
+                SideEffectKind::TrackingInvalidation {
+                    mode: TrackingInvalidationMode::Bcast,
+                    flush: false,
+                    keys: Some(vec![bs("set:9"), bs("set:2")]),
+                },
+            ),
+        ];
+        write_jsonl(&dir.path().join("side_effects.jsonl"), &side_effects);
+
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    let clean = run_case(false);
+    assert!(
+        clean.violations.is_empty(),
+        "SMOVE into set already containing member must not require dst invalidation, got: {:?}",
+        clean.violations
+    );
+
+    let dropped = run_case(true);
+    assert!(
+        dropped.violations.iter().any(|v| {
+            v.invariant == "TrackingCompleteness"
+                && v.evidence.get("kind").and_then(|k| k.as_str())
+                    == Some("missing_bcast_invalidation")
+                && v.evidence.get("key").and_then(|k| k.as_str()) == Some("set:8")
+                && v.evidence
+                    .get("eu_t_us")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(4_000_000)
+        }),
+        "SMOVE adding a new member to dst must still require dst invalidation, got: {:?}",
+        dropped.violations
     );
 }

@@ -264,6 +264,35 @@ pub enum FaultAction {
     ClientDirective {
         directive: ClientDirectiveSpec,
     },
+    SocketIoFault {
+        target: FaultNodeRef,
+        mode: SocketIoFaultMode,
+        every_n: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        short_bytes: Option<u32>,
+        duration_ms: u64,
+    },
+}
+
+/// Socket I/O fault mode injected by `libsimfaults_preload.so` on non-simdisk TCP FDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SocketIoFaultMode {
+    ShortWrite,
+    Eagain,
+    Econnreset,
+    Epipe,
+}
+
+impl SocketIoFaultMode {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::ShortWrite => "short_write",
+            Self::Eagain => "eagain",
+            Self::Econnreset => "econnreset",
+            Self::Epipe => "epipe",
+        }
+    }
 }
 
 impl FaultAction {
@@ -282,6 +311,7 @@ impl FaultAction {
                 | Self::ProcessPause { .. }
                 | Self::ClockSkew { .. }
                 | Self::NetworkPartition { .. }
+                | Self::SocketIoFault { .. }
                 | Self::ValkeyAdmin {
                     undo_after_ms: Some(_),
                     ..
@@ -313,6 +343,7 @@ impl FaultAction {
             | Self::ProcessPause { target, .. }
             | Self::ClockJump { target, .. }
             | Self::ClockSkew { target, .. }
+            | Self::SocketIoFault { target, .. }
             | Self::ValkeyAdmin { target, .. } => Some(target),
             Self::NetworkPartition { .. } | Self::ClientDirective { .. } => None,
         }

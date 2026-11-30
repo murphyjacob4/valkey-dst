@@ -1190,10 +1190,29 @@ fn is_peer_node_addr(ctx: &CheckContext<'_>, node_id: &str, client_addr: &str) -
     if client_addr.is_empty() {
         return false;
     }
-    ctx.workload
-        .nodes
-        .iter()
-        .any(|n| n.node_id != node_id && format!("{}:{}", n.ip, n.port) == client_addr)
+    let matches_workload = ctx.workload.nodes.iter().any(|n| {
+        n.node_id != node_id
+            && (format!("{}:{}", n.ip, n.port) == client_addr
+                || n.tls_port
+                    .is_some_and(|tp| tp > 0 && format!("{}:{tp}", n.ip) == client_addr))
+    });
+    if matches_workload {
+        return true;
+    }
+    ctx.schedule.topology.nodes.iter().any(|n| {
+        if n.node_id == node_id {
+            return false;
+        }
+        if format!("{}:{}", n.ip, n.port) == client_addr {
+            return true;
+        }
+        n.valkey_config
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case("tls-port") && !v.is_empty())
+            .and_then(|(_, v)| v.last())
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .is_some_and(|tp| tp > 0 && format!("{}:{tp}", n.ip) == client_addr)
+    })
 }
 
 fn find_matching_replicated_exec_eu<'a>(

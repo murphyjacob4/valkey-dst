@@ -485,6 +485,12 @@ impl SimDirector {
                     FaultAction::NetworkPartition { .. } => {
                         self.emit_partition_heals(idx, now_ms, env);
                     }
+                    FaultAction::SocketIoFault { .. } => {
+                        if let Some(ref node_id) = self.atoms[idx].resolved_target {
+                            let _ =
+                                env.emit_simfaults_cmd(node_id, &format!("SOCK_IO_CLEAR {now_ms}"));
+                        }
+                    }
                     _ => {}
                 }
                 self.atoms[idx].state = AtomState::Ended;
@@ -880,6 +886,23 @@ impl SimDirector {
             FaultAction::ClientDirective { directive } => {
                 env.emit_client_directive(directive);
                 Ok((directive.pool_id().map(ToOwned::to_owned), None))
+            }
+            FaultAction::SocketIoFault {
+                target,
+                mode,
+                every_n,
+                short_bytes,
+                duration_ms,
+            } => {
+                let node_id = self.resolve_node_ref(target, idx, atom.rng_seed)?;
+                let sb = short_bytes.unwrap_or(0);
+                let line = format!(
+                    "SOCK_IO_FAULT {now_ms} {duration_ms} {} {every_n} {sb}",
+                    mode.as_wire_str()
+                );
+                env.emit_simfaults_cmd(&node_id, &line)
+                    .map_err(|e| format!("emit_simfaults_cmd_error: {e}"))?;
+                Ok((Some(node_id), Some(*duration_ms)))
             }
         }
     }
@@ -1316,6 +1339,7 @@ fn action_kind_str(action: &FaultAction) -> &'static str {
         FaultAction::NetworkPartition { .. } => "network_partition",
         FaultAction::ValkeyAdmin { .. } => "valkey_admin",
         FaultAction::ClientDirective { .. } => "client_directive",
+        FaultAction::SocketIoFault { .. } => "socket_io_fault",
     }
 }
 

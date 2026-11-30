@@ -5,7 +5,9 @@
 //! Deterministic Shadow v3.3.0 YAML and `valkey.conf` generator.
 
 use crate::paths::ValidatedShadowBins;
-use dst_schema::{FaultSchedule, InitialRole, ServerNodeSpec, ENV_PLANTED_BUG};
+use dst_schema::{
+    FaultAction, FaultSchedule, InitialRole, ServerNodeSpec, WorkloadSpec, ENV_PLANTED_BUG,
+};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -67,6 +69,127 @@ pub fn configured_aclfile(node: &ServerNodeSpec) -> Option<&str> {
         }
     }
     None
+}
+
+/// Returns the configured non-zero `tls-port` for `node`, if present.
+pub fn configured_tls_port(node: &ServerNodeSpec) -> Option<u16> {
+    for (k, vals) in &node.valkey_config {
+        if k.eq_ignore_ascii_case("tls-port") {
+            if let Some(raw) = vals.last() {
+                if let Ok(port) = raw.trim().parse::<u16>() {
+                    if port > 0 {
+                        return Some(port);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` iff `node` enables `tls-replication yes`.
+pub fn node_uses_tls_replication(node: &ServerNodeSpec) -> bool {
+    node.valkey_config.iter().any(|(k, vals)| {
+        k.eq_ignore_ascii_case("tls-replication")
+            && vals
+                .last()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"))
+    })
+}
+
+/// Returns `true` iff `key` is a Valkey TLS certificate/key/CA filesystem directive.
+pub fn is_tls_cert_conf_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("tls-cert-file")
+        || key.eq_ignore_ascii_case("tls-key-file")
+        || key.eq_ignore_ascii_case("tls-client-cert-file")
+        || key.eq_ignore_ascii_case("tls-client-key-file")
+        || key.eq_ignore_ascii_case("tls-ca-cert-file")
+        || key.eq_ignore_ascii_case("tls-ca-cert-dir")
+        || key.eq_ignore_ascii_case("tls-dh-params-file")
+}
+
+fn resolve_rel_path(raw: &str, dst_root: &Path) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || Path::new(trimmed).is_absolute() {
+        return raw.to_owned();
+    }
+    let joined = dst_root.join(trimmed);
+    if joined.exists() {
+        joined.to_string_lossy().into_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn resolve_config_set_tls_args(argv: &mut [String], dst_root: &Path) {
+    if argv.len() < 4
+        || !argv[0].eq_ignore_ascii_case("CONFIG")
+        || !argv[1].eq_ignore_ascii_case("SET")
+    {
+        return;
+    }
+    let mut i = 2usize;
+    while i + 1 < argv.len() {
+        if is_tls_cert_conf_key(&argv[i]) {
+            argv[i + 1] = resolve_rel_path(&argv[i + 1], dst_root);
+        }
+        i += 2;
+    }
+}
+
+/// Resolves relative TLS certificate/key paths (such as `suites/certs/server.crt`) against
+/// `dst_root` in cloned staging copies of `workload` and `schedule` so simulated Shadow
+/// processes running under ephemeral scratch working directories locate the static test PEMs
+/// deterministically while keeping generated bundles portable.
+pub fn resolve_tls_paths_for_staging(
+    workload: &WorkloadSpec,
+    schedule: &FaultSchedule,
+    dst_root: &Path,
+) -> (WorkloadSpec, FaultSchedule) {
+    let mut w = workload.clone();
+    let mut s = schedule.clone();
+
+    if let Some(ref mut tls) = w.tls {
+        tls.ca_cert_path = resolve_rel_path(&tls.ca_cert_path, dst_root);
+        if let Some(ref mut cert) = tls.client_cert_path {
+            *cert = resolve_rel_path(cert, dst_root);
+        }
+        if let Some(ref mut key) = tls.client_key_path {
+            *key = resolve_rel_path(key, dst_root);
+        }
+    }
+    for ic in &mut w.bootstrap.init_commands {
+        resolve_config_set_tls_args(&mut ic.argv, dst_root);
+    }
+
+    for node in &mut s.topology.nodes {
+        for (k, vals) in &mut node.valkey_config {
+            if is_tls_cert_conf_key(k) {
+                for v in vals.iter_mut() {
+                    *v = resolve_rel_path(v, dst_root);
+                }
+            }
+        }
+    }
+    for atom in &mut s.atoms {
+        if let FaultAction::ValkeyAdmin {
+            pipeline,
+            quiesce_undo,
+            ..
+        } = &mut atom.action
+        {
+            for cmd in pipeline.iter_mut() {
+                resolve_config_set_tls_args(cmd, dst_root);
+            }
+            if let Some(undo_cmds) = quiesce_undo.as_mut() {
+                for cmd in undo_cmds.iter_mut() {
+                    resolve_config_set_tls_args(cmd, dst_root);
+                }
+            }
+        }
+    }
+
+    (w, s)
 }
 
 /// Parses `io-threads` from `node.valkey_config`, defaulting to `1`.
@@ -204,11 +327,16 @@ pub fn render_valkey_conf_for_topology(
     } else if node.initial_role == InitialRole::Replica && !has_replicaof_override {
         if let Some(ref primary_id) = node.initial_primary_node {
             if let Some(primary) = all_nodes.iter().find(|n| &n.node_id == primary_id) {
+                let repl_port = if node_uses_tls_replication(node) {
+                    configured_tls_port(primary).unwrap_or(primary.port)
+                } else {
+                    primary.port
+                };
                 let _ = writeln!(
                     out,
                     "replicaof {} {}",
                     quote_valkey_conf_value(&primary.ip),
-                    primary.port
+                    repl_port
                 );
             }
         }
@@ -823,5 +951,155 @@ mod tests {
             Path::new("/tmp/work/data/n1"),
         );
         assert!(conf.contains("aclfile users.acl\n"));
+    }
+
+    #[test]
+    fn render_valkey_conf_tls_replication_targets_tls_port_and_resolves_cert_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let certs = tmp.path().join("suites/certs");
+        std::fs::create_dir_all(&certs).unwrap();
+        for name in [
+            "ca.crt",
+            "server.crt",
+            "server.key",
+            "server2.crt",
+            "client.crt",
+            "client.key",
+        ] {
+            std::fs::write(certs.join(name), b"pem").unwrap();
+        }
+
+        let mut primary = sample_node(None);
+        primary.node_id = "n1".to_owned();
+        primary.ip = "11.0.0.1".to_owned();
+        primary
+            .valkey_config
+            .insert("tls-port".to_owned(), vec!["6380".to_owned()]);
+        primary.valkey_config.insert(
+            "tls-cert-file".to_owned(),
+            vec!["suites/certs/server.crt".to_owned()],
+        );
+        primary.valkey_config.insert(
+            "tls-ca-cert-file".to_owned(),
+            vec!["suites/certs/ca.crt".to_owned()],
+        );
+
+        let mut replica = sample_node(None);
+        replica.node_id = "n2".to_owned();
+        replica.ip = "11.0.0.2".to_owned();
+        replica.initial_role = InitialRole::Replica;
+        replica.initial_primary_node = Some("n1".to_owned());
+        replica
+            .valkey_config
+            .insert("tls-port".to_owned(), vec!["6380".to_owned()]);
+        replica
+            .valkey_config
+            .insert("tls-replication".to_owned(), vec!["yes".to_owned()]);
+
+        let conf = render_valkey_conf_for_topology(
+            &replica,
+            &[primary.clone(), replica.clone()],
+            Path::new("/tmp/work/data/n2"),
+        );
+        assert!(
+            conf.contains("replicaof 11.0.0.1 6380\n"),
+            "tls-replication replicaof must target primary tls-port 6380:\n{conf}"
+        );
+
+        let mut sched = sample_spec(None, None).schedule;
+        sched.topology.nodes = vec![primary, replica];
+        sched.atoms.push(dst_schema::FaultAtom {
+            id: 1,
+            rng_seed: 1,
+            trigger: dst_schema::AtomTrigger::Time { at_ms: 3000 },
+            window: dst_schema::AtomWindow {
+                after_ms: 2500,
+                until_ms: 4000,
+                delay_ms: 0,
+            },
+            action: FaultAction::ValkeyAdmin {
+                target: dst_schema::FaultNodeRef::Node {
+                    node_id: "n1".to_owned(),
+                },
+                settle_sensitive: false,
+                bind_to_current_run_id: false,
+                pipeline: vec![vec![
+                    "CONFIG".to_owned(),
+                    "SET".to_owned(),
+                    "tls-cert-file".to_owned(),
+                    "suites/certs/server2.crt".to_owned(),
+                ]],
+                undo_after_ms: None,
+                quiesce_undo: None,
+            },
+        });
+
+        let wl = WorkloadSpec {
+            schema_version: 1,
+            seed: 1,
+            suite: "tls".to_owned(),
+            timing: dst_schema::WorkloadTiming {
+                start_ms: 1000,
+                fault_start_ms: 2500,
+                fault_stop_ms: 5000,
+                stop_time_ms: 8500,
+                drain_lead_ms: 400,
+                op_timeout_ms: 1000,
+                no_quiesce: false,
+            },
+            nodes: vec![],
+            bootstrap: dst_schema::BootstrapSpec {
+                ready_timeout_ms: 1000,
+                wait_repl_connected: false,
+                wait_cluster_ok: false,
+                init_commands: vec![],
+            },
+            preload: dst_schema::PreloadSpec {
+                enabled: false,
+                target_node: "n1".to_owned(),
+                db: 0,
+                key_prefix: "p:".to_owned(),
+                key_count: 0,
+                hash_tag_mode: dst_schema::PreloadHashTagMode::None,
+                value_bytes: 16,
+                trigger_bgrewriteaof_min_bytes: None,
+                stop_on_oom: true,
+            },
+            redirect_policy: dst_schema::RedirectPolicy {
+                mode: dst_schema::RedirectMode::None,
+                max_hops: 0,
+                update_slot_table_on_moved: false,
+                send_readonly_on_replica: false,
+            },
+            preexec_error_rules: dst_schema::PreExecErrorRules::default_v1(),
+            keyspaces: vec![],
+            value_generators: BTreeMap::new(),
+            command_templates: vec![],
+            worker_pools: vec![],
+            observer_pools: vec![],
+            tls: Some(dst_schema::ClientTlsSpec {
+                ca_cert_path: "suites/certs/ca.crt".to_owned(),
+                client_cert_path: Some("suites/certs/client.crt".to_owned()),
+                client_key_path: Some("suites/certs/client.key".to_owned()),
+                server_name: None,
+            }),
+            tls_fault_pools: vec![],
+            explicit_worker_ops: None,
+        };
+
+        let (sw, ss) = resolve_tls_paths_for_staging(&wl, &sched, tmp.path());
+        let expected_ca = certs.join("ca.crt").to_string_lossy().into_owned();
+        let expected_s1 = certs.join("server.crt").to_string_lossy().into_owned();
+        let expected_s2 = certs.join("server2.crt").to_string_lossy().into_owned();
+        assert_eq!(sw.tls.unwrap().ca_cert_path, expected_ca);
+        assert_eq!(
+            ss.topology.nodes[0].valkey_config.get("tls-cert-file"),
+            Some(&vec![expected_s1])
+        );
+        if let FaultAction::ValkeyAdmin { pipeline, .. } = &ss.atoms[0].action {
+            assert_eq!(pipeline[0][3], expected_s2);
+        } else {
+            panic!("expected ValkeyAdmin");
+        }
     }
 }

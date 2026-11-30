@@ -39,6 +39,13 @@ typedef enum SimfaultsPartitionMode {
     SIMFAULTS_PART_REJECT_ECONNRESET = 2
 } SimfaultsPartitionMode;
 
+typedef enum SimfaultsSockIoMode {
+    SIMFAULTS_SOCK_IO_SHORT_WRITE = 1,
+    SIMFAULTS_SOCK_IO_EAGAIN = 2,
+    SIMFAULTS_SOCK_IO_ECONNRESET = 3,
+    SIMFAULTS_SOCK_IO_EPIPE = 4
+} SimfaultsSockIoMode;
+
 typedef struct SimfaultsEndpointSpec {
     char node[SIMFAULTS_MAX_NODE_NAME]; /* "*", mapped node name, or IPv4 literal */
     uint16_t port;                      /* 0 = all ports, 1..65535 = exact port */
@@ -51,7 +58,9 @@ typedef enum SimfaultsRuleKind {
     SIMFAULTS_RULE_CLOCK_SKEW = 3,
     SIMFAULTS_RULE_PAUSE = 4,
     SIMFAULTS_RULE_PARTITION = 5,
-    SIMFAULTS_RULE_HEAL = 6
+    SIMFAULTS_RULE_HEAL = 6,
+    SIMFAULTS_RULE_SOCK_IO_FAULT = 7,
+    SIMFAULTS_RULE_SOCK_IO_CLEAR = 8
 } SimfaultsRuleKind;
 
 typedef struct SimfaultsRule {
@@ -90,6 +99,16 @@ typedef struct SimfaultsRule {
             SimfaultsEndpointSpec src;
             SimfaultsEndpointSpec dst;
         } heal;
+        struct {
+            uint64_t start_ms;
+            uint64_t duration_ms;
+            SimfaultsSockIoMode mode;
+            uint32_t every_n;
+            uint32_t short_bytes;
+        } sock_io_fault;
+        struct {
+            uint64_t at_ms;
+        } sock_io_clear;
     } u;
 } SimfaultsRule;
 
@@ -245,6 +264,37 @@ static inline bool simfaults_parse_partition_mode(const char *tok, SimfaultsPart
     }
     if (strcmp(tok, "reject_econnreset") == 0) {
         *out = SIMFAULTS_PART_REJECT_ECONNRESET;
+        return true;
+    }
+    return false;
+}
+
+static inline const char *simfaults_sock_io_mode_str(SimfaultsSockIoMode mode) {
+    switch (mode) {
+    case SIMFAULTS_SOCK_IO_SHORT_WRITE: return "short_write";
+    case SIMFAULTS_SOCK_IO_EAGAIN: return "eagain";
+    case SIMFAULTS_SOCK_IO_ECONNRESET: return "econnreset";
+    case SIMFAULTS_SOCK_IO_EPIPE: return "epipe";
+    default: return "unknown";
+    }
+}
+
+static inline bool simfaults_parse_sock_io_mode(const char *tok, SimfaultsSockIoMode *out) {
+    if (!tok || !out) return false;
+    if (strcmp(tok, "short_write") == 0) {
+        *out = SIMFAULTS_SOCK_IO_SHORT_WRITE;
+        return true;
+    }
+    if (strcmp(tok, "eagain") == 0) {
+        *out = SIMFAULTS_SOCK_IO_EAGAIN;
+        return true;
+    }
+    if (strcmp(tok, "econnreset") == 0) {
+        *out = SIMFAULTS_SOCK_IO_ECONNRESET;
+        return true;
+    }
+    if (strcmp(tok, "epipe") == 0) {
+        *out = SIMFAULTS_SOCK_IO_EPIPE;
         return true;
     }
     return false;
@@ -411,6 +461,40 @@ static inline int simfaults_parse_rule_line(const char *line, SimfaultsRule *out
         return 1;
     }
 
+    if (strcmp(toks[0], "SOCK_IO_FAULT") == 0) {
+        if (n != 5 && n != 6) return -1;
+        uint64_t start_ms = 0;
+        uint64_t duration_ms = 0;
+        SimfaultsSockIoMode mode = SIMFAULTS_SOCK_IO_SHORT_WRITE;
+        uint32_t every_n = 0;
+        uint32_t short_bytes = 0;
+        if (!simfaults_parse_u64_strict(toks[1], &start_ms)) return -1;
+        if (!simfaults_parse_u64_strict(toks[2], &duration_ms) || duration_ms == 0) return -1;
+        if (start_ms > UINT64_MAX - duration_ms) return -1;
+        if (!simfaults_parse_sock_io_mode(toks[3], &mode)) return -1;
+        if (!simfaults_parse_u32_strict(toks[4], &every_n) || every_n == 0) return -1;
+        if (n == 6) {
+            if (!simfaults_parse_u32_strict(toks[5], &short_bytes)) return -1;
+        }
+        if (mode == SIMFAULTS_SOCK_IO_SHORT_WRITE && (n != 6 || short_bytes == 0)) return -1;
+        out->kind = SIMFAULTS_RULE_SOCK_IO_FAULT;
+        out->u.sock_io_fault.start_ms = start_ms;
+        out->u.sock_io_fault.duration_ms = duration_ms;
+        out->u.sock_io_fault.mode = mode;
+        out->u.sock_io_fault.every_n = every_n;
+        out->u.sock_io_fault.short_bytes = short_bytes;
+        return 1;
+    }
+
+    if (strcmp(toks[0], "SOCK_IO_CLEAR") == 0) {
+        if (n != 2) return -1;
+        uint64_t at_ms = 0;
+        if (!simfaults_parse_u64_strict(toks[1], &at_ms)) return -1;
+        out->kind = SIMFAULTS_RULE_SOCK_IO_CLEAR;
+        out->u.sock_io_clear.at_ms = at_ms;
+        return 1;
+    }
+
     return -1;
 }
 
@@ -475,6 +559,24 @@ static inline int simfaults_format_rule_line(const SimfaultsRule *rule, char *bu
         n = snprintf(buf, cap, "HEAL %" PRIu64 " %s %s", rule->u.heal.at_ms, src_buf, dst_buf);
         break;
     }
+    case SIMFAULTS_RULE_SOCK_IO_FAULT:
+        if (rule->u.sock_io_fault.duration_ms == 0 || rule->u.sock_io_fault.every_n == 0) return -1;
+        if (rule->u.sock_io_fault.start_ms > UINT64_MAX - rule->u.sock_io_fault.duration_ms) return -1;
+        if (rule->u.sock_io_fault.mode == SIMFAULTS_SOCK_IO_SHORT_WRITE && rule->u.sock_io_fault.short_bytes == 0) {
+            return -1;
+        }
+        n = snprintf(buf,
+                     cap,
+                     "SOCK_IO_FAULT %" PRIu64 " %" PRIu64 " %s %" PRIu32 " %" PRIu32,
+                     rule->u.sock_io_fault.start_ms,
+                     rule->u.sock_io_fault.duration_ms,
+                     simfaults_sock_io_mode_str(rule->u.sock_io_fault.mode),
+                     rule->u.sock_io_fault.every_n,
+                     rule->u.sock_io_fault.short_bytes);
+        break;
+    case SIMFAULTS_RULE_SOCK_IO_CLEAR:
+        n = snprintf(buf, cap, "SOCK_IO_CLEAR %" PRIu64, rule->u.sock_io_clear.at_ms);
+        break;
     case SIMFAULTS_RULE_NONE:
     default: return -1;
     }

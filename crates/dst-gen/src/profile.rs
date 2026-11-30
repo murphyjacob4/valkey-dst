@@ -248,6 +248,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "aof_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "aof_crash".to_owned(),
@@ -300,6 +301,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "rdb_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "rdb_crash".to_owned(),
@@ -348,6 +350,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "hybrid_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "hybrid_crash".to_owned(),
@@ -385,6 +388,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "persistence_single" => Ok(FeatureWorkloadProfile {
             profile_id: "persistence_single".to_owned(),
@@ -419,6 +423,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "engine_stress" => Ok(FeatureWorkloadProfile {
             profile_id: "engine_stress".to_owned(),
@@ -453,6 +458,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "hash_expiry" => Ok(FeatureWorkloadProfile {
             profile_id: "hash_expiry".to_owned(),
@@ -487,6 +493,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "scripting_functions" => Ok(FeatureWorkloadProfile {
             profile_id: "scripting_functions".to_owned(),
@@ -521,6 +528,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "blocking_and_pause" => Ok(FeatureWorkloadProfile {
             profile_id: "blocking_and_pause".to_owned(),
@@ -555,6 +563,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "extended_types" => Ok(FeatureWorkloadProfile {
             profile_id: "extended_types".to_owned(),
@@ -589,6 +598,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: true,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "side_effects_completeness" => Ok(FeatureWorkloadProfile {
             profile_id: "side_effects_completeness".to_owned(),
@@ -623,6 +633,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: true,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "acl_durability" => Ok(FeatureWorkloadProfile {
             profile_id: "acl_durability".to_owned(),
@@ -657,6 +668,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: true,
+            tls_state_machine: false,
         }),
         "replication_async" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_async".to_owned(),
@@ -696,6 +708,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "replication_waitaof" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_waitaof".to_owned(),
@@ -734,6 +747,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "replication_engine_stress" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_engine_stress".to_owned(),
@@ -773,6 +787,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "replication_hash_expiry" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_hash_expiry".to_owned(),
@@ -812,6 +827,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "replication_scripting_functions" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_scripting_functions".to_owned(),
@@ -851,6 +867,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "replication_blocking_and_pause" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_blocking_and_pause".to_owned(),
@@ -890,6 +907,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "replication_extended_types" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_extended_types".to_owned(),
@@ -929,6 +947,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: true,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "replication_side_effects_completeness" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_side_effects_completeness".to_owned(),
@@ -968,6 +987,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: true,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         "replication_acl_durability" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_acl_durability".to_owned(),
@@ -1007,6 +1027,90 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: true,
+            tls_state_machine: false,
+        }),
+        "tls_state_machine" => Ok(FeatureWorkloadProfile {
+            profile_id: "tls_state_machine".to_owned(),
+            description: "Single-node TLS state-machine, FD-leak, and event-loop hardening sweep enabling tls-port 6380 with static Shadow-safe certificates, randomized mTLS (tls-auth-clients yes|optional), io-threads 1/2/4, rustls mTLS workers with large multi-record payloads, all 6 raw-TCP adversarial TLS handshake fault modes, deterministic SocketIoFault (short_write/eagain/econnreset/epipe), hot CONFIG SET tls-cert-file rotation, and crash/persistence faults.".to_owned(),
+            topology_mode: TopologyMode::Standalone,
+            node_count_choices: Vec::new(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: ALL_PERSISTENCE_MODES.to_vec(),
+            fault_classes: {
+                let mut fc = ALL_FAULT_CLASSES.to_vec();
+                fc.push(FaultClass::SocketIoFault);
+                fc
+            },
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+            allow_bitfield_overflow_fail_unpropagated_bug: false,
+            allow_swapdb_tracking_stale_cache_bug: false,
+            encoding_churn: false,
+            enable_activedefrag: false,
+            hash_field_expiry: false,
+            scripting_functions: false,
+            blocking_and_pause: false,
+            extended_types: false,
+            side_effects_completeness: false,
+            acl_durability: false,
+            tls_state_machine: true,
+        }),
+        "replication_tls_state_machine" => Ok(FeatureWorkloadProfile {
+            profile_id: "replication_tls_state_machine".to_owned(),
+            description: "Multi-node (2- and 3-node, including chained P -> R1 -> R2) TLS replication and TLS state-machine hardening sweep enabling tls-port 6380 and tls-replication yes across all nodes, randomized mTLS (tls-auth-clients yes|optional), io-threads 1/2/4, rustls mTLS workers, all 6 raw-TCP adversarial TLS handshake fault modes, deterministic SocketIoFault (short_write/eagain/econnreset/epipe), hot CONFIG SET tls-cert-file rotation, partitions, FULLRESYNC, FAILOVER TO, and crashes.".to_owned(),
+            topology_mode: TopologyMode::Replication,
+            node_count_choices: DEFAULT_REPLICATION_NODE_COUNTS.to_vec(),
+            enable_wait_commands: true,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::RdbOnly,
+                PersistenceMode::HybridAofRdb,
+            ],
+            fault_classes: {
+                let mut fc = REPLICATION_FAULT_CLASSES.to_vec();
+                fc.push(FaultClass::SocketIoFault);
+                fc
+            },
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+            allow_bitfield_overflow_fail_unpropagated_bug: false,
+            allow_swapdb_tracking_stale_cache_bug: false,
+            encoding_churn: false,
+            enable_activedefrag: false,
+            hash_field_expiry: false,
+            scripting_functions: false,
+            blocking_and_pause: false,
+            extended_types: false,
+            side_effects_completeness: false,
+            acl_durability: false,
+            tls_state_machine: true,
         }),
         "cluster" => Ok(FeatureWorkloadProfile {
             profile_id: "cluster".to_owned(),
@@ -1045,9 +1149,10 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             extended_types: false,
             side_effects_completeness: false,
             acl_durability: false,
+            tls_state_machine: false,
         }),
         _ => Err(format!(
-            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, engine_stress, hash_expiry, scripting_functions, blocking_and_pause, extended_types, side_effects_completeness, acl_durability, replication_async, replication_waitaof, replication_engine_stress, replication_hash_expiry, replication_scripting_functions, replication_blocking_and_pause, replication_extended_types, replication_side_effects_completeness, replication_acl_durability, cluster"
+            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, engine_stress, hash_expiry, scripting_functions, blocking_and_pause, extended_types, side_effects_completeness, acl_durability, tls_state_machine, replication_async, replication_waitaof, replication_engine_stress, replication_hash_expiry, replication_scripting_functions, replication_blocking_and_pause, replication_extended_types, replication_side_effects_completeness, replication_acl_durability, replication_tls_state_machine, cluster"
         )),
     }
 }

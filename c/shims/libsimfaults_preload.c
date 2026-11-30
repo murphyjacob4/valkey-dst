@@ -62,6 +62,7 @@
 #define SIMFAULTS_COND_TABLE_CAP 4096 /* Power of two for linear probing */
 #define SIMFAULTS_LIVE_POLL_SLICE_NS (25LL * 1000000LL)
 #define SIMFAULTS_LIVE_FAST_POLL_NS (1LL * 1000000LL)
+#define SIMFAULTS_FD_SUMMARY_INTERVAL_NS (250LL * 1000000LL)
 #define SIMFAULTS_NS_PER_US 1000LL
 #define SIMFAULTS_NS_PER_MS 1000000LL
 #define SIMFAULTS_NS_PER_SEC 1000000000LL
@@ -101,6 +102,7 @@ typedef int (*fcntl_fn)(int, int, ...);
 typedef int (*close_fn)(int);
 typedef int (*connect_fn)(int, const struct sockaddr *, socklen_t);
 typedef int (*bind_fn)(int, const struct sockaddr *, socklen_t);
+typedef int (*listen_fn)(int, int);
 typedef int (*accept_fn)(int, struct sockaddr *, socklen_t *);
 typedef int (*accept4_fn)(int, struct sockaddr *, socklen_t *, int);
 typedef int (*getpeername_fn)(int, struct sockaddr *, socklen_t *);
@@ -156,6 +158,7 @@ struct simfaultsSyms {
     close_fn close_f;
     connect_fn connect_f;
     bind_fn bind_f;
+    listen_fn listen_f;
     accept_fn accept_f;
     accept4_fn accept4_f;
     getpeername_fn getpeername_f;
@@ -184,14 +187,21 @@ struct simfaultsRuleEntry {
     bool src_wild;
     uint32_t dst_ip_net;
     bool dst_wild;
+    /* Per-rule deterministic syscall hit counter for SIMFAULTS_RULE_SOCK_IO_FAULT. */
+    uint64_t sock_io_hits;
 };
 
 struct simfaultsFdInfo {
     bool is_inet_sock;
+    bool is_tcp_sock;
+    bool is_listener;
+    bool is_accepted_tcp;
+    bool is_connect_tcp;
     bool nonblocking;
     bool has_peer;
     bool has_local;
     bool connect_blackholed;
+    uint16_t epoll_refcount;
     uint32_t peer_ipv4_net;
     uint16_t peer_port;
     uint32_t local_ipv4_net;
@@ -241,6 +251,7 @@ _Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t), "futex word must be
 #define SIMFAULTS_SNAP_MONO_FROZEN (1u << 1)
 #define SIMFAULTS_SNAP_FIXED_RT (1u << 2)
 #define SIMFAULTS_SNAP_HAS_PARTITION (1u << 3)
+#define SIMFAULTS_SNAP_HAS_SOCK_IO_FAULT (1u << 4)
 
 /* Atomic C11 seqlock snapshot of piecewise-linear clock & pause state between rule
  * breakpoints so clock_gettime/gettimeofday/time/timespec_get run lock-free even
@@ -293,6 +304,11 @@ static struct simfaultsState {
     bool has_self_ipv4;
     uint32_t exempt_ips[SIMFAULTS_MAX_EXEMPT_IPS];
     size_t exempt_ip_count;
+    uint32_t simdisk_addr_ip_net;
+    uint16_t simdisk_addr_port;
+    bool has_simdisk_addr;
+    uint32_t simdisk_host_ips[SIMFAULTS_MAX_EXEMPT_IPS];
+    size_t simdisk_host_ip_count;
 
     int64_t origin_ns;
     int64_t init_mono_ns;
@@ -337,6 +353,12 @@ static struct simfaultsState {
     /* Per-FD socket table & epoll interest registry (protected by fd_lock). */
     struct simfaultsFdInfo fds[SIMFAULTS_MAX_FDS];
     struct simfaultsEpollInstance epolls[SIMFAULTS_MAX_EPOLL_INSTANCES];
+    uint32_t open_accepted_tcp_fds;
+    uint32_t open_connect_tcp_fds;
+    uint32_t epoll_registered_fds;
+    uint64_t total_accepts;
+    uint64_t total_closes;
+    uint64_t close_while_in_epoll_count;
 
     /* Open-addressed table mapping pthread_cond_t* -> clockid_t (protected by cond_lock). */
     struct simfaultsCondSlot cond_table[SIMFAULTS_COND_TABLE_CAP];
@@ -351,12 +373,16 @@ static struct simfaultsState {
     .is_fork_child = false,
 };
 
-/* Lock-free fast-path atomics avoiding mutex overhead on non-INET FDs, clock queries, and partition-free runs. */
+/* Lock-free fast-path atomics avoiding mutex overhead on non-INET FDs, clock queries, and fault-free runs. */
 static _Atomic uint8_t g_fd_is_inet[SIMFAULTS_MAX_FDS];
 static _Atomic uint8_t g_fd_is_epoll[SIMFAULTS_MAX_FDS];
+static _Atomic uint8_t g_fd_in_epoll[SIMFAULTS_MAX_FDS];
+static _Atomic uint8_t g_fd_is_tcp_io[SIMFAULTS_MAX_FDS];
 static _Atomic uint32_t g_partition_rule_count = 0;
 static _Atomic uint32_t g_clock_or_pause_rule_count = 0;
+static _Atomic uint32_t g_sock_io_fault_rule_count = 0;
 static _Atomic uint32_t g_live_poll_busy = 0;
+static _Atomic int64_t g_next_fd_summary_sim_ns = INT64_MAX;
 static struct simfaultsClockSnap g_clock_snap;
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -728,6 +754,63 @@ static void trace_emit_partition_heal(int64_t sim_ns, const SimfaultsRule *r) {
     if (n > 0 && (size_t)n < sizeof(buf)) write_all_fd(simfaults.trace_fd, buf, (size_t)n);
 }
 
+static void trace_emit_fd_close_while_in_epoll(int64_t sim_ns, int fd) {
+    if (simfaults.trace_fd < 0 || simfaults.is_fork_child) return;
+    char buf[256];
+    int n = snprintf(buf,
+                     sizeof(buf),
+                     "{\"t_us\":%" PRIu64 ",\"node_id\":\"%s\",\"event\":\"fd_close_while_in_epoll\","
+                     "\"fd\":%d}\n",
+                     sim_ns_to_t_us(sim_ns),
+                     simfaults.node_id_json,
+                     fd);
+    if (n > 0 && (size_t)n < sizeof(buf)) write_all_fd(simfaults.trace_fd, buf, (size_t)n);
+}
+
+static void emit_fd_epoll_summary_now(int64_t sim_ns) {
+    if (simfaults.trace_fd < 0 || simfaults.is_fork_child) return;
+
+    pthread_mutex_lock(&simfaults.fd_lock);
+    uint32_t open_acc = simfaults.open_accepted_tcp_fds;
+    uint32_t open_conn = simfaults.open_connect_tcp_fds;
+    uint32_t epoll_reg = simfaults.epoll_registered_fds;
+    uint64_t tot_acc = simfaults.total_accepts;
+    uint64_t tot_cls = simfaults.total_closes;
+    uint64_t close_in_ep = simfaults.close_while_in_epoll_count;
+    pthread_mutex_unlock(&simfaults.fd_lock);
+
+    char buf[512];
+    int n = snprintf(buf,
+                     sizeof(buf),
+                     "{\"t_us\":%" PRIu64 ",\"node_id\":\"%s\",\"event\":\"fd_epoll_summary\","
+                     "\"open_accepted_tcp_fds\":%" PRIu32 ",\"open_connect_tcp_fds\":%" PRIu32
+                     ",\"epoll_registered_fds\":%" PRIu32 ",\"total_accepts\":%" PRIu64
+                     ",\"total_closes\":%" PRIu64 ",\"close_while_in_epoll_count\":%" PRIu64 "}\n",
+                     sim_ns_to_t_us(sim_ns),
+                     simfaults.node_id_json,
+                     open_acc,
+                     open_conn,
+                     epoll_reg,
+                     tot_acc,
+                     tot_cls,
+                     close_in_ep);
+    if (n > 0 && (size_t)n < sizeof(buf)) write_all_fd(simfaults.trace_fd, buf, (size_t)n);
+}
+
+static void maybe_emit_fd_epoll_summary(int64_t now_sim) {
+    if (simfaults.trace_fd < 0 || simfaults.is_fork_child) return;
+    int64_t next_ns = atomic_load_explicit(&g_next_fd_summary_sim_ns, memory_order_relaxed);
+    if (now_sim < next_ns) return;
+    int64_t new_next = (now_sim > INT64_MAX - SIMFAULTS_FD_SUMMARY_INTERVAL_NS)
+                           ? INT64_MAX
+                           : (now_sim + SIMFAULTS_FD_SUMMARY_INTERVAL_NS);
+    if (!atomic_compare_exchange_strong_explicit(
+            &g_next_fd_summary_sim_ns, &next_ns, new_next, memory_order_acq_rel, memory_order_relaxed)) {
+        return;
+    }
+    emit_fd_epoll_summary_now(now_sim);
+}
+
 /* --------------------------------------------------------------------------
  * Rule ingestion (SIMFAULTS_CFG and append-only SIMFAULTS_LIVE)
  * -------------------------------------------------------------------------- */
@@ -770,6 +853,8 @@ static void add_rule_locked(const SimfaultsRule *rule) {
     } else if (rule->kind == SIMFAULTS_RULE_CLOCK_SET || rule->kind == SIMFAULTS_RULE_CLOCK_STEP ||
                rule->kind == SIMFAULTS_RULE_CLOCK_SKEW || rule->kind == SIMFAULTS_RULE_PAUSE) {
         atomic_fetch_add_explicit(&g_clock_or_pause_rule_count, 1u, memory_order_release);
+    } else if (rule->kind == SIMFAULTS_RULE_SOCK_IO_FAULT) {
+        atomic_fetch_add_explicit(&g_sock_io_fault_rule_count, 1u, memory_order_release);
     }
 
     simfaults.rule_count++;
@@ -1229,6 +1314,9 @@ static void publish_clock_snap_locked(void) {
     if (mono_frozen) flags |= SIMFAULTS_SNAP_MONO_FROZEN;
     if (simfaults.fixed_rt_enabled) flags |= SIMFAULTS_SNAP_FIXED_RT;
     if (has_partition) flags |= SIMFAULTS_SNAP_HAS_PARTITION;
+    if (atomic_load_explicit(&g_sock_io_fault_rule_count, memory_order_relaxed) != 0u) {
+        flags |= SIMFAULTS_SNAP_HAS_SOCK_IO_FAULT;
+    }
 
     uint64_t seq = atomic_load_explicit(&g_clock_snap.seq, memory_order_relaxed);
     atomic_store_explicit(&g_clock_snap.seq, seq + 1u, memory_order_relaxed);
@@ -1327,12 +1415,14 @@ static bool try_clock_fast_path(enum simfaultsClockQuery query,
     if (check_pause && (snap.flags & SIMFAULTS_SNAP_IN_PAUSE) != 0u) return false;
     if (now_sim >= snap.next_rule_sim_ns) return false;
     if (now_sim < snap.next_live_poll_sim_ns) {
+        maybe_emit_fd_epoll_summary(now_sim);
         *out_ns = eval_clock_from_snap(&snap, now_sim, query);
         return true;
     }
     /* Single-winner atomic exchange for the 1ms SIMFAULTS_LIVE poll so concurrent
      * threads never pile onto simfaults.lock while one winner executes pread(). */
     if (atomic_exchange_explicit(&g_live_poll_busy, 1u, memory_order_acq_rel) != 0u) {
+        maybe_emit_fd_epoll_summary(now_sim);
         *out_ns = eval_clock_from_snap(&snap, now_sim, query);
         return true;
     }
@@ -1383,6 +1473,7 @@ static int64_t simfaults_pause_and_read_clock(enum simfaultsClockQuery query) {
             }
             int64_t result = read_query_locked(query);
             simfaults_state_unlock();
+            maybe_emit_fd_epoll_summary(now_sim);
             errno = saved_errno;
             return result;
         }
@@ -1448,6 +1539,7 @@ static int64_t simfaults_read_clock_no_pause(enum simfaultsClockQuery query) {
     }
     int64_t result = read_query_locked(query);
     simfaults_state_unlock();
+    maybe_emit_fd_epoll_summary(now_sim);
     errno = saved_errno;
     return result;
 }
@@ -1573,6 +1665,47 @@ static void simfaults_atfork_child(void) {
     simfaults.pause_active_threads = 0;
     simfaults.in_pause_episode = false;
     atomic_store_explicit(&g_live_poll_busy, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_next_fd_summary_sim_ns, INT64_MAX, memory_order_relaxed);
+    /* Reset inherited parent FD/epoll accounting so closing inherited FDs in a
+     * fork child (e.g. BGSAVE / BGREWRITEAOF) never triggers false positives. */
+    for (size_t i = 0; i < SIMFAULTS_MAX_EPOLL_INSTANCES; i++) {
+        if (simfaults.epolls[i].active) {
+            int epfd = simfaults.epolls[i].epfd;
+            if (epfd >= 0 && epfd < SIMFAULTS_MAX_FDS) {
+                atomic_store_explicit(&g_fd_is_epoll[epfd], 0u, memory_order_relaxed);
+            }
+            for (size_t j = 0; j < simfaults.epolls[i].count; j++) {
+                int wfd = simfaults.epolls[i].watches[j].fd;
+                if (wfd >= 0 && wfd < SIMFAULTS_MAX_FDS) {
+                    simfaults.fds[wfd].epoll_refcount = 0;
+                    atomic_store_explicit(&g_fd_in_epoll[wfd], 0u, memory_order_relaxed);
+                }
+            }
+            simfaults.epolls[i].watches = NULL;
+            simfaults.epolls[i].count = 0;
+            simfaults.epolls[i].cap = 0;
+            simfaults.epolls[i].active = false;
+            simfaults.epolls[i].epfd = -1;
+        }
+    }
+    for (int fd = 0; fd < SIMFAULTS_MAX_FDS; fd++) {
+        if (atomic_load_explicit(&g_fd_is_inet[fd], memory_order_relaxed) != 0u ||
+            atomic_load_explicit(&g_fd_in_epoll[fd], memory_order_relaxed) != 0u ||
+            atomic_load_explicit(&g_fd_is_tcp_io[fd], memory_order_relaxed) != 0u) {
+            simfaults.fds[fd].is_listener = false;
+            simfaults.fds[fd].is_accepted_tcp = false;
+            simfaults.fds[fd].is_connect_tcp = false;
+            simfaults.fds[fd].epoll_refcount = 0;
+            atomic_store_explicit(&g_fd_in_epoll[fd], 0u, memory_order_relaxed);
+            atomic_store_explicit(&g_fd_is_tcp_io[fd], 0u, memory_order_relaxed);
+        }
+    }
+    simfaults.open_accepted_tcp_fds = 0;
+    simfaults.open_connect_tcp_fds = 0;
+    simfaults.epoll_registered_fds = 0;
+    simfaults.total_accepts = 0;
+    simfaults.total_closes = 0;
+    simfaults.close_while_in_epoll_count = 0;
     /* Fork children (e.g. BGSAVE / BGREWRITEAOF) must not duplicate parent
      * clock/pause/partition transitions into SIMFAULTS_TRACE_FILE. */
     if (simfaults.trace_fd >= 0) {
@@ -1715,6 +1848,70 @@ static void add_exempt_ip_str(const char *host_or_hostport) {
     }
 }
 
+static void add_simdisk_host_ip(uint32_t ip_net) {
+    if (ip_net == 0) return;
+    for (size_t i = 0; i < simfaults.simdisk_host_ip_count; i++) {
+        if (simfaults.simdisk_host_ips[i] == ip_net) return;
+    }
+    if (simfaults.simdisk_host_ip_count < SIMFAULTS_MAX_EXEMPT_IPS) {
+        simfaults.simdisk_host_ips[simfaults.simdisk_host_ip_count++] = ip_net;
+    }
+}
+
+static void add_simdisk_host_ip_str(const char *host_or_hostport) {
+    if (!host_or_hostport || host_or_hostport[0] == '\0') return;
+    char buf[64];
+    const char *colon = strchr(host_or_hostport, ':');
+    size_t len = colon ? (size_t)(colon - host_or_hostport) : strlen(host_or_hostport);
+    if (len == 0 || len >= sizeof(buf)) return;
+    memcpy(buf, host_or_hostport, len);
+    buf[len] = '\0';
+    struct in_addr a;
+    if (inet_pton(AF_INET, buf, &a) == 1 && a.s_addr != 0) {
+        add_simdisk_host_ip(a.s_addr);
+    }
+}
+
+static void parse_simdisk_addr_env(const char *spec) {
+    if (!spec || spec[0] == '\0') return;
+    char buf[64];
+    const char *colon = strchr(spec, ':');
+    size_t len = colon ? (size_t)(colon - spec) : strlen(spec);
+    if (len == 0 || len >= sizeof(buf)) return;
+    memcpy(buf, spec, len);
+    buf[len] = '\0';
+
+    struct in_addr a;
+    if (strcmp(buf, "localhost") == 0) {
+        if (inet_pton(AF_INET, "127.0.0.1", &a) != 1) return;
+    } else {
+        if (inet_pton(AF_INET, buf, &a) != 1 || a.s_addr == 0) return;
+    }
+
+    uint16_t port = 0;
+    if (colon != NULL && colon[1] != '\0') {
+        uint32_t p32 = 0;
+        if (simfaults_parse_u32_strict(colon + 1, &p32) && p32 > 0 && p32 <= 65535u) {
+            port = (uint16_t)p32;
+        }
+    }
+    simfaults.simdisk_addr_ip_net = a.s_addr;
+    simfaults.simdisk_addr_port = port;
+    simfaults.has_simdisk_addr = true;
+}
+
+static bool is_internal_rpc_peer(uint32_t ip_net, uint16_t port) {
+    if (ip_net == 0) return false;
+    if (simfaults.has_simdisk_addr && ip_net == simfaults.simdisk_addr_ip_net &&
+        (simfaults.simdisk_addr_port == 0 || port == simfaults.simdisk_addr_port)) {
+        return true;
+    }
+    for (size_t i = 0; i < simfaults.simdisk_host_ip_count; i++) {
+        if (simfaults.simdisk_host_ips[i] == ip_net) return true;
+    }
+    return false;
+}
+
 static bool simfaults_planted_bug_token_match(const char *env_val, const char *name) {
     if (!env_val || !name || name[0] == '\0') return false;
     size_t nlen = strlen(name);
@@ -1831,6 +2028,7 @@ static void simfaults_init_impl(void) {
     simfaults.syms.fcntl_f = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl");
     simfaults.syms.connect_f = (connect_fn)dlsym(RTLD_NEXT, "connect");
     simfaults.syms.bind_f = (bind_fn)dlsym(RTLD_NEXT, "bind");
+    simfaults.syms.listen_f = (listen_fn)dlsym(RTLD_NEXT, "listen");
     simfaults.syms.accept_f = (accept_fn)dlsym(RTLD_NEXT, "accept");
     simfaults.syms.accept4_f = (accept4_fn)dlsym(RTLD_NEXT, "accept4");
     simfaults.syms.getpeername_f = (getpeername_fn)dlsym(RTLD_NEXT, "getpeername");
@@ -1875,11 +2073,17 @@ static void simfaults_init_impl(void) {
         bool sd_wild = false;
         if (simfaults_resolve_endpoint(&simfaults.node_map, "simdisk", &sd_ip, &sd_wild) == 0 && !sd_wild) {
             add_exempt_ip(sd_ip);
+            add_simdisk_host_ip(sd_ip);
         }
     }
-    add_exempt_ip_str(getenv("SIMDISK_ADDR"));
-    add_exempt_ip_str(getenv("SIMFAULTS_SIMDISK_IP"));
+    const char *simdisk_addr_env = getenv("SIMDISK_ADDR");
+    const char *simdisk_ip_env = getenv("SIMFAULTS_SIMDISK_IP");
+    add_exempt_ip_str(simdisk_addr_env);
+    add_exempt_ip_str(simdisk_ip_env);
     add_exempt_ip_str("11.0.0.100");
+    parse_simdisk_addr_env(simdisk_addr_env);
+    add_simdisk_host_ip_str(simdisk_ip_env);
+    add_simdisk_host_ip_str("11.0.0.100");
 
     const char *check_eps = getenv("SIMFAULTS_CHECK_ENDPOINTS");
     if (check_eps && check_eps[0] != '\0') {
@@ -1933,6 +2137,10 @@ static void simfaults_init_impl(void) {
             simfaults_fatal(msg);
         }
         simfaults.trace_fd = tfd;
+        int64_t first_summary = (init_sim_ns > INT64_MAX - SIMFAULTS_FD_SUMMARY_INTERVAL_NS)
+                                    ? INT64_MAX
+                                    : (init_sim_ns + SIMFAULTS_FD_SUMMARY_INTERVAL_NS);
+        atomic_store_explicit(&g_next_fd_summary_sim_ns, first_summary, memory_order_release);
     }
 
     /* Load static config and register live file path. */
@@ -1974,6 +2182,15 @@ static inline void simfaults_ensure_init(void) {
 
 __attribute__((constructor)) static void simfaults_ctor(void) {
     simfaults_ensure_init();
+}
+
+__attribute__((destructor)) static void simfaults_dtor(void) {
+    if (tls_in_shim > 0) return;
+    if (simfaults.trace_fd < 0 || simfaults.is_fork_child) return;
+    tls_in_shim++;
+    int64_t now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
+    emit_fd_epoll_summary_now(now_sim);
+    tls_in_shim--;
 }
 
 /* --------------------------------------------------------------------------
@@ -2355,10 +2572,42 @@ static bool port_matches_rule(uint16_t self_rule_port, uint16_t peer_rule_port, 
     return local_port == target_port || peer_port == target_port;
 }
 
-static void fd_clear_locked(int fd) {
+static void fd_epoll_inc_locked(int fd) {
     if (fd < 0 || fd >= SIMFAULTS_MAX_FDS) return;
+    if (simfaults.fds[fd].epoll_refcount == 0) {
+        simfaults.epoll_registered_fds++;
+        atomic_store_explicit(&g_fd_in_epoll[fd], 1u, memory_order_release);
+    }
+    if (simfaults.fds[fd].epoll_refcount < UINT16_MAX) {
+        simfaults.fds[fd].epoll_refcount++;
+    }
+}
+
+static void fd_epoll_dec_locked(int fd) {
+    if (fd < 0 || fd >= SIMFAULTS_MAX_FDS || simfaults.fds[fd].epoll_refcount == 0) return;
+    simfaults.fds[fd].epoll_refcount--;
+    if (simfaults.fds[fd].epoll_refcount == 0) {
+        if (simfaults.epoll_registered_fds > 0) simfaults.epoll_registered_fds--;
+        atomic_store_explicit(&g_fd_in_epoll[fd], 0u, memory_order_release);
+    }
+}
+
+static void fd_clear_locked(int fd, bool count_close) {
+    if (fd < 0 || fd >= SIMFAULTS_MAX_FDS) return;
+    if (simfaults.fds[fd].is_accepted_tcp) {
+        if (simfaults.open_accepted_tcp_fds > 0) simfaults.open_accepted_tcp_fds--;
+        if (count_close) simfaults.total_closes++;
+    }
+    if (simfaults.fds[fd].is_connect_tcp) {
+        if (simfaults.open_connect_tcp_fds > 0) simfaults.open_connect_tcp_fds--;
+    }
+    if (simfaults.fds[fd].epoll_refcount > 0) {
+        if (simfaults.epoll_registered_fds > 0) simfaults.epoll_registered_fds--;
+    }
     memset(&simfaults.fds[fd], 0, sizeof(simfaults.fds[fd]));
     atomic_store_explicit(&g_fd_is_inet[fd], 0u, memory_order_release);
+    atomic_store_explicit(&g_fd_is_tcp_io[fd], 0u, memory_order_release);
+    atomic_store_explicit(&g_fd_in_epoll[fd], 0u, memory_order_release);
 }
 
 static void epoll_unregister_epfd_locked(int epfd) {
@@ -2367,6 +2616,9 @@ static void epoll_unregister_epfd_locked(int epfd) {
     }
     for (size_t i = 0; i < SIMFAULTS_MAX_EPOLL_INSTANCES; i++) {
         if (simfaults.epolls[i].active && simfaults.epolls[i].epfd == epfd) {
+            for (size_t j = 0; j < simfaults.epolls[i].count; j++) {
+                fd_epoll_dec_locked(simfaults.epolls[i].watches[j].fd);
+            }
             if (!simfaults.is_fork_child) {
                 free(simfaults.epolls[i].watches);
             }
@@ -2388,6 +2640,7 @@ static void epoll_remove_fd_from_all_locked(int fd) {
             if (inst->watches[j].fd == fd) {
                 inst->watches[j] = inst->watches[inst->count - 1];
                 inst->count--;
+                fd_epoll_dec_locked(fd);
                 break;
             }
         }
@@ -2397,21 +2650,53 @@ static void epoll_remove_fd_from_all_locked(int fd) {
 static void fd_forget(int fd) {
     if (fd < 0 || fd >= SIMFAULTS_MAX_FDS) return;
     if (atomic_load_explicit(&g_fd_is_inet[fd], memory_order_acquire) == 0 &&
-        atomic_load_explicit(&g_fd_is_epoll[fd], memory_order_acquire) == 0) {
+        atomic_load_explicit(&g_fd_is_epoll[fd], memory_order_acquire) == 0 &&
+        atomic_load_explicit(&g_fd_in_epoll[fd], memory_order_acquire) == 0 &&
+        atomic_load_explicit(&g_fd_is_tcp_io[fd], memory_order_acquire) == 0) {
         return;
     }
     pthread_mutex_lock(&simfaults.fd_lock);
-    fd_clear_locked(fd);
     epoll_remove_fd_from_all_locked(fd);
     epoll_unregister_epfd_locked(fd);
+    fd_clear_locked(fd, false);
     pthread_mutex_unlock(&simfaults.fd_lock);
 }
 
-static void fd_mark_inet(int fd, bool nonblocking) {
+static void fd_on_close(int fd) {
+    if (fd < 0 || fd >= SIMFAULTS_MAX_FDS) return;
+    if (atomic_load_explicit(&g_fd_is_inet[fd], memory_order_acquire) == 0 &&
+        atomic_load_explicit(&g_fd_is_epoll[fd], memory_order_acquire) == 0 &&
+        atomic_load_explicit(&g_fd_in_epoll[fd], memory_order_acquire) == 0 &&
+        atomic_load_explicit(&g_fd_is_tcp_io[fd], memory_order_acquire) == 0) {
+        return;
+    }
+    bool closed_while_in_epoll = false;
+    pthread_mutex_lock(&simfaults.fd_lock);
+    if (!simfaults.is_fork_child && simfaults.fds[fd].epoll_refcount > 0 && !simfaults.fds[fd].is_listener) {
+        closed_while_in_epoll = true;
+        simfaults.close_while_in_epoll_count++;
+    }
+    epoll_remove_fd_from_all_locked(fd);
+    epoll_unregister_epfd_locked(fd);
+    fd_clear_locked(fd, true);
+    pthread_mutex_unlock(&simfaults.fd_lock);
+
+    if (closed_while_in_epoll) {
+        int saved = errno;
+        int64_t now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
+        trace_emit_fd_close_while_in_epoll(now_sim, fd);
+        errno = saved;
+    }
+}
+
+static void fd_mark_inet(int fd, bool nonblocking, bool is_tcp_sock) {
     if (fd < 0 || fd >= SIMFAULTS_MAX_FDS) return;
     pthread_mutex_lock(&simfaults.fd_lock);
-    memset(&simfaults.fds[fd], 0, sizeof(simfaults.fds[fd]));
+    epoll_remove_fd_from_all_locked(fd);
+    epoll_unregister_epfd_locked(fd);
+    fd_clear_locked(fd, false);
     simfaults.fds[fd].is_inet_sock = true;
+    simfaults.fds[fd].is_tcp_sock = is_tcp_sock;
     simfaults.fds[fd].nonblocking = nonblocking;
     atomic_store_explicit(&g_fd_is_inet[fd], 1u, memory_order_release);
     pthread_mutex_unlock(&simfaults.fd_lock);
@@ -2420,11 +2705,16 @@ static void fd_mark_inet(int fd, bool nonblocking) {
 static void fd_dup_copy(int oldfd, int newfd) {
     if (newfd < 0 || newfd >= SIMFAULTS_MAX_FDS) return;
     pthread_mutex_lock(&simfaults.fd_lock);
+    epoll_remove_fd_from_all_locked(newfd);
+    epoll_unregister_epfd_locked(newfd);
+    fd_clear_locked(newfd, false);
     if (oldfd >= 0 && oldfd < SIMFAULTS_MAX_FDS) {
-        simfaults.fds[newfd] = simfaults.fds[oldfd];
-        atomic_store_explicit(&g_fd_is_inet[newfd], simfaults.fds[newfd].is_inet_sock ? 1u : 0u, memory_order_release);
-    } else {
-        fd_clear_locked(newfd);
+        struct simfaultsFdInfo copy = simfaults.fds[oldfd];
+        copy.is_accepted_tcp = false;
+        copy.is_connect_tcp = false;
+        copy.epoll_refcount = 0;
+        simfaults.fds[newfd] = copy;
+        atomic_store_explicit(&g_fd_is_inet[newfd], copy.is_inet_sock ? 1u : 0u, memory_order_release);
     }
     pthread_mutex_unlock(&simfaults.fd_lock);
 }
@@ -2645,8 +2935,9 @@ static int wait_blackhole_or_timeout(int fd,
 static void epoll_register_epfd(int epfd) {
     if (epfd < 0 || epfd >= SIMFAULTS_MAX_FDS) return;
     pthread_mutex_lock(&simfaults.fd_lock);
-    fd_clear_locked(epfd);
+    epoll_remove_fd_from_all_locked(epfd);
     epoll_unregister_epfd_locked(epfd);
+    fd_clear_locked(epfd, false);
     for (size_t i = 0; i < SIMFAULTS_MAX_EPOLL_INSTANCES; i++) {
         if (!simfaults.epolls[i].active) {
             simfaults.epolls[i].active = true;
@@ -2833,7 +3124,8 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
     }
 
     int rc = simfaults.syms.epoll_ctl_f(epfd, op, fd, pass_ev);
-    if (rc == 0 && simfaults_is_inet_fd_fast(fd)) {
+    if (rc == 0 && fd >= 0 && fd < SIMFAULTS_MAX_FDS) {
+        int saved_err = errno;
         pthread_mutex_lock(&simfaults.fd_lock);
         if (op == EPOLL_CTL_DEL) {
             for (size_t i = 0; i < SIMFAULTS_MAX_EPOLL_INSTANCES; i++) {
@@ -2843,6 +3135,7 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
                         if (inst->watches[j].fd == fd) {
                             inst->watches[j] = inst->watches[inst->count - 1];
                             inst->count--;
+                            fd_epoll_dec_locked(fd);
                             break;
                         }
                     }
@@ -2878,11 +3171,13 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
                         inst->watches[inst->count].kernel_events = kernel_events;
                         inst->watches[inst->count].user_data = event->data;
                         inst->count++;
+                        fd_epoll_inc_locked(fd);
                     }
                 }
             }
         }
         pthread_mutex_unlock(&simfaults.fd_lock);
+        errno = saved_err;
     }
     tls_in_shim--;
     return rc;
@@ -3276,7 +3571,14 @@ int socket(int domain, int type, int protocol) {
     int fd = simfaults.syms.socket_f(domain, type, protocol);
     if (fd >= 0) {
         if (domain == AF_INET || domain == AF_INET6) {
-            fd_mark_inet(fd, (type & SOCK_NONBLOCK) != 0);
+            int base_type = type;
+#ifdef SOCK_NONBLOCK
+            base_type &= ~SOCK_NONBLOCK;
+#endif
+#ifdef SOCK_CLOEXEC
+            base_type &= ~SOCK_CLOEXEC;
+#endif
+            fd_mark_inet(fd, (type & SOCK_NONBLOCK) != 0, base_type == SOCK_STREAM);
         } else {
             fd_forget(fd);
         }
@@ -3542,9 +3844,26 @@ int close(int fd) {
     simfaults_ensure_init();
 
     tls_in_shim++;
-    fd_forget(fd);
+    fd_on_close(fd);
     int rc = simfaults.syms.close_f(fd);
     tls_in_shim--;
+    return rc;
+}
+
+int listen(int sockfd, int backlog) {
+    simfaults_ensure_init();
+    if (tls_in_shim > 0) return simfaults.syms.listen_f(sockfd, backlog);
+
+    tls_in_shim++;
+    int rc = simfaults.syms.listen_f(sockfd, backlog);
+    int saved = errno;
+    if (rc == 0 && sockfd >= 0 && sockfd < SIMFAULTS_MAX_FDS) {
+        pthread_mutex_lock(&simfaults.fd_lock);
+        simfaults.fds[sockfd].is_listener = true;
+        pthread_mutex_unlock(&simfaults.fd_lock);
+    }
+    tls_in_shim--;
+    errno = saved;
     return rc;
 }
 
@@ -3576,6 +3895,18 @@ int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     return rc;
 }
 
+static void fd_mark_connect_tcp_if_eligible(int sockfd) {
+    if (sockfd < 0 || sockfd >= SIMFAULTS_MAX_FDS) return;
+    pthread_mutex_lock(&simfaults.fd_lock);
+    if (simfaults.fds[sockfd].is_inet_sock && simfaults.fds[sockfd].is_tcp_sock && !simfaults.fds[sockfd].is_connect_tcp &&
+        !simfaults.fds[sockfd].is_accepted_tcp) {
+        simfaults.fds[sockfd].is_connect_tcp = true;
+        simfaults.open_connect_tcp_fds++;
+        atomic_store_explicit(&g_fd_is_tcp_io[sockfd], 1u, memory_order_release);
+    }
+    pthread_mutex_unlock(&simfaults.fd_lock);
+}
+
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     simfaults_ensure_init();
     if (tls_in_shim > 0) return simfaults.syms.connect_f(sockfd, addr, addrlen);
@@ -3585,8 +3916,11 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 
     uint32_t peer_ip = 0;
     uint16_t peer_port = 0;
-    bool is_ip4 = (sockfd >= 0 && sockfd < SIMFAULTS_MAX_FDS && simfaults_is_inet_fd_fast(sockfd) &&
-                   extract_ipv4_port(addr, addrlen, &peer_ip, &peer_port));
+    bool is_inet_fd = (sockfd >= 0 && sockfd < SIMFAULTS_MAX_FDS && simfaults_is_inet_fd_fast(sockfd));
+    bool is_ip4 = (is_inet_fd && extract_ipv4_port(addr, addrlen, &peer_ip, &peer_port));
+    bool is_inet_addr = is_ip4 || (is_inet_fd && addr != NULL && addrlen >= (socklen_t)sizeof(sa_family_t) &&
+                                   (addr->sa_family == AF_INET || addr->sa_family == AF_INET6));
+    bool is_internal_rpc = is_ip4 && is_internal_rpc_peer(peer_ip, peer_port);
     if (is_ip4) {
         struct simfaultsFdInfo snap;
         pthread_mutex_lock(&simfaults.fd_lock);
@@ -3612,6 +3946,7 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
                     simfaults.fds[sockfd].connect_blackholed = true;
                 }
                 pthread_mutex_unlock(&simfaults.fd_lock);
+                if (!is_internal_rpc) fd_mark_connect_tcp_if_eligible(sockfd);
                 tls_in_shim--;
                 errno = EINPROGRESS;
                 return -1;
@@ -3627,6 +3962,9 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 
     int rc = simfaults.syms.connect_f(sockfd, addr, addrlen);
     int saved_err = errno;
+    if ((rc == 0 || saved_err == EINPROGRESS) && is_inet_addr && !is_internal_rpc) {
+        fd_mark_connect_tcp_if_eligible(sockfd);
+    }
     if ((rc == 0 || saved_err == EINPROGRESS) && is_ip4 && simfaults.syms.getsockname_f) {
         struct sockaddr_storage ss;
         socklen_t slen = (socklen_t)sizeof(ss);
@@ -3652,14 +3990,19 @@ static int handle_accepted_fd(int newfd, const struct sockaddr *addr, socklen_t 
     uint32_t pip = 0;
     uint16_t pport = 0;
     bool has_peer = extract_ipv4_port(addr, addrlen, &pip, &pport);
+    bool is_inet_peer = has_peer || (addr != NULL && addrlen >= (socklen_t)sizeof(sa_family_t) &&
+                                     (addr->sa_family == AF_INET || addr->sa_family == AF_INET6));
     if (!has_peer && simfaults.syms.getpeername_f) {
         struct sockaddr_storage ss;
         socklen_t slen = (socklen_t)sizeof(ss);
         if (simfaults.syms.getpeername_f(newfd, (struct sockaddr *)&ss, &slen) == 0) {
             has_peer = extract_ipv4_port((const struct sockaddr *)&ss, slen, &pip, &pport);
+            if (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) {
+                is_inet_peer = true;
+            }
         }
     }
-    if (!has_peer) {
+    if (!is_inet_peer) {
         fd_forget(newfd);
         return newfd;
     }
@@ -3667,7 +4010,7 @@ static int handle_accepted_fd(int newfd, const struct sockaddr *addr, socklen_t 
     uint32_t lip = 0;
     uint16_t lport = 0;
     bool has_local = false;
-    if (simfaults.syms.getsockname_f) {
+    if (has_peer && simfaults.syms.getsockname_f) {
         struct sockaddr_storage ss;
         socklen_t slen = (socklen_t)sizeof(ss);
         if (simfaults.syms.getsockname_f(newfd, (struct sockaddr *)&ss, &slen) == 0) {
@@ -3675,27 +4018,39 @@ static int handle_accepted_fd(int newfd, const struct sockaddr *addr, socklen_t 
         }
     }
 
-    struct simfaultsBlockState st = query_peer_block_state(lip, lport, pip, pport);
-    if ((st.block_in && st.in_mode == SIMFAULTS_PART_REJECT_ECONNRESET) ||
-        (st.block_out && st.out_mode == SIMFAULTS_PART_REJECT_ECONNRESET)) {
-        (void)simfaults.syms.close_f(newfd);
-        fd_forget(newfd);
-        errno = ECONNABORTED;
-        return -1;
+    if (has_peer) {
+        struct simfaultsBlockState st = query_peer_block_state(lip, lport, pip, pport);
+        if ((st.block_in && st.in_mode == SIMFAULTS_PART_REJECT_ECONNRESET) ||
+            (st.block_out && st.out_mode == SIMFAULTS_PART_REJECT_ECONNRESET)) {
+            (void)simfaults.syms.close_f(newfd);
+            fd_forget(newfd);
+            errno = ECONNABORTED;
+            return -1;
+        }
     }
 
+    bool track_tcp = !(has_peer && is_internal_rpc_peer(pip, pport)) && !(has_local && is_internal_rpc_peer(lip, lport));
     if (newfd < SIMFAULTS_MAX_FDS) {
         pthread_mutex_lock(&simfaults.fd_lock);
-        memset(&simfaults.fds[newfd], 0, sizeof(simfaults.fds[newfd]));
+        epoll_remove_fd_from_all_locked(newfd);
+        epoll_unregister_epfd_locked(newfd);
+        fd_clear_locked(newfd, false);
         simfaults.fds[newfd].is_inet_sock = true;
+        simfaults.fds[newfd].is_tcp_sock = true;
         simfaults.fds[newfd].nonblocking = nonblocking;
-        simfaults.fds[newfd].has_peer = true;
+        simfaults.fds[newfd].has_peer = has_peer;
         simfaults.fds[newfd].peer_ipv4_net = pip;
         simfaults.fds[newfd].peer_port = pport;
         simfaults.fds[newfd].has_local = has_local;
         simfaults.fds[newfd].local_ipv4_net = lip;
         simfaults.fds[newfd].local_port = lport;
         atomic_store_explicit(&g_fd_is_inet[newfd], 1u, memory_order_release);
+        if (track_tcp) {
+            simfaults.fds[newfd].is_accepted_tcp = true;
+            simfaults.open_accepted_tcp_fds++;
+            simfaults.total_accepts++;
+            atomic_store_explicit(&g_fd_is_tcp_io[newfd], 1u, memory_order_release);
+        }
         pthread_mutex_unlock(&simfaults.fd_lock);
     }
     return newfd;
@@ -3800,6 +4155,97 @@ static int enforce_socket_io(int fd, bool is_outbound, int msg_flags, const stru
     return wait_blackhole_or_timeout(fd, is_outbound, false, fdi.local_ipv4_net, fdi.local_port, pip, pport);
 }
 
+static int64_t sock_io_effective_end_ns_locked(size_t idx) {
+    const struct simfaultsRuleEntry *r = &simfaults.rules[idx];
+    uint64_t start_ms = r->rule.u.sock_io_fault.start_ms;
+    uint64_t end_ms = start_ms + r->rule.u.sock_io_fault.duration_ms;
+    int64_t eff_end = (end_ms > (uint64_t)(INT64_MAX / SIMFAULTS_NS_PER_MS))
+                          ? INT64_MAX
+                          : (int64_t)end_ms * SIMFAULTS_NS_PER_MS;
+    for (size_t j = 0; j < simfaults.rule_count; j++) {
+        const struct simfaultsRuleEntry *c = &simfaults.rules[j];
+        if (c->rule.kind != SIMFAULTS_RULE_SOCK_IO_CLEAR) continue;
+        if (c->rule.u.sock_io_clear.at_ms < start_ms) continue;
+        int64_t c_ns = (c->rule.u.sock_io_clear.at_ms > (uint64_t)(INT64_MAX / SIMFAULTS_NS_PER_MS))
+                           ? INT64_MAX
+                           : (int64_t)c->rule.u.sock_io_clear.at_ms * SIMFAULTS_NS_PER_MS;
+        if (c_ns < eff_end) eff_end = c_ns;
+    }
+    return eff_end;
+}
+
+/* Evaluates deterministic SOCK_IO_FAULT rules for accepted/outbound TCP FDs.
+ * Returns 0 to proceed (with *short_bytes_out > 0 to cap outbound write len),
+ * or -1 with errno set (EAGAIN / ECONNRESET / EPIPE). */
+static int check_sock_io_fault(int fd, bool is_outbound, size_t *short_bytes_out) {
+    if (short_bytes_out) *short_bytes_out = 0;
+    if (fd < 0 || fd >= SIMFAULTS_MAX_FDS ||
+        atomic_load_explicit(&g_fd_is_tcp_io[fd], memory_order_acquire) == 0) {
+        return 0;
+    }
+    if (!simfaults.live_enabled &&
+        atomic_load_explicit(&g_sock_io_fault_rule_count, memory_order_acquire) == 0) {
+        return 0;
+    }
+
+    int64_t fast_now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
+    struct simfaultsClockSnapPlain snap;
+    if (try_read_clock_snap(&snap) &&
+        (snap.flags & SIMFAULTS_SNAP_HAS_SOCK_IO_FAULT) == 0u &&
+        fast_now_sim < snap.next_live_poll_sim_ns) {
+        return 0;
+    }
+
+    int err_out = 0;
+    size_t cap_bytes = 0;
+    simfaults_state_lock();
+    int64_t now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
+    reload_live_locked(now_sim, false);
+    advance_clocks_locked(now_sim);
+    publish_clock_snap_locked();
+
+    for (size_t i = 0; i < simfaults.rule_count; i++) {
+        struct simfaultsRuleEntry *e = &simfaults.rules[i];
+        if (e->rule.kind != SIMFAULTS_RULE_SOCK_IO_FAULT) continue;
+        int64_t s_ns = (int64_t)e->rule.u.sock_io_fault.start_ms * SIMFAULTS_NS_PER_MS;
+        int64_t eff_end = sock_io_effective_end_ns_locked(i);
+        if (now_sim < s_ns || now_sim >= eff_end) continue;
+
+        SimfaultsSockIoMode mode = e->rule.u.sock_io_fault.mode;
+        if (!is_outbound && mode != SIMFAULTS_SOCK_IO_EAGAIN && mode != SIMFAULTS_SOCK_IO_ECONNRESET) {
+            continue;
+        }
+
+        e->sock_io_hits++;
+        uint32_t every_n = e->rule.u.sock_io_fault.every_n;
+        if (every_n == 0 || (e->sock_io_hits % (uint64_t)every_n) != 0) continue;
+
+        switch (mode) {
+        case SIMFAULTS_SOCK_IO_SHORT_WRITE:
+            cap_bytes = (size_t)e->rule.u.sock_io_fault.short_bytes;
+            break;
+        case SIMFAULTS_SOCK_IO_EAGAIN:
+            err_out = EAGAIN;
+            break;
+        case SIMFAULTS_SOCK_IO_ECONNRESET:
+            err_out = ECONNRESET;
+            break;
+        case SIMFAULTS_SOCK_IO_EPIPE:
+            err_out = EPIPE;
+            break;
+        }
+        break;
+    }
+    simfaults_state_unlock();
+
+    if (err_out != 0) {
+        errno = err_out;
+        return -1;
+    }
+    if (short_bytes_out) *short_bytes_out = cap_bytes;
+    return 0;
+}
+
 ssize_t read(int fd, void *buf, size_t count) {
     if (tls_in_shim > 0) {
         return simfaults.syms.read_f ? simfaults.syms.read_f(fd, buf, count)
@@ -3809,7 +4255,7 @@ ssize_t read(int fd, void *buf, size_t count) {
     if (!simfaults_is_inet_fd_fast(fd)) return simfaults.syms.read_f(fd, buf, count);
 
     tls_in_shim++;
-    if (enforce_socket_io(fd, false, 0, NULL, 0) != 0) {
+    if (enforce_socket_io(fd, false, 0, NULL, 0) != 0 || check_sock_io_fault(fd, false, NULL) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
@@ -3827,7 +4273,7 @@ ssize_t readv(int fd, const struct iovec *iov, int iovcnt) {
     if (tls_in_shim > 0 || !simfaults_is_inet_fd_fast(fd)) return simfaults.syms.readv_f(fd, iov, iovcnt);
 
     tls_in_shim++;
-    if (enforce_socket_io(fd, false, 0, NULL, 0) != 0) {
+    if (enforce_socket_io(fd, false, 0, NULL, 0) != 0 || check_sock_io_fault(fd, false, NULL) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
@@ -3845,7 +4291,7 @@ ssize_t recv(int fd, void *buf, size_t len, int flags) {
     if (tls_in_shim > 0 || !simfaults_is_inet_fd_fast(fd)) return simfaults.syms.recv_f(fd, buf, len, flags);
 
     tls_in_shim++;
-    if (enforce_socket_io(fd, false, flags, NULL, 0) != 0) {
+    if (enforce_socket_io(fd, false, flags, NULL, 0) != 0 || check_sock_io_fault(fd, false, NULL) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
@@ -3865,7 +4311,7 @@ ssize_t recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *src_
     }
 
     tls_in_shim++;
-    if (enforce_socket_io(fd, false, flags, NULL, 0) != 0) {
+    if (enforce_socket_io(fd, false, flags, NULL, 0) != 0 || check_sock_io_fault(fd, false, NULL) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
@@ -3883,7 +4329,7 @@ ssize_t recvmsg(int fd, struct msghdr *msg, int flags) {
     if (tls_in_shim > 0 || !simfaults_is_inet_fd_fast(fd)) return simfaults.syms.recvmsg_f(fd, msg, flags);
 
     tls_in_shim++;
-    if (enforce_socket_io(fd, false, flags, NULL, 0) != 0) {
+    if (enforce_socket_io(fd, false, flags, NULL, 0) != 0 || check_sock_io_fault(fd, false, NULL) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
@@ -3905,7 +4351,8 @@ ssize_t write(int fd, const void *buf, size_t count) {
     if (!simfaults_is_inet_fd_fast(fd)) return simfaults.syms.write_f(fd, buf, count);
 
     tls_in_shim++;
-    if (enforce_socket_io(fd, true, 0, NULL, 0) != 0) {
+    size_t short_bytes = 0;
+    if (enforce_socket_io(fd, true, 0, NULL, 0) != 0 || check_sock_io_fault(fd, true, &short_bytes) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
@@ -3919,7 +4366,8 @@ ssize_t write(int fd, const void *buf, size_t count) {
         rc = simfaults.syms.write_f(fd, psync_buf, psync_len);
         if (rc == (ssize_t)psync_len) rc = (ssize_t)count;
     } else {
-        rc = simfaults.syms.write_f(fd, buf, count);
+        size_t eff_count = (short_bytes > 0 && count > short_bytes) ? short_bytes : count;
+        rc = simfaults.syms.write_f(fd, buf, eff_count);
     }
     int saved = errno;
     tls_in_shim--;
@@ -3932,13 +4380,35 @@ ssize_t writev(int fd, const struct iovec *iov, int iovcnt) {
     if (tls_in_shim > 0 || !simfaults_is_inet_fd_fast(fd)) return simfaults.syms.writev_f(fd, iov, iovcnt);
 
     tls_in_shim++;
-    if (enforce_socket_io(fd, true, 0, NULL, 0) != 0) {
+    size_t short_bytes = 0;
+    if (enforce_socket_io(fd, true, 0, NULL, 0) != 0 || check_sock_io_fault(fd, true, &short_bytes) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
         return -1;
     }
-    ssize_t rc = simfaults.syms.writev_f(fd, iov, iovcnt);
+    ssize_t rc = 0;
+    bool did_short = false;
+    if (short_bytes > 0 && iov != NULL && iovcnt > 0) {
+        size_t total = 0;
+        int first_nonempty = -1;
+        for (int i = 0; i < iovcnt; i++) {
+            if (iov[i].iov_len > 0 && first_nonempty < 0) first_nonempty = i;
+            if (total > SIZE_MAX - iov[i].iov_len) {
+                total = SIZE_MAX;
+                break;
+            }
+            total += iov[i].iov_len;
+        }
+        if (total > short_bytes && first_nonempty >= 0) {
+            size_t cap = iov[first_nonempty].iov_len < short_bytes ? iov[first_nonempty].iov_len : short_bytes;
+            rc = simfaults.syms.write_f(fd, iov[first_nonempty].iov_base, cap);
+            did_short = true;
+        }
+    }
+    if (!did_short) {
+        rc = simfaults.syms.writev_f(fd, iov, iovcnt);
+    }
     int saved = errno;
     tls_in_shim--;
     errno = saved;
@@ -3950,7 +4420,8 @@ ssize_t send(int fd, const void *buf, size_t len, int flags) {
     if (tls_in_shim > 0 || !simfaults_is_inet_fd_fast(fd)) return simfaults.syms.send_f(fd, buf, len, flags);
 
     tls_in_shim++;
-    if (enforce_socket_io(fd, true, flags, NULL, 0) != 0) {
+    size_t short_bytes = 0;
+    if (enforce_socket_io(fd, true, flags, NULL, 0) != 0 || check_sock_io_fault(fd, true, &short_bytes) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
@@ -3964,7 +4435,8 @@ ssize_t send(int fd, const void *buf, size_t len, int flags) {
         rc = simfaults.syms.send_f(fd, psync_buf, psync_len, flags);
         if (rc == (ssize_t)psync_len) rc = (ssize_t)len;
     } else {
-        rc = simfaults.syms.send_f(fd, buf, len, flags);
+        size_t eff_len = (short_bytes > 0 && len > short_bytes) ? short_bytes : len;
+        rc = simfaults.syms.send_f(fd, buf, eff_len, flags);
     }
     int saved = errno;
     tls_in_shim--;
@@ -3979,13 +4451,15 @@ ssize_t sendto(int fd, const void *buf, size_t len, int flags, const struct sock
     }
 
     tls_in_shim++;
-    if (enforce_socket_io(fd, true, flags, dest_addr, addrlen) != 0) {
+    size_t short_bytes = 0;
+    if (enforce_socket_io(fd, true, flags, dest_addr, addrlen) != 0 || check_sock_io_fault(fd, true, &short_bytes) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
         return -1;
     }
-    ssize_t rc = simfaults.syms.sendto_f(fd, buf, len, flags, dest_addr, addrlen);
+    size_t eff_len = (short_bytes > 0 && len > short_bytes) ? short_bytes : len;
+    ssize_t rc = simfaults.syms.sendto_f(fd, buf, eff_len, flags, dest_addr, addrlen);
     int saved = errno;
     tls_in_shim--;
     errno = saved;
@@ -3999,13 +4473,42 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags) {
     tls_in_shim++;
     const struct sockaddr *override_peer = (msg && msg->msg_name) ? (const struct sockaddr *)msg->msg_name : NULL;
     socklen_t override_len = msg ? msg->msg_namelen : 0;
-    if (enforce_socket_io(fd, true, flags, override_peer, override_len) != 0) {
+    size_t short_bytes = 0;
+    if (enforce_socket_io(fd, true, flags, override_peer, override_len) != 0 ||
+        check_sock_io_fault(fd, true, &short_bytes) != 0) {
         int saved = errno;
         tls_in_shim--;
         errno = saved;
         return -1;
     }
-    ssize_t rc = simfaults.syms.sendmsg_f(fd, msg, flags);
+    ssize_t rc = 0;
+    bool did_short = false;
+    if (short_bytes > 0 && msg != NULL && msg->msg_iov != NULL && msg->msg_iovlen > 0 && msg->msg_controllen == 0) {
+        size_t total = 0;
+        size_t first_nonempty = msg->msg_iovlen;
+        for (size_t i = 0; i < (size_t)msg->msg_iovlen; i++) {
+            if (msg->msg_iov[i].iov_len > 0 && first_nonempty == (size_t)msg->msg_iovlen) first_nonempty = i;
+            if (total > SIZE_MAX - msg->msg_iov[i].iov_len) {
+                total = SIZE_MAX;
+                break;
+            }
+            total += msg->msg_iov[i].iov_len;
+        }
+        if (total > short_bytes && first_nonempty < (size_t)msg->msg_iovlen) {
+            struct iovec siov;
+            siov.iov_base = msg->msg_iov[first_nonempty].iov_base;
+            siov.iov_len = msg->msg_iov[first_nonempty].iov_len < short_bytes ? msg->msg_iov[first_nonempty].iov_len
+                                                                              : short_bytes;
+            struct msghdr sm = *msg;
+            sm.msg_iov = &siov;
+            sm.msg_iovlen = 1;
+            rc = simfaults.syms.sendmsg_f(fd, &sm, flags);
+            did_short = true;
+        }
+    }
+    if (!did_short) {
+        rc = simfaults.syms.sendmsg_f(fd, msg, flags);
+    }
     int saved = errno;
     tls_in_shim--;
     errno = saved;

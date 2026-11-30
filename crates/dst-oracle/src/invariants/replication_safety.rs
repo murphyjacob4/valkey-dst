@@ -315,9 +315,25 @@ fn build_addr_to_node_map(ctx: &CheckContext<'_>) -> BTreeMap<(String, u16), Str
     let mut map = BTreeMap::new();
     for n in &ctx.workload.nodes {
         map.insert((n.ip.clone(), n.port), n.node_id.clone());
+        if let Some(tp) = n.tls_port {
+            if tp > 0 {
+                map.insert((n.ip.clone(), tp), n.node_id.clone());
+            }
+        }
     }
     for n in &ctx.schedule.topology.nodes {
         map.insert((n.ip.clone(), n.port), n.node_id.clone());
+        if let Some(tp) = n
+            .valkey_config
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case("tls-port") && !v.is_empty())
+            .and_then(|(_, v)| v.last())
+            .and_then(|s| s.trim().parse::<u16>().ok())
+        {
+            if tp > 0 {
+                map.insert((n.ip.clone(), tp), n.node_id.clone());
+            }
+        }
     }
     map
 }
@@ -2284,13 +2300,20 @@ fn build_allowed_values_for_ref(
 
     for &(s_nid, s_eu) in swapdb_eus {
         if s_eu.t_us >= ref_invoke_us && s_eu.t_us <= read.complete_us {
-            let val = ctx
+            let entry = ctx
                 .nodes
                 .get(s_nid)
                 .and_then(|tl| tl.state_after(&s_eu.id))
-                .and_then(|st| st.get(db, key))
-                .map(|e| e.value.clone());
-            push_unique_opt_val(&mut allowed, val);
+                .and_then(|st| st.get(db, key));
+            let val = entry.map(|e| e.value.clone());
+            push_unique_opt_val(&mut allowed, val.clone());
+            if entry
+                .and_then(|e| e.expire_at_ms)
+                .is_some_and(|e| e <= wall_limit)
+                || is_all_fields_expired_hash(&val, wall_limit)
+            {
+                push_unique_opt_val(&mut allowed, None);
+            }
         }
     }
 
@@ -2303,6 +2326,11 @@ fn build_allowed_values_for_ref(
             && (u2.eu_t_us >= ref_invoke_us || u2.op_end_us >= ref_invoke_us);
         if can_linearize_with_or_after {
             push_unique_opt_val(&mut allowed, u2.val_after.clone());
+            if u2.expire_at_ms.is_some_and(|e| e <= wall_limit)
+                || is_all_fields_expired_hash(&u2.val_after, wall_limit)
+            {
+                push_unique_opt_val(&mut allowed, None);
+            }
         }
     }
 
@@ -2347,12 +2375,19 @@ fn build_replica_local_allowed_values(
                     .iter()
                     .any(|(d, k)| *d == db && k.as_slice() == key);
             if touches {
-                let val = r_tl
+                let entry = r_tl
                     .states
                     .get(eu.timeline_idx)
-                    .and_then(|st| st.get(db, key))
-                    .map(|e| e.value.clone());
-                push_unique_opt_val(&mut allowed, val);
+                    .and_then(|st| st.get(db, key));
+                let val = entry.map(|e| e.value.clone());
+                push_unique_opt_val(&mut allowed, val.clone());
+                if entry
+                    .and_then(|e| e.expire_at_ms)
+                    .is_some_and(|e| e <= wall_limit)
+                    || is_all_fields_expired_hash(&val, wall_limit)
+                {
+                    push_unique_opt_val(&mut allowed, None);
+                }
             }
         }
         // Forward (non-regressing) FULLRESYNC state resets in `(r1.min_match_idx, r2.max_match_idx]`
@@ -2360,12 +2395,16 @@ fn build_replica_local_allowed_values(
         if let Some(t) = trunc {
             for &fs_idx in &t.forward_full_sync_indices {
                 if fs_idx > r1.min_match_idx && fs_idx <= r2.max_match_idx {
-                    let val = r_tl
-                        .states
-                        .get(fs_idx)
-                        .and_then(|st| st.get(db, key))
-                        .map(|e| e.value.clone());
-                    push_unique_opt_val(&mut allowed, val);
+                    let entry = r_tl.states.get(fs_idx).and_then(|st| st.get(db, key));
+                    let val = entry.map(|e| e.value.clone());
+                    push_unique_opt_val(&mut allowed, val.clone());
+                    if entry
+                        .and_then(|e| e.expire_at_ms)
+                        .is_some_and(|e| e <= wall_limit)
+                        || is_all_fields_expired_hash(&val, wall_limit)
+                    {
+                        push_unique_opt_val(&mut allowed, None);
+                    }
                 }
             }
         }

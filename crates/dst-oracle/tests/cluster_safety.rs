@@ -135,6 +135,7 @@ fn build_cluster_skeleton(dir: &Path, nodes: &[(&str, InitialRole, Option<&str>)
             node_id: nid.to_owned(),
             ip: ip.clone(),
             port: 6379,
+            tls_port: None,
             role_hint: match role {
                 InitialRole::Primary => NodeRoleHint::Primary,
                 InitialRole::Replica => NodeRoleHint::Replica,
@@ -205,6 +206,8 @@ fn build_cluster_skeleton(dir: &Path, nodes: &[(&str, InitialRole, Option<&str>)
         command_templates: vec![],
         worker_pools: vec![],
         observer_pools: vec![],
+        tls: None,
+        tls_fault_pools: vec![],
         explicit_worker_ops: Some(vec![ExplicitWorkerScript {
             worker_id: 0,
             target_node: nodes[0].0.to_owned(),
@@ -448,6 +451,13 @@ fn partition_apply(
         port,
         mode: Some("blackhole".to_owned()),
         direction: Some("symmetric".to_owned()),
+        fd: None,
+        open_accepted_tcp_fds: None,
+        open_connect_tcp_fds: None,
+        epoll_registered_fds: None,
+        total_accepts: None,
+        total_closes: None,
+        close_while_in_epoll_count: None,
     }
 }
 
@@ -475,6 +485,13 @@ fn partition_heal(
         port,
         mode: Some("blackhole".to_owned()),
         direction: Some("symmetric".to_owned()),
+        fd: None,
+        open_accepted_tcp_fds: None,
+        open_connect_tcp_fds: None,
+        epoll_registered_fds: None,
+        total_accepts: None,
+        total_closes: None,
+        close_while_in_epoll_count: None,
     }
 }
 

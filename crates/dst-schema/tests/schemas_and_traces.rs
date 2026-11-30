@@ -735,3 +735,34 @@ fn s2_1_c_emitter_wire_lines_deserialize_strictly() {
         assert_eq!(reenc, line);
     }
 }
+
+#[test]
+fn m8_eventloop_state_and_fd_epoll_wire_lines_roundtrip() {
+    let ev_line = r#"{"node_id":"n1","boot_id":1,"seq":2,"t_us":1000,"wall_ms":946684800001,"kind":"lifecycle","event":"eventloop_state","ae_registered_fds":3,"ae_high_priority_fds":0,"ae_maxfd":12,"ae_poll_wakeups":0,"clients_count":0,"clients_to_close":0,"clients_pending_read":0,"clients_pending_write":0,"blocked_clients":0,"tls_pending_list_len":0}"#;
+    let rec: NodeTraceRecord = serde_json::from_str(ev_line).expect("eventloop_state");
+    assert_eq!(serde_json::to_string(&rec).unwrap(), ev_line);
+    assert!(matches!(
+        rec.payload,
+        NodeTracePayload::Lifecycle(LifecycleEvent::EventLoopState {
+            ae_registered_fds: 3,
+            ae_maxfd: 12,
+            ..
+        })
+    ));
+
+    let sf_lines = [
+        (
+            r#"{"t_us":123456,"node_id":"n1","event":"fd_close_while_in_epoll","fd":17}"#,
+            SimFaultsEventKind::FdCloseWhileInEpoll,
+        ),
+        (
+            r#"{"t_us":250000,"node_id":"n1","event":"fd_epoll_summary","open_accepted_tcp_fds":1,"open_connect_tcp_fds":0,"epoll_registered_fds":4,"total_accepts":142,"total_closes":141,"close_while_in_epoll_count":0}"#,
+            SimFaultsEventKind::FdEpollSummary,
+        ),
+    ];
+    for (line, expected) in sf_lines {
+        let sf: SimFaultsTraceRecord = serde_json::from_str(line).expect("m8 simfaults line");
+        assert_eq!(sf.event, expected);
+        assert_eq!(serde_json::to_string(&sf).unwrap(), line);
+    }
+}

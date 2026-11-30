@@ -63,6 +63,8 @@ pub enum FaultClass {
     RolePromotion,
     /// Series 3: atomic online slot migration (`CLUSTER MIGRATESLOTS`).
     SlotMigration,
+    /// M8: deterministic socket-level short-write / `EAGAIN` / `ECONNRESET` / `EPIPE` injection.
+    SocketIoFault,
 }
 
 /// Declarative administrative action template attached to a [`FeatureWorkloadProfile`].
@@ -230,6 +232,14 @@ pub struct FeatureWorkloadProfile {
     /// `users.acl`, and parent directory `fsync_dir`.
     #[serde(default)]
     pub acl_durability: bool,
+    /// Enables M8 TLS state-machine hardening: configures `tls-port 6380` with Shadow-safe static
+    /// test certificates (`suites/certs/`), randomizes `tls-auth-clients yes|optional`, enables
+    /// `tls-replication yes` on `Replication` topologies, runs pure-Rust `rustls` mTLS workers
+    /// with large multi-record payloads and pipelined/abrupt-FIN churn, attaches all 6 raw-TCP
+    /// `TlsFaultKind` adversarial handshake attackers, injects `SocketIoFault` (`short_write`,
+    /// `eagain`, `econnreset`, `epipe`), and exercises hot `CONFIG SET tls-cert-file` rotation.
+    #[serde(default)]
+    pub tls_state_machine: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -289,6 +299,14 @@ pub struct SwarmCoverageDims {
     /// `users.acl`, and parent directory `fsync_dir`.
     #[serde(default)]
     pub acl_durability: bool,
+    /// Enables M8 TLS state-machine hardening: configures `tls-port 6380` with Shadow-safe static
+    /// test certificates (`suites/certs/`), randomizes `tls-auth-clients yes|optional`, enables
+    /// `tls-replication yes` on `Replication` topologies, runs pure-Rust `rustls` mTLS workers
+    /// with large multi-record payloads and pipelined/abrupt-FIN churn, attaches all 6 raw-TCP
+    /// `TlsFaultKind` adversarial handshake attackers, injects `SocketIoFault` (`short_write`,
+    /// `eagain`, `econnreset`, `epipe`), and exercises hot `CONFIG SET tls-cert-file` rotation.
+    #[serde(default)]
+    pub tls_state_machine: bool,
 }
 
 /// Options controlling [`generate_run`].

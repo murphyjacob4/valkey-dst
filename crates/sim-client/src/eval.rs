@@ -532,6 +532,7 @@ mod tests {
                 node_id: "n1".into(),
                 ip: "11.0.0.1".into(),
                 port: 6379,
+                tls_port: None,
                 role_hint: NodeRoleHint::Primary,
             }],
             bootstrap: BootstrapSpec {
@@ -582,6 +583,8 @@ mod tests {
             command_templates: vec![],
             worker_pools: vec![],
             observer_pools: vec![],
+            tls: None,
+            tls_fault_pools: vec![],
             explicit_worker_ops: None,
         }
     }

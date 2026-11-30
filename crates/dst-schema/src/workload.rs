@@ -23,6 +23,12 @@ pub struct WorkloadSpec {
     pub command_templates: Vec<CommandTemplate>,
     pub worker_pools: Vec<WorkerPoolSpec>,
     pub observer_pools: Vec<ObserverPoolSpec>,
+    /// Optional client-side TLS configuration (CA certificate and optional mTLS identity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<ClientTlsSpec>,
+    /// Optional adversarial raw-TCP TLS fault attacker pools targeting server `tls_port`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tls_fault_pools: Vec<TlsFaultPoolSpec>,
     /// Optional recorded per-worker operation scripts used by `dst-minimise` when
     /// shrinking concrete client operations. `None` during normal generative runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,7 +53,49 @@ pub struct ClientNodeEndpoint {
     pub node_id: String,
     pub ip: String,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_port: Option<u16>,
     pub role_hint: NodeRoleHint,
+}
+
+/// Client-side TLS configuration for `rustls` worker connections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientTlsSpec {
+    pub ca_cert_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key_path: Option<String>,
+    /// Optional SNI / server certificate verification name; when omitted, verified against
+    /// the target endpoint IP address (via IP SAN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
+/// Adversarial raw-TCP fault mode exercised against a Valkey server's `tls-port`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsFaultKind {
+    ImmediateFin,
+    PartialClientHelloFin,
+    PartialClientHelloStall,
+    CorruptRecord,
+    PlaintextOnTlsPort,
+    FatalAlertMidHandshake,
+}
+
+/// Raw-TCP adversarial TLS fault pool driven deterministically by `sim-client`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsFaultPoolSpec {
+    pub pool_id: String,
+    pub count: u32,
+    pub target: EndpointSelector,
+    pub pacing_us: RangeU64,
+    pub modes: Vec<TlsFaultKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_ms: Option<RangeU64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +389,9 @@ pub struct WorkerPoolSpec {
     /// Optional per-pool ACL authentication credentials sent during connection handshake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<WorkerAuthSpec>,
+    /// When `true`, workers connect to the target node's `tls_port` using `WorkloadSpec::tls`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_tls: bool,
     pub weights: Vec<TemplateWeight>,
 }
 

@@ -1060,6 +1060,7 @@ mod tests {
             role_changes,
             repl_syncs: vec![],
             cluster_configs: vec![],
+            eventloop_states: vec![],
             units,
             eu_by_id,
             states: vec![KvState::empty()],

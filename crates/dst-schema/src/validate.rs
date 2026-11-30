@@ -129,6 +129,7 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
         );
     }
     let mut node_roles: BTreeMap<&str, NodeRoleHint> = BTreeMap::new();
+    let mut node_tls_ports: BTreeMap<&str, Option<u16>> = BTreeMap::new();
     let mut endpoints: BTreeSet<(&str, u16)> = BTreeSet::new();
     for n in &w.nodes {
         if n.node_id.trim().is_empty() || n.ip.trim().is_empty() {
@@ -149,11 +150,61 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                 format!("duplicate workload node_id `{}`", n.node_id),
             );
         }
+        node_tls_ports.insert(n.node_id.as_str(), n.tls_port);
         if !endpoints.insert((n.ip.as_str(), n.port)) {
             return err(
                 ValidationErrorKind::DuplicateId,
                 format!("duplicate workload endpoint `{}:{}`", n.ip, n.port),
             );
+        }
+        if let Some(tp) = n.tls_port {
+            if tp == 0 {
+                return err(
+                    ValidationErrorKind::InvalidTimingBounds,
+                    format!("workload node `{}` tls_port must be > 0", n.node_id),
+                );
+            }
+            if !endpoints.insert((n.ip.as_str(), tp)) {
+                return err(
+                    ValidationErrorKind::DuplicateId,
+                    format!("duplicate workload tls endpoint `{}:{}`", n.ip, tp),
+                );
+            }
+        }
+    }
+
+    // Client TLS config.
+    if let Some(ref tls) = w.tls {
+        if tls.ca_cert_path.trim().is_empty() {
+            return err(
+                ValidationErrorKind::EmptyField,
+                "workload.tls.ca_cert_path must not be empty",
+            );
+        }
+        match (&tls.client_cert_path, &tls.client_key_path) {
+            (Some(cert), Some(key)) => {
+                if cert.trim().is_empty() || key.trim().is_empty() {
+                    return err(
+                        ValidationErrorKind::EmptyField,
+                        "workload.tls client_cert_path and client_key_path must not be empty",
+                    );
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    "workload.tls must set both client_cert_path and client_key_path together",
+                );
+            }
+        }
+        if let Some(ref sn) = tls.server_name {
+            if sn.trim().is_empty() {
+                return err(
+                    ValidationErrorKind::EmptyField,
+                    "workload.tls.server_name must not be empty when set",
+                );
+            }
         }
     }
 
@@ -666,6 +717,40 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                 );
             }
         }
+        if pool.use_tls {
+            if w.tls.is_none() {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    format!(
+                        "worker_pool `{}` sets use_tls=true without workload.tls",
+                        pool.pool_id
+                    ),
+                );
+            }
+            let targets_have_tls = match &pool.target {
+                WorkerTargetPolicy::FixedNode { node_id } => node_tls_ports
+                    .get(node_id.as_str())
+                    .copied()
+                    .flatten()
+                    .is_some(),
+                WorkerTargetPolicy::Role { role } => node_roles
+                    .iter()
+                    .filter(|(_, r)| *r == role)
+                    .all(|(nid, _)| node_tls_ports.get(nid).copied().flatten().is_some()),
+                WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => seed_nodes
+                    .iter()
+                    .all(|sn| node_tls_ports.get(sn.as_str()).copied().flatten().is_some()),
+            };
+            if !targets_have_tls {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    format!(
+                        "worker_pool `{}` sets use_tls=true but target node(s) lack tls_port",
+                        pool.pool_id
+                    ),
+                );
+            }
+        }
         if pool.weights.is_empty() {
             return err(
                 ValidationErrorKind::InvalidWorkerPoolConfig,
@@ -812,6 +897,74 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                         format!("info_sampler observer `{oid}` requires interval_ms > 0 and non-empty sections"),
                     );
                 }
+            }
+        }
+    }
+
+    // TLS fault attacker pools.
+    for tp in &w.tls_fault_pools {
+        if tp.pool_id.trim().is_empty() {
+            return err(
+                ValidationErrorKind::EmptyField,
+                "tls_fault_pool.pool_id must not be empty",
+            );
+        }
+        if !pool_ids.insert(tp.pool_id.as_str()) {
+            return err(
+                ValidationErrorKind::DuplicateId,
+                format!("duplicate pool id `{}` in tls_fault_pools", tp.pool_id),
+            );
+        }
+        if tp.count == 0 {
+            return err(
+                ValidationErrorKind::InvalidWorkerPoolConfig,
+                format!("tls_fault_pool `{}` count must be >= 1", tp.pool_id),
+            );
+        }
+        validate_endpoint_selector(
+            &tp.target,
+            &node_roles,
+            &format!("tls_fault_pool `{}`", tp.pool_id),
+        )?;
+        let targets_have_tls = match &tp.target {
+            EndpointSelector::Node { node_id } => node_tls_ports
+                .get(node_id.as_str())
+                .copied()
+                .flatten()
+                .is_some(),
+            EndpointSelector::Role { role } => node_roles
+                .iter()
+                .filter(|(_, r)| *r == role)
+                .all(|(nid, _)| node_tls_ports.get(nid).copied().flatten().is_some()),
+            EndpointSelector::AllNodes => node_tls_ports.values().all(Option::is_some),
+        };
+        if !targets_have_tls {
+            return err(
+                ValidationErrorKind::InvalidWorkerPoolConfig,
+                format!(
+                    "tls_fault_pool `{}` targets node(s) without tls_port",
+                    tp.pool_id
+                ),
+            );
+        }
+        if tp.pacing_us.min > tp.pacing_us.max {
+            return err(
+                ValidationErrorKind::InvalidWorkerPoolConfig,
+                format!("tls_fault_pool `{}` pacing_us.min > max", tp.pool_id),
+            );
+        }
+        if tp.modes.is_empty() {
+            return err(
+                ValidationErrorKind::InvalidWorkerPoolConfig,
+                format!("tls_fault_pool `{}` modes must not be empty", tp.pool_id),
+            );
+        }
+        if let Some(stall) = tp.stall_ms {
+            if stall.min > stall.max {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    format!("tls_fault_pool `{}` stall_ms.min > max", tp.pool_id),
+                );
             }
         }
     }
@@ -1738,6 +1891,57 @@ pub fn validate_schedule(s: &FaultSchedule) -> Result<(), SchemaValidationError>
                     }
                 }
             },
+            FaultAction::SocketIoFault {
+                target,
+                mode,
+                every_n,
+                short_bytes,
+                duration_ms,
+            } => {
+                if *every_n == 0 || *duration_ms == 0 {
+                    return err(
+                        ValidationErrorKind::InvalidFaultAction,
+                        format!(
+                            "atom {} SocketIoFault requires every_n >= 1 and duration_ms > 0",
+                            atom.id
+                        ),
+                    );
+                }
+                match mode {
+                    SocketIoFaultMode::ShortWrite => {
+                        if !matches!(short_bytes, Some(b) if *b >= 1) {
+                            return err(
+                                ValidationErrorKind::InvalidFaultAction,
+                                format!(
+                                    "atom {} SocketIoFault short_write requires short_bytes >= 1",
+                                    atom.id
+                                ),
+                            );
+                        }
+                    }
+                    SocketIoFaultMode::Eagain
+                    | SocketIoFaultMode::Econnreset
+                    | SocketIoFaultMode::Epipe => {
+                        if short_bytes.is_some() {
+                            return err(
+                                ValidationErrorKind::InvalidFaultAction,
+                                format!(
+                                    "atom {} SocketIoFault {:?} must not set short_bytes",
+                                    atom.id, mode
+                                ),
+                            );
+                        }
+                    }
+                }
+                validate_node_ref(
+                    target,
+                    atom.id,
+                    trigger_has_node,
+                    &nodes_by_id,
+                    &atoms_by_id,
+                    false,
+                )?;
+            }
         }
 
         // Quiesce per-atom timing bounds.
@@ -2049,6 +2253,21 @@ pub fn validate_pair(w: &WorkloadSpec, s: &FaultSchedule) -> Result<(), SchemaVa
                 format!(
                     "node `{}` endpoint mismatch: workload {}:{} vs topology {}:{}",
                     wn.node_id, wn.ip, wn.port, sn.ip, sn.port
+                ),
+            );
+        }
+        let cfg_tls_port = sn
+            .valkey_config
+            .get("tls-port")
+            .and_then(|vals| vals.last())
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&p| p > 0);
+        if wn.tls_port != cfg_tls_port {
+            return err(
+                ValidationErrorKind::PairMismatch,
+                format!(
+                    "node `{}` tls_port mismatch: workload {:?} vs valkey_config tls-port {:?}",
+                    wn.node_id, wn.tls_port, cfg_tls_port
                 ),
             );
         }

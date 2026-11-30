@@ -195,6 +195,26 @@ pub struct ClusterConfigRecord {
     pub durable_us: Option<u64>,
 }
 
+/// Recorded `eventloop_state` lifecycle sample from `node_trace.jsonl`
+/// (`DST_TRACE_EVENTLOOP_STATE`, emitted at boot and periodically in `serverCron`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventLoopStateSample {
+    pub boot_id: u32,
+    pub seq: u64,
+    pub t_us: u64,
+    pub wall_ms: i64,
+    pub ae_registered_fds: u32,
+    pub ae_high_priority_fds: u32,
+    pub ae_maxfd: i32,
+    pub ae_poll_wakeups: u64,
+    pub clients_count: u32,
+    pub clients_to_close: u32,
+    pub clients_pending_read: u32,
+    pub clients_pending_write: u32,
+    pub blocked_clients: u32,
+    pub tls_pending_list_len: u32,
+}
+
 /// Reconstructed durable state at a crash (`crash_<k>`) or end-of-run (`final`) snapshot.
 #[derive(Debug, Clone)]
 pub struct DurableSnapshot {
@@ -231,6 +251,7 @@ pub struct NodeTimeline {
     pub role_changes: Vec<RoleChangeRecord>,
     pub repl_syncs: Vec<ReplSyncRecord>,
     pub cluster_configs: Vec<ClusterConfigRecord>,
+    pub eventloop_states: Vec<EventLoopStateSample>,
     pub units: Vec<ExecutionUnit>,
     pub eu_by_id: BTreeMap<ExecutionUnitId, usize>,
     pub states: Vec<KvState>,
@@ -464,6 +485,7 @@ pub fn reconstruct_nodes(
         role_changes: Vec<RoleChangeRecord>,
         repl_syncs: Vec<ReplSyncRecord>,
         cluster_configs: Vec<ClusterConfigRecord>,
+        eventloop_states: Vec<EventLoopStateSample>,
         disk: DiskReplayState,
     }
 
@@ -484,8 +506,13 @@ pub fn reconstruct_nodes(
             .get(&node_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (raw_boots, role_changes, repl_syncs, cluster_configs) =
-            parse_node_trace(trace_recs, &cfg);
+        let ParsedNodeTrace {
+            boots: raw_boots,
+            role_changes,
+            repl_syncs,
+            cluster_configs,
+            eventloop_states,
+        } = parse_node_trace(trace_recs, &cfg);
 
         if !cfg.appendonly_explicit
             && raw_boots.iter().any(|b| {
@@ -516,6 +543,7 @@ pub fn reconstruct_nodes(
             &role_changes,
             &repl_syncs,
             &cluster_configs,
+            &eventloop_states,
             &empty_syncs,
             &empty_crashed_rdbs,
             &disk,
@@ -535,6 +563,7 @@ pub fn reconstruct_nodes(
                 role_changes,
                 repl_syncs,
                 cluster_configs,
+                eventloop_states,
                 disk,
             },
         );
@@ -624,6 +653,7 @@ pub fn reconstruct_nodes(
                         &p.role_changes,
                         &p.repl_syncs,
                         &p.cluster_configs,
+                        &p.eventloop_states,
                         &next_pair.0,
                         &next_pair.1,
                         &p.disk,
@@ -1146,16 +1176,15 @@ fn effective_appendonly_at(
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_node_trace(
-    records: &[NodeTraceRecord],
-    cfg: &NodeConfig,
-) -> (
-    Vec<RawBoot>,
-    Vec<RoleChangeRecord>,
-    Vec<ReplSyncRecord>,
-    Vec<ClusterConfigRecord>,
-) {
+struct ParsedNodeTrace {
+    boots: Vec<RawBoot>,
+    role_changes: Vec<RoleChangeRecord>,
+    repl_syncs: Vec<ReplSyncRecord>,
+    cluster_configs: Vec<ClusterConfigRecord>,
+    eventloop_states: Vec<EventLoopStateSample>,
+}
+
+fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNodeTrace {
     let mut sorted: Vec<&NodeTraceRecord> = records.iter().collect();
     sorted.sort_by_key(|r| (r.boot_id, r.seq));
 
@@ -1168,6 +1197,7 @@ fn parse_node_trace(
     let mut role_changes = Vec::new();
     let mut repl_syncs = Vec::new();
     let mut cluster_configs = Vec::new();
+    let mut eventloop_states = Vec::new();
 
     for (boot_id, recs) in by_boot {
         let mut raw_boot: Option<RawBoot> = None;
@@ -1364,6 +1394,35 @@ fn parse_node_trace(
                         durable_us: None,
                     });
                 }
+                NodeTracePayload::Lifecycle(LifecycleEvent::EventLoopState {
+                    ae_registered_fds,
+                    ae_high_priority_fds,
+                    ae_maxfd,
+                    ae_poll_wakeups,
+                    clients_count,
+                    clients_to_close,
+                    clients_pending_read,
+                    clients_pending_write,
+                    blocked_clients,
+                    tls_pending_list_len,
+                }) => {
+                    eventloop_states.push(EventLoopStateSample {
+                        boot_id,
+                        seq: rec.seq,
+                        t_us: rec.t_us,
+                        wall_ms: rec.wall_ms,
+                        ae_registered_fds: *ae_registered_fds,
+                        ae_high_priority_fds: *ae_high_priority_fds,
+                        ae_maxfd: *ae_maxfd,
+                        ae_poll_wakeups: *ae_poll_wakeups,
+                        clients_count: *clients_count,
+                        clients_to_close: *clients_to_close,
+                        clients_pending_read: *clients_pending_read,
+                        clients_pending_write: *clients_pending_write,
+                        blocked_clients: *blocked_clients,
+                        tls_pending_list_len: *tls_pending_list_len,
+                    });
+                }
                 NodeTracePayload::Lifecycle(_) => {}
                 NodeTracePayload::Mutate(m) => {
                     let sub = MutateSubOp {
@@ -1457,7 +1516,13 @@ fn parse_node_trace(
         boots.push(boot);
     }
 
-    (boots, role_changes, repl_syncs, cluster_configs)
+    ParsedNodeTrace {
+        boots,
+        role_changes,
+        repl_syncs,
+        cluster_configs,
+        eventloop_states,
+    }
 }
 
 fn normalize_rel_path(raw: &str) -> String {
@@ -2489,6 +2554,7 @@ fn build_node_timeline(
     role_changes: &[RoleChangeRecord],
     repl_syncs: &[ReplSyncRecord],
     cluster_configs: &[ClusterConfigRecord],
+    eventloop_states: &[EventLoopStateSample],
     full_sync_states: &BTreeMap<(u32, u64), KvState>,
     crashed_full_sync_rdb_states: &BTreeMap<(u32, u64), KvState>,
     disk: &DiskReplayState,
@@ -3146,6 +3212,7 @@ fn build_node_timeline(
         role_changes: role_changes.to_vec(),
         repl_syncs: node_repl_syncs,
         cluster_configs: resolved_cluster_configs,
+        eventloop_states: eventloop_states.to_vec(),
         units,
         eu_by_id,
         states,
@@ -4451,6 +4518,7 @@ mod tests {
                 node_id: "n1".into(),
                 ip: "11.0.0.1".into(),
                 port: 6379,
+                tls_port: None,
                 role_hint: NodeRoleHint::Primary,
             }],
             bootstrap: BootstrapSpec {
@@ -4482,6 +4550,8 @@ mod tests {
             command_templates: vec![],
             worker_pools: vec![],
             observer_pools: vec![],
+            tls: None,
+            tls_fault_pools: vec![],
             explicit_worker_ops: None,
         };
 
@@ -7263,6 +7333,7 @@ mod tests {
             node_id: "n2".into(),
             ip: "11.0.0.2".into(),
             port: 6379,
+            tls_port: None,
             role_hint: NodeRoleHint::Replica,
         });
 

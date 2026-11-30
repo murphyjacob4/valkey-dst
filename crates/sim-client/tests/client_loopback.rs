@@ -6,19 +6,20 @@
 
 use dst_schema::{
     AbruptDisconnectSpec, ArgExpr, AtomTrigger, AtomWindow, BootstrapSpec, ByteStr, ChainPoint,
-    ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome, ClientTrackingMode, CommandTemplate,
-    CrashPolicy, DirectorEventKind, DirectorTraceRecord, DisconnectMechanism, DiskEventPhase,
-    DiskOpKind, EndpointSelector, ErrorDirtyBehavior, ExplicitOpStep, ExplicitWorkerScript,
-    FaultAction, FaultAtom, FaultNodeRef, FaultSchedule, InitCmdSpec, InitialRole, InjectedErrno,
-    KeyDataType, KeySlotSpec, KeyspaceSpec, LinkDirection, MutateCause, NodeRoleHint,
-    NodeSampleRecord, NodeTracePayload, NodeTraceRecord, ObserverPoolSpec, PartitionDropMode,
-    PartitionEndpoint, PartitionLinkRule, PipelineSpec, PortFilter, PreExecErrorRules,
-    PreloadHashTagMode, PreloadSpec, PubSubSubKind, QuiesceEnvelope, RangeU64, RedirectMode,
-    RedirectPolicy, ReleaseOrder, RespProtocolVersion, RespValue, ServerNodeSpec, SideEffectKind,
-    SideEffectRecord, SimDiskEndpointSpec, SimDiskEventRecord, SimDiskOp, SimDiskPhase,
-    TemplateMode, TemplateWeight, TopologyMode, TopologySpec, TrackingInvalidationMode,
-    ValueGenSpec, WorkerAuthSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming,
-    ENV_BOOT_ID, ENV_NODE_ID, ENV_TRACE_FILE, SCHEMA_VERSION_V1,
+    ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome, ClientTlsSpec, ClientTrackingMode,
+    CommandTemplate, CrashPolicy, DirectorEventKind, DirectorTraceRecord, DisconnectMechanism,
+    DiskEventPhase, DiskOpKind, EndpointSelector, ErrorDirtyBehavior, ExplicitOpStep,
+    ExplicitWorkerScript, FaultAction, FaultAtom, FaultNodeRef, FaultSchedule, InitCmdSpec,
+    InitialRole, InjectedErrno, KeyDataType, KeySlotSpec, KeyspaceSpec, LifecycleEvent,
+    LinkDirection, MutateCause, NodeRoleHint, NodeSampleRecord, NodeTracePayload, NodeTraceRecord,
+    ObserverPoolSpec, PartitionDropMode, PartitionEndpoint, PartitionLinkRule, PipelineSpec,
+    PortFilter, PreExecErrorRules, PreloadHashTagMode, PreloadSpec, PubSubSubKind, QuiesceEnvelope,
+    RangeU64, RedirectMode, RedirectPolicy, ReleaseOrder, RespProtocolVersion, RespValue,
+    ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SimDiskEventRecord,
+    SimDiskOp, SimDiskPhase, TemplateMode, TemplateWeight, TlsFaultKind, TlsFaultPoolSpec,
+    TopologyMode, TopologySpec, TrackingInvalidationMode, ValueGenSpec, WorkerAuthSpec,
+    WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, ENV_BOOT_ID, ENV_NODE_ID,
+    ENV_TRACE_FILE, SCHEMA_VERSION_V1,
 };
 use serde::de::DeserializeOwned;
 use sim_client::crc16::key_hash_slot;
@@ -305,6 +306,8 @@ fn base_workload(nodes: Vec<ClientNodeEndpoint>, stop_time_ms: u64) -> WorkloadS
         command_templates: vec![],
         worker_pools: vec![],
         observer_pools: vec![],
+        tls: None,
+        tls_fault_pools: Vec::new(),
         explicit_worker_ops: None,
     }
 }
@@ -478,6 +481,7 @@ fn handshake_loading_wire_seq_multi_exec_finding12_and_explicit_ops() {
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port: srv.addr.port(),
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         350,
@@ -647,12 +651,14 @@ fn moved_and_ask_redirects() {
                 node_id: "n1".into(),
                 ip: "127.0.0.1".into(),
                 port: n1.addr.port(),
+                tls_port: None,
                 role_hint: NodeRoleHint::ClusterMember,
             },
             ClientNodeEndpoint {
                 node_id: "n2".into(),
                 ip: "127.0.0.1".into(),
                 port: n2_port,
+                tls_port: None,
                 role_hint: NodeRoleHint::ClusterMember,
             },
         ],
@@ -780,6 +786,7 @@ fn obuf_partial_write_abrupt_close_and_connect_timeout_recovery() {
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port: srv.addr.port(),
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         700,
@@ -967,6 +974,7 @@ fn all_five_observers_and_preload() {
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port: srv.addr.port(),
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         450,
@@ -1214,6 +1222,7 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port: srv.addr.port(),
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         850,
@@ -1283,6 +1292,7 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
         },
         op_timeout_ms: None,
         auth: None,
+        use_tls: false,
         weights: vec![TemplateWeight {
             template_id: "set".into(),
             weight: 1,
@@ -1794,12 +1804,14 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                 node_id: "n1".into(),
                 ip: "127.0.0.1".into(),
                 port: srv_n1.addr.port(),
+                tls_port: None,
                 role_hint: NodeRoleHint::Primary,
             },
             ClientNodeEndpoint {
                 node_id: "n2".into(),
                 ip: "127.0.0.1".into(),
                 port: srv_n2.addr.port(),
+                tls_port: None,
                 role_hint: NodeRoleHint::Replica,
             },
         ],
@@ -1925,6 +1937,7 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                 },
                 op_timeout_ms: None,
                 auth: None,
+                use_tls: false,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set".into(),
@@ -1962,6 +1975,7 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                 },
                 op_timeout_ms: None,
                 auth: None,
+                use_tls: false,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 100,
@@ -1974,6 +1988,8 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
             interval_ms: 40,
             sections: vec!["server".into(), "replication".into()],
         }],
+        tls: None,
+        tls_fault_pools: Vec::new(),
         explicit_worker_ops: None,
     };
 
@@ -2319,6 +2335,7 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port: srv.addr.port(),
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         bootstrap: BootstrapSpec {
@@ -2398,6 +2415,7 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
                 },
                 op_timeout_ms: Some(60),
                 auth: None,
+                use_tls: false,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 10,
@@ -2429,6 +2447,7 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
                 },
                 op_timeout_ms: Some(1500),
                 auth: None,
+                use_tls: false,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 10,
@@ -2436,6 +2455,8 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
             },
         ],
         observer_pools: Vec::new(),
+        tls: None,
+        tls_fault_pools: Vec::new(),
         explicit_worker_ops: None,
     };
 
@@ -2560,6 +2581,7 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port,
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         bootstrap: BootstrapSpec {
@@ -2604,6 +2626,8 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
         command_templates: Vec::new(),
         worker_pools: Vec::new(),
         observer_pools: Vec::new(),
+        tls: None,
+        tls_fault_pools: Vec::new(),
         explicit_worker_ops: Some(vec![
             // Worker 0: blocking consumer woken by Worker 1 across all 4 families, then paused SETs.
             ExplicitWorkerScript {
@@ -3023,6 +3047,7 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port,
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         bootstrap: BootstrapSpec {
@@ -3107,12 +3132,15 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
             },
             op_timeout_ms: Some(4000),
             auth: None,
+            use_tls: false,
             weights: vec![TemplateWeight {
                 template_id: "blpop_disc".into(),
                 weight: 10,
             }],
         }],
         observer_pools: Vec::new(),
+        tls: None,
+        tls_fault_pools: Vec::new(),
         explicit_worker_ops: None,
     };
     let wl2_path = pass2_dir.join("workload.json");
@@ -3383,6 +3411,7 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
             },
             op_timeout_ms: Some(1500),
             auth: None,
+            use_tls: false,
             weights: vec![TemplateWeight {
                 template_id: tpl_id,
                 weight: 10,
@@ -3407,6 +3436,7 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port,
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         bootstrap: BootstrapSpec {
@@ -3438,6 +3468,8 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
         command_templates: templates,
         worker_pools: pools,
         observer_pools: Vec::new(),
+        tls: None,
+        tls_fault_pools: Vec::new(),
         explicit_worker_ops: None,
     };
     dst_schema::validate_workload(&wl).expect("valid M5 dump_restore loopback workload");
@@ -3691,6 +3723,7 @@ fn live_valkey_tracking_arm_invalidation_and_pubsub_ack_delivery() {
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port,
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         bootstrap: BootstrapSpec {
@@ -3796,6 +3829,8 @@ fn live_valkey_tracking_arm_invalidation_and_pubsub_ack_delivery() {
                 sharded_channels: vec!["sch:0".into()],
             },
         ],
+        tls: None,
+        tls_fault_pools: Vec::new(),
         explicit_worker_ops: Some(vec![ExplicitWorkerScript {
             worker_id: 0,
             target_node: "n1".into(),
@@ -4166,6 +4201,7 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
             node_id: "n1".into(),
             ip: "127.0.0.1".into(),
             port,
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         bootstrap: BootstrapSpec {
@@ -4492,6 +4528,7 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                     username: "rw_user".into(),
                     password: "rwpass".into(),
                 }),
+                use_tls: false,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set_s".into(),
@@ -4552,6 +4589,7 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                     username: "ro_user".into(),
                     password: "ropass".into(),
                 }),
+                use_tls: false,
                 weights: vec![
                     TemplateWeight {
                         template_id: "get_s".into(),
@@ -4608,6 +4646,7 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                     username: "key_user".into(),
                     password: "keypass".into(),
                 }),
+                use_tls: false,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set_s".into(),
@@ -4641,6 +4680,8 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
             },
         ],
         observer_pools: Vec::new(),
+        tls: None,
+        tls_fault_pools: Vec::new(),
         explicit_worker_ops: None,
     };
 
@@ -4827,5 +4868,524 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
     assert!(
         matched_auth_mutates >= 5,
         "expected >= 5 wire_seq-aligned mutations from authenticated workers, got {matched_auth_mutates}"
+    );
+}
+
+/// Live M8 loopback test exercising pure-Rust `rustls` mTLS workers (RESP2 + RESP3,
+/// large multi-record payloads, pipelining, MULTI, EVAL, abrupt FIN), all 6 raw-TCP
+/// adversarial `TlsFaultKind` attacker modes, hot `CONFIG SET tls-cert-file` rotation,
+/// exact `(conn_id, wire_seq)` trace alignment, and `EventLoopState` trace emission.
+#[test]
+fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
+    let Some(valkey_bin) = locate_live_valkey_server() else {
+        return;
+    };
+
+    let certs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("repo root")
+        .join("suites")
+        .join("certs");
+    let ca_crt = certs_dir.join("ca.crt");
+    let server_crt = certs_dir.join("server.crt");
+    let server_key = certs_dir.join("server.key");
+    let server2_crt = certs_dir.join("server2.crt");
+    let server2_key = certs_dir.join("server2.key");
+    let client_crt = certs_dir.join("client.crt");
+    let client_key = certs_dir.join("client.key");
+    assert!(ca_crt.exists(), "missing test CA cert {}", ca_crt.display());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let out_dir = tmp.path().join("out");
+    let ctl_dir = tmp.path().join("ctl");
+    fs::create_dir_all(&data_dir).unwrap();
+    let trace_path = tmp.path().join("node_trace.jsonl");
+
+    let tcp_port = pick_ephemeral_port();
+    let tls_port = pick_ephemeral_port();
+
+    let child = Command::new(&valkey_bin)
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &tcp_port.to_string(),
+            "--tls-port",
+            &tls_port.to_string(),
+            "--tls-cert-file",
+            server_crt.to_str().unwrap(),
+            "--tls-key-file",
+            server_key.to_str().unwrap(),
+            "--tls-ca-cert-file",
+            ca_crt.to_str().unwrap(),
+            "--tls-auth-clients",
+            "yes",
+            "--io-threads",
+            "2",
+            "--io-threads-do-reads",
+            "yes",
+            "--protected-mode",
+            "no",
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--dir",
+            data_dir.to_str().unwrap(),
+            "--hz",
+            "100",
+            "--loglevel",
+            "warning",
+        ])
+        .env(ENV_NODE_ID, "n1")
+        .env(ENV_BOOT_ID, "1")
+        .env(ENV_TRACE_FILE, &trace_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live valkey-server with --tls-port");
+    let _guard = ChildGuard(Some(child));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", tcp_port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let pong = try_send_raw_resp(&mut s, &["PING"]);
+            if matches!(pong, Some(RespValue::Status { ref val }) if val.as_bytes() == b"PONG") {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live valkey-server with --tls-port failed to start"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut value_generators = BTreeMap::new();
+    value_generators.insert(
+        "v_small".into(),
+        ValueGenSpec::TaggedAscii {
+            min_bytes: 32,
+            max_bytes: 128,
+        },
+    );
+    value_generators.insert(
+        "v_large".into(),
+        ValueGenSpec::TaggedAscii {
+            min_bytes: 8192,
+            max_bytes: 16384,
+        },
+    );
+
+    let key_s = || ArgExpr::Key {
+        keyspace: "ks_tls".into(),
+        bind: None,
+        same_slot_as: None,
+        distinct_from: None,
+    };
+    let lit = |s: &str| ArgExpr::Lit { val: s.into() };
+
+    let wl = WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 808,
+        suite: "m8_tls_loopback".into(),
+        timing: WorkloadTiming {
+            start_ms: 150,
+            fault_start_ms: 300,
+            fault_stop_ms: 1500,
+            stop_time_ms: 2100,
+            drain_lead_ms: 300,
+            op_timeout_ms: 1500,
+            no_quiesce: false,
+        },
+        nodes: vec![ClientNodeEndpoint {
+            node_id: "n1".into(),
+            ip: "127.0.0.1".into(),
+            port: tcp_port,
+            tls_port: Some(tls_port),
+            role_hint: NodeRoleHint::Primary,
+        }],
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 2000,
+            wait_repl_connected: false,
+            wait_cluster_ok: false,
+            init_commands: Vec::new(),
+        },
+        preload: PreloadSpec {
+            enabled: false,
+            target_node: "n1".into(),
+            db: 0,
+            key_prefix: "pre:".into(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 32,
+            trigger_bgrewriteaof_min_bytes: None,
+            stop_on_oom: true,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces: vec![KeyspaceSpec {
+            id: "ks_tls".into(),
+            data_type: KeyDataType::String,
+            prefix: "tls:".into(),
+            count: 16,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        }],
+        value_generators,
+        command_templates: vec![
+            CommandTemplate {
+                id: "set_large".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: true,
+                pipeline_eligible: true,
+                argv: vec![
+                    lit("SET"),
+                    key_s(),
+                    ArgExpr::Val {
+                        gen: "v_large".into(),
+                    },
+                ],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "get_k".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: true,
+                argv: vec![lit("GET"), key_s()],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "multi_set".into(),
+                mode: TemplateMode::MultiExec,
+                mutates_state_hint: true,
+                pipeline_eligible: false,
+                argv: Vec::new(),
+                watch_keys: Vec::new(),
+                sub_commands: vec![vec![
+                    lit("SET"),
+                    key_s(),
+                    ArgExpr::Val {
+                        gen: "v_small".into(),
+                    },
+                ]],
+            },
+            CommandTemplate {
+                id: "eval_set".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: true,
+                pipeline_eligible: false,
+                argv: vec![
+                    lit("EVAL"),
+                    lit("return server.call('SET', KEYS[1], ARGV[1])"),
+                    lit("1"),
+                    key_s(),
+                    ArgExpr::Val {
+                        gen: "v_small".into(),
+                    },
+                ],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+        ],
+        worker_pools: vec![
+            WorkerPoolSpec {
+                pool_id: "tls_resp3".into(),
+                count: 2,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp3,
+                tracking: ClientTrackingMode::Standard,
+                dbs: vec![0, 1],
+                db_switch_prob_pct: 10,
+                pacing_us: RangeU64 {
+                    min: 10_000,
+                    max: 25_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 35,
+                    min_depth: 2,
+                    max_depth: 4,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 10,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 5_000 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                use_tls: true,
+                weights: vec![
+                    TemplateWeight {
+                        template_id: "set_large".into(),
+                        weight: 40,
+                    },
+                    TemplateWeight {
+                        template_id: "get_k".into(),
+                        weight: 30,
+                    },
+                    TemplateWeight {
+                        template_id: "multi_set".into(),
+                        weight: 30,
+                    },
+                ],
+            },
+            WorkerPoolSpec {
+                pool_id: "tls_resp2".into(),
+                count: 1,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 15_000,
+                    max: 30_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                use_tls: true,
+                weights: vec![
+                    TemplateWeight {
+                        template_id: "eval_set".into(),
+                        weight: 50,
+                    },
+                    TemplateWeight {
+                        template_id: "get_k".into(),
+                        weight: 50,
+                    },
+                ],
+            },
+        ],
+        observer_pools: Vec::new(),
+        tls: Some(ClientTlsSpec {
+            ca_cert_path: ca_crt.to_string_lossy().into_owned(),
+            client_cert_path: Some(client_crt.to_string_lossy().into_owned()),
+            client_key_path: Some(client_key.to_string_lossy().into_owned()),
+            server_name: None,
+        }),
+        tls_fault_pools: vec![TlsFaultPoolSpec {
+            pool_id: "tls_attacker".into(),
+            count: 3,
+            target: EndpointSelector::AllNodes,
+            pacing_us: RangeU64 {
+                min: 5_000,
+                max: 15_000,
+            },
+            modes: vec![
+                TlsFaultKind::ImmediateFin,
+                TlsFaultKind::PartialClientHelloFin,
+                TlsFaultKind::PartialClientHelloStall,
+                TlsFaultKind::CorruptRecord,
+                TlsFaultKind::PlaintextOnTlsPort,
+                TlsFaultKind::FatalAlertMidHandshake,
+            ],
+            stall_ms: Some(RangeU64 { min: 20, max: 60 }),
+        }],
+        explicit_worker_ops: None,
+    };
+
+    // Hot cert rotation mid-run via ValkeyAdmin atom (no_quiesce=true on schedule so we keep
+    // test duration short while still exercising live cert reload).
+    let mut valkey_cfg = BTreeMap::new();
+    valkey_cfg.insert("tls-port".into(), vec![tls_port.to_string()]);
+    let sched = FaultSchedule {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 808,
+        scenario: "m8_tls_loopback".into(),
+        topology: TopologySpec {
+            mode: TopologyMode::Standalone,
+            switch_latency_us: 100,
+            simdisk: SimDiskEndpointSpec {
+                ip: "127.0.0.1".into(),
+                data_port: 19001,
+                ctrl_port: 19002,
+            },
+            client_ip: "127.0.0.1".into(),
+            nodes: vec![ServerNodeSpec {
+                node_id: "n1".into(),
+                ip: "127.0.0.1".into(),
+                port: tcp_port,
+                cluster_bus_port: None,
+                bandwidth_mbps: 1000,
+                initial_role: InitialRole::Primary,
+                initial_primary_node: None,
+                initial_slots: None,
+                simdisk_enabled: false,
+                auto_restart_ms: None,
+                valkey_config: valkey_cfg,
+            }],
+        },
+        quiesce: QuiesceEnvelope {
+            fault_start_ms: 300,
+            fault_stop_ms: 1500,
+            settle_ms: 200,
+            quiesce_lead_ms: 100,
+            liveness_bound_ms: 200,
+            liveness_sustain_ms: 100,
+            stop_time_ms: 2100,
+            no_quiesce: true,
+        },
+        expected_violations: Vec::new(),
+        sometimes_assertions: Vec::new(),
+        atoms: vec![FaultAtom {
+            id: 1,
+            rng_seed: 8081,
+            trigger: AtomTrigger::Time { at_ms: 850 },
+            window: AtomWindow {
+                after_ms: 300,
+                until_ms: 1400,
+                delay_ms: 0,
+            },
+            action: FaultAction::ValkeyAdmin {
+                target: FaultNodeRef::Node {
+                    node_id: "n1".into(),
+                },
+                settle_sensitive: false,
+                bind_to_current_run_id: false,
+                pipeline: vec![vec![
+                    "CONFIG".into(),
+                    "SET".into(),
+                    "tls-cert-file".into(),
+                    server2_crt.to_string_lossy().into_owned(),
+                    "tls-key-file".into(),
+                    server2_key.to_string_lossy().into_owned(),
+                ]],
+                undo_after_ms: None,
+                quiesce_undo: None,
+            },
+        }],
+    };
+
+    dst_schema::validate_workload(&wl).expect("valid M8 TLS loopback workload");
+    let wl_path = tmp.path().join("workload.json");
+    let sched_path = tmp.path().join("fault_schedule.json");
+    fs::write(&wl_path, serde_json::to_string_pretty(&wl).unwrap()).unwrap();
+    fs::write(&sched_path, serde_json::to_string_pretty(&sched).unwrap()).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_sim_client"))
+        .args([
+            "--workload",
+            wl_path.to_str().unwrap(),
+            "--schedule",
+            sched_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--ctl-dir",
+            ctl_dir.to_str().unwrap(),
+            "--simdisk-ctrl",
+            "none",
+            "--origin-ns",
+            "now",
+        ])
+        .status()
+        .expect("run sim_client");
+    assert!(status.success(), "sim_client TLS loopback failed: {status}");
+
+    let ops: Vec<ClientHistoryRecord> = read_jsonl(&out_dir.join("client_history.jsonl"));
+    let dir_trace: Vec<DirectorTraceRecord> = read_jsonl(&out_dir.join("director_trace.jsonl"));
+    assert!(
+        dir_trace.iter().any(|r| {
+            r.event == DirectorEventKind::AdminReply
+                && r.detail.as_deref().is_some_and(|d| d.contains("ok=true"))
+        }),
+        "expected hot TLS cert rotation ValkeyAdmin to succeed: {dir_trace:?}"
+    );
+
+    let ok_resp3 = ops
+        .iter()
+        .filter(|o| o.worker_id <= 1 && o.outcome == ClientOutcome::Ok)
+        .count();
+    let ok_resp2 = ops
+        .iter()
+        .filter(|o| o.worker_id == 2 && o.outcome == ClientOutcome::Ok)
+        .count();
+    assert!(
+        ok_resp3 >= 15 && ok_resp2 >= 10,
+        "expected healthy TLS mTLS completions on both RESP3 ({ok_resp3}) and RESP2 ({ok_resp2})"
+    );
+    // Verify TLS ops continued succeeding after hot cert rotation (~850ms) and after attacker stop (1500ms).
+    assert!(
+        ops.iter().any(
+            |o| o.outcome == ClientOutcome::Ok && o.complete_us.is_some_and(|t| t >= 1_500_000)
+        ),
+        "expected post-attacker-stop TLS completions"
+    );
+    // Verify exact (conn_id, wire_seq) trace alignment over TLS and presence of EventLoopState traces.
+    let traces: Vec<NodeTraceRecord> = read_jsonl(&trace_path);
+    let eventloop_samples: Vec<&NodeTraceRecord> = traces
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.payload,
+                NodeTracePayload::Lifecycle(LifecycleEvent::EventLoopState { .. })
+            )
+        })
+        .collect();
+    assert!(
+        !eventloop_samples.is_empty(),
+        "expected EventLoopState lifecycle records in node_trace.jsonl"
+    );
+
+    let mut op_by_conn_seq: BTreeMap<(&str, u64), &ClientHistoryRecord> = BTreeMap::new();
+    for op in &ops {
+        if let Some(ws) = op.wire_seq {
+            op_by_conn_seq.insert((op.conn_id.as_str(), ws), op);
+        }
+    }
+    let mut matched_tls_mutates = 0usize;
+    for rec in &traces {
+        if let NodeTracePayload::Mutate(m) = &rec.payload {
+            if m.cause != MutateCause::Client {
+                continue;
+            }
+            if let (Some(cid), Some(ws)) = (m.conn_id.as_deref(), m.wire_seq) {
+                if cid.starts_with('c') {
+                    let op = op_by_conn_seq.get(&(cid, ws)).unwrap_or_else(|| {
+                        panic!("TLS mutate ({cid}, {ws}) missing from client_history (wire_seq drift!)")
+                    });
+                    assert_ne!(op.outcome, ClientOutcome::Failed);
+                    matched_tls_mutates += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        matched_tls_mutates >= 10,
+        "expected >= 10 wire_seq-aligned TLS mutations, got {matched_tls_mutates}"
+    );
+
+    // Server stayed healthy after all 6 adversarial raw-TCP TLS modes and client shutdown.
+    let mut check_s = TcpStream::connect(("127.0.0.1", tcp_port)).expect("server still reachable");
+    let _ = check_s.set_read_timeout(Some(Duration::from_millis(500)));
+    let pong = try_send_raw_resp(&mut check_s, &["PING"]);
+    assert!(
+        matches!(pong, Some(RespValue::Status { ref val }) if val.as_bytes() == b"PONG"),
+        "expected PONG from server after TLS torture, got {pong:?}"
     );
 }

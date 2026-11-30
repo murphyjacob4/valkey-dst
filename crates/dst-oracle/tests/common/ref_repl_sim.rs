@@ -263,6 +263,7 @@ pub fn simulate_repl(scenario: &ReplScenario) -> SimulatedReplRun {
             node_id: node.node_id.clone(),
             ip: node.ip.clone(),
             port: 6379,
+            tls_port: None,
             role_hint,
         });
         let mut cfg = BTreeMap::new();

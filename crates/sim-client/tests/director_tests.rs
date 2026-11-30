@@ -11,7 +11,7 @@ use dst_schema::{
     InjectedErrno, LifecycleTransition, LinkDirection, PartitionDropMode, PartitionEndpoint,
     PartitionLinkRule, PortFilter, QuiesceEnvelope, ReleaseOrder, ServerNodeSpec, SimDiskCtrlCmd,
     SimDiskCtrlResp, SimDiskEndpointSpec, SimDiskEventRecord, SimDiskOp, SimDiskPhase,
-    TopologyMode, TopologySpec, SCHEMA_VERSION_V1,
+    SocketIoFaultMode, TopologyMode, TopologySpec, SCHEMA_VERSION_V1,
 };
 use sim_client::director::{DirectorEnv, SimDirector};
 use std::collections::BTreeMap;
@@ -1100,4 +1100,85 @@ fn disk_event_held_failed_node_up_and_inflight_admin_quiesce_race() {
         env.traces.last().unwrap().event,
         DirectorEventKind::QuiesceComplete
     );
+}
+
+#[test]
+fn socket_io_fault_emits_wire_rule_chains_on_end_and_clears_on_quiesce() {
+    let sched = make_schedule(
+        vec![node_spec(
+            "n1",
+            "11.0.0.1",
+            InitialRole::Primary,
+            true,
+            None,
+        )],
+        vec![
+            atom(
+                1,
+                501,
+                AtomTrigger::Time { at_ms: 2100 },
+                FaultAction::SocketIoFault {
+                    target: node_ref("n1"),
+                    mode: SocketIoFaultMode::ShortWrite,
+                    every_n: 3,
+                    short_bytes: Some(17),
+                    duration_ms: 400,
+                },
+            ),
+            atom(
+                2,
+                502,
+                AtomTrigger::AtomChain {
+                    ref_id: 1,
+                    on: ChainPoint::End,
+                },
+                FaultAction::SocketIoFault {
+                    target: FaultNodeRef::SameAsAtom { ref_id: 1 },
+                    mode: SocketIoFaultMode::Eagain,
+                    every_n: 2,
+                    short_bytes: None,
+                    duration_ms: 3000,
+                },
+            ),
+        ],
+    );
+
+    let mut env = MockEnv::new(2000);
+    let mut dir = SimDirector::new_with_env(sched, &mut env).unwrap();
+
+    // Atom 1 fires at 2100ms.
+    env.set_ms(2100);
+    dir.on_tick(&mut env);
+    assert_eq!(
+        env.actions,
+        vec![MockAction::SimFaults(
+            "n1".into(),
+            "SOCK_IO_FAULT 2100 400 short_write 3 17".into(),
+        )]
+    );
+
+    // Atom 1 ends at 2500ms -> chains atom 2 (Eagain, short_bytes=0).
+    env.actions.clear();
+    env.set_ms(2500);
+    dir.on_tick(&mut env);
+    assert_eq!(
+        env.actions,
+        vec![MockAction::SimFaults(
+            "n1".into(),
+            "SOCK_IO_FAULT 2500 3000 eagain 2 0".into(),
+        )]
+    );
+
+    // Quiesce at 3000ms truncates active atom 2 via SOCK_IO_CLEAR.
+    env.actions.clear();
+    env.set_ms(3000);
+    dir.quiesce(&mut env);
+    assert_eq!(
+        env.actions,
+        vec![MockAction::SimFaults(
+            "n1".into(),
+            "SOCK_IO_CLEAR 3000".into(),
+        )]
+    );
+    assert!(dir.is_quiesced());
 }

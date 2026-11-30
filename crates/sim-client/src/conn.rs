@@ -7,21 +7,26 @@
 //! parity with Valkey's `resetClient` (`src/networking.c:3822`).
 
 use crate::resp::{encode_command_bytes, RespDecoder};
+use crate::tls::TlsConnSpec;
 use dst_schema::{ByteStr, ClientTrackingMode, RespProtocolVersion, RespValue, WorkerAuthSpec};
-use std::io::{self, ErrorKind};
+use rustls::ClientConnection;
+use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
 
 /// Default reconnect backoff after disconnect or timeout (50 ms).
 pub const RECONNECT_BACKOFF_US: u64 = 50_000;
 
 const COMPACT_THRESHOLD: usize = 65_536;
+const TLS_PLAINTEXT_CHUNK_MAX: usize = 16_384;
 
 /// Connection lifecycle state for [`RespConn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnState {
     Disconnected,
     Connecting,
+    TlsHandshake,
     HandshakePhase1,
     HandshakePhase2,
     Ready,
@@ -201,6 +206,25 @@ pub(crate) fn nonblocking_write(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
     }
 }
 
+/// Non-blocking `Read`/`Write` adapter over a `RawFd` for `rustls::ClientConnection`.
+struct RawFdIo(RawFd);
+
+impl io::Read for RawFdIo {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        nonblocking_read(self.0, buf)
+    }
+}
+
+impl io::Write for RawFdIo {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        nonblocking_write(self.0, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Non-blocking RESP2/RESP3 connection with exact owned write-buffer accounting.
 pub struct RespConn {
     fd: Option<OwnedFd>,
@@ -219,6 +243,10 @@ pub struct RespConn {
     pub reconnect_after_us: u64,
     hs_expected: usize,
     hs_received: usize,
+    tls_spec: Option<TlsConnSpec>,
+    tls: Option<ClientConnection>,
+    tls_plain_sent: u64,
+    tls_inflight_plain_end: u64,
 }
 
 impl RespConn {
@@ -241,7 +269,17 @@ impl RespConn {
             reconnect_after_us: 0,
             hs_expected: 0,
             hs_received: 0,
+            tls_spec: None,
+            tls: None,
+            tls_plain_sent: 0,
+            tls_inflight_plain_end: 0,
         }
+    }
+
+    /// Attaches client-side `rustls` TLS parameters to this connection.
+    pub fn with_tls(mut self, spec: TlsConnSpec) -> Self {
+        self.tls_spec = Some(spec);
+        self
     }
 
     /// Returns the raw file descriptor if a socket is currently open.
@@ -254,16 +292,19 @@ impl RespConn {
         self.state == ConnState::Ready && self.fd.is_some()
     }
 
-    /// Returns `true` when there are unsent bytes remaining in `write_buf`.
+    /// Returns `true` when there are unsent bytes remaining in `write_buf` or `rustls`.
     pub fn has_pending_write(&self) -> bool {
-        self.write_pos < self.write_buf.len()
+        self.write_pos < self.write_buf.len() || self.tls.as_ref().is_some_and(|t| t.wants_write())
     }
 
     /// Returns `true` when the connection is currently in `Connecting` or handshake states.
     pub fn is_connecting_or_handshaking(&self) -> bool {
         matches!(
             self.state,
-            ConnState::Connecting | ConnState::HandshakePhase1 | ConnState::HandshakePhase2
+            ConnState::Connecting
+                | ConnState::TlsHandshake
+                | ConnState::HandshakePhase1
+                | ConnState::HandshakePhase2
         )
     }
 
@@ -296,6 +337,7 @@ impl RespConn {
     /// On synchronous failure, transitions cleanly to `Disconnected` with backoff and
     /// returns `Err(reason)`.
     pub fn start_connect(&mut self, conn_id: String, now_us: u64) -> Result<(), String> {
+        self.tls = None;
         self.reset_buffers();
         self.conn_id = conn_id;
         self.connect_start_us = now_us;
@@ -303,7 +345,7 @@ impl RespConn {
             Ok((fd, connected_now)) => {
                 self.fd = Some(fd);
                 if connected_now {
-                    self.begin_handshake_phase1(now_us)?;
+                    self.begin_after_tcp_connect(now_us)?;
                 } else {
                     self.state = ConnState::Connecting;
                 }
@@ -328,7 +370,28 @@ impl RespConn {
             self.force_close(now_us, RECONNECT_BACKOFF_US);
             return Err(err);
         }
-        self.begin_handshake_phase1(now_us)
+        self.begin_after_tcp_connect(now_us)
+    }
+
+    fn begin_after_tcp_connect(&mut self, now_us: u64) -> Result<(), String> {
+        if let Some(spec) = self.tls_spec.clone() {
+            self.reset_buffers();
+            let conn = ClientConnection::new(Arc::clone(&spec.config), spec.server_name)
+                .map_err(|e| format!("tls_init:{e}"))?;
+            self.tls = Some(conn);
+            self.state = ConnState::TlsHandshake;
+            let Some(fd) = self.raw_fd() else {
+                return Err("tls_missing_fd".into());
+            };
+            let (_, werr) = self.drain_tls_ciphertext(fd);
+            if let Some(err) = werr {
+                self.force_close(now_us, RECONNECT_BACKOFF_US);
+                return Err(err);
+            }
+            Ok(())
+        } else {
+            self.begin_handshake_phase1(now_us)
+        }
     }
 
     fn begin_handshake_phase1(&mut self, now_us: u64) -> Result<(), String> {
@@ -448,13 +511,42 @@ impl RespConn {
         (wire_seq, stream_start, self.total_queued_bytes)
     }
 
-    /// Exact total number of queued bytes accepted by the kernel `write(2)` syscall so far.
+    /// Exact total number of queued plaintext bytes accepted by the kernel `write(2)` syscall
+    /// (or conservatively committed as soon as >= 1 byte of their enclosing TLS record reaches
+    /// `write(2)`).
     pub fn bytes_sent_to_kernel(&self) -> u64 {
-        self.total_queued_bytes
-            .saturating_sub((self.write_buf.len() - self.write_pos) as u64)
+        if self.tls_spec.is_some() {
+            self.tls_plain_sent
+        } else {
+            self.total_queued_bytes
+                .saturating_sub((self.write_buf.len() - self.write_pos) as u64)
+        }
     }
 
-    /// Flushes queued RESP bytes to the socket without blocking.
+    fn drain_tls_ciphertext(&mut self, fd: RawFd) -> (bool, Option<String>) {
+        let Some(tls) = self.tls.as_mut() else {
+            return (false, None);
+        };
+        let mut io = RawFdIo(fd);
+        let mut wrote_any = false;
+        while tls.wants_write() {
+            match tls.write_tls(&mut io) {
+                Ok(0) => return (wrote_any, Some("write_eof".into())),
+                Ok(_) => {
+                    wrote_any = true;
+                    if self.tls_inflight_plain_end > self.tls_plain_sent {
+                        self.tls_plain_sent = self.tls_inflight_plain_end;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return (wrote_any, Some(format!("write_err:{e}"))),
+            }
+        }
+        (wrote_any, None)
+    }
+
+    /// Flushes queued RESP bytes (or pending TLS ciphertext) to the socket without blocking.
     ///
     /// `pre_write_us` is accepted for caller clarity when stamping `invoke_us`.
     pub fn flush_writes(&mut self, _pre_write_us: u64) -> WriteProgress {
@@ -465,6 +557,55 @@ impl RespConn {
                 closed_err: Some("disconnected".into()),
             };
         };
+
+        if self.tls.is_some() {
+            let (mut wrote_any, mut closed_err) = self.drain_tls_ciphertext(fd);
+            if self.state != ConnState::TlsHandshake {
+                while closed_err.is_none()
+                    && self.write_pos < self.write_buf.len()
+                    && !self.tls.as_ref().is_some_and(|t| t.wants_write())
+                {
+                    let chunk_len =
+                        (self.write_buf.len() - self.write_pos).min(TLS_PLAINTEXT_CHUNK_MAX);
+                    let fed = {
+                        let tls = self.tls.as_mut().expect("tls present");
+                        tls.writer()
+                            .write(&self.write_buf[self.write_pos..self.write_pos + chunk_len])
+                    };
+                    match fed {
+                        Ok(0) => {
+                            closed_err = Some("tls_write_zero".into());
+                            break;
+                        }
+                        Ok(n) => {
+                            self.write_pos += n;
+                            self.tls_inflight_plain_end = self
+                                .total_queued_bytes
+                                .saturating_sub((self.write_buf.len() - self.write_pos) as u64);
+                            let (w, err) = self.drain_tls_ciphertext(fd);
+                            wrote_any |= w;
+                            closed_err = err;
+                        }
+                        Err(e) => {
+                            closed_err = Some(format!("tls_writer_err:{e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            if self.write_pos == self.write_buf.len() {
+                self.write_buf.clear();
+                self.write_pos = 0;
+            } else if self.write_pos > COMPACT_THRESHOLD {
+                self.write_buf.drain(..self.write_pos);
+                self.write_pos = 0;
+            }
+            return WriteProgress {
+                bytes_sent: self.bytes_sent_to_kernel(),
+                wrote_any,
+                closed_err,
+            };
+        }
 
         let mut wrote_any = false;
         let mut closed_err = None;
@@ -504,8 +645,9 @@ impl RespConn {
 
     /// Reads available bytes without blocking and decodes all complete RESP frames.
     ///
-    /// Processes `HandshakePhase1` / `HandshakePhase2` replies internally, forwarding any
-    /// spontaneous RESP3 `Push` frames and all post-handshake frames in arrival order.
+    /// Processes `TlsHandshake` / `HandshakePhase1` / `HandshakePhase2` internally,
+    /// forwarding any spontaneous RESP3 `Push` frames and all post-handshake frames in
+    /// arrival order.
     pub fn read_and_decode(&mut self, now_us: u64) -> ReadOutcome {
         let mut out = ReadOutcome::default();
         let Some(fd) = self.raw_fd() else {
@@ -515,18 +657,105 @@ impl RespConn {
 
         let mut tmp = [0u8; 8192];
         let mut eof_or_err: Option<String> = None;
-        loop {
-            match nonblocking_read(fd, &mut tmp) {
-                Ok(0) => {
-                    eof_or_err = Some("eof".into());
-                    break;
+        if self.tls.is_some() {
+            let mut peer_closed = false;
+            let mut io = RawFdIo(fd);
+            loop {
+                let read_res = self.tls.as_mut().expect("tls present").read_tls(&mut io);
+                match read_res {
+                    Ok(0) => {
+                        eof_or_err = Some("eof".into());
+                        break;
+                    }
+                    Ok(_) => {
+                        let proc_res = self
+                            .tls
+                            .as_mut()
+                            .expect("tls present")
+                            .process_new_packets();
+                        match proc_res {
+                            Ok(io_state) => {
+                                if io_state.peer_has_closed() {
+                                    peer_closed = true;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = self.drain_tls_ciphertext(fd);
+                                eof_or_err = Some(format!("tls_err:{e}"));
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eof_or_err = Some(format!("read_err:{e}"));
+                        break;
+                    }
                 }
-                Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    eof_or_err = Some(format!("read_err:{e}"));
-                    break;
+            }
+
+            // Flush any TLS handshake flight or alert generated by process_new_packets().
+            let (_, werr) = self.drain_tls_ciphertext(fd);
+            if eof_or_err.is_none() {
+                eof_or_err = werr;
+            }
+
+            if self.state == ConnState::TlsHandshake {
+                let still_handshaking = self.tls.as_ref().is_some_and(|t| t.is_handshaking());
+                if still_handshaking {
+                    out.closed_err = eof_or_err;
+                    return out;
+                }
+                if let Some(err) = eof_or_err {
+                    out.closed_err = Some(err);
+                    return out;
+                }
+                if let Err(err) = self.begin_handshake_phase1(now_us) {
+                    out.closed_err = Some(err);
+                    return out;
+                }
+            }
+
+            // Drain decrypted plaintext from rustls into `self.read_buf`.
+            if let Some(tls) = self.tls.as_mut() {
+                loop {
+                    match tls.reader().read(&mut tmp) {
+                        Ok(0) => {
+                            if eof_or_err.is_none() {
+                                eof_or_err = Some("eof".into());
+                            }
+                            break;
+                        }
+                        Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            if eof_or_err.is_none() {
+                                eof_or_err = Some(format!("tls_read_err:{e}"));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if peer_closed && eof_or_err.is_none() {
+                eof_or_err = Some("eof".into());
+            }
+        } else {
+            loop {
+                match nonblocking_read(fd, &mut tmp) {
+                    Ok(0) => {
+                        eof_or_err = Some("eof".into());
+                        break;
+                    }
+                    Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eof_or_err = Some(format!("read_err:{e}"));
+                        break;
+                    }
                 }
             }
         }
@@ -616,7 +845,7 @@ impl RespConn {
                 out.frames.push(val);
                 Ok(())
             }
-            ConnState::Disconnected | ConnState::Connecting => Ok(()),
+            ConnState::Disconnected | ConnState::Connecting | ConnState::TlsHandshake => Ok(()),
         }
     }
 
@@ -624,6 +853,7 @@ impl RespConn {
     /// exact `bytes_sent_to_kernel()` captured immediately before clearing buffers.
     pub fn force_close(&mut self, now_us: u64, backoff_us: u64) -> u64 {
         let sent = self.bytes_sent_to_kernel();
+        self.tls = None;
         self.fd = None;
         self.state = ConnState::Disconnected;
         self.reconnect_after_us = now_us.saturating_add(backoff_us);
@@ -641,6 +871,8 @@ impl RespConn {
         self.cur_db = 0;
         self.hs_expected = 0;
         self.hs_received = 0;
+        self.tls_plain_sent = 0;
+        self.tls_inflight_plain_end = 0;
     }
 
     #[cfg(test)]

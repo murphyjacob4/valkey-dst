@@ -45,6 +45,7 @@ fn identical_seed_produces_byte_identical_json() {
         "extended_types",
         "side_effects_completeness",
         "acl_durability",
+        "tls_state_machine",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -54,6 +55,7 @@ fn identical_seed_produces_byte_identical_json() {
         "replication_extended_types",
         "replication_side_effects_completeness",
         "replication_acl_durability",
+        "replication_tls_state_machine",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -449,6 +451,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "extended_types",
         "side_effects_completeness",
         "acl_durability",
+        "tls_state_machine",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -458,6 +461,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "replication_extended_types",
         "replication_side_effects_completeness",
         "replication_acl_durability",
+        "replication_tls_state_machine",
     ] {
         assert!(
             loaded_profiles.contains(required),
@@ -4440,4 +4444,220 @@ fn m7_acl_durability_and_replication_profiles_and_matrix() {
         "replication_acl_durability uncovered pairs: {:?}",
         report_repl.uncovered_pairs
     );
+}
+
+#[test]
+fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
+    let standalone_prof =
+        load_profile_from_file(&suites_root().join("profiles/tls_state_machine.json"))
+            .expect("load tls_state_machine.json");
+    assert_eq!(
+        standalone_prof,
+        builtin_profile("tls_state_machine").expect("builtin tls_state_machine")
+    );
+    assert!(standalone_prof.tls_state_machine);
+
+    let repl_prof =
+        load_profile_from_file(&suites_root().join("profiles/replication_tls_state_machine.json"))
+            .expect("load replication_tls_state_machine.json");
+    assert_eq!(
+        repl_prof,
+        builtin_profile("replication_tls_state_machine")
+            .expect("builtin replication_tls_state_machine")
+    );
+    assert!(repl_prof.tls_state_machine);
+
+    // 1. Verify static cert files referenced by generated TLS profiles exist.
+    let certs_dir = suites_root().join("certs");
+    for name in [
+        "ca.crt",
+        "server.crt",
+        "server.key",
+        "server2.crt",
+        "server2.key",
+        "client.crt",
+        "client.key",
+    ] {
+        assert!(
+            certs_dir.join(name).is_file(),
+            "missing static test cert {}",
+            certs_dir.join(name).display()
+        );
+    }
+
+    // 2. Sweep standalone tls_state_machine across 250 seeds: validate pairs, TLS config,
+    //    rustls mTLS pools, all 6 adversarial TlsFaultKind modes, all 4 SocketIoFault modes,
+    //    hot cert rotation, and pairwise matrix coverage.
+    let mut saw_auth_yes = false;
+    let mut saw_auth_opt = false;
+    let mut saw_cert_rotate = false;
+    let mut saw_sock_modes = std::collections::BTreeSet::new();
+    for seed in 1u64..=250 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: standalone_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("tls_state_machine seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair tls_state_machine");
+        assert!(run.coverage.tls_state_machine);
+
+        let n1 = &run.schedule.topology.nodes[0];
+        assert_eq!(n1.valkey_config.get("tls-port"), Some(&vec!["6380".into()]));
+        assert_eq!(
+            n1.valkey_config.get("tls-cert-file"),
+            Some(&vec!["suites/certs/server.crt".into()])
+        );
+        match n1
+            .valkey_config
+            .get("tls-auth-clients")
+            .and_then(|v| v.last())
+            .map(String::as_str)
+        {
+            Some("yes") => saw_auth_yes = true,
+            Some("optional") => saw_auth_opt = true,
+            other => panic!("unexpected tls-auth-clients: {other:?}"),
+        }
+        assert!(run.workload.tls.is_some());
+        assert!(run.workload.nodes.iter().all(|n| n.tls_port == Some(6380)));
+        assert!(run.workload.worker_pools.iter().all(|p| p.use_tls));
+        assert_eq!(run.workload.tls_fault_pools.len(), 1);
+        assert_eq!(run.workload.tls_fault_pools[0].modes.len(), 6);
+
+        for atom in &run.schedule.atoms {
+            match &atom.action {
+                FaultAction::SocketIoFault { mode, .. } => {
+                    saw_sock_modes.insert(mode.as_wire_str());
+                }
+                FaultAction::ValkeyAdmin { pipeline, .. } => {
+                    if pipeline
+                        .iter()
+                        .any(|cmd| cmd.iter().any(|tok| tok == "suites/certs/server2.crt"))
+                    {
+                        saw_cert_rotate = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        saw_auth_yes && saw_auth_opt,
+        "expected both mTLS yes and optional"
+    );
+    assert!(saw_cert_rotate, "expected hot cert rotation atoms");
+    assert_eq!(
+        saw_sock_modes.len(),
+        4,
+        "expected all 4 SocketIoFaultMode variants, saw {saw_sock_modes:?}"
+    );
+
+    let report_standalone =
+        compute_pairwise_matrix(&standalone_prof, &(1..=250).collect::<Vec<_>>())
+            .expect("tls_state_machine pairwise matrix");
+    assert_eq!(
+        report_standalone.uncovered_pairs,
+        Vec::<String>::new(),
+        "tls_state_machine uncovered pairs: {:?}",
+        report_standalone.uncovered_pairs
+    );
+
+    // 3. Sweep replication_tls_state_machine across 300 seeds: verify tls-replication yes,
+    //    REPLICAOF/FAILOVER/chained replicaof all target port 6380, partitions target 6380 or All,
+    //    and 100% pairwise matrix coverage.
+    let mut saw_2node = false;
+    let mut saw_3node_chained = false;
+    let mut saw_fullresync = false;
+    let mut saw_failover = false;
+    for seed in 1u64..=300 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_tls_state_machine seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule)
+            .expect("validate_pair replication_tls_state_machine");
+
+        for n in &run.schedule.topology.nodes {
+            assert_eq!(
+                n.valkey_config.get("tls-replication"),
+                Some(&vec!["yes".into()])
+            );
+            assert_eq!(n.valkey_config.get("tls-port"), Some(&vec!["6380".into()]));
+        }
+        if run.schedule.topology.nodes.len() == 2 {
+            saw_2node = true;
+        }
+        if run.coverage.chained_replication {
+            saw_3node_chained = true;
+            assert_eq!(
+                run.schedule.topology.nodes[2]
+                    .valkey_config
+                    .get("replicaof"),
+                Some(&vec!["11.0.0.2 6380".into()]),
+                "chained TLS replicaof must target 6380"
+            );
+        }
+        for atom in &run.schedule.atoms {
+            match &atom.action {
+                FaultAction::ValkeyAdmin { pipeline, .. } => {
+                    for cmd in pipeline {
+                        if cmd.first().map(String::as_str) == Some("REPLICAOF")
+                            && cmd.get(1).map(String::as_str) != Some("NO")
+                        {
+                            assert_eq!(cmd.get(2).map(String::as_str), Some("6380"));
+                            saw_fullresync = true;
+                        }
+                        if cmd.first().map(String::as_str) == Some("FAILOVER") {
+                            assert_eq!(cmd.get(3).map(String::as_str), Some("6380"));
+                            saw_failover = true;
+                        }
+                    }
+                }
+                FaultAction::NetworkPartition { links, .. } => {
+                    for link in links {
+                        assert!(
+                            matches!(
+                                link.port_filter,
+                                dst_schema::PortFilter::All
+                                    | dst_schema::PortFilter::ExactPort { port: 6380 }
+                            ),
+                            "TLS replication partition must filter port 6380 or All, got {:?}",
+                            link.port_filter
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_2node && saw_3node_chained && saw_fullresync && saw_failover);
+
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=400).collect::<Vec<_>>())
+        .expect("replication_tls_state_machine pairwise matrix");
+    assert_eq!(
+        report_repl.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_tls_state_machine uncovered pairs: {:?}",
+        report_repl.uncovered_pairs
+    );
+
+    // 4. Existing baseline profiles stay free of TLS config.
+    for baseline in ["smoke", "persistence_single", "acl_durability"] {
+        let run = generate_run(&GenOptions {
+            seed: 42,
+            profile: builtin_profile(baseline).unwrap(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        assert!(!run.coverage.tls_state_machine);
+        assert!(run.workload.tls.is_none());
+        assert!(run.workload.tls_fault_pools.is_empty());
+        assert!(run.workload.nodes.iter().all(|n| n.tls_port.is_none()));
+        assert!(run.workload.worker_pools.iter().all(|p| !p.use_tls));
+    }
 }

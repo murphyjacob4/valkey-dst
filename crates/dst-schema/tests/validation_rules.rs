@@ -25,12 +25,14 @@ fn base_workload() -> WorkloadSpec {
                 node_id: "n1".into(),
                 ip: "11.0.0.1".into(),
                 port: 6379,
+                tls_port: None,
                 role_hint: NodeRoleHint::Primary,
             },
             ClientNodeEndpoint {
                 node_id: "n2".into(),
                 ip: "11.0.0.2".into(),
                 port: 6379,
+                tls_port: None,
                 role_hint: NodeRoleHint::Replica,
             },
         ],
@@ -117,12 +119,15 @@ fn base_workload() -> WorkloadSpec {
             },
             op_timeout_ms: None,
             auth: None,
+            use_tls: false,
             weights: vec![TemplateWeight {
                 template_id: "set_k".into(),
                 weight: 10,
             }],
         }],
         observer_pools: vec![],
+        tls: None,
+        tls_fault_pools: vec![],
         explicit_worker_ops: None,
     }
 }
@@ -1196,6 +1201,157 @@ fn worker_pool_auth_validation_and_backward_compat_serde() {
     });
     let err = validate_workload(&w).unwrap_err();
     assert_eq!(err.kind, ValidationErrorKind::EmptyField);
+}
+
+#[test]
+fn m8_tls_and_socket_io_fault_validation() {
+    let mut w = base_workload();
+    let mut s = base_schedule();
+
+    // Backward-compat: omitting TLS fields serializes cleanly without TLS keys.
+    let raw_w = serde_json::to_string(&w).unwrap();
+    assert!(!raw_w.contains("\"tls\""));
+    assert!(!raw_w.contains("\"tls_port\""));
+    assert!(!raw_w.contains("\"use_tls\""));
+    assert!(!raw_w.contains("\"tls_fault_pools\""));
+
+    // Enable TLS across pair.
+    for n in &mut w.nodes {
+        n.tls_port = Some(6380);
+    }
+    for n in &mut s.topology.nodes {
+        n.valkey_config
+            .insert("tls-port".into(), vec!["6380".into()]);
+    }
+    w.tls = Some(ClientTlsSpec {
+        ca_cert_path: "suites/certs/ca.crt".into(),
+        client_cert_path: Some("suites/certs/client.crt".into()),
+        client_key_path: Some("suites/certs/client.key".into()),
+        server_name: None,
+    });
+    w.worker_pools[0].use_tls = true;
+    w.tls_fault_pools.push(TlsFaultPoolSpec {
+        pool_id: "tls_atk".into(),
+        count: 2,
+        target: EndpointSelector::AllNodes,
+        pacing_us: RangeU64 {
+            min: 5000,
+            max: 15000,
+        },
+        modes: vec![
+            TlsFaultKind::ImmediateFin,
+            TlsFaultKind::PartialClientHelloFin,
+            TlsFaultKind::PartialClientHelloStall,
+            TlsFaultKind::CorruptRecord,
+            TlsFaultKind::PlaintextOnTlsPort,
+            TlsFaultKind::FatalAlertMidHandshake,
+        ],
+        stall_ms: Some(RangeU64 { min: 50, max: 200 }),
+    });
+    s.atoms.push(FaultAtom {
+        id: 1,
+        rng_seed: 99,
+        trigger: AtomTrigger::Time { at_ms: 5500 },
+        window: AtomWindow {
+            after_ms: 5000,
+            until_ms: 10000,
+            delay_ms: 0,
+        },
+        action: FaultAction::SocketIoFault {
+            target: FaultNodeRef::Node {
+                node_id: "n1".into(),
+            },
+            mode: SocketIoFaultMode::ShortWrite,
+            every_n: 3,
+            short_bytes: Some(17),
+            duration_ms: 800,
+        },
+    });
+    s.atoms.push(FaultAtom {
+        id: 2,
+        rng_seed: 100,
+        trigger: AtomTrigger::AtomChain {
+            ref_id: 1,
+            on: ChainPoint::End,
+        },
+        window: AtomWindow {
+            after_ms: 5500,
+            until_ms: 12000,
+            delay_ms: 0,
+        },
+        action: FaultAction::SocketIoFault {
+            target: FaultNodeRef::SameAsAtom { ref_id: 1 },
+            mode: SocketIoFaultMode::Eagain,
+            every_n: 2,
+            short_bytes: None,
+            duration_ms: 500,
+        },
+    });
+    validate_pair(&w, &s).expect("valid M8 TLS + SocketIoFault pair must pass");
+
+    // Roundtrip check.
+    let w2: WorkloadSpec = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+    let s2: FaultSchedule = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+    assert_eq!(w2, w);
+    assert_eq!(s2, s);
+
+    // Pair mismatch when valkey_config lacks tls-port.
+    let mut s_bad = s.clone();
+    s_bad.topology.nodes[0].valkey_config.remove("tls-port");
+    assert_eq!(
+        validate_pair(&w, &s_bad).unwrap_err().kind,
+        ValidationErrorKind::PairMismatch
+    );
+
+    // use_tls without workload.tls rejected.
+    let mut w_no_tls = w.clone();
+    w_no_tls.tls = None;
+    assert_workload_err(&w_no_tls, ValidationErrorKind::InvalidWorkerPoolConfig);
+
+    // Unpaired client_cert_path without client_key_path rejected.
+    let mut w_bad_mtls = w.clone();
+    w_bad_mtls.tls.as_mut().unwrap().client_key_path = None;
+    assert_workload_err(&w_bad_mtls, ValidationErrorKind::InvalidWorkerPoolConfig);
+
+    // tls_fault_pool targeting node without tls_port rejected.
+    let mut w_no_port = w.clone();
+    w_no_port.nodes[1].tls_port = None;
+    assert_workload_err(&w_no_port, ValidationErrorKind::InvalidWorkerPoolConfig);
+
+    // ShortWrite without short_bytes rejected; Eagain with short_bytes rejected; every_n=0 rejected.
+    let mut s_bad_sw = s.clone();
+    s_bad_sw.atoms[0].action = FaultAction::SocketIoFault {
+        target: FaultNodeRef::Node {
+            node_id: "n1".into(),
+        },
+        mode: SocketIoFaultMode::ShortWrite,
+        every_n: 2,
+        short_bytes: None,
+        duration_ms: 500,
+    };
+    assert_schedule_err(&s_bad_sw, ValidationErrorKind::InvalidFaultAction);
+
+    s_bad_sw.atoms[0].action = FaultAction::SocketIoFault {
+        target: FaultNodeRef::Node {
+            node_id: "n1".into(),
+        },
+        mode: SocketIoFaultMode::Epipe,
+        every_n: 2,
+        short_bytes: Some(8),
+        duration_ms: 500,
+    };
+    assert_schedule_err(&s_bad_sw, ValidationErrorKind::InvalidFaultAction);
+
+    s_bad_sw.atoms[0].action = FaultAction::SocketIoFault {
+        target: FaultNodeRef::Node {
+            node_id: "n1".into(),
+        },
+        mode: SocketIoFaultMode::Econnreset,
+        every_n: 0,
+        short_bytes: None,
+        duration_ms: 500,
+    };
+    assert_schedule_err(&s_bad_sw, ValidationErrorKind::InvalidFaultAction);
 }
 
 proptest! {

@@ -16,7 +16,7 @@
 //!    deliveries, and strict per-publisher / execution-order FIFO delivery.
 
 use crate::durability::{BootRecord, ExecutionUnit, NodeTimeline};
-use crate::kv_model::{glob_match, parse_valkey_i64, KvState};
+use crate::kv_model::{glob_match, parse_valkey_i64, KvState, KvValue};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
     ByteStr, ClientOutcome, FaultAction, MutateCause, PubSubSubKind, RespValue, SideEffectKind,
@@ -258,21 +258,24 @@ struct EuTrackingEffect {
 
 /// Computes the exact tracking invalidations Valkey is required to emit for `eu` (`signalModifiedKey`
 /// / `trackingInvalidateKeysOnFlush`), excluding read-only source keys of multi-key copy/store
-/// commands (`COPY`, `BITOP`, `SORT ... STORE`, `GEOSEARCHSTORE`, `PFMERGE`, `*STORE`) and
-/// non-existent keys in multi-key `DEL`/`UNLINK`.
+/// commands (`COPY`, `BITOP`, `SORT ... STORE`, `GEOSEARCHSTORE`, `PFMERGE`, `*STORE`),
+/// non-existent keys in multi-key `DEL`/`UNLINK`, and `SMOVE` destination keys that already
+/// contained the moved element.
 fn extract_eu_tracking_effects(
     eu: &ExecutionUnit,
     prev_state: Option<&KvState>,
 ) -> EuTrackingEffect {
     let mut eff = EuTrackingEffect::default();
-    // Roll a lightweight copy of `prev_state` only if the EU contains multi-key `DEL`/`UNLINK`
-    // after earlier sub-ops; for single-record EUs we read `prev_state` directly with zero clones.
+    // Roll a lightweight copy of `prev_state` only if the EU contains state-dependent
+    // invalidation commands (`DEL`/`UNLINK`/`SMOVE`) inside a multi-sub-op EU; for single-record
+    // EUs we read `prev_state` directly with zero clones.
     let mut rolling_opt: Option<KvState> = if eu.records.len() > 1
         && eu.records.iter().any(|sub| {
-            sub.argv
-                .first()
-                .and_then(ByteStr::as_str)
-                .is_some_and(|c| c.eq_ignore_ascii_case("DEL") || c.eq_ignore_ascii_case("UNLINK"))
+            sub.argv.first().and_then(ByteStr::as_str).is_some_and(|c| {
+                c.eq_ignore_ascii_case("DEL")
+                    || c.eq_ignore_ascii_case("UNLINK")
+                    || c.eq_ignore_ascii_case("SMOVE")
+            })
         }) {
         prev_state.cloned()
     } else {
@@ -360,13 +363,35 @@ fn extract_eu_tracking_effects(
                     }
                 }
             }
-            // Two-key commands that mutate BOTH `src` and `dst`.
-            "RENAME" | "RENAMENX" | "LMOVE" | "RPOPLPUSH" | "SMOVE" => {
+            // Two-key commands that unconditionally mutate BOTH `src` and `dst`.
+            "RENAME" | "RENAMENX" | "LMOVE" | "RPOPLPUSH" => {
                 if let Some(src) = args.first() {
                     eff.modified_keys.insert(src.as_bytes().to_vec());
                 }
                 if let Some(dst) = args.get(1) {
                     eff.modified_keys.insert(dst.as_bytes().to_vec());
+                }
+            }
+            // `SMOVE src dst ele` (`src/t_set.c:691-699`) always calls `signalModifiedKey` on
+            // `src`, and calls `signalModifiedKey` on `dst` only when `setTypeAdd(dstset, ele)`
+            // actually adds a new member (i.e. `ele` was not already in a live `dst` set).
+            "SMOVE" => {
+                if let Some(src) = args.first() {
+                    eff.modified_keys.insert(src.as_bytes().to_vec());
+                }
+                if let (Some(dst), Some(ele)) = (args.get(1), args.get(2)) {
+                    let already_in_live_dst = state_before
+                        .and_then(|st| st.get(sub.db, dst.as_bytes()))
+                        .is_some_and(|entry| {
+                            entry.expire_at_ms.is_none_or(|exp| exp > eu.wall_ms)
+                                && matches!(
+                                    &entry.value,
+                                    KvValue::Set(members) if members.contains(ele.as_bytes())
+                                )
+                        });
+                    if !already_in_live_dst {
+                        eff.modified_keys.insert(dst.as_bytes().to_vec());
+                    }
                 }
             }
             // `MSET` / `MSETNX`: even indices are keys.
@@ -1829,7 +1854,8 @@ fn collect_pause_or_net_fault_windows(ctx: &CheckContext<'_>) -> Vec<(u64, u64)>
         match &atom.action {
             FaultAction::NetworkPartition { duration_ms, .. }
             | FaultAction::ProcessPause { duration_ms, .. }
-            | FaultAction::DiskDelay { duration_ms, .. } => {
+            | FaultAction::DiskDelay { duration_ms, .. }
+            | FaultAction::SocketIoFault { duration_ms, .. } => {
                 wins.push((
                     start,
                     until.saturating_add(duration_ms.saturating_mul(1_000)),

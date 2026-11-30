@@ -132,6 +132,7 @@ impl M4RunBuilder {
                 node_id: "n1".to_owned(),
                 ip: "11.0.0.1".to_owned(),
                 port: 6379,
+                tls_port: None,
                 role_hint: NodeRoleHint::Primary,
             }],
             bootstrap: BootstrapSpec {
@@ -163,6 +164,8 @@ impl M4RunBuilder {
             command_templates: vec![],
             worker_pools: vec![],
             observer_pools: vec![],
+            tls: None,
+            tls_fault_pools: vec![],
             explicit_worker_ops: Some(vec![ExplicitWorkerScript {
                 worker_id: 0,
                 target_node: "n1".to_owned(),
@@ -631,6 +634,13 @@ impl M4RunBuilder {
             port: None,
             mode: None,
             direction: None,
+            fd: None,
+            open_accepted_tcp_fds: None,
+            open_connect_tcp_fds: None,
+            epoll_registered_fds: None,
+            total_accepts: None,
+            total_closes: None,
+            close_while_in_epoll_count: None,
         });
     }
 

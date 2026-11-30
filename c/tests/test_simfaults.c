@@ -25,8 +25,10 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -152,6 +154,35 @@ static void test_ctl_parsers(void) {
     CHECK(simfaults_format_rule_line(&rule, fmt, sizeof(fmt)) > 0);
     CHECK(strcmp(fmt, "PAUSE 50 150 1") == 0);
 
+    /* SOCK_IO_FAULT & SOCK_IO_CLEAR round-trips. */
+    CHECK(simfaults_parse_rule_line("SOCK_IO_FAULT 100 500 short_write 3 16", &rule) == 1);
+    CHECK(rule.kind == SIMFAULTS_RULE_SOCK_IO_FAULT);
+    CHECK(rule.u.sock_io_fault.start_ms == 100);
+    CHECK(rule.u.sock_io_fault.duration_ms == 500);
+    CHECK(rule.u.sock_io_fault.mode == SIMFAULTS_SOCK_IO_SHORT_WRITE);
+    CHECK(rule.u.sock_io_fault.every_n == 3);
+    CHECK(rule.u.sock_io_fault.short_bytes == 16);
+    CHECK(simfaults_format_rule_line(&rule, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "SOCK_IO_FAULT 100 500 short_write 3 16") == 0);
+
+    CHECK(simfaults_parse_rule_line("SOCK_IO_FAULT 200 1000 eagain 2 0", &rule) == 1);
+    CHECK(rule.kind == SIMFAULTS_RULE_SOCK_IO_FAULT && rule.u.sock_io_fault.mode == SIMFAULTS_SOCK_IO_EAGAIN &&
+          rule.u.sock_io_fault.every_n == 2 && rule.u.sock_io_fault.short_bytes == 0);
+    CHECK(simfaults_format_rule_line(&rule, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "SOCK_IO_FAULT 200 1000 eagain 2 0") == 0);
+
+    CHECK(simfaults_parse_rule_line("SOCK_IO_FAULT 250 750 econnreset 4", &rule) == 1);
+    CHECK(rule.kind == SIMFAULTS_RULE_SOCK_IO_FAULT && rule.u.sock_io_fault.mode == SIMFAULTS_SOCK_IO_ECONNRESET &&
+          rule.u.sock_io_fault.every_n == 4 && rule.u.sock_io_fault.short_bytes == 0);
+
+    CHECK(simfaults_parse_rule_line("SOCK_IO_FAULT 300 400 epipe 1 0", &rule) == 1);
+    CHECK(rule.kind == SIMFAULTS_RULE_SOCK_IO_FAULT && rule.u.sock_io_fault.mode == SIMFAULTS_SOCK_IO_EPIPE);
+
+    CHECK(simfaults_parse_rule_line("SOCK_IO_CLEAR 450", &rule) == 1);
+    CHECK(rule.kind == SIMFAULTS_RULE_SOCK_IO_CLEAR && rule.u.sock_io_clear.at_ms == 450);
+    CHECK(simfaults_format_rule_line(&rule, fmt, sizeof(fmt)) > 0);
+    CHECK(strcmp(fmt, "SOCK_IO_CLEAR 450") == 0);
+
     /* Invalid rules rejected. */
     CHECK(simfaults_parse_rule_line("CLOCK_SET -1 1000", &rule) == -1);
     CHECK(simfaults_parse_rule_line("CLOCK_STEP 10 20 bogus", &rule) == -1);
@@ -159,6 +190,13 @@ static void test_ctl_parsers(void) {
     CHECK(simfaults_parse_rule_line("CLOCK_SKEW 100 200 -500001 realtime", &rule) == -1);
     CHECK(simfaults_parse_rule_line("PAUSE 100 50 1", &rule) == -1);
     CHECK(simfaults_parse_rule_line("PAUSE 50 100 2", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("SOCK_IO_FAULT 100 0 short_write 1 8", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("SOCK_IO_FAULT 100 500 short_write 0 8", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("SOCK_IO_FAULT 100 500 short_write 1 0", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("SOCK_IO_FAULT 100 500 short_write 1", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("SOCK_IO_FAULT 100 500 bogus 1 0", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("SOCK_IO_CLEAR", &rule) == -1);
+    CHECK(simfaults_parse_rule_line("SOCK_IO_CLEAR 10 20", &rule) == -1);
     CHECK(simfaults_parse_rule_line("UNKNOWN 1 2 3", &rule) == -1);
 
     /* Supervisor directives round-trip. */
@@ -772,6 +810,301 @@ static void child_mt_clock_stress(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * Preloaded sub-case 8: FD & epoll leak accounting + fork child exemption
+ * -------------------------------------------------------------------------- */
+
+static int make_loopback_listener(uint16_t *port_out) {
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(lfd >= 0);
+    int one = 1;
+    CHECK(setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    CHECK(bind(lfd, (const struct sockaddr *)&sin, sizeof(sin)) == 0);
+    CHECK(listen(lfd, 8) == 0);
+
+    socklen_t slen = sizeof(sin);
+    CHECK(getsockname(lfd, (struct sockaddr *)&sin, &slen) == 0);
+    *port_out = ntohs(sin.sin_port);
+    return lfd;
+}
+
+static int connect_loopback_tcp(uint16_t port) {
+    int cfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(cfd >= 0);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = htons(port);
+    CHECK(connect(cfd, (const struct sockaddr *)&sin, sizeof(sin)) == 0);
+    return cfd;
+}
+
+static void child_fd_epoll_accounting(void) {
+    uint16_t port = 0;
+    int lfd = make_loopback_listener(&port);
+
+    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(epfd >= 0);
+
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.fd = lfd;
+    CHECK(epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &ev) == 0);
+
+    /* Connection 1: clean ADD -> duplicate ADD (EEXIST) -> MOD -> DEL -> close(). */
+    int cfd1 = connect_loopback_tcp(port);
+    struct sockaddr_in peer1;
+    socklen_t peer1_len = sizeof(peer1);
+    int afd1 = accept(lfd, (struct sockaddr *)&peer1, &peer1_len);
+    CHECK(afd1 >= 0);
+
+    ev.events = EPOLLIN;
+    ev.data.fd = afd1;
+    CHECK(epoll_ctl(epfd, EPOLL_CTL_ADD, afd1, &ev) == 0);
+    errno = 0;
+    CHECK(epoll_ctl(epfd, EPOLL_CTL_ADD, afd1, &ev) == -1 && errno == EEXIST);
+    ev.events = EPOLLIN | EPOLLOUT;
+    CHECK(epoll_ctl(epfd, EPOLL_CTL_MOD, afd1, &ev) == 0);
+    CHECK(epoll_ctl(epfd, EPOLL_CTL_DEL, afd1, NULL) == 0);
+    CHECK(close(afd1) == 0);
+    CHECK(close(cfd1) == 0);
+
+    /* Connection 2: register in epfd via accept4, then fork() and close inherited FDs in child. */
+    int cfd2 = connect_loopback_tcp(port);
+    int afd2 = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    CHECK(afd2 >= 0);
+
+    ev.events = EPOLLIN;
+    ev.data.fd = afd2;
+    CHECK(epoll_ctl(epfd, EPOLL_CTL_ADD, afd2, &ev) == 0);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        /* Closing inherited epoll-registered FDs in fork child MUST NOT false-positive. */
+        (void)close(afd2);
+        (void)close(lfd);
+        (void)close(cfd2);
+        (void)close(epfd);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Closing an epfd clears epoll_refcount of all watched FDs so later close() is clean. */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    int epfd2 = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(epfd2 >= 0);
+    ev.events = EPOLLIN;
+    ev.data.fd = pfd[0];
+    CHECK(epoll_ctl(epfd2, EPOLL_CTL_ADD, pfd[0], &ev) == 0);
+    CHECK(close(epfd2) == 0);
+    CHECK(close(pfd[0]) == 0);
+    CHECK(close(pfd[1]) == 0);
+
+    /* Deliberate leak bug: close(afd2) WITHOUT EPOLL_CTL_DEL -> must emit fd_close_while_in_epoll! */
+    const char *bug_fd_path = getenv("TEST_BUG_FD_FILE");
+    CHECK(bug_fd_path != NULL);
+    char fd_num_buf[32];
+    snprintf(fd_num_buf, sizeof(fd_num_buf), "%d", afd2);
+    write_file_str(bug_fd_path, fd_num_buf);
+
+    CHECK(close(afd2) == 0);
+    CHECK(close(cfd2) == 0);
+
+    /* Listener closed while still in epfd (mirrors Valkey finishShutdown -> closeListeningSockets)
+     * must NOT emit fd_close_while_in_epoll. */
+    CHECK(close(lfd) == 0);
+    CHECK(close(epfd) == 0);
+
+    /* Wait past 250ms and query clock so periodic fd_epoll_summary fires before clean exit. */
+    struct timespec sl = {0, 270 * 1000000L};
+    CHECK(nanosleep(&sl, NULL) == 0);
+    (void)now_mono_ms();
+
+    printf("PASS: test_simfaults (FD & epoll leak accounting + fork child silence)\n");
+}
+
+/* --------------------------------------------------------------------------
+ * Preloaded sub-case 9: Deterministic SOCK_IO_FAULT injection & SOCK_IO_CLEAR
+ * -------------------------------------------------------------------------- */
+
+static void drain_exact(int fd, size_t expected) {
+    char buf[256];
+    size_t got = 0;
+    while (got < expected) {
+        size_t chunk = (expected - got < sizeof(buf)) ? (expected - got) : sizeof(buf);
+        ssize_t n = read(fd, buf, chunk);
+        CHECK(n > 0);
+        got += (size_t)n;
+    }
+}
+
+static void child_sock_io_short_write(void) {
+    /* Config: SOCK_IO_FAULT 0 5000 short_write 2 7
+     * Also verifies non-TCP pipe and internal SIMDISK_ADDR socket are exempt. */
+    uint16_t port = 0;
+    int lfd = make_loopback_listener(&port);
+    int cfd = connect_loopback_tcp(port);
+    int afd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+    CHECK(afd >= 0);
+
+    /* Internal simdisk peer socket (if SIMDISK_ADDR matches a separate loopback listener)
+     * must NOT be faulted and NOT counted in open_connect_tcp_fds. */
+    const char *sd_port_env = getenv("TEST_SIMDISK_PORT");
+    int sd_lfd = -1;
+    int sd_cfd = -1;
+    int sd_afd = -1;
+    if (sd_port_env != NULL) {
+        uint16_t sd_port = (uint16_t)atoi(sd_port_env);
+        sd_lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(sd_lfd >= 0);
+        int one = 1;
+        CHECK(setsockopt(sd_lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = htons(sd_port);
+        CHECK(bind(sd_lfd, (const struct sockaddr *)&sin, sizeof(sin)) == 0);
+        CHECK(listen(sd_lfd, 4) == 0);
+        sd_cfd = connect_loopback_tcp(sd_port);
+        sd_afd = accept(sd_lfd, NULL, NULL);
+        CHECK(sd_afd >= 0);
+    }
+
+    char payload[32];
+    memset(payload, 'A', sizeof(payload));
+
+    /* Call 1 (write): full 32 bytes. */
+    CHECK(write(afd, payload, sizeof(payload)) == 32);
+    drain_exact(cfd, 32);
+
+    /* Call 2 (write): capped to short_bytes=7! */
+    CHECK(write(afd, payload, sizeof(payload)) == 7);
+    drain_exact(cfd, 7);
+
+    /* Call 3 (send): full 32 bytes. */
+    CHECK(send(afd, payload, sizeof(payload), 0) == 32);
+    drain_exact(cfd, 32);
+
+    /* Call 4 (send): capped to short_bytes=7! */
+    CHECK(send(afd, payload, sizeof(payload), 0) == 7);
+    drain_exact(cfd, 7);
+
+    /* Call 5 (writev): full 32 bytes. */
+    struct iovec iov[2] = {{payload, 16}, {payload + 16, 16}};
+    CHECK(writev(afd, iov, 2) == 32);
+    drain_exact(cfd, 32);
+
+    /* Call 6 (writev): capped to short_bytes=7! */
+    CHECK(writev(afd, iov, 2) == 7);
+    drain_exact(cfd, 7);
+
+    /* Non-TCP pipe is NEVER affected by SOCK_IO_FAULT. */
+    int pfd[2];
+    CHECK(pipe(pfd) == 0);
+    for (int i = 0; i < 4; i++) {
+        CHECK(write(pfd[1], payload, sizeof(payload)) == 32);
+        drain_exact(pfd[0], 32);
+    }
+    CHECK(close(pfd[0]) == 0);
+    CHECK(close(pfd[1]) == 0);
+
+    /* Internal SIMDISK_ADDR socket is NEVER affected by SOCK_IO_FAULT. */
+    if (sd_cfd >= 0) {
+        for (int i = 0; i < 4; i++) {
+            CHECK(write(sd_cfd, payload, sizeof(payload)) == 32);
+            drain_exact(sd_afd, 32);
+        }
+        CHECK(close(sd_afd) == 0);
+        CHECK(close(sd_cfd) == 0);
+        CHECK(close(sd_lfd) == 0);
+    }
+
+    /* Appending SOCK_IO_CLEAR via SIMFAULTS_LIVE immediately disables short_write. */
+    const char *live_path = getenv("SIMFAULTS_LIVE");
+    if (live_path != NULL) {
+        append_file_str(live_path, "SOCK_IO_CLEAR 0\n");
+        struct timespec sl = {0, 5 * 1000000L};
+        CHECK(nanosleep(&sl, NULL) == 0);
+        for (int i = 0; i < 4; i++) {
+            CHECK(write(afd, payload, sizeof(payload)) == 32);
+            drain_exact(cfd, 32);
+        }
+    }
+
+    CHECK(close(afd) == 0);
+    CHECK(close(cfd) == 0);
+    CHECK(close(lfd) == 0);
+    printf("PASS: test_simfaults (SOCK_IO_FAULT short_write + pipe/simdisk exemption + SOCK_IO_CLEAR)\n");
+}
+
+static void child_sock_io_errnos(void) {
+    /* Runs under 3 separate modes selected by TEST_SOCK_ERR_EXPECT: eagain | econnreset | epipe. */
+    const char *expect = getenv("TEST_SOCK_ERR_EXPECT");
+    CHECK(expect != NULL);
+    int want_errno = 0;
+    bool faults_read = false;
+    if (strcmp(expect, "eagain") == 0) {
+        want_errno = EAGAIN;
+        faults_read = true;
+    } else if (strcmp(expect, "econnreset") == 0) {
+        want_errno = ECONNRESET;
+        faults_read = true;
+    } else if (strcmp(expect, "epipe") == 0) {
+        want_errno = EPIPE;
+        faults_read = false;
+    } else {
+        CHECK(0);
+    }
+
+    uint16_t port = 0;
+    int lfd = make_loopback_listener(&port);
+    int cfd = connect_loopback_tcp(port);
+    int afd = accept(lfd, NULL, NULL);
+    CHECK(afd >= 0);
+
+    char msg[8] = "1234567";
+    char rbuf[8];
+
+    /* Rule has every_n=2:
+     * - For epipe (write-only): hit 1 = write(afd) OK, read(cfd) NOT counted & OK, hit 2 = write(afd) -> EPIPE!
+     * - For eagain/econnreset (read+write): hit 1 = write(afd) OK, hit 2 = read(cfd) -> want_errno,
+     *   hit 3 = read(cfd) OK, hit 4 = send(afd) -> want_errno! */
+    if (!faults_read) {
+        CHECK(write(afd, msg, 7) == 7);
+        CHECK(read(cfd, rbuf, 7) == 7);
+        errno = 0;
+        CHECK(write(afd, msg, 7) == -1 && errno == want_errno);
+        /* Subsequent read is still unaffected by write-only EPIPE rule. */
+        CHECK(write(afd, msg, 7) == 7);
+        CHECK(recv(cfd, rbuf, 7, 0) == 7);
+    } else {
+        CHECK(write(afd, msg, 7) == 7); /* hit 1 -> OK */
+        errno = 0;
+        CHECK(read(cfd, rbuf, 7) == -1 && errno == want_errno); /* hit 2 -> fault */
+        CHECK(read(cfd, rbuf, 7) == 7);                         /* hit 3 -> OK */
+        errno = 0;
+        CHECK(send(afd, msg, 7, 0) == -1 && errno == want_errno); /* hit 4 -> fault */
+    }
+
+    CHECK(close(afd) == 0);
+    CHECK(close(cfd) == 0);
+    CHECK(close(lfd) == 0);
+    printf("PASS: test_simfaults (SOCK_IO_FAULT %s deterministic every_n=2)\n", expect);
+}
+
+/* --------------------------------------------------------------------------
  * Parent test orchestrator
  * -------------------------------------------------------------------------- */
 
@@ -1029,6 +1362,18 @@ int main(int argc, char **argv) {
             child_mt_clock_stress();
             return 0;
         }
+        if (strcmp(mode, "fd_epoll_accounting") == 0) {
+            child_fd_epoll_accounting();
+            return 0;
+        }
+        if (strcmp(mode, "sock_io_short_write") == 0) {
+            child_sock_io_short_write();
+            return 0;
+        }
+        if (strcmp(mode, "sock_io_errnos") == 0) {
+            child_sock_io_errnos();
+            return 0;
+        }
         if (strcmp(mode, "noop") == 0) {
             return 0;
         }
@@ -1236,6 +1581,109 @@ int main(int argc, char **argv) {
      * CLOCK_SKEW + CLOCK_STEP + live rule updates + PAUSE (3 spinners + main thread). */
     run_mt_clock_stress_test(argv[0], so_path, tmpdir);
 
+    /* Case J: Syscall FD & epoll leak accounting (immediate fd_close_while_in_epoll trap,
+     * clean DEL->close, epfd-close clearing, fork-child silence, listener shutdown exemption,
+     * periodic + exit fd_epoll_summary). */
+    {
+        char ftrace[PATH_MAX], bug_fd_file[PATH_MAX];
+        snprintf(ftrace, sizeof(ftrace), "%s/fd_epoll_trace.jsonl", tmpdir);
+        snprintf(bug_fd_file, sizeof(bug_fd_file), "%s/bug_fd.txt", tmpdir);
+        (void)unlink(ftrace);
+        (void)unlink(bug_fd_file);
+
+        CHECK(setenv("TEST_BUG_FD_FILE", bug_fd_file, 1) == 0);
+        struct childEnvSpec spec = {
+            .mode = "fd_epoll_accounting",
+            .node_id = "n_fd",
+            .origin_ns = "now",
+            .trace_path = ftrace,
+        };
+        CHECK(spawn_preloaded(argv[0], so_path, &spec, NULL, 0) == 0);
+        (void)unsetenv("TEST_BUG_FD_FILE");
+
+        char bug_fd_str[32];
+        CHECK(read_file_str(bug_fd_file, bug_fd_str, sizeof(bug_fd_str)) > 0);
+        int bug_fd = atoi(bug_fd_str);
+        CHECK(bug_fd >= 0);
+
+        char trace[8192];
+        CHECK(read_file_str(ftrace, trace, sizeof(trace)) > 0);
+        CHECK(count_substr(trace, "\"event\":\"fd_close_while_in_epoll\"") == 1);
+        char expected_trap[160];
+        snprintf(expected_trap,
+                 sizeof(expected_trap),
+                 "\"node_id\":\"n_fd\",\"event\":\"fd_close_while_in_epoll\",\"fd\":%d}",
+                 bug_fd);
+        CHECK(strstr(trace, expected_trap) != NULL);
+
+        CHECK(count_substr(trace, "\"event\":\"fd_epoll_summary\"") >= 2);
+        CHECK(strstr(trace,
+                     "\"node_id\":\"n_fd\",\"event\":\"fd_epoll_summary\","
+                     "\"open_accepted_tcp_fds\":0,\"open_connect_tcp_fds\":0,"
+                     "\"epoll_registered_fds\":0,\"total_accepts\":2,\"total_closes\":2,"
+                     "\"close_while_in_epoll_count\":1}") != NULL);
+    }
+
+    /* Case K: Deterministic SOCK_IO_FAULT (short_write + pipe/SIMDISK_ADDR exemption +
+     * live SOCK_IO_CLEAR + eagain + econnreset + epipe). */
+    {
+        /* Pick an unused ephemeral loopback port for simulated SIMDISK_ADDR exemption test. */
+        uint16_t sd_port = 0;
+        int probe_lfd = make_loopback_listener(&sd_port);
+        CHECK(close(probe_lfd) == 0);
+
+        char scfg[PATH_MAX], slive[PATH_MAX], strace[PATH_MAX];
+        snprintf(scfg, sizeof(scfg), "%s/sock_short.cfg", tmpdir);
+        snprintf(slive, sizeof(slive), "%s/sock_short.live", tmpdir);
+        snprintf(strace, sizeof(strace), "%s/sock_short_trace.jsonl", tmpdir);
+        (void)unlink(slive);
+        (void)unlink(strace);
+        write_file_str(scfg, "SOCK_IO_FAULT 0 5000 short_write 2 7\n");
+
+        char sd_addr[64], sd_port_str[16];
+        snprintf(sd_addr, sizeof(sd_addr), "127.0.0.1:%" PRIu16, sd_port);
+        snprintf(sd_port_str, sizeof(sd_port_str), "%" PRIu16, sd_port);
+        CHECK(setenv("SIMDISK_ADDR", sd_addr, 1) == 0);
+        CHECK(setenv("TEST_SIMDISK_PORT", sd_port_str, 1) == 0);
+        struct childEnvSpec short_spec = {
+            .mode = "sock_io_short_write",
+            .node_id = "n_sio",
+            .origin_ns = "now",
+            .cfg_path = scfg,
+            .live_path = slive,
+            .trace_path = strace,
+        };
+        CHECK(spawn_preloaded(argv[0], so_path, &short_spec, NULL, 0) == 0);
+        (void)unsetenv("SIMDISK_ADDR");
+        (void)unsetenv("TEST_SIMDISK_PORT");
+
+        /* Only the 1 non-simdisk accepted TCP connection should be counted in total_accepts! */
+        char strace_buf[4096];
+        CHECK(read_file_str(strace, strace_buf, sizeof(strace_buf)) > 0);
+        CHECK(strstr(strace_buf,
+                     "\"open_accepted_tcp_fds\":0,\"open_connect_tcp_fds\":0,"
+                     "\"epoll_registered_fds\":0,\"total_accepts\":1,\"total_closes\":1,"
+                     "\"close_while_in_epoll_count\":0}") != NULL);
+
+        const char *err_modes[3] = {"eagain", "econnreset", "epipe"};
+        for (int mi = 0; mi < 3; mi++) {
+            char ecfg[PATH_MAX];
+            snprintf(ecfg, sizeof(ecfg), "%s/sock_%s.cfg", tmpdir, err_modes[mi]);
+            char rule_line[128];
+            snprintf(rule_line, sizeof(rule_line), "SOCK_IO_FAULT 0 5000 %s 2 0\n", err_modes[mi]);
+            write_file_str(ecfg, rule_line);
+            CHECK(setenv("TEST_SOCK_ERR_EXPECT", err_modes[mi], 1) == 0);
+            struct childEnvSpec err_spec = {
+                .mode = "sock_io_errnos",
+                .node_id = "n_sio",
+                .origin_ns = "now",
+                .cfg_path = ecfg,
+            };
+            CHECK(spawn_preloaded(argv[0], so_path, &err_spec, NULL, 0) == 0);
+            (void)unsetenv("TEST_SOCK_ERR_EXPECT");
+        }
+    }
+
     /* Cleanup temporary files. */
     char clean_path[PATH_MAX];
     const char *tmp_files[] = {
@@ -1253,6 +1701,14 @@ int main(int argc, char **argv) {
         "mt_stress.cfg",
         "mt_stress.live",
         "mt_stress_trace.jsonl",
+        "fd_epoll_trace.jsonl",
+        "bug_fd.txt",
+        "sock_short.cfg",
+        "sock_short.live",
+        "sock_short_trace.jsonl",
+        "sock_eagain.cfg",
+        "sock_econnreset.cfg",
+        "sock_epipe.cfg",
     };
     for (size_t i = 0; i < sizeof(tmp_files) / sizeof(tmp_files[0]); i++) {
         snprintf(clean_path, sizeof(clean_path), "%s/%s", tmpdir, tmp_files[i]);

@@ -135,6 +135,7 @@ impl SyntheticRunBuilder {
                 node_id: "n1".into(),
                 ip: "11.0.0.1".into(),
                 port: 6379,
+                tls_port: None,
                 role_hint: NodeRoleHint::Primary,
             }],
             bootstrap: BootstrapSpec {
@@ -166,6 +167,8 @@ impl SyntheticRunBuilder {
             command_templates: vec![],
             worker_pools: vec![],
             observer_pools: vec![],
+            tls: None,
+            tls_fault_pools: vec![],
             explicit_worker_ops: Some(vec![dst_schema::ExplicitWorkerScript {
                 worker_id: 0,
                 target_node: "n1".into(),

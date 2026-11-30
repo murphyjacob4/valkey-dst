@@ -97,6 +97,7 @@ fn build_repl_skeleton(
             node_id: nid.to_owned(),
             ip: ip.clone(),
             port: 6379,
+            tls_port: None,
             role_hint: match role {
                 InitialRole::Primary => NodeRoleHint::Primary,
                 InitialRole::Replica => NodeRoleHint::Replica,
@@ -172,6 +173,8 @@ fn build_repl_skeleton(
         command_templates: vec![],
         worker_pools: vec![],
         observer_pools: vec![],
+        tls: None,
+        tls_fault_pools: vec![],
         explicit_worker_ops: Some(vec![ExplicitWorkerScript {
             worker_id: 0,
             target_node: nodes[0].0.to_owned(),
@@ -5435,4 +5438,191 @@ fn replication_read_monotonicity_ignores_pre_wait_and_mid_wait_crashed_replica_b
             report.violations
         );
     }
+}
+
+#[test]
+fn replication_read_monotonicity_allows_subsequent_expiring_write_silent_rdb_expiry_and_rejects_unexpired_nil(
+) {
+    // Regression for `build_allowed_values_for_ref`:
+    // 1. Primary `n1` executes `SET s:7 v0` (no TTL), synced to `n2` via `WAIT 1`.
+    // 2. Subsequent write `u2`: `SET s:7 v1 PXAT <4.8s>` gives `s:7` a TTL expiring before the read.
+    // 3. `n1` crashes and reboots (`boot 2`) from an RDB that captured `u2`, silently expiring `s:7`
+    //    inside `rdbLoad()` (no `cause=internal DEL s:7`), and `n2` FULLRESYNCs from `n1` `boot 2`.
+    // 4. At `t=6.4s`, `n2` reads `GET s:7 -> nil`: MUST PASS when `u2` had `PXAT <= wall_limit`,
+    //    and MUST FAIL (`wait_synced_stale_replica_read`) when `u2` had NO TTL!
+    let pxat_4_8s = (SHADOW_EPOCH_MS + 4_800).to_string();
+
+    let run_case = |subsequent_write_has_ttl: bool| {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+
+        let u2_argv: Vec<&str> = if subsequent_write_has_ttl {
+            vec!["SET", "s:7", "v1", "PXAT", &pxat_4_8s]
+        } else {
+            vec!["SET", "s:7", "v1"]
+        };
+
+        // `n1`: boot 1 writes `s:7 = v0` (off 30) and `u2` (off 70), then reboots cleanly as boot 2
+        // at 5.3s from RDB where `s:7` was silently expired on load (boot 2 starts empty at off 70).
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    2_890_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "s:7", "v0"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    3_345_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    0,
+                    &u2_argv,
+                    Some((REPLID_1, 70)),
+                ),
+                boot_rec("n1", 2, 1, 5_312_000, NodeRole::Primary, REPLID_1, 70),
+            ],
+        );
+        // `n2`: replicates `v0` (for WAIT at 3.09s) and `u2`, then FULLRESYNCs from `n1` boot 2
+        // at 6.438s (advancing onto empty post-rdbLoad state at offset 70).
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, REPLID_1, 0),
+                mutate_rec(
+                    "n2",
+                    1,
+                    2,
+                    2_950_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "s:7", "v0"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    3_400_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &u2_argv,
+                    Some((REPLID_1, 70)),
+                ),
+                repl_sync_rec("n2", 1, 4, 6_438_000, REPLID_1, 70, true),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    2_885_000,
+                    2_895_000,
+                    &["SET", "s:7", "v0"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    3_080_000,
+                    3_090_000,
+                    &["WAIT", "1", "250"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    0,
+                    3_340_000,
+                    3_350_000,
+                    &u2_argv,
+                    status_ok(),
+                ),
+                ok_op(
+                    4,
+                    "n2",
+                    "c2",
+                    1,
+                    0,
+                    6_445_000,
+                    6_451_000,
+                    &["GET", "s:7"],
+                    RespValue::Nil,
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 70),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    70,
+                ),
+            ],
+        );
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    let with_ttl = run_case(true);
+    let with_ttl_mono: Vec<_> = with_ttl
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "ReplicationReadMonotonicity")
+        .collect();
+    assert!(
+        with_ttl_mono.is_empty(),
+        "subsequent expiring write silently expired on RDB load must allow nil read, got: {with_ttl_mono:?}"
+    );
+
+    let without_ttl = run_case(false);
+    assert!(
+        without_ttl.violations.iter().any(|v| {
+            v.invariant == "ReplicationReadMonotonicity"
+                && v.evidence.get("kind").and_then(|k| k.as_str())
+                    == Some("wait_synced_stale_replica_read")
+        }),
+        "without subsequent TTL write, nil read on WAIT-synced replica must still fail: {:?}",
+        without_ttl.violations
+    );
 }

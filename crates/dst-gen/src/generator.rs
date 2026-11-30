@@ -21,17 +21,17 @@ use crate::{
 };
 use dst_schema::{
     validate_pair, AbruptDisconnectSpec, ArgExpr, AtomTrigger, AtomWindow, BootstrapSpec,
-    ChainPoint, ClientDirectiveSpec, ClientNodeEndpoint, ClientTrackingMode, ClockTarget,
-    CommandTemplate, CrashPolicy, DisconnectMechanism, DiskEventPhase, DiskOpKind,
+    ChainPoint, ClientDirectiveSpec, ClientNodeEndpoint, ClientTlsSpec, ClientTrackingMode,
+    ClockTarget, CommandTemplate, CrashPolicy, DisconnectMechanism, DiskEventPhase, DiskOpKind,
     EndpointSelector, ErrorDirtyBehavior, FaultAction, FaultAtom, FaultNodeRef, FaultSchedule,
     InitCmdSpec, InitialRole, InjectedErrno, KeyDataType, KeySlotSpec, KeyspaceSpec,
     LifecycleTransition, LinkDirection, NodeRoleHint, ObserverPoolSpec, PartitionDropMode,
     PartitionEndpoint, PartitionLinkRule, PipelineSpec, PortFilter, PreExecErrorRules,
     PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy,
-    ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec, SometimesAssertion,
-    TemplateMode, TemplateWeight, TopologyMode, TopologySpec, ValueGenSpec, WorkerAuthSpec,
-    WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, DUMP_PAYLOAD_PLACEHOLDER,
-    SCHEMA_VERSION_V1,
+    ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec, SocketIoFaultMode,
+    SometimesAssertion, TemplateMode, TemplateWeight, TlsFaultKind, TlsFaultPoolSpec, TopologyMode,
+    TopologySpec, ValueGenSpec, WorkerAuthSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec,
+    WorkloadTiming, DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
 };
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -45,6 +45,7 @@ const DOMAIN_FAULTS: &str = "fault_atoms";
 const NODE_ID: &str = "n1";
 const NODE_IP: &str = "11.0.0.1";
 const NODE_PORT: u16 = 6379;
+const NODE_TLS_PORT: u16 = 6380;
 const CLUSTER_BUS_PORT: u16 = NODE_PORT + 10_000;
 const SIMDISK_IP: &str = "11.0.0.100";
 const SIMDISK_DATA_PORT: u16 = 19001;
@@ -345,6 +346,8 @@ struct TopoChoice {
     extended_types: bool,
     side_effects_completeness: bool,
     acl_durability: bool,
+    tls_state_machine: bool,
+    tls_port: Option<u16>,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
 
@@ -711,10 +714,50 @@ fn build_topology_choice(
     {
         cfg.insert("aclfile".to_owned(), vec!["users.acl".to_owned()]);
     }
+    if opts.profile.tls_state_machine {
+        let has_ov = |name: &str| {
+            opts.profile
+                .server_conf_overrides
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(name))
+        };
+        if !has_ov("tls-port") {
+            cfg.insert("tls-port".to_owned(), vec![NODE_TLS_PORT.to_string()]);
+        }
+        if !has_ov("tls-cert-file") {
+            cfg.insert(
+                "tls-cert-file".to_owned(),
+                vec!["suites/certs/server.crt".to_owned()],
+            );
+        }
+        if !has_ov("tls-key-file") {
+            cfg.insert(
+                "tls-key-file".to_owned(),
+                vec!["suites/certs/server.key".to_owned()],
+            );
+        }
+        if !has_ov("tls-ca-cert-file") {
+            cfg.insert(
+                "tls-ca-cert-file".to_owned(),
+                vec!["suites/certs/ca.crt".to_owned()],
+            );
+        }
+        if !has_ov("tls-auth-clients") {
+            let auth_mode = if rng_pct(rng, 60) { "yes" } else { "optional" };
+            cfg.insert("tls-auth-clients".to_owned(), vec![auth_mode.to_owned()]);
+        }
+        if opts.profile.topology_mode == TopologyMode::Replication && !has_ov("tls-replication") {
+            cfg.insert("tls-replication".to_owned(), vec!["yes".to_owned()]);
+        }
+    }
 
     for (k, vals) in &opts.profile.server_conf_overrides {
         cfg.insert(k.clone(), vals.clone());
     }
+
+    let eff_tls_port = config_last_value(&cfg, "tls-port")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0);
 
     // Recompute effective directives after profile overrides.
     let eff_appendonly = config_last_value(&cfg, "appendonly")
@@ -761,6 +804,8 @@ fn build_topology_choice(
         extended_types: opts.profile.extended_types,
         side_effects_completeness: opts.profile.side_effects_completeness,
         acl_durability: opts.profile.acl_durability,
+        tls_state_machine: opts.profile.tls_state_machine,
+        tls_port: eff_tls_port,
         valkey_config: cfg,
     })
 }
@@ -881,6 +926,8 @@ fn build_fault_plan(
     // 2. Select 2..=5 distinct fault classes to instantiate as DAG-valid fault atoms.
     let target_count: usize = if is_smoke {
         rng_range_u64(rng, 2, 4) as usize
+    } else if topo.tls_state_machine {
+        rng_range_u64(rng, 4, 5) as usize
     } else {
         rng_range_u64(rng, 3, 5) as usize
     };
@@ -981,6 +1028,17 @@ fn build_fault_plan(
     {
         chosen.push(FaultClass::RolePromotion);
         chosen_set.insert(FaultClass::RolePromotion);
+    }
+
+    if !is_multi
+        && topo.tls_state_machine
+        && allowed.contains(&FaultClass::SocketIoFault)
+        && !chosen_set.contains(&FaultClass::SocketIoFault)
+        && chosen.len() < target_count
+        && rng_pct(rng, 45)
+    {
+        chosen.push(FaultClass::SocketIoFault);
+        chosen_set.insert(FaultClass::SocketIoFault);
     }
 
     // Fill remaining slots uniformly from all remaining non-bg allowed fault classes.
@@ -1096,7 +1154,8 @@ fn build_fault_plan(
         | FaultClass::ClockSkew
         | FaultClass::ClientChurn
         | FaultClass::PartitionSym
-        | FaultClass::PartitionAsym => 6u8,
+        | FaultClass::PartitionAsym
+        | FaultClass::SocketIoFault => 6u8,
     });
 
     let settle_deadline = timing.fault_stop_ms - timing.settle_ms;
@@ -1409,7 +1468,8 @@ fn build_fault_plan(
             FaultClass::ProcessPause
             | FaultClass::ClockJump
             | FaultClass::ClockSkew
-            | FaultClass::AdminReconfig => {
+            | FaultClass::AdminReconfig
+            | FaultClass::SocketIoFault => {
                 let mode = rng_below(rng, 100);
                 if mode < 30 {
                     if let Some(cid) = prev_crash_id {
@@ -2274,7 +2334,18 @@ fn build_fault_plan(
                     } else {
                         NODE_ID.to_owned()
                     };
-                    let port_filter = if rng_pct(rng, 70) {
+                    let repl_port = if topo.tls_state_machine {
+                        topo.tls_port.unwrap_or(NODE_PORT)
+                    } else {
+                        NODE_PORT
+                    };
+                    let port_filter = if topo.tls_state_machine {
+                        if rng_pct(rng, 70) {
+                            PortFilter::ExactPort { port: repl_port }
+                        } else {
+                            PortFilter::All
+                        }
+                    } else if rng_pct(rng, 70) {
                         PortFilter::DataPort
                     } else {
                         PortFilter::All
@@ -2393,7 +2464,18 @@ fn build_fault_plan(
                     } else {
                         NODE_ID.to_owned()
                     };
-                    let port_filter = if rng_pct(rng, 70) {
+                    let repl_port = if topo.tls_state_machine {
+                        topo.tls_port.unwrap_or(NODE_PORT)
+                    } else {
+                        NODE_PORT
+                    };
+                    let port_filter = if topo.tls_state_machine {
+                        if rng_pct(rng, 70) {
+                            PortFilter::ExactPort { port: repl_port }
+                        } else {
+                            PortFilter::All
+                        }
+                    } else if rng_pct(rng, 70) {
                         PortFilter::DataPort
                     } else {
                         PortFilter::All
@@ -2443,13 +2525,18 @@ fn build_fault_plan(
                 } else {
                     NODE_IP.to_owned()
                 };
+                let repl_port = if topo.tls_state_machine {
+                    topo.tls_port.unwrap_or(NODE_PORT)
+                } else {
+                    NODE_PORT
+                };
                 FaultAction::ValkeyAdmin {
                     target: target_ref,
                     settle_sensitive: false,
                     bind_to_current_run_id: false,
                     pipeline: vec![
                         vec!["REPLICAOF".to_owned(), "NO".to_owned(), "ONE".to_owned()],
-                        vec!["REPLICAOF".to_owned(), upstream_ip, NODE_PORT.to_string()],
+                        vec!["REPLICAOF".to_owned(), upstream_ip, repl_port.to_string()],
                     ],
                     undo_after_ms: None,
                     quiesce_undo: None,
@@ -2474,6 +2561,11 @@ fn build_fault_plan(
                         1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32)
                     };
                     let promote_ip = node_ip_for_index(promote_idx);
+                    let repl_port = if topo.tls_state_machine {
+                        topo.tls_port.unwrap_or(NODE_PORT)
+                    } else {
+                        NODE_PORT
+                    };
                     FaultAction::ValkeyAdmin {
                         target: target_ref,
                         settle_sensitive: true,
@@ -2482,7 +2574,7 @@ fn build_fault_plan(
                             "FAILOVER".to_owned(),
                             "TO".to_owned(),
                             promote_ip,
-                            NODE_PORT.to_string(),
+                            repl_port.to_string(),
                             "TIMEOUT".to_owned(),
                             "600".to_owned(),
                         ]],
@@ -2509,6 +2601,28 @@ fn build_fault_plan(
                     ]],
                     undo_after_ms: None,
                     quiesce_undo: None,
+                }
+            }
+            FaultClass::SocketIoFault => {
+                let mode = *rng_choose(
+                    rng,
+                    &[
+                        SocketIoFaultMode::ShortWrite,
+                        SocketIoFaultMode::Eagain,
+                        SocketIoFaultMode::Econnreset,
+                        SocketIoFaultMode::Epipe,
+                    ],
+                );
+                let every_n = rng_range_u64(rng, 2, 6) as u32;
+                let short_bytes = (mode == SocketIoFaultMode::ShortWrite)
+                    .then(|| rng_range_u64(rng, 7, 128) as u32);
+                let duration_ms = rng_range_u64(rng, 400, 1200);
+                FaultAction::SocketIoFault {
+                    target: target_ref,
+                    mode,
+                    every_n,
+                    short_bytes,
+                    duration_ms,
                 }
             }
         };
@@ -2671,6 +2785,59 @@ fn build_fault_plan(
             });
             earliest_next_ms = until_ms.saturating_add(pause_ms).saturating_add(200);
         }
+    }
+
+    // M8: Exercise hot TLS certificate rotation (`CONFIG SET tls-cert-file ... tls-key-file ...`)
+    // and optional `tls-auth-clients` toggling mid-run strictly before quiesce.
+    if topo.tls_state_machine && rng_pct(rng, 65) {
+        let rot_cutoff = settle_deadline.min(non_settle_deadline);
+        let at_ms = rng_range_u64(
+            rng,
+            fault_start.saturating_add(200).min(rot_cutoff),
+            rot_cutoff
+                .saturating_sub(200)
+                .max(fault_start)
+                .min(rot_cutoff),
+        );
+        let target = if is_multi {
+            FaultNodeRef::CurrentRole {
+                role: InitialRole::Primary,
+            }
+        } else {
+            FaultNodeRef::Node {
+                node_id: NODE_ID.to_owned(),
+            }
+        };
+        let mut cmd = vec![
+            "CONFIG".to_owned(),
+            "SET".to_owned(),
+            "tls-cert-file".to_owned(),
+            "suites/certs/server2.crt".to_owned(),
+            "tls-key-file".to_owned(),
+            "suites/certs/server2.key".to_owned(),
+        ];
+        if rng_pct(rng, 40) {
+            cmd.push("tls-auth-clients".to_owned());
+            cmd.push(if rng_pct(rng, 50) { "yes" } else { "optional" }.to_owned());
+        }
+        atoms.push(FaultAtom {
+            id: (atoms.len() + 1) as u32,
+            rng_seed: rng_nonzero_u64(rng),
+            trigger: AtomTrigger::Time { at_ms },
+            window: AtomWindow {
+                after_ms: at_ms.saturating_sub(100).max(fault_start),
+                until_ms: at_ms.saturating_add(150).min(rot_cutoff).max(at_ms),
+                delay_ms: 0,
+            },
+            action: FaultAction::ValkeyAdmin {
+                target,
+                settle_sensitive: false,
+                bind_to_current_run_id: false,
+                pipeline: vec![cmd],
+                undo_after_ms: None,
+                quiesce_undo: None,
+            },
+        });
     }
 
     let mut active_fault_classes: Vec<FaultClass> = chosen_set.into_iter().collect();
@@ -3173,6 +3340,15 @@ fn build_workload_spec(
             max_bytes: 32,
         },
     );
+    if topo.tls_state_machine {
+        value_generators.insert(
+            "v_tls_large".to_owned(),
+            ValueGenSpec::TaggedAscii {
+                min_bytes: 6144,
+                max_bytes: 16384,
+            },
+        );
+    }
     if topo.encoding_churn
         || topo.activedefrag
         || topo.hash_field_expiry
@@ -7423,6 +7599,35 @@ fn build_workload_spec(
         ]);
     }
 
+    if topo.tls_state_machine {
+        templates.push(single_tpl(
+            "tls_set_large",
+            true,
+            true,
+            vec![lit("SET"), key_expr("ks_str"), val_expr("v_tls_large")],
+        ));
+        templates.push(single_tpl(
+            "tls_eval_set",
+            true,
+            false,
+            vec![
+                lit("EVAL"),
+                lit("return server.call('SET', KEYS[1], ARGV[1])"),
+                lit("1"),
+                key_expr("ks_str"),
+                val_expr("v_medium"),
+            ],
+        ));
+        writer_weights.push(TemplateWeight {
+            template_id: "tls_set_large".to_owned(),
+            weight: 16,
+        });
+        writer_weights.push(TemplateWeight {
+            template_id: "tls_eval_set".to_owned(),
+            weight: 10,
+        });
+    }
+
     // Append any profile-declared extra command templates.
     let mut existing_ids: BTreeSet<String> = templates.iter().map(|t| t.id.clone()).collect();
     for extra in &opts.profile.extra_command_templates {
@@ -7456,6 +7661,12 @@ fn build_workload_spec(
     let writer_disconnect = if churn_active {
         AbruptDisconnectSpec {
             prob_pct: rng_range_u64(rng, 2, 5) as u8,
+            mechanism: DisconnectMechanism::CloseFin,
+            delay_after_send_us: RangeU64 { min: 0, max: 2000 },
+        }
+    } else if topo.tls_state_machine {
+        AbruptDisconnectSpec {
+            prob_pct: rng_range_u64(rng, 3, 6) as u8,
             mechanism: DisconnectMechanism::CloseFin,
             delay_after_send_us: RangeU64 { min: 0, max: 2000 },
         }
@@ -7511,6 +7722,7 @@ fn build_workload_spec(
     };
     let pool_dbs = if is_cluster { vec![0] } else { vec![0, 1] };
 
+    let pool_use_tls = topo.tls_state_machine && topo.tls_port.is_some();
     let mut worker_pools = if topo.acl_durability {
         let admin_auth = if rng_pct(rng, 50) {
             Some(WorkerAuthSpec {
@@ -7560,6 +7772,7 @@ fn build_workload_spec(
                 },
                 op_timeout_ms: None,
                 auth: admin_auth,
+                use_tls: pool_use_tls,
                 weights: acl_admin_weights,
             },
             WorkerPoolSpec {
@@ -7581,6 +7794,7 @@ fn build_workload_spec(
                     username: "rw_user".to_owned(),
                     password: "rwpass".to_owned(),
                 }),
+                use_tls: pool_use_tls,
                 weights: writer_weights,
             },
             WorkerPoolSpec {
@@ -7610,6 +7824,7 @@ fn build_workload_spec(
                     username: "ro_user".to_owned(),
                     password: "ropass".to_owned(),
                 }),
+                use_tls: pool_use_tls,
                 weights: acl_ro_weights,
             },
             WorkerPoolSpec {
@@ -7639,6 +7854,7 @@ fn build_workload_spec(
                     username: "key_user".to_owned(),
                     password: "keypass".to_owned(),
                 }),
+                use_tls: pool_use_tls,
                 weights: acl_key_weights,
             },
         ]
@@ -7668,6 +7884,7 @@ fn build_workload_spec(
                 abrupt_disconnect: writer_disconnect,
                 op_timeout_ms: None,
                 auth: None,
+                use_tls: pool_use_tls,
                 weights: writer_weights.clone(),
             },
             WorkerPoolSpec {
@@ -7696,12 +7913,17 @@ fn build_workload_spec(
                     max_depth: 4,
                 },
                 abrupt_disconnect: AbruptDisconnectSpec {
-                    prob_pct: if churn_active { 2 } else { 0 },
+                    prob_pct: if churn_active || topo.tls_state_machine {
+                        3
+                    } else {
+                        0
+                    },
                     mechanism: DisconnectMechanism::CloseFin,
                     delay_after_send_us: RangeU64 { min: 0, max: 1500 },
                 },
                 op_timeout_ms: None,
                 auth: None,
+                use_tls: pool_use_tls,
                 weights: writer_weights,
             },
             WorkerPoolSpec {
@@ -7732,6 +7954,7 @@ fn build_workload_spec(
                 },
                 op_timeout_ms: None,
                 auth: None,
+                use_tls: pool_use_tls,
                 weights: reader_weights.clone(),
             },
         ]
@@ -7769,6 +7992,7 @@ fn build_workload_spec(
             },
             op_timeout_ms: Some(4000),
             auth: None,
+            use_tls: pool_use_tls,
             weights: blocker_weights,
         });
     }
@@ -7807,6 +8031,7 @@ fn build_workload_spec(
             },
             op_timeout_ms: None,
             auth: repl_reader_auth,
+            use_tls: pool_use_tls,
             weights: reader_weights,
         });
     }
@@ -8006,6 +8231,7 @@ fn build_workload_spec(
             node_id: node_id_for_index(idx),
             ip: node_ip_for_index(idx),
             port: NODE_PORT,
+            tls_port: topo.tls_port,
             role_hint: if is_cluster {
                 if idx < 3 {
                     NodeRoleHint::Primary
@@ -8272,6 +8498,44 @@ fn build_workload_spec(
         }
     }
 
+    let (tls, tls_fault_pools) = if topo.tls_state_machine && topo.tls_port.is_some() {
+        let atk_count = rng_range_u64(rng, 2, 4) as u32;
+        (
+            Some(ClientTlsSpec {
+                ca_cert_path: "suites/certs/ca.crt".to_owned(),
+                client_cert_path: Some("suites/certs/client.crt".to_owned()),
+                client_key_path: Some("suites/certs/client.key".to_owned()),
+                server_name: None,
+            }),
+            vec![TlsFaultPoolSpec {
+                pool_id: "pool_tls_faults".to_owned(),
+                count: atk_count,
+                target: if is_multi {
+                    EndpointSelector::AllNodes
+                } else {
+                    EndpointSelector::Node {
+                        node_id: NODE_ID.to_owned(),
+                    }
+                },
+                pacing_us: RangeU64 {
+                    min: 10_000,
+                    max: 30_000,
+                },
+                modes: vec![
+                    TlsFaultKind::ImmediateFin,
+                    TlsFaultKind::PartialClientHelloFin,
+                    TlsFaultKind::PartialClientHelloStall,
+                    TlsFaultKind::CorruptRecord,
+                    TlsFaultKind::PlaintextOnTlsPort,
+                    TlsFaultKind::FatalAlertMidHandshake,
+                ],
+                stall_ms: Some(RangeU64 { min: 30, max: 150 }),
+            }],
+        )
+    } else {
+        (None, Vec::new())
+    };
+
     WorkloadSpec {
         schema_version: SCHEMA_VERSION_V1,
         seed: opts.seed,
@@ -8322,6 +8586,8 @@ fn build_workload_spec(
         command_templates: templates,
         worker_pools,
         observer_pools,
+        tls,
+        tls_fault_pools,
         explicit_worker_ops: None,
     }
 }
@@ -8367,9 +8633,14 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
                 // Chained replication (P=n1 -> R1=n2 -> R2=n3): `dst-runner` honors an explicit
                 // `replicaof` entry in `valkey_config` over `initial_primary_node`, while keeping
                 // `initial_primary_node = Some("n1")` valid under `dst-schema`.
+                let repl_port = if topo.tls_state_machine {
+                    topo.tls_port.unwrap_or(NODE_PORT)
+                } else {
+                    NODE_PORT
+                };
                 valkey_config.insert(
                     "replicaof".to_owned(),
-                    vec![format!("{} {}", node_ip_for_index(1), NODE_PORT)],
+                    vec![format!("{} {}", node_ip_for_index(1), repl_port)],
                 );
             }
             ServerNodeSpec {
@@ -8480,6 +8751,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         extended_types: topo.extended_types,
         side_effects_completeness: topo.side_effects_completeness,
         acl_durability: topo.acl_durability,
+        tls_state_machine: topo.tls_state_machine,
     };
 
     Ok(GeneratedRun {

@@ -15,6 +15,10 @@ use crate::eval::{
     eval_argv, eval_dump_restore, eval_multi_exec, format_preload_key, EvalContext, WorkerRng,
 };
 use crate::monitor::parse_monitor_line;
+use crate::tls::{
+    build_client_hello_template, build_tls_client_config, resolve_server_name, TlsConnSpec,
+};
+use crate::tls_faults::TlsFaultRunner;
 use dst_schema::{
     ByteStr, ClientDirectiveSpec, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
     ClientTrackingMode, DirectorTraceRecord, EndpointSelector, ExplicitOpStep, FaultSchedule,
@@ -29,6 +33,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Shadow v3.3.0 default clock origin (`2000-01-01T00:00:00Z`) in nanoseconds,
@@ -171,7 +176,9 @@ fn parse_redirect(val: &ByteStr, nodes: &[NodeRuntime]) -> Option<(u16, usize)> 
     let _code = parts.next()?;
     let slot = parts.next()?.parse::<u16>().ok().filter(|&s| s < 16384)?;
     let addr: SocketAddr = parts.next()?.parse().ok()?;
-    let idx = nodes.iter().position(|n| n.addr == addr)?;
+    let idx = nodes
+        .iter()
+        .position(|n| n.addr == addr || n.tls_addr == Some(addr))?;
     Some((slot, idx))
 }
 
@@ -384,6 +391,7 @@ impl TraceWriters {
 struct NodeRuntime {
     spec: ClientNodeEndpoint,
     addr: SocketAddr,
+    tls_addr: Option<SocketAddr>,
     observed_role: NodeRoleHint,
     cluster_node_id: Option<String>,
 }
@@ -473,8 +481,21 @@ struct ConnQueue {
 
 impl ConnQueue {
     fn new(addr: SocketAddr, hs: HandshakeConfig, touched: bool) -> Self {
+        Self::new_with_tls(addr, hs, None, touched)
+    }
+
+    fn new_with_tls(
+        addr: SocketAddr,
+        hs: HandshakeConfig,
+        tls: Option<TlsConnSpec>,
+        touched: bool,
+    ) -> Self {
+        let mut conn = RespConn::new(addr, hs);
+        if let Some(spec) = tls {
+            conn = conn.with_tls(spec);
+        }
         Self {
-            conn: RespConn::new(addr, hs),
+            conn,
             pending: VecDeque::new(),
             abrupt_close_at_us: None,
             touched,
@@ -1326,6 +1347,7 @@ enum PollEntry {
     Bootstrap { node_idx: usize },
     Preload { node_idx: usize },
     Admin { task_id: u64 },
+    TlsAttacker { idx: usize },
     SimDiskSub,
 }
 
@@ -1347,6 +1369,7 @@ struct Engine {
     preload: PreloadState,
     workers: Vec<WorkerState>,
     observers: Vec<ObserverInstance>,
+    tls_faults: TlsFaultRunner,
     admin_tasks: Vec<AdminTask>,
     pending_new_admins: Vec<NewAdminReq>,
     pending_directives: Vec<ClientDirectiveSpec>,
@@ -1356,6 +1379,7 @@ struct Engine {
     connect_timeout_us: u64,
     op_timeout_us: u64,
     start_us: u64,
+    tls_fault_stop_us: u64,
     drain_start_us: u64,
     stop_time_us: u64,
 }
@@ -1406,6 +1430,7 @@ impl Engine {
             nodes.push(NodeRuntime {
                 spec: ep.clone(),
                 addr: SocketAddr::new(ip, ep.port),
+                tls_addr: ep.tls_port.map(|tp| SocketAddr::new(ip, tp)),
                 observed_role: ep.role_hint,
                 cluster_node_id: None,
             });
@@ -1476,7 +1501,18 @@ impl Engine {
             .map(|(i, t)| (t.id.clone(), i))
             .collect();
 
-        let workers = Self::build_workers(&wl, &nodes)?;
+        let tls_cfg = match &wl.tls {
+            Some(spec) => Some(build_tls_client_config(spec, cfg.workload_path.parent())?),
+            None => None,
+        };
+        let workers = Self::build_workers(&wl, &nodes, tls_cfg.as_ref())?;
+        let node_tls_addrs: Vec<Option<SocketAddr>> = nodes.iter().map(|n| n.tls_addr).collect();
+        let client_hello = if wl.tls_fault_pools.is_empty() {
+            Vec::new()
+        } else {
+            build_client_hello_template(tls_cfg.as_ref())?
+        };
+        let tls_faults = TlsFaultRunner::new(&wl, &node_tls_addrs, client_hello);
         let mut next_aux_wid = workers
             .iter()
             .map(|w| w.worker_id)
@@ -1487,17 +1523,27 @@ impl Engine {
         let observers = Self::build_observers(&wl, &nodes, &mut next_aux_wid);
         let bootstrap = Self::build_bootstrap(&wl, &nodes, clock.now_us());
         let preload = Self::build_preload(&wl, &nodes, preload_wid)?;
+        let drain_start_us = wl
+            .timing
+            .stop_time_ms
+            .saturating_sub(wl.timing.drain_lead_ms)
+            .saturating_mul(1_000);
+        let tls_fault_stop_us = if wl.timing.no_quiesce {
+            drain_start_us
+        } else {
+            wl.timing
+                .fault_stop_ms
+                .saturating_mul(1_000)
+                .min(drain_start_us)
+        };
 
         Ok(Self {
             op_timeout_us: wl.timing.op_timeout_ms.max(1).saturating_mul(1_000),
             connect_timeout_us: wl.timing.op_timeout_ms.max(50).saturating_mul(1_000),
             start_us: wl.timing.start_ms.saturating_mul(1_000),
+            tls_fault_stop_us,
             stop_time_us: wl.timing.stop_time_ms.saturating_mul(1_000),
-            drain_start_us: wl
-                .timing
-                .stop_time_ms
-                .saturating_sub(wl.timing.drain_lead_ms)
-                .saturating_mul(1_000),
+            drain_start_us,
             wl,
             nodes,
             extra_admin_addrs,
@@ -1515,6 +1561,7 @@ impl Engine {
             preload,
             workers,
             observers,
+            tls_faults,
             admin_tasks: Vec::new(),
             pending_new_admins: Vec::new(),
             pending_directives: Vec::new(),
@@ -1524,7 +1571,11 @@ impl Engine {
         })
     }
 
-    fn build_workers(wl: &WorkloadSpec, nodes: &[NodeRuntime]) -> Result<Vec<WorkerState>, String> {
+    fn build_workers(
+        wl: &WorkloadSpec,
+        nodes: &[NodeRuntime],
+        tls_cfg: Option<&Arc<rustls::ClientConfig>>,
+    ) -> Result<Vec<WorkerState>, String> {
         let make_hs = |protocol, tracking, role_hint, auth| HandshakeConfig {
             protocol,
             tracking,
@@ -1575,28 +1626,50 @@ impl Engine {
         let mut wid = 0u32;
         for (pool_idx, pool) in wl.worker_pools.iter().enumerate() {
             for _ in 0..pool.count {
-                let node_conns = nodes
-                    .iter()
-                    .map(|n| {
-                        let touched = match &pool.target {
-                            WorkerTargetPolicy::FixedNode { node_id } => n.spec.node_id == *node_id,
-                            WorkerTargetPolicy::Role { role } => n.spec.role_hint == *role,
-                            WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => {
-                                seed_nodes.is_empty() || seed_nodes.contains(&n.spec.node_id)
-                            }
-                        };
-                        ConnQueue::new(
-                            n.addr,
-                            make_hs(
-                                pool.protocol,
-                                pool.tracking,
-                                n.spec.role_hint,
-                                pool.auth.clone(),
-                            ),
-                            touched,
-                        )
-                    })
-                    .collect();
+                let mut node_conns = Vec::with_capacity(nodes.len());
+                for n in nodes {
+                    let touched = match &pool.target {
+                        WorkerTargetPolicy::FixedNode { node_id } => n.spec.node_id == *node_id,
+                        WorkerTargetPolicy::Role { role } => n.spec.role_hint == *role,
+                        WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => {
+                            seed_nodes.is_empty() || seed_nodes.contains(&n.spec.node_id)
+                        }
+                    };
+                    let (addr, tls_spec) = if pool.use_tls {
+                        if let (Some(tls_addr), Some(cfg), Some(spec)) =
+                            (n.tls_addr, tls_cfg, wl.tls.as_ref())
+                        {
+                            let sni = resolve_server_name(spec, tls_addr)?;
+                            (
+                                tls_addr,
+                                Some(TlsConnSpec {
+                                    config: Arc::clone(cfg),
+                                    server_name: sni,
+                                }),
+                            )
+                        } else if touched {
+                            return Err(format!(
+                                "worker_pool `{}` use_tls=true requires workload.tls and tls_port on node `{}`",
+                                pool.pool_id, n.spec.node_id
+                            ));
+                        } else {
+                            (n.addr, None)
+                        }
+                    } else {
+                        (n.addr, None)
+                    };
+                    node_conns.push(ConnQueue::new_with_tls(
+                        addr,
+                        make_hs(
+                            pool.protocol,
+                            pool.tracking,
+                            n.spec.role_hint,
+                            pool.auth.clone(),
+                        ),
+                        tls_spec,
+                        touched,
+                    ));
+                }
                 workers.push(WorkerState {
                     worker_id: wid,
                     tracking: pool.tracking,
@@ -1906,12 +1979,22 @@ impl Engine {
             self.step_preload(tick_us);
             self.step_observers(tick_us);
             self.step_workers(tick_us)?;
+            let tls_active = self.is_tls_fault_active(tick_us);
+            self.tls_faults
+                .step(tick_us, tls_active, self.tls_fault_stop_us);
             self.step_admins(tick_us);
             self.with_director(tick_us, |dir, env| dir.on_tick(env));
         }
 
         self.clean_shutdown();
         Ok(())
+    }
+
+    fn is_tls_fault_active(&self, now_us: u64) -> bool {
+        matches!(self.bootstrap.phase, BootstrapPhase::Done)
+            && self.preload.done
+            && now_us >= self.start_us
+            && now_us < self.tls_fault_stop_us
     }
 
     fn compute_poll_timeout_ms(&self, now_us: u64) -> i32 {
@@ -1946,6 +2029,12 @@ impl Engine {
                     }
                 }
             }
+        }
+        if let Some(t) = self
+            .tls_faults
+            .earliest_wakeup_us(self.is_tls_fault_active(now_us))
+        {
+            earliest = earliest.min(t);
         }
         if earliest <= now_us {
             return 1;
@@ -1998,6 +2087,9 @@ impl Engine {
                 },
             );
         }
+        for (idx, fd, events) in self.tls_faults.poll_events() {
+            push(Some((fd, events)), PollEntry::TlsAttacker { idx });
+        }
         if let Some(sub) = &self.simdisk_sub {
             push(sub.poll_events(), PollEntry::SimDiskSub);
         }
@@ -2005,6 +2097,7 @@ impl Engine {
     }
 
     fn dispatch_poll_events(&mut self, pfds: &[libc::pollfd], entries: &[PollEntry], tick_us: u64) {
+        let tls_active = self.is_tls_fault_active(tick_us);
         for (pfd, entry) in pfds.iter().zip(entries.iter()) {
             let rev = pfd.revents;
             if rev == 0 {
@@ -2026,6 +2119,15 @@ impl Engine {
                     if let Some(idx) = self.admin_tasks.iter().position(|t| t.task_id == task_id) {
                         self.handle_admin_io(idx, rev, tick_us);
                     }
+                }
+                PollEntry::TlsAttacker { idx } => {
+                    self.tls_faults.handle_io(
+                        idx,
+                        rev,
+                        tick_us,
+                        tls_active,
+                        self.tls_fault_stop_us,
+                    );
                 }
                 PollEntry::SimDiskSub => self.handle_simdisk_sub_io(rev, tick_us),
             }
@@ -4345,6 +4447,7 @@ impl Engine {
 
     fn clean_shutdown(&mut self) {
         let end_us = self.clock.now_us();
+        self.tls_faults.close_all();
         for w_idx in 0..self.workers.len() {
             for n_idx in 0..self.workers[w_idx].node_conns.len() {
                 self.close_worker_conn(w_idx, n_idx, end_us, "sim_end");
@@ -4675,9 +4778,11 @@ mod tests {
                 node_id: id.to_owned(),
                 ip: ip.to_owned(),
                 port,
+                tls_port: None,
                 role_hint: NodeRoleHint::ClusterMember,
             },
             addr: format!("{ip}:{port}").parse().expect("valid addr"),
+            tls_addr: None,
             observed_role: NodeRoleHint::ClusterMember,
             cluster_node_id: cluster_id.map(str::to_owned),
         }

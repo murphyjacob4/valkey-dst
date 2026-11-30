@@ -96,6 +96,7 @@ fn target_node_ref_mut(action: &mut FaultAction) -> Option<&mut FaultNodeRef> {
         | FaultAction::ProcessPause { target, .. }
         | FaultAction::ClockJump { target, .. }
         | FaultAction::ClockSkew { target, .. }
+        | FaultAction::SocketIoFault { target, .. }
         | FaultAction::ValkeyAdmin { target, .. } => Some(target),
         FaultAction::NetworkPartition { .. } | FaultAction::ClientDirective { .. } => None,
     }
@@ -842,6 +843,24 @@ fn phase_b_shrink_params<E: CandidateEvaluator>(
                 let new_dur = shrink_u64_param(duration_ms, 1, session, |sess, val| {
                     let mut s = best_schedule.clone();
                     if let FaultAction::ClockSkew { duration_ms: d, .. } = &mut s.atoms[idx].action
+                    {
+                        *d = val;
+                    }
+                    let matched = sess.evaluate_single(best_workload, &s)?;
+                    if matched {
+                        *best_schedule = s;
+                    }
+                    Ok(matched)
+                })?;
+                if new_dur < duration_ms {
+                    param_shrinks += 1;
+                }
+            }
+            FaultAction::SocketIoFault { duration_ms, .. } => {
+                let new_dur = shrink_u64_param(duration_ms, 1, session, |sess, val| {
+                    let mut s = best_schedule.clone();
+                    if let FaultAction::SocketIoFault { duration_ms: d, .. } =
+                        &mut s.atoms[idx].action
                     {
                         *d = val;
                     }

@@ -50,6 +50,7 @@ fn cluster_run_skeleton(dir: &Path, node_ids: &[&str]) {
             node_id: nid.to_owned(),
             ip: ip.clone(),
             port: 6379,
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         });
         let mut cfg = BTreeMap::new();
@@ -118,6 +119,8 @@ fn cluster_run_skeleton(dir: &Path, node_ids: &[&str]) {
         command_templates: vec![],
         worker_pools: vec![],
         observer_pools: vec![],
+        tls: None,
+        tls_fault_pools: vec![],
         explicit_worker_ops: Some(vec![ExplicitWorkerScript {
             worker_id: 0,
             target_node: node_ids[0].to_owned(),

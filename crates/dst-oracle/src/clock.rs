@@ -174,7 +174,10 @@ impl NodeClockModel {
                         pauses.push((start_us.min(ev.t_us), ev.t_us));
                     }
                 }
-                SimFaultsEventKind::PartitionApply | SimFaultsEventKind::PartitionHeal => {}
+                SimFaultsEventKind::PartitionApply
+                | SimFaultsEventKind::PartitionHeal
+                | SimFaultsEventKind::FdCloseWhileInEpoll
+                | SimFaultsEventKind::FdEpollSummary => {}
             }
         }
 
@@ -510,6 +513,13 @@ mod tests {
             port: None,
             mode: None,
             direction: None,
+            fd: None,
+            open_accepted_tcp_fds: None,
+            open_connect_tcp_fds: None,
+            epoll_registered_fds: None,
+            total_accepts: None,
+            total_closes: None,
+            close_while_in_epoll_count: None,
         }
     }
 

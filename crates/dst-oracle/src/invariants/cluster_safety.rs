@@ -1903,8 +1903,19 @@ impl Invariant for ClusterReadMonotonicity {
                         let can_linearize_with_or_after_w = u2.invoke_us <= r.complete_us
                             && u2.eu_t_us <= r.complete_us
                             && (u2.eu_t_us >= w.invoke_us || u2.op_end_us >= w.invoke_us);
-                        if can_linearize_with_or_after_w && !allowed.contains(&u2.val_after) {
-                            allowed.push(u2.val_after.clone());
+                        if can_linearize_with_or_after_w {
+                            if !allowed.contains(&u2.val_after) {
+                                allowed.push(u2.val_after.clone());
+                            }
+                            if (u2.expire_at_ms.is_some_and(|e| e <= wall_limit)
+                                || super::replication_safety::is_all_fields_expired_hash(
+                                    &u2.val_after,
+                                    wall_limit,
+                                ))
+                                && !allowed.contains(&None)
+                            {
+                                allowed.push(None);
+                            }
                         }
                     }
 
@@ -2005,8 +2016,19 @@ impl Invariant for ClusterReadMonotonicity {
                         let can_linearize_after_r1 = u2.invoke_us <= r2.complete_us
                             && u2.eu_t_us <= r2.complete_us
                             && (u2.eu_t_us >= r1.invoke_us || u2.op_end_us >= r1.invoke_us);
-                        if can_linearize_after_r1 && !allowed.contains(&u2.val_after) {
-                            allowed.push(u2.val_after.clone());
+                        if can_linearize_after_r1 {
+                            if !allowed.contains(&u2.val_after) {
+                                allowed.push(u2.val_after.clone());
+                            }
+                            if (u2.expire_at_ms.is_some_and(|e| e <= wall_limit)
+                                || super::replication_safety::is_all_fields_expired_hash(
+                                    &u2.val_after,
+                                    wall_limit,
+                                ))
+                                && !allowed.contains(&None)
+                            {
+                                allowed.push(None);
+                            }
                         }
                     }
 

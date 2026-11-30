@@ -9,8 +9,8 @@
 use crate::determinism::{hash_run_tree, RunTreeDigest};
 use crate::paths::{RunnerPaths, ValidatedShadowBins};
 use crate::shadow_yaml::{
-    configured_aclfile, render_shadow_yaml, render_valkey_conf_for_topology, ShadowRunSpec,
-    DEFAULT_INITIAL_ACLFILE_CONTENT,
+    configured_aclfile, render_shadow_yaml, render_valkey_conf_for_topology,
+    resolve_tls_paths_for_staging, ShadowRunSpec, DEFAULT_INITIAL_ACLFILE_CONTENT,
 };
 use crate::sometimes::{evaluate_run_observations, RunSometimesInput, StoredOracleReport};
 use dst_minimise::{CandidateEvaluator, EvalOutcome};
@@ -132,7 +132,7 @@ pub fn execute_shadow_run(
     let scratch = create_scratch_dir()?;
     let work_root = scratch.path();
 
-    stage_run_dir(work_root, bins, req)?;
+    stage_run_dir(work_root, paths, bins, req)?;
 
     let wait_res = run_shadow_process(bins, work_root, req.timeout)?;
 
@@ -407,16 +407,21 @@ fn extract_run_telemetry(
 
 fn stage_run_dir(
     work_root: &Path,
+    paths: &RunnerPaths,
     bins: &ValidatedShadowBins,
     req: &RunRequest,
 ) -> Result<(), String> {
+    let dst_root = paths.suites_dir.parent().unwrap_or(&paths.repo_root);
+    let (staged_workload, staged_schedule) =
+        resolve_tls_paths_for_staging(&req.workload, &req.schedule, dst_root);
+
     for sub in ["snapshots", "ctl", "conf"] {
         let dir = work_root.join(sub);
         fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create `{}`: {e}", dir.display()))?;
     }
 
-    for node in &req.schedule.topology.nodes {
+    for node in &staged_schedule.topology.nodes {
         for sub in ["traces", "data", "scratch"] {
             let dir = work_root.join(sub).join(&node.node_id);
             fs::create_dir_all(&dir)
@@ -437,7 +442,7 @@ fn stage_run_dir(
                 .map_err(|e| format!("failed to seed `{}`: {e}", acl_path.display()))?;
         }
         let conf_text =
-            render_valkey_conf_for_topology(node, &req.schedule.topology.nodes, &data_dir);
+            render_valkey_conf_for_topology(node, &staged_schedule.topology.nodes, &data_dir);
         let conf_path = work_root
             .join("conf")
             .join(format!("{}.conf", node.node_id));
@@ -445,11 +450,11 @@ fn stage_run_dir(
             .map_err(|e| format!("failed to write `{}`: {e}", conf_path.display()))?;
     }
 
-    write_pretty_json(&work_root.join("workload.json"), &req.workload)?;
-    write_pretty_json(&work_root.join("fault_schedule.json"), &req.schedule)?;
+    write_pretty_json(&work_root.join("workload.json"), &staged_workload)?;
+    write_pretty_json(&work_root.join("fault_schedule.json"), &staged_schedule)?;
 
     let shadow_spec = ShadowRunSpec::from_validated_bins(
-        req.schedule.clone(),
+        staged_schedule,
         work_root.to_path_buf(),
         bins,
         req.planted_bug.clone(),

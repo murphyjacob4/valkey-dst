@@ -909,6 +909,7 @@ mod tests {
             node_id: "n1".into(),
             ip: "11.0.0.1".into(),
             port: 6379,
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }];
         let mut s_nodes = vec![ServerNodeSpec {
@@ -929,6 +930,7 @@ mod tests {
                 node_id: "n2".into(),
                 ip: "11.0.0.2".into(),
                 port: 6379,
+                tls_port: None,
                 role_hint: NodeRoleHint::Replica,
             });
             s_nodes.push(ServerNodeSpec {
@@ -1040,12 +1042,15 @@ mod tests {
                     delay_after_send_us: RangeU64 { min: 0, max: 0 },
                 },
                 op_timeout_ms: None,
+                use_tls: false,
                 weights: vec![TemplateWeight {
                     template_id: "set_k".into(),
                     weight: 1,
                 }],
             }],
             observer_pools: vec![],
+            tls: None,
+            tls_fault_pools: vec![],
             explicit_worker_ops: None,
         };
 
@@ -1627,6 +1632,13 @@ mod tests {
                 port: None,
                 mode: None,
                 direction: None,
+                fd: None,
+                open_accepted_tcp_fds: None,
+                open_connect_tcp_fds: None,
+                epoll_registered_fds: None,
+                total_accepts: None,
+                total_closes: None,
+                close_while_in_epoll_count: None,
             }],
         );
 

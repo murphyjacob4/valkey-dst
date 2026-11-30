@@ -57,6 +57,7 @@ fn make_base_workload(fault_stop_ms: u64, stop_time_ms: u64) -> WorkloadSpec {
             node_id: "n1".to_owned(),
             ip: "11.0.0.1".to_owned(),
             port: 6379,
+            tls_port: None,
             role_hint: NodeRoleHint::Primary,
         }],
         bootstrap: BootstrapSpec {
@@ -116,6 +117,8 @@ fn make_base_workload(fault_stop_ms: u64, stop_time_ms: u64) -> WorkloadSpec {
         }],
         worker_pools: vec![make_worker_pool("w0", 2)],
         observer_pools: Vec::new(),
+        tls: None,
+        tls_fault_pools: Vec::new(),
         explicit_worker_ops: None,
     }
 }
@@ -147,6 +150,7 @@ fn make_worker_pool(pool_id: &str, count: u32) -> WorkerPoolSpec {
         },
         op_timeout_ms: None,
         auth: None,
+        use_tls: false,
         weights: vec![TemplateWeight {
             template_id: "set_kv".to_owned(),
             weight: 10,

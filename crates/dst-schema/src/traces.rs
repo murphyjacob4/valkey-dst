@@ -247,6 +247,19 @@ pub enum LifecycleEvent {
         use_bio: bool,
         do_fsync: bool,
     },
+    #[serde(rename = "eventloop_state")]
+    EventLoopState {
+        ae_registered_fds: u32,
+        ae_high_priority_fds: u32,
+        ae_maxfd: i32,
+        ae_poll_wakeups: u64,
+        clients_count: u32,
+        clients_to_close: u32,
+        clients_pending_read: u32,
+        clients_pending_write: u32,
+        blocked_clients: u32,
+        tls_pending_list_len: u32,
+    },
 }
 
 impl Serialize for NodeTraceRecord {
@@ -408,6 +421,30 @@ impl Serialize for NodeTraceRecord {
                         map.serialize_entry("exporting_slots", exporting_slots)?;
                         map.serialize_entry("use_bio", use_bio)?;
                         map.serialize_entry("do_fsync", do_fsync)?;
+                    }
+                    LifecycleEvent::EventLoopState {
+                        ae_registered_fds,
+                        ae_high_priority_fds,
+                        ae_maxfd,
+                        ae_poll_wakeups,
+                        clients_count,
+                        clients_to_close,
+                        clients_pending_read,
+                        clients_pending_write,
+                        blocked_clients,
+                        tls_pending_list_len,
+                    } => {
+                        map.serialize_entry("event", "eventloop_state")?;
+                        map.serialize_entry("ae_registered_fds", ae_registered_fds)?;
+                        map.serialize_entry("ae_high_priority_fds", ae_high_priority_fds)?;
+                        map.serialize_entry("ae_maxfd", ae_maxfd)?;
+                        map.serialize_entry("ae_poll_wakeups", ae_poll_wakeups)?;
+                        map.serialize_entry("clients_count", clients_count)?;
+                        map.serialize_entry("clients_to_close", clients_to_close)?;
+                        map.serialize_entry("clients_pending_read", clients_pending_read)?;
+                        map.serialize_entry("clients_pending_write", clients_pending_write)?;
+                        map.serialize_entry("blocked_clients", blocked_clients)?;
+                        map.serialize_entry("tls_pending_list_len", tls_pending_list_len)?;
                     }
                 }
             }
@@ -910,6 +947,20 @@ pub struct SimFaultsTraceRecord {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_accepted_tcp_fds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_connect_tcp_fds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoll_registered_fds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_accepts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_closes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_while_in_epoll_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,6 +973,8 @@ pub enum SimFaultsEventKind {
     PauseExit,
     PartitionApply,
     PartitionHeal,
+    FdCloseWhileInEpoll,
+    FdEpollSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

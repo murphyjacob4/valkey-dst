@@ -47,6 +47,7 @@ fn fault_class_label(fc: FaultClass) -> &'static str {
         FaultClass::ForceFullresync => "force_fullresync",
         FaultClass::RolePromotion => "role_promotion",
         FaultClass::SlotMigration => "slot_migration",
+        FaultClass::SocketIoFault => "socket_io_fault",
     }
 }
 
