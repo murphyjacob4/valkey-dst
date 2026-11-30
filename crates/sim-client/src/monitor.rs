@@ -255,4 +255,48 @@ mod tests {
         assert_eq!(f4.client_addr, "[::1]:1234");
         assert_eq!(f4.argv, vec![ByteStr::from("GET"), ByteStr::from("k:0")]);
     }
+
+    /// Reference implementation of Valkey's `sdscatrepr()` (`src/sds.c:944`) to verify
+    /// 100% byte-identical round-trip across all 256 byte values and adversarial sequences.
+    fn ref_sdscatrepr(input: &[u8]) -> Vec<u8> {
+        let mut out = vec![b'"'];
+        for &b in input {
+            if (0x20..=0x7e).contains(&b) && b != b'\\' && b != b'"' {
+                out.push(b);
+            } else {
+                match b {
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    b'"' => out.extend_from_slice(b"\\\""),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\r' => out.extend_from_slice(b"\\r"),
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    0x07 => out.extend_from_slice(b"\\a"),
+                    0x08 => out.extend_from_slice(b"\\b"),
+                    other => out.extend_from_slice(format!("\\x{other:02x}").as_bytes()),
+                }
+            }
+        }
+        out.push(b'"');
+        out
+    }
+
+    #[test]
+    fn parse_monitor_line_roundtrips_all_256_bytes_and_hostile_escapes() {
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let hostile: &[&[u8]] = &[
+            b"",
+            b"\x00\r\n$3\r\n*2\r\n\"\\\\x00\x80\xfe\xff",
+            &all_bytes,
+            b"\\x00\\n\\r\\t\\a\\b\"'",
+        ];
+        for &payload in hostile {
+            let mut line = br#"946684805.017000 [0 127.0.0.1:5000] "SET" "bin:k" "#.to_vec();
+            line.extend_from_slice(&ref_sdscatrepr(payload));
+            let parsed = parse_monitor_line(&line).expect("parse binary monitor line");
+            assert_eq!(parsed.argv.len(), 3);
+            assert_eq!(parsed.argv[0], "SET");
+            assert_eq!(parsed.argv[1], "bin:k");
+            assert_eq!(parsed.argv[2].as_bytes(), payload);
+        }
+    }
 }

@@ -47,6 +47,7 @@ fn identical_seed_produces_byte_identical_json() {
         "acl_durability",
         "tls_state_machine",
         "dynamic_tx_lua",
+        "adversarial_load",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -58,6 +59,7 @@ fn identical_seed_produces_byte_identical_json() {
         "replication_acl_durability",
         "replication_tls_state_machine",
         "replication_dynamic_tx_lua",
+        "replication_adversarial_load",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -455,6 +457,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "acl_durability",
         "tls_state_machine",
         "dynamic_tx_lua",
+        "adversarial_load",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -466,6 +469,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "replication_acl_durability",
         "replication_tls_state_machine",
         "replication_dynamic_tx_lua",
+        "replication_adversarial_load",
     ] {
         assert!(
             loaded_profiles.contains(required),
@@ -4867,5 +4871,259 @@ fn l1_dynamic_tx_lua_profiles_and_pairwise_matrix() {
             .worker_pools
             .iter()
             .all(|p| p.dynamic_multi.is_none() && p.dynamic_eval.is_none()));
+    }
+}
+
+#[test]
+fn l2_adversarial_load_profiles_and_pairwise_matrix() {
+    let root = suites_root();
+    let standalone_prof = load_profile_from_file(&root.join("profiles/adversarial_load.json"))
+        .expect("load adversarial_load.json");
+    let repl_prof =
+        load_profile_from_file(&root.join("profiles/replication_adversarial_load.json"))
+            .expect("load replication_adversarial_load.json");
+    assert_eq!(
+        standalone_prof,
+        builtin_profile("adversarial_load").expect("builtin adversarial_load")
+    );
+    assert_eq!(
+        repl_prof,
+        builtin_profile("replication_adversarial_load")
+            .expect("builtin replication_adversarial_load")
+    );
+    assert!(standalone_prof.adversarial_load);
+    assert!(repl_prof.adversarial_load);
+
+    // 1. Standalone adversarial_load across 64 seeds: binary & LargeBulk generators,
+    //    256..=384 ks_rehash keys, activedefrag, maxmemory >= 16mb or 0, ~50%
+    //    client-output-buffer-limit, ~35% TLS, 16..=24 worker burst fan-in with deep
+    //    12..=24 traffic_phases, wire_framing, dynamic_multi + dynamic_eval, slow_reader,
+    //    stateful_workflow, and 100% pairwise matrix coverage.
+    let mut standalone_tls_hits = 0usize;
+    let mut standalone_obuf_hits = 0usize;
+    let mut fanin_counts: BTreeSet<u32> = BTreeSet::new();
+    for seed in 1u64..=64 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: standalone_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("adversarial_load seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair adversarial_load");
+        assert!(run.coverage.adversarial_load);
+        assert!(run.coverage.dynamic_tx_lua);
+        assert!(run.coverage.activedefrag);
+        assert!(run.coverage.encoding_churn);
+
+        // Value generators v_bin (0..=64) and v_huge (65_536..=131_072).
+        assert_eq!(
+            run.workload.value_generators.get("v_bin"),
+            Some(&dst_schema::ValueGenSpec::Binary {
+                min_bytes: 0,
+                max_bytes: 64
+            })
+        );
+        assert_eq!(
+            run.workload.value_generators.get("v_huge"),
+            Some(&dst_schema::ValueGenSpec::LargeBulk {
+                min_bytes: 65_536,
+                max_bytes: 131_072
+            })
+        );
+
+        // Rehash keyspace 256..=384 keys.
+        let ks_rehash = run
+            .workload
+            .keyspaces
+            .iter()
+            .find(|k| k.id == "ks_rehash")
+            .expect("ks_rehash keyspace");
+        assert!(
+            (256..=384).contains(&ks_rehash.count),
+            "ks_rehash count {} out of 256..=384",
+            ks_rehash.count
+        );
+
+        // maxmemory must be "0" or >= 16mb so 128KB values never OOM-starve startup.
+        let n1 = &run.schedule.topology.nodes[0];
+        let mm = n1
+            .valkey_config
+            .get("maxmemory")
+            .and_then(|v| v.last())
+            .map(String::as_str)
+            .expect("maxmemory configured");
+        assert!(
+            mm == "0" || mm == "16mb",
+            "adversarial_load seed={seed} unexpected maxmemory={mm}"
+        );
+
+        if n1
+            .valkey_config
+            .get("client-output-buffer-limit")
+            .is_some_and(|v| v.iter().any(|s| s == "normal 256kb 128kb 1"))
+        {
+            standalone_obuf_hits += 1;
+        }
+        if run.workload.tls.is_some() {
+            standalone_tls_hits += 1;
+            assert!(n1.valkey_config.contains_key("tls-port"));
+            assert!(run.workload.nodes[0].tls_port.is_some());
+            assert!(run.workload.worker_pools.iter().all(|p| p.use_tls));
+        } else {
+            assert!(!n1.valkey_config.contains_key("tls-port"));
+            assert!(run.workload.nodes[0].tls_port.is_none());
+            assert!(run.workload.worker_pools.iter().all(|p| !p.use_tls));
+        }
+
+        // Burst fan-in pool: 16..=24 workers, deep 12..=24 traffic_phases, wire_framing,
+        // dynamic_multi + dynamic_eval.
+        let burst = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_burst_fanin")
+            .expect("pool_burst_fanin");
+        assert!((16..=24).contains(&burst.count));
+        fanin_counts.insert(burst.count);
+        assert!(burst.wire_framing.is_some());
+        assert!(burst.dynamic_multi.is_some() && burst.dynamic_eval.is_some());
+        assert!(burst.traffic_phases.len() >= 4);
+        assert!(burst
+            .traffic_phases
+            .iter()
+            .any(|tp| tp.pipeline.prob_pct > 0 && tp.pipeline.max_depth >= 20));
+
+        // Slow-reader pool + stateful workflow pool.
+        let slow = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_slow_reader")
+            .expect("pool_slow_reader");
+        assert!(slow.slow_reader.is_some());
+        assert!(slow
+            .weights
+            .iter()
+            .any(|w| w.template_id == "adv_huge_mget"));
+
+        let stateful = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_stateful")
+            .expect("pool_stateful");
+        let sw = stateful
+            .stateful_workflow
+            .expect("pool_stateful must configure stateful_workflow");
+        assert!(sw.scan_prob_pct > 0 && sw.stream_claim_prob_pct > 0);
+    }
+    assert!(
+        (10..=36).contains(&standalone_tls_hits),
+        "expected ~35% TLS across 64 adversarial_load seeds, got {standalone_tls_hits}"
+    );
+    assert!(
+        (18..=46).contains(&standalone_obuf_hits),
+        "expected ~50% client-output-buffer-limit across 64 seeds, got {standalone_obuf_hits}"
+    );
+    assert!(
+        fanin_counts.len() >= 4,
+        "expected varied 16..=24 fan-in worker counts, got {fanin_counts:?}"
+    );
+
+    let report_standalone =
+        compute_pairwise_matrix(&standalone_prof, &(1..=250).collect::<Vec<_>>())
+            .expect("adversarial_load pairwise matrix");
+    assert_eq!(
+        report_standalone.uncovered_pairs,
+        Vec::<String>::new(),
+        "adversarial_load uncovered pairs: {:?}",
+        report_standalone.uncovered_pairs
+    );
+
+    // 2. Replication adversarial_load across 64 seeds: 2- and 3-node + chained repl,
+    //    ~35% TLS with tls-replication yes, replica readers with wire_framing + slow_reader +
+    //    dynamic EVAL_RO, and 100% pairwise matrix coverage.
+    let mut repl_tls_hits = 0usize;
+    let mut saw_2node = false;
+    let mut saw_3node_chained = false;
+    for seed in 1u64..=64 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_adversarial_load seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule)
+            .expect("validate_pair replication_adversarial_load");
+        assert!(run.coverage.adversarial_load);
+        if run.schedule.topology.nodes.len() == 2 {
+            saw_2node = true;
+        }
+        if run.coverage.chained_replication {
+            saw_3node_chained = true;
+        }
+        if run.workload.tls.is_some() {
+            repl_tls_hits += 1;
+            for node in &run.schedule.topology.nodes {
+                assert_eq!(
+                    node.valkey_config
+                        .get("tls-replication")
+                        .and_then(|v| v.last())
+                        .map(String::as_str),
+                    Some("yes")
+                );
+            }
+        }
+        let repl_readers = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_replica_readers")
+            .expect("pool_replica_readers");
+        assert!(repl_readers.wire_framing.is_some());
+        assert!(repl_readers.slow_reader.is_some());
+        assert!(repl_readers
+            .dynamic_eval
+            .is_some_and(|d| d.ro_prob_pct == 100));
+    }
+    assert!(saw_2node && saw_3node_chained);
+    assert!(
+        (10..=36).contains(&repl_tls_hits),
+        "expected ~35% TLS across 64 replication_adversarial_load seeds, got {repl_tls_hits}"
+    );
+
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=400).collect::<Vec<_>>())
+        .expect("replication_adversarial_load pairwise matrix");
+    assert_eq!(
+        report_repl.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_adversarial_load uncovered pairs: {:?}",
+        report_repl.uncovered_pairs
+    );
+
+    // 3. Existing baseline profiles stay free of all L2 adversarial fields.
+    for baseline in [
+        "smoke",
+        "persistence_single",
+        "dynamic_tx_lua",
+        "replication_async",
+        "replication_dynamic_tx_lua",
+    ] {
+        let run = generate_run(&GenOptions {
+            seed: 42,
+            profile: builtin_profile(baseline).unwrap(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        assert!(!run.coverage.adversarial_load);
+        assert!(run.workload.worker_pools.iter().all(|p| {
+            p.wire_framing.is_none()
+                && p.slow_reader.is_none()
+                && p.traffic_phases.is_empty()
+                && p.stateful_workflow.is_none()
+        }));
     }
 }

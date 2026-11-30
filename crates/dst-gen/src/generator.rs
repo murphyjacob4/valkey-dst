@@ -29,9 +29,10 @@ use dst_schema::{
     PartitionDropMode, PartitionEndpoint, PartitionLinkRule, PipelineSpec, PortFilter,
     PreExecErrorRules, PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RangeU64, RedirectMode,
     RedirectPolicy, ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec,
-    SocketIoFaultMode, SometimesAssertion, TemplateMode, TemplateWeight, TlsFaultKind,
-    TlsFaultPoolSpec, TopologyMode, TopologySpec, ValueGenSpec, WorkerAuthSpec, WorkerPoolSpec,
-    WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
+    SlowReaderSpec, SocketIoFaultMode, SometimesAssertion, StatefulWorkflowSpec, TemplateMode,
+    TemplateWeight, TlsFaultKind, TlsFaultPoolSpec, TopologyMode, TopologySpec, TrafficPhaseSpec,
+    ValueGenSpec, WireFramingSpec, WorkerAuthSpec, WorkerPoolSpec, WorkerTargetPolicy,
+    WorkloadSpec, WorkloadTiming, DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
 };
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -348,6 +349,7 @@ struct TopoChoice {
     acl_durability: bool,
     tls_state_machine: bool,
     dynamic_tx_lua: bool,
+    adversarial_load: bool,
     tls_port: Option<u16>,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
@@ -508,7 +510,11 @@ fn build_topology_choice(
         );
     }
 
-    let eviction_maxmemory = if opts.profile.topology_mode == TopologyMode::Cluster {
+    let eviction_maxmemory = if opts.profile.adversarial_load {
+        // Keep maxmemory >= 16mb when 64KB-128KB LargeBulk values (`v_huge`) and 256-384
+        // rehash keys are active so startup and normal writes do not OOM-starve immediately.
+        "16mb"
+    } else if opts.profile.topology_mode == TopologyMode::Cluster {
         // Cluster startup (~3.8MB with 16384-slot kvstore + io-threads) plus a 1MB
         // replication backlog already exceeds 4MB before a single key is written.
         "8mb"
@@ -715,13 +721,15 @@ fn build_topology_choice(
     {
         cfg.insert("aclfile".to_owned(), vec!["users.acl".to_owned()]);
     }
-    if opts.profile.tls_state_machine {
-        let has_ov = |name: &str| {
-            opts.profile
-                .server_conf_overrides
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case(name))
-        };
+    let has_ov = |name: &str| {
+        opts.profile
+            .server_conf_overrides
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(name))
+    };
+    let enable_tls =
+        opts.profile.tls_state_machine || (opts.profile.adversarial_load && rng_pct(rng, 35));
+    if enable_tls {
         if !has_ov("tls-port") {
             cfg.insert("tls-port".to_owned(), vec![NODE_TLS_PORT.to_string()]);
         }
@@ -750,6 +758,12 @@ fn build_topology_choice(
         if opts.profile.topology_mode == TopologyMode::Replication && !has_ov("tls-replication") {
             cfg.insert("tls-replication".to_owned(), vec!["yes".to_owned()]);
         }
+    }
+    if opts.profile.adversarial_load && !has_ov("client-output-buffer-limit") && rng_pct(rng, 50) {
+        cfg.insert(
+            "client-output-buffer-limit".to_owned(),
+            vec!["normal 256kb 128kb 1".to_owned()],
+        );
     }
 
     for (k, vals) in &opts.profile.server_conf_overrides {
@@ -807,6 +821,7 @@ fn build_topology_choice(
         acl_durability: opts.profile.acl_durability,
         tls_state_machine: opts.profile.tls_state_machine,
         dynamic_tx_lua: opts.profile.dynamic_tx_lua,
+        adversarial_load: opts.profile.adversarial_load,
         tls_port: eff_tls_port,
         valkey_config: cfg,
     })
@@ -2222,6 +2237,8 @@ fn build_fault_plan(
             FaultClass::ClientChurn => {
                 let churn_pool_id = if topo.acl_durability {
                     "pool_rw_r3"
+                } else if topo.adversarial_load {
+                    "pool_burst_fanin"
                 } else {
                     WRITER_POOL_ID
                 };
@@ -2336,12 +2353,14 @@ fn build_fault_plan(
                     } else {
                         NODE_ID.to_owned()
                     };
-                    let repl_port = if topo.tls_state_machine {
+                    let repl_uses_tls = topo.tls_state_machine
+                        || (topo.adversarial_load && topo.tls_port.is_some());
+                    let repl_port = if repl_uses_tls {
                         topo.tls_port.unwrap_or(NODE_PORT)
                     } else {
                         NODE_PORT
                     };
-                    let port_filter = if topo.tls_state_machine {
+                    let port_filter = if repl_uses_tls {
                         if rng_pct(rng, 70) {
                             PortFilter::ExactPort { port: repl_port }
                         } else {
@@ -2466,12 +2485,14 @@ fn build_fault_plan(
                     } else {
                         NODE_ID.to_owned()
                     };
-                    let repl_port = if topo.tls_state_machine {
+                    let repl_uses_tls = topo.tls_state_machine
+                        || (topo.adversarial_load && topo.tls_port.is_some());
+                    let repl_port = if repl_uses_tls {
                         topo.tls_port.unwrap_or(NODE_PORT)
                     } else {
                         NODE_PORT
                     };
-                    let port_filter = if topo.tls_state_machine {
+                    let port_filter = if repl_uses_tls {
                         if rng_pct(rng, 70) {
                             PortFilter::ExactPort { port: repl_port }
                         } else {
@@ -2527,7 +2548,9 @@ fn build_fault_plan(
                 } else {
                     NODE_IP.to_owned()
                 };
-                let repl_port = if topo.tls_state_machine {
+                let repl_port = if topo.tls_state_machine
+                    || (topo.adversarial_load && topo.tls_port.is_some())
+                {
                     topo.tls_port.unwrap_or(NODE_PORT)
                 } else {
                     NODE_PORT
@@ -2563,7 +2586,9 @@ fn build_fault_plan(
                         1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32)
                     };
                     let promote_ip = node_ip_for_index(promote_idx);
-                    let repl_port = if topo.tls_state_machine {
+                    let repl_port = if topo.tls_state_machine
+                        || (topo.adversarial_load && topo.tls_port.is_some())
+                    {
                         topo.tls_port.unwrap_or(NODE_PORT)
                     } else {
                         NODE_PORT
@@ -3032,7 +3057,8 @@ fn build_workload_spec(
         && !topo.extended_types
         && !topo.side_effects_completeness
         && !topo.acl_durability
-        && !topo.dynamic_tx_lua;
+        && !topo.dynamic_tx_lua
+        && !topo.adversarial_load;
     let is_dedicated_scripting = topo.scripting_functions
         && !topo.hash_field_expiry
         && !topo.activedefrag
@@ -3040,7 +3066,8 @@ fn build_workload_spec(
         && !topo.extended_types
         && !topo.side_effects_completeness
         && !topo.acl_durability
-        && !topo.dynamic_tx_lua;
+        && !topo.dynamic_tx_lua
+        && !topo.adversarial_load;
     let is_dedicated_blocking_and_pause = topo.blocking_and_pause
         && !topo.hash_field_expiry
         && !topo.scripting_functions
@@ -3048,7 +3075,8 @@ fn build_workload_spec(
         && !topo.extended_types
         && !topo.side_effects_completeness
         && !topo.acl_durability
-        && !topo.dynamic_tx_lua;
+        && !topo.dynamic_tx_lua
+        && !topo.adversarial_load;
     let is_dedicated_side_effects = topo.side_effects_completeness
         && !topo.hash_field_expiry
         && !topo.scripting_functions
@@ -3056,7 +3084,8 @@ fn build_workload_spec(
         && !topo.blocking_and_pause
         && !topo.extended_types
         && !topo.acl_durability
-        && !topo.dynamic_tx_lua;
+        && !topo.dynamic_tx_lua
+        && !topo.adversarial_load;
     let is_dedicated_acl = topo.acl_durability
         && !topo.hash_field_expiry
         && !topo.scripting_functions
@@ -3064,7 +3093,8 @@ fn build_workload_spec(
         && !topo.blocking_and_pause
         && !topo.extended_types
         && !topo.side_effects_completeness
-        && !topo.dynamic_tx_lua;
+        && !topo.dynamic_tx_lua
+        && !topo.adversarial_load;
     let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
     if is_dedicated_hash_expiry {
         active_types.push(KeyDataType::Hash);
@@ -3089,12 +3119,17 @@ fn build_workload_spec(
         rng_shuffle(rng, &mut extra_types);
         let extra_cnt = rng_range_u64(rng, 0, 2) as usize;
         active_types.extend(extra_types.into_iter().take(extra_cnt));
-        if (topo.blocking_and_pause || topo.extended_types || topo.dynamic_tx_lua)
+        if (topo.blocking_and_pause
+            || topo.extended_types
+            || topo.dynamic_tx_lua
+            || topo.adversarial_load)
             && !active_types.contains(&KeyDataType::Stream)
         {
             active_types.push(KeyDataType::Stream);
         }
-        if topo.dynamic_tx_lua && !active_types.contains(&KeyDataType::IntCounter) {
+        if (topo.dynamic_tx_lua || topo.adversarial_load)
+            && !active_types.contains(&KeyDataType::IntCounter)
+        {
             active_types.push(KeyDataType::IntCounter);
         }
     } else {
@@ -3155,7 +3190,7 @@ fn build_workload_spec(
                 active_types.push(KeyDataType::List);
             }
         }
-        if topo.dynamic_tx_lua {
+        if topo.dynamic_tx_lua || topo.adversarial_load {
             for ty in [
                 KeyDataType::IntCounter,
                 KeyDataType::List,
@@ -3299,6 +3334,32 @@ fn build_workload_spec(
             prefix: "num:".to_owned(),
             count: rng_range_u64(rng, 2, 4) as u32,
             hot_key_bias_pct: rng_range_u64(rng, 30, 50) as u8,
+            slot_spec: default_slot_spec.clone(),
+        });
+    }
+    if topo.adversarial_load {
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_rehash".to_owned(),
+            data_type: KeyDataType::String,
+            prefix: "rh:".to_owned(),
+            count: rng_range_u64(rng, 256, 384) as u32,
+            hot_key_bias_pct: 15,
+            slot_spec: default_slot_spec.clone(),
+        });
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_bin".to_owned(),
+            data_type: KeyDataType::String,
+            prefix: "bin:".to_owned(),
+            count: 6,
+            hot_key_bias_pct: 30,
+            slot_spec: default_slot_spec.clone(),
+        });
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_huge".to_owned(),
+            data_type: KeyDataType::String,
+            prefix: "huge:".to_owned(),
+            count: 4,
+            hot_key_bias_pct: 50,
             slot_spec: default_slot_spec,
         });
     }
@@ -3370,6 +3431,22 @@ fn build_workload_spec(
             ValueGenSpec::TaggedAscii {
                 min_bytes: 6144,
                 max_bytes: 16384,
+            },
+        );
+    }
+    if topo.adversarial_load {
+        value_generators.insert(
+            "v_bin".to_owned(),
+            ValueGenSpec::Binary {
+                min_bytes: 0,
+                max_bytes: 64,
+            },
+        );
+        value_generators.insert(
+            "v_huge".to_owned(),
+            ValueGenSpec::LargeBulk {
+                min_bytes: 65_536,
+                max_bytes: 131_072,
             },
         );
     }
@@ -7722,6 +7799,165 @@ fn build_workload_spec(
         }
     }
 
+    if topo.adversarial_load {
+        templates.push(single_tpl(
+            "adv_bin_set",
+            true,
+            true,
+            vec![lit("SET"), key_expr("ks_bin"), val_expr("v_bin")],
+        ));
+        templates.push(single_tpl(
+            "adv_bin_get",
+            false,
+            true,
+            vec![lit("GET"), key_expr("ks_bin")],
+        ));
+        templates.push(single_tpl(
+            "adv_bin_hset",
+            true,
+            true,
+            vec![
+                lit("HSET"),
+                key_expr("ks_hash"),
+                ArgExpr::Field {
+                    prefix: "f".to_owned(),
+                    count: 8,
+                },
+                val_expr("v_bin"),
+            ],
+        ));
+        templates.push(single_tpl(
+            "adv_bin_lpush",
+            true,
+            true,
+            vec![lit("LPUSH"), key_expr("ks_list"), val_expr("v_bin")],
+        ));
+        templates.push(single_tpl(
+            "adv_bin_sadd",
+            true,
+            true,
+            vec![lit("SADD"), key_expr("ks_set"), val_expr("v_bin")],
+        ));
+        templates.push(single_tpl(
+            "adv_bin_zadd",
+            true,
+            true,
+            vec![
+                lit("ZADD"),
+                key_expr("ks_zset"),
+                val_expr("v_score"),
+                val_expr("v_bin"),
+            ],
+        ));
+        templates.push(single_tpl(
+            "adv_bin_xadd",
+            true,
+            true,
+            vec![
+                lit("XADD"),
+                key_expr("ks_stream"),
+                lit("*"),
+                lit("f"),
+                val_expr("v_bin"),
+            ],
+        ));
+        // Keep `adv_huge_set` single-op (`pipeline_eligible: false`) so deep 12-24 burst
+        // pipelines do not burst multi-MB writes in one batch, while `adv_huge_get` and
+        // `adv_huge_mget` stay pipeline-eligible for slow-reader output-buffer backpressure.
+        templates.push(single_tpl(
+            "adv_huge_set",
+            true,
+            false,
+            vec![lit("SET"), key_expr("ks_huge"), val_expr("v_huge")],
+        ));
+        templates.push(single_tpl(
+            "adv_huge_get",
+            false,
+            true,
+            vec![lit("GET"), key_expr("ks_huge")],
+        ));
+        templates.push(single_tpl(
+            "adv_huge_mget",
+            false,
+            true,
+            vec![
+                lit("MGET"),
+                ArgExpr::KeyList {
+                    keyspace: "ks_huge".to_owned(),
+                    min_count: 4,
+                    max_count: 4,
+                    same_slot: is_cluster,
+                },
+            ],
+        ));
+        templates.push(single_tpl(
+            "adv_rehash_set",
+            true,
+            true,
+            vec![lit("SET"), key_expr("ks_rehash"), val_expr("v_small")],
+        ));
+        templates.push(single_tpl(
+            "adv_rehash_get",
+            false,
+            true,
+            vec![lit("GET"), key_expr("ks_rehash")],
+        ));
+        templates.push(single_tpl(
+            "adv_rehash_del",
+            true,
+            true,
+            vec![lit("DEL"), key_expr("ks_rehash")],
+        ));
+        templates.push(single_tpl(
+            "adv_xreadgroup_g1",
+            true,
+            false,
+            vec![
+                lit("XREADGROUP"),
+                lit("GROUP"),
+                lit("g1"),
+                lit("c1"),
+                lit("COUNT"),
+                lit("2"),
+                lit("STREAMS"),
+                key_expr("ks_stream"),
+                lit(">"),
+            ],
+        ));
+
+        for (tid, w) in [
+            ("adv_bin_set", 16),
+            ("adv_bin_get", 8),
+            ("adv_bin_hset", 10),
+            ("adv_bin_lpush", 8),
+            ("adv_bin_sadd", 8),
+            ("adv_bin_zadd", 8),
+            ("adv_bin_xadd", 8),
+            ("adv_huge_set", 2),
+            ("adv_huge_get", 4),
+            ("adv_rehash_set", 22),
+            ("adv_rehash_get", 10),
+            ("adv_rehash_del", 8),
+            ("adv_xreadgroup_g1", 8),
+        ] {
+            writer_weights.push(TemplateWeight {
+                template_id: tid.to_owned(),
+                weight: w,
+            });
+        }
+        for (tid, w) in [
+            ("adv_bin_get", 12),
+            ("adv_huge_get", 6),
+            ("adv_huge_mget", 6),
+            ("adv_rehash_get", 14),
+        ] {
+            reader_weights.push(TemplateWeight {
+                template_id: tid.to_owned(),
+                weight: w,
+            });
+        }
+    }
+
     // Append any profile-declared extra command templates.
     let mut existing_ids: BTreeSet<String> = templates.iter().map(|t| t.id.clone()).collect();
     for extra in &opts.profile.extra_command_templates {
@@ -7816,7 +8052,7 @@ fn build_workload_spec(
     };
     let pool_dbs = if is_cluster { vec![0] } else { vec![0, 1] };
 
-    let pool_use_tls = topo.tls_state_machine && topo.tls_port.is_some();
+    let pool_use_tls = (topo.tls_state_machine || topo.adversarial_load) && topo.tls_port.is_some();
     let mut worker_pools = if topo.acl_durability {
         let admin_auth = if rng_pct(rng, 50) {
             Some(WorkerAuthSpec {
@@ -7869,6 +8105,10 @@ fn build_workload_spec(
                 use_tls: pool_use_tls,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: acl_admin_weights,
             },
             WorkerPoolSpec {
@@ -7893,6 +8133,10 @@ fn build_workload_spec(
                 use_tls: pool_use_tls,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: writer_weights,
             },
             WorkerPoolSpec {
@@ -7925,6 +8169,10 @@ fn build_workload_spec(
                 use_tls: pool_use_tls,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: acl_ro_weights,
             },
             WorkerPoolSpec {
@@ -7957,7 +8205,298 @@ fn build_workload_spec(
                 use_tls: pool_use_tls,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: acl_key_weights,
+            },
+        ]
+    } else if topo.adversarial_load {
+        let dyn_writer_multi = topo.dynamic_tx_lua.then_some(DynamicMultiSpec {
+            prob_pct: 22,
+            min_cmds: 2,
+            max_cmds: 5,
+            watch_prob_pct: 30,
+            allow_blocking_cmds: true,
+        });
+        let dyn_writer_eval = topo.dynamic_tx_lua.then_some(DynamicEvalSpec {
+            prob_pct: 22,
+            min_cmds: 1,
+            max_cmds: 4,
+            pcall_prob_pct: 60,
+            ro_prob_pct: 25,
+            allow_blocking_cmds: true,
+        });
+        let active_ms = timing
+            .stop_time_ms
+            .saturating_sub(timing.start_ms.saturating_add(timing.drain_lead_ms))
+            .max(500);
+        let t1 = active_ms / 5;
+        let t2 = active_ms.saturating_mul(2) / 5;
+        let t3 = active_ms.saturating_mul(3) / 5;
+        let t4 = active_ms.saturating_mul(4) / 5;
+        let burst_phases = vec![
+            TrafficPhaseSpec {
+                start_offset_ms: 0,
+                end_offset_ms: t1,
+                pacing_us: RangeU64 {
+                    min: 220_000,
+                    max: 380_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 15,
+                    min_depth: 2,
+                    max_depth: 4,
+                },
+            },
+            TrafficPhaseSpec {
+                start_offset_ms: t1,
+                end_offset_ms: t2,
+                pacing_us: RangeU64 {
+                    min: 110_000,
+                    max: 210_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 40,
+                    min_depth: 12,
+                    max_depth: 24,
+                },
+            },
+            TrafficPhaseSpec {
+                start_offset_ms: t2,
+                end_offset_ms: t3,
+                pacing_us: RangeU64 {
+                    min: 450_000,
+                    max: 750_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+            },
+            TrafficPhaseSpec {
+                start_offset_ms: t3,
+                end_offset_ms: t4,
+                pacing_us: RangeU64 {
+                    min: 100_000,
+                    max: 190_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 45,
+                    min_depth: 12,
+                    max_depth: 20,
+                },
+            },
+            TrafficPhaseSpec {
+                start_offset_ms: t4,
+                end_offset_ms: active_ms,
+                pacing_us: RangeU64 {
+                    min: 200_000,
+                    max: 340_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 15,
+                    min_depth: 2,
+                    max_depth: 4,
+                },
+            },
+        ];
+        let slow_reader_weights = vec![
+            TemplateWeight {
+                template_id: "adv_huge_mget".to_owned(),
+                weight: 55,
+            },
+            TemplateWeight {
+                template_id: "adv_huge_get".to_owned(),
+                weight: 20,
+            },
+            TemplateWeight {
+                template_id: "adv_huge_set".to_owned(),
+                weight: 15,
+            },
+            TemplateWeight {
+                template_id: "adv_bin_get".to_owned(),
+                weight: 10,
+            },
+        ];
+        let stateful_weights = vec![
+            TemplateWeight {
+                template_id: "adv_xreadgroup_g1".to_owned(),
+                weight: 35,
+            },
+            TemplateWeight {
+                template_id: "stream_xadd".to_owned(),
+                weight: 25,
+            },
+            TemplateWeight {
+                template_id: "adv_rehash_set".to_owned(),
+                weight: 20,
+            },
+            TemplateWeight {
+                template_id: "adv_bin_set".to_owned(),
+                weight: 20,
+            },
+        ];
+        let fanin_count = rng_range_u64(rng, 16, 24) as u32;
+        vec![
+            WorkerPoolSpec {
+                pool_id: "pool_burst_fanin".to_owned(),
+                count: fanin_count,
+                target: primary_target.clone(),
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                dbs: pool_dbs.clone(),
+                db_switch_prob_pct: if is_cluster { 0 } else { 15 },
+                pacing_us: RangeU64 {
+                    min: 150_000,
+                    max: 280_000,
+                },
+                pipeline: writer_pipeline,
+                abrupt_disconnect: writer_disconnect,
+                op_timeout_ms: Some(4000),
+                auth: None,
+                use_tls: pool_use_tls,
+                dynamic_multi: dyn_writer_multi,
+                dynamic_eval: dyn_writer_eval,
+                wire_framing: Some(WireFramingSpec {
+                    fragment_prob_pct: 25,
+                    min_chunk_bytes: 1,
+                    max_chunk_bytes: 8,
+                    inter_chunk_delay_us: RangeU64 { min: 100, max: 600 },
+                    inline_prob_pct: 20,
+                }),
+                slow_reader: None,
+                traffic_phases: burst_phases,
+                stateful_workflow: None,
+                weights: writer_weights.clone(),
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_mixed_r3".to_owned(),
+                count: 2,
+                target: primary_target.clone(),
+                protocol: RespProtocolVersion::Resp3,
+                tracking: resp3_tracking,
+                dbs: pool_dbs.clone(),
+                db_switch_prob_pct: if is_cluster { 0 } else { 15 },
+                pacing_us: RangeU64 {
+                    min: 40_000,
+                    max: 90_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 30,
+                    min_depth: 2,
+                    max_depth: 6,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: if churn_active { 3 } else { 0 },
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 1500 },
+                },
+                op_timeout_ms: Some(4000),
+                auth: None,
+                use_tls: pool_use_tls,
+                dynamic_multi: dyn_writer_multi,
+                dynamic_eval: dyn_writer_eval,
+                wire_framing: Some(WireFramingSpec {
+                    fragment_prob_pct: 35,
+                    min_chunk_bytes: 1,
+                    max_chunk_bytes: 4,
+                    inter_chunk_delay_us: RangeU64 { min: 150, max: 800 },
+                    inline_prob_pct: 15,
+                }),
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
+                weights: writer_weights,
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_slow_reader".to_owned(),
+                count: 2,
+                target: primary_target.clone(),
+                protocol: reader_proto,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 120_000,
+                    max: 260_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 70,
+                    min_depth: 8,
+                    max_depth: 14,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: Some(4000),
+                auth: None,
+                use_tls: pool_use_tls,
+                dynamic_multi: None,
+                dynamic_eval: None,
+                wire_framing: Some(WireFramingSpec {
+                    fragment_prob_pct: 20,
+                    min_chunk_bytes: 1,
+                    max_chunk_bytes: 16,
+                    inter_chunk_delay_us: RangeU64 { min: 100, max: 500 },
+                    inline_prob_pct: 10,
+                }),
+                slow_reader: Some(SlowReaderSpec {
+                    pause_prob_pct: 45,
+                    pause_duration_us: RangeU64 {
+                        min: 1_100_000,
+                        max: 1_800_000,
+                    },
+                }),
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
+                weights: slow_reader_weights,
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_stateful".to_owned(),
+                count: 2,
+                target: primary_target.clone(),
+                protocol: RespProtocolVersion::Resp3,
+                tracking: reader_tracking,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 35_000,
+                    max: 80_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: Some(4000),
+                auth: None,
+                use_tls: pool_use_tls,
+                dynamic_multi: None,
+                dynamic_eval: None,
+                wire_framing: Some(WireFramingSpec {
+                    fragment_prob_pct: 20,
+                    min_chunk_bytes: 1,
+                    max_chunk_bytes: 8,
+                    inter_chunk_delay_us: RangeU64 { min: 100, max: 400 },
+                    inline_prob_pct: 10,
+                }),
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: Some(StatefulWorkflowSpec {
+                    scan_prob_pct: 55,
+                    stream_claim_prob_pct: 35,
+                }),
+                weights: stateful_weights,
             },
         ]
     } else {
@@ -8024,6 +8563,10 @@ fn build_workload_spec(
                 use_tls: pool_use_tls,
                 dynamic_multi: dyn_writer_multi,
                 dynamic_eval: dyn_writer_eval,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: writer_weights.clone(),
             },
             WorkerPoolSpec {
@@ -8065,6 +8608,10 @@ fn build_workload_spec(
                 use_tls: pool_use_tls,
                 dynamic_multi: dyn_writer_multi,
                 dynamic_eval: dyn_writer_eval,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: writer_weights,
             },
             WorkerPoolSpec {
@@ -8098,6 +8645,10 @@ fn build_workload_spec(
                 use_tls: pool_use_tls,
                 dynamic_multi: dyn_reader_multi,
                 dynamic_eval: dyn_reader_eval,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: reader_weights.clone(),
             },
         ]
@@ -8138,6 +8689,10 @@ fn build_workload_spec(
             use_tls: pool_use_tls,
             dynamic_multi: None,
             dynamic_eval: None,
+            wire_framing: None,
+            slow_reader: None,
+            traffic_phases: Vec::new(),
+            stateful_workflow: None,
             weights: blocker_weights,
         });
     }
@@ -8174,7 +8729,11 @@ fn build_workload_spec(
                 mechanism: DisconnectMechanism::CloseFin,
                 delay_after_send_us: RangeU64 { min: 0, max: 0 },
             },
-            op_timeout_ms: None,
+            op_timeout_ms: if topo.adversarial_load {
+                Some(4000)
+            } else {
+                None
+            },
             auth: repl_reader_auth,
             use_tls: pool_use_tls,
             dynamic_multi: None,
@@ -8186,6 +8745,22 @@ fn build_workload_spec(
                 ro_prob_pct: 100,
                 allow_blocking_cmds: false,
             }),
+            wire_framing: topo.adversarial_load.then_some(WireFramingSpec {
+                fragment_prob_pct: 25,
+                min_chunk_bytes: 1,
+                max_chunk_bytes: 8,
+                inter_chunk_delay_us: RangeU64 { min: 100, max: 500 },
+                inline_prob_pct: 20,
+            }),
+            slow_reader: topo.adversarial_load.then_some(SlowReaderSpec {
+                pause_prob_pct: 25,
+                pause_duration_us: RangeU64 {
+                    min: 800_000,
+                    max: 1_400_000,
+                },
+            }),
+            traffic_phases: Vec::new(),
+            stateful_workflow: None,
             weights: reader_weights,
         });
     }
@@ -8475,7 +9050,7 @@ fn build_workload_spec(
             });
         }
     }
-    if topo.blocking_and_pause && !is_cluster {
+    if (topo.blocking_and_pause || topo.adversarial_load) && !is_cluster {
         // Bootstrap consumer group `g1` on every `ks_stream` key (`st:0..st:{N-1}`) BEFORE `SAVE`
         // so `XREADGROUP GROUP g1 ... BLOCK` consumers block immediately without `-NOGROUP` spam.
         for idx in 0..stream_key_count {
@@ -8702,6 +9277,16 @@ fn build_workload_spec(
                 stall_ms: Some(RangeU64 { min: 30, max: 150 }),
             }],
         )
+    } else if topo.adversarial_load && topo.tls_port.is_some() {
+        (
+            Some(ClientTlsSpec {
+                ca_cert_path: "suites/certs/ca.crt".to_owned(),
+                client_cert_path: Some("suites/certs/client.crt".to_owned()),
+                client_key_path: Some("suites/certs/client.key".to_owned()),
+                server_name: None,
+            }),
+            Vec::new(),
+        )
     } else {
         (None, Vec::new())
     };
@@ -8803,7 +9388,9 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
                 // Chained replication (P=n1 -> R1=n2 -> R2=n3): `dst-runner` honors an explicit
                 // `replicaof` entry in `valkey_config` over `initial_primary_node`, while keeping
                 // `initial_primary_node = Some("n1")` valid under `dst-schema`.
-                let repl_port = if topo.tls_state_machine {
+                let repl_port = if topo.tls_state_machine
+                    || (topo.adversarial_load && topo.tls_port.is_some())
+                {
                     topo.tls_port.unwrap_or(NODE_PORT)
                 } else {
                     NODE_PORT
@@ -8923,6 +9510,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         acl_durability: topo.acl_durability,
         tls_state_machine: topo.tls_state_machine,
         dynamic_tx_lua: topo.dynamic_tx_lua,
+        adversarial_load: topo.adversarial_load,
     };
 
     Ok(GeneratedRun {

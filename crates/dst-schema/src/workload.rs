@@ -287,6 +287,19 @@ pub enum ValueGenSpec {
     EnumSet {
         values: Vec<String>,
     },
+    /// Deterministic binary-hostile byte payloads (`\0`, `\r\n`, `$`, `*`, `:`, `-`, `+`,
+    /// `"`, `\`, `0x80..=0xFF`, and empty `""` when `min_bytes == 0`).
+    Binary {
+        min_bytes: u32,
+        max_bytes: u32,
+    },
+    /// Large deterministic bulk payloads (e.g. 64KB..128KB) mixing repeated runs and
+    /// high-entropy segments to exercise `PROTO_IOBUF_LEN`, `readToQueryBuf`, `SSL_write`
+    /// `WANT_WRITE`, and incremental fsync.
+    LargeBulk {
+        min_bytes: u32,
+        max_bytes: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +411,19 @@ pub struct WorkerPoolSpec {
     /// Optional dynamic `EVAL` / `EVAL_RO` composition over eligible weighted `Single` templates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_eval: Option<DynamicEvalSpec>,
+    /// Optional adversarial wire framing (chunked/1-byte fragmented writes and inline text protocol).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_framing: Option<WireFramingSpec>,
+    /// Optional slow-reader backpressure deferring socket reads (`POLLIN`) after read commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slow_reader: Option<SlowReaderSpec>,
+    /// Optional time-windowed traffic phases overriding pacing and pipelining across waves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traffic_phases: Vec<TrafficPhaseSpec>,
+    /// Optional stateful multi-step cursor (`SCAN`/`HSCAN`/`SSCAN`/`ZSCAN`) and stream
+    /// (`XPENDING` -> `XCLAIM` -> `XACK`) workflows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stateful_workflow: Option<StatefulWorkflowSpec>,
     pub weights: Vec<TemplateWeight>,
 }
 
@@ -464,6 +490,47 @@ pub struct DynamicEvalSpec {
     pub ro_prob_pct: u8,
     #[serde(default)]
     pub allow_blocking_cmds: bool,
+}
+
+/// Configuration for adversarial client-side wire framing (fragmented chunked writes
+/// and inline text protocol encoding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireFramingSpec {
+    pub fragment_prob_pct: u8,
+    pub min_chunk_bytes: u16,
+    pub max_chunk_bytes: u16,
+    pub inter_chunk_delay_us: RangeU64,
+    pub inline_prob_pct: u8,
+}
+
+/// Configuration for slow-reader backpressure deferring socket `POLLIN` reads after
+/// issuing read commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlowReaderSpec {
+    pub pause_prob_pct: u8,
+    pub pause_duration_us: RangeU64,
+}
+
+/// Time-windowed traffic phase overriding base `pacing_us` and `pipeline` settings
+/// relative to `timing.start_ms` (`[start_offset_ms, end_offset_ms)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrafficPhaseSpec {
+    pub start_offset_ms: u64,
+    pub end_offset_ms: u64,
+    pub pacing_us: RangeU64,
+    pub pipeline: PipelineSpec,
+}
+
+/// Configuration for stateful multi-step cursor (`SCAN`/`HSCAN`/`SSCAN`/`ZSCAN`) and
+/// stream PEL (`XPENDING` -> `XCLAIM` -> `XACK`) client workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatefulWorkflowSpec {
+    pub scan_prob_pct: u8,
+    pub stream_claim_prob_pct: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

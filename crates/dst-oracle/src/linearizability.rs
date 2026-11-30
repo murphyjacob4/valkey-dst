@@ -3057,36 +3057,122 @@ pub(crate) enum HSetExTtlMode {
     ExplicitExpire,
 }
 
-/// Classifies the TTL option of `HSETEX key [opts...] FIELDS ...` (`args[0]` is key).
-pub(crate) fn hsetex_ttl_mode(args: &[ByteStr]) -> HSetExTtlMode {
-    let fields_pos = args
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find_map(|(idx, a)| a.as_bytes().eq_ignore_ascii_case(b"FIELDS").then_some(idx))
-        .unwrap_or(args.len());
-    let mut mode = HSetExTtlMode::None;
-    let mut i = 1usize;
-    while i < fields_pos {
-        if let Some(s) = args[i].as_str() {
-            if s.eq_ignore_ascii_case("KEEPTTL") {
-                mode = HSetExTtlMode::KeepTtl;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExOptionKind {
+    None,
+    Persist,
+    KeepTtl,
+    RelativeExpire,
+    AbsoluteExpire,
+}
+
+fn classify_ttl_options(opts: &[ByteStr]) -> ExOptionKind {
+    let mut kind = ExOptionKind::None;
+    let mut i = 0usize;
+    while i < opts.len() {
+        if let Some(s) = opts[i].as_str() {
+            if s.eq_ignore_ascii_case("PERSIST") {
+                kind = ExOptionKind::Persist;
                 i += 1;
                 continue;
             }
-            if s.eq_ignore_ascii_case("EX")
-                || s.eq_ignore_ascii_case("PX")
-                || s.eq_ignore_ascii_case("EXAT")
-                || s.eq_ignore_ascii_case("PXAT")
-            {
-                mode = HSetExTtlMode::ExplicitExpire;
+            if s.eq_ignore_ascii_case("KEEPTTL") {
+                kind = ExOptionKind::KeepTtl;
+                i += 1;
+                continue;
+            }
+            if s.eq_ignore_ascii_case("EX") || s.eq_ignore_ascii_case("PX") {
+                kind = ExOptionKind::RelativeExpire;
+                i += 2;
+                continue;
+            }
+            if s.eq_ignore_ascii_case("EXAT") || s.eq_ignore_ascii_case("PXAT") {
+                kind = ExOptionKind::AbsoluteExpire;
                 i += 2;
                 continue;
             }
         }
         i += 1;
     }
-    mode
+    kind
+}
+
+fn hash_pre_fields_opts(args: &[ByteStr]) -> &[ByteStr] {
+    let fields_pos = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(idx, a)| a.as_bytes().eq_ignore_ascii_case(b"FIELDS").then_some(idx))
+        .unwrap_or(args.len());
+    args.get(1..fields_pos).unwrap_or(&[])
+}
+
+/// Classifies the TTL option of `HSETEX key [opts...] FIELDS ...` (`args[0]` is key).
+pub(crate) fn hsetex_ttl_mode(args: &[ByteStr]) -> HSetExTtlMode {
+    match classify_ttl_options(hash_pre_fields_opts(args)) {
+        ExOptionKind::KeepTtl => HSetExTtlMode::KeepTtl,
+        ExOptionKind::RelativeExpire | ExOptionKind::AbsoluteExpire => {
+            HSetExTtlMode::ExplicitExpire
+        }
+        ExOptionKind::None | ExOptionKind::Persist => HSetExTtlMode::None,
+    }
+}
+
+/// Returns `true` iff `HGETEX` with `sub_args` (`sub_args[0]` is key) can legally propagate as
+/// `rec_cmd` per Valkey's `hgetexCommand` (`src/t_hash.c:2042-2185`).
+pub(crate) fn hgetex_allows_rec_cmd(sub_args: &[ByteStr], rec_cmd: &str) -> bool {
+    match classify_ttl_options(hash_pre_fields_opts(sub_args)) {
+        ExOptionKind::Persist => rec_cmd == "HPERSIST",
+        ExOptionKind::RelativeExpire => rec_cmd == "HPEXPIREAT",
+        ExOptionKind::AbsoluteExpire => matches!(rec_cmd, "HPEXPIREAT" | "HDEL"),
+        ExOptionKind::None | ExOptionKind::KeepTtl => false,
+    }
+}
+
+/// Returns `true` iff `GETEX` with `sub_args` (`sub_args[0]` is key) can legally propagate as
+/// `rec_cmd` per Valkey's `getexCommand` (`src/t_string.c:380-433`).
+pub(crate) fn getex_allows_rec_cmd(sub_args: &[ByteStr], rec_cmd: &str) -> bool {
+    match classify_ttl_options(sub_args.get(1..).unwrap_or(&[])) {
+        ExOptionKind::Persist => rec_cmd == "PERSIST",
+        ExOptionKind::RelativeExpire => rec_cmd == "PEXPIREAT",
+        ExOptionKind::AbsoluteExpire => matches!(rec_cmd, "PEXPIREAT" | "DEL" | "UNLINK"),
+        ExOptionKind::None | ExOptionKind::KeepTtl => false,
+    }
+}
+
+/// Returns `true` iff `HSETEX` with `sub_args` (`sub_args[0]` is key) can legally propagate as
+/// `(rec_cmd, rec_args)` (`MutateCause::Client`) per Valkey's `hsetexCommand` (`src/t_hash.c`).
+pub(crate) fn hsetex_allows_rec_cmd(
+    sub_args: &[ByteStr],
+    rec_cmd: &str,
+    rec_args: &[ByteStr],
+) -> bool {
+    match classify_ttl_options(hash_pre_fields_opts(sub_args)) {
+        ExOptionKind::None | ExOptionKind::Persist => {
+            rec_cmd == "HSET"
+                || (rec_cmd == "HSETEX" && hsetex_ttl_mode(rec_args) == HSetExTtlMode::None)
+        }
+        ExOptionKind::KeepTtl => {
+            rec_cmd == "HSETEX" && hsetex_ttl_mode(rec_args) == HSetExTtlMode::KeepTtl
+        }
+        ExOptionKind::RelativeExpire => {
+            rec_cmd == "HSETEX" && hsetex_ttl_mode(rec_args) == HSetExTtlMode::ExplicitExpire
+        }
+        ExOptionKind::AbsoluteExpire => {
+            rec_cmd == "HDEL"
+                || (rec_cmd == "HSETEX"
+                    && hsetex_ttl_mode(rec_args) == HSetExTtlMode::ExplicitExpire)
+        }
+    }
+}
+
+/// Returns `true` iff `SET key val [opts...]` can legally propagate as `DEL`/`UNLINK` (only
+/// when an absolute `EXAT`/`PXAT` timestamp option is present).
+pub(crate) fn set_allows_del(sub_args: &[ByteStr]) -> bool {
+    matches!(
+        classify_ttl_options(sub_args.get(2..).unwrap_or(&[])),
+        ExOptionKind::AbsoluteExpire
+    )
 }
 
 /// Returns `true` ONLY when `(cmd_upper, args, reply)` is 100% guaranteed by Valkey NEVER to
@@ -4750,11 +4836,13 @@ fn sub_matches_trace_record(
         "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => {
             matches!(rec_cmd.as_str(), "PEXPIREAT" | "DEL" | "UNLINK")
         }
-        "SET" | "SETEX" | "PSETEX" | "GETSET" => {
-            matches!(rec_cmd.as_str(), "SET" | "DEL" | "UNLINK")
+        "SET" => {
+            rec_cmd == "SET"
+                || (matches!(rec_cmd.as_str(), "DEL" | "UNLINK") && set_allows_del(sub_args))
         }
+        "SETEX" | "PSETEX" | "GETSET" => rec_cmd == "SET",
         "GETDEL" => matches!(rec_cmd.as_str(), "DEL" | "UNLINK"),
-        "GETEX" => matches!(rec_cmd.as_str(), "PEXPIREAT" | "PERSIST" | "DEL" | "UNLINK"),
+        "GETEX" => getex_allows_rec_cmd(sub_args, &rec_cmd),
         "INCR" | "DECR" | "INCRBY" | "DECRBY" => {
             matches!(
                 rec_cmd.as_str(),
@@ -4764,11 +4852,8 @@ fn sub_matches_trace_record(
         "INCRBYFLOAT" => matches!(rec_cmd.as_str(), "SET" | "INCRBYFLOAT"),
         "HMSET" => matches!(rec_cmd.as_str(), "HMSET" | "HSET"),
         "HSETNX" => matches!(rec_cmd.as_str(), "HSETNX" | "HSET"),
-        "HSETEX" => matches!(rec_cmd.as_str(), "HSETEX" | "HSET" | "HDEL"),
-        "HGETEX" => matches!(
-            rec_cmd.as_str(),
-            "HGETEX" | "HDEL" | "HPEXPIREAT" | "HPERSIST"
-        ),
+        "HSETEX" => hsetex_allows_rec_cmd(sub_args, &rec_cmd, rec.argv.get(1..).unwrap_or(&[])),
+        "HGETEX" => hgetex_allows_rec_cmd(sub_args, &rec_cmd),
         "HGETDEL" => matches!(rec_cmd.as_str(), "HGETDEL" | "HDEL"),
         "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" => {
             matches!(rec_cmd.as_str(), "HPEXPIREAT" | "HDEL")
@@ -4824,13 +4909,7 @@ fn sub_matches_trace_record(
             }
             let sub_fields = extract_hash_fields("HSETEX", sub_args);
             let rec_fields = extract_hash_fields(&rec_cmd, &rec.argv[1..]);
-            if rec_fields.is_empty() || !rec_fields.is_subset(&sub_fields) {
-                return false;
-            }
-            if rec_cmd == "HSETEX" && hsetex_ttl_mode(sub_args) != hsetex_ttl_mode(&rec.argv[1..]) {
-                return false;
-            }
-            true
+            !rec_fields.is_empty() && rec_fields.is_subset(&sub_fields)
         }
         "HGETEX" | "HGETDEL" | "HDEL" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
         | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "HSETNX" | "HMSET" | "HSET" => {
@@ -7733,6 +7812,181 @@ mod tests {
             sol_geo.violations.is_empty(),
             "GEOADD XX CH -> 0 noop before GEOADD on same key must pass: {:?}",
             sol_geo.violations
+        );
+    }
+
+    #[test]
+    fn l2_hgetex_getex_hsetex_set_ttl_option_rewrite_matching() {
+        let bs = |xs: &[&str]| -> Vec<ByteStr> { xs.iter().map(|&s| ByteStr::from(s)).collect() };
+
+        // HGETEX option-specific propagation rules (Valkey src/t_hash.c:2042-2185).
+        assert!(hgetex_allows_rec_cmd(
+            &bs(&["h:0", "PERSIST", "FIELDS", "1", "f1"]),
+            "HPERSIST"
+        ));
+        assert!(!hgetex_allows_rec_cmd(
+            &bs(&["h:0", "PERSIST", "FIELDS", "1", "f1"]),
+            "HDEL"
+        ));
+        assert!(!hgetex_allows_rec_cmd(
+            &bs(&["h:0", "PERSIST", "FIELDS", "1", "f1"]),
+            "HPEXPIREAT"
+        ));
+        assert!(hgetex_allows_rec_cmd(
+            &bs(&["h:0", "EX", "60", "FIELDS", "1", "f1"]),
+            "HPEXPIREAT"
+        ));
+        assert!(!hgetex_allows_rec_cmd(
+            &bs(&["h:0", "EX", "60", "FIELDS", "1", "f1"]),
+            "HDEL"
+        ));
+        assert!(hgetex_allows_rec_cmd(
+            &bs(&["h:0", "EXAT", "1", "FIELDS", "1", "f1"]),
+            "HDEL"
+        ));
+        assert!(hgetex_allows_rec_cmd(
+            &bs(&["h:0", "PXAT", "1", "FIELDS", "1", "f1"]),
+            "HPEXPIREAT"
+        ));
+        assert!(!hgetex_allows_rec_cmd(
+            &bs(&["h:0", "FIELDS", "1", "f1"]),
+            "HDEL"
+        ));
+
+        // GETEX option-specific propagation rules (Valkey src/t_string.c:380-433).
+        assert!(getex_allows_rec_cmd(&bs(&["k:0", "PERSIST"]), "PERSIST"));
+        assert!(!getex_allows_rec_cmd(&bs(&["k:0", "PERSIST"]), "DEL"));
+        assert!(!getex_allows_rec_cmd(&bs(&["k:0", "PERSIST"]), "PEXPIREAT"));
+        assert!(getex_allows_rec_cmd(
+            &bs(&["k:0", "PX", "500"]),
+            "PEXPIREAT"
+        ));
+        assert!(!getex_allows_rec_cmd(&bs(&["k:0", "PX", "500"]), "DEL"));
+        assert!(getex_allows_rec_cmd(&bs(&["k:0", "EXAT", "1"]), "DEL"));
+        assert!(getex_allows_rec_cmd(
+            &bs(&["k:0", "EXAT", "1"]),
+            "PEXPIREAT"
+        ));
+        assert!(!getex_allows_rec_cmd(&bs(&["k:0"]), "DEL"));
+
+        // HSETEX option-specific propagation rules (Valkey src/t_hash.c:1870-1976).
+        let rec_pxat = bs(&["h:0", "PXAT", "9999999", "FIELDS", "1", "f1", "v1"]);
+        let rec_keep = bs(&["h:0", "KEEPTTL", "FIELDS", "1", "f1", "v1"]);
+        let rec_plain = bs(&["h:0", "FIELDS", "1", "f1", "v1"]);
+        let rec_hdel = bs(&["h:0", "f1"]);
+        assert!(!hsetex_allows_rec_cmd(
+            &bs(&["h:0", "KEEPTTL", "FIELDS", "1", "f1", "v1"]),
+            "HDEL",
+            &rec_hdel
+        ));
+        assert!(hsetex_allows_rec_cmd(
+            &bs(&["h:0", "KEEPTTL", "FIELDS", "1", "f1", "v1"]),
+            "HSETEX",
+            &rec_keep
+        ));
+        assert!(!hsetex_allows_rec_cmd(
+            &bs(&["h:0", "EX", "60", "FIELDS", "1", "f1", "v1"]),
+            "HDEL",
+            &rec_hdel
+        ));
+        assert!(hsetex_allows_rec_cmd(
+            &bs(&["h:0", "EX", "60", "FIELDS", "1", "f1", "v1"]),
+            "HSETEX",
+            &rec_pxat
+        ));
+        assert!(hsetex_allows_rec_cmd(
+            &bs(&["h:0", "EXAT", "1", "FIELDS", "1", "f1", "v1"]),
+            "HDEL",
+            &rec_hdel
+        ));
+        assert!(!hsetex_allows_rec_cmd(
+            &bs(&["h:0", "FIELDS", "1", "f1", "v1"]),
+            "HDEL",
+            &rec_hdel
+        ));
+        assert!(hsetex_allows_rec_cmd(
+            &bs(&["h:0", "FIELDS", "1", "f1", "v1"]),
+            "HSETEX",
+            &rec_plain
+        ));
+
+        // SET option-specific DEL rule.
+        assert!(!set_allows_del(&bs(&["k:0", "v"])));
+        assert!(!set_allows_del(&bs(&["k:0", "v", "EX", "10"])));
+        assert!(set_allows_del(&bs(&["k:0", "v", "EXAT", "1"])));
+        assert!(set_allows_del(&bs(&["k:0", "v", "PXAT", "1"])));
+
+        // End-to-end seed_17 regression: dynamic EVAL pcall where `HGETEX h:0 PERSIST FIELDS 2 f1 f0`
+        // is a non-mutating read (`f1` has no TTL) followed by `HDEL h:0 f1 f1` emitting `HDEL h:0 f1`.
+        let mut run = mk_run(None);
+        run.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                mk_trace_mutate(
+                    2,
+                    100,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    &["HSET", "h:0", "f1", "v1"],
+                ),
+                mk_trace_mutate(
+                    3,
+                    200,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    &["HDEL", "h:0", "f1"],
+                ),
+            ],
+        );
+        let script = "--dst_dyn:pcall\nlocal out = {}\nout[1] = server.pcall('HGETEX', KEYS[1], ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5])\nout[2] = server.pcall('HDEL', KEYS[2], ARGV[6], ARGV[7])\nreturn out";
+        run.client_ops = vec![
+            mk_op(
+                1,
+                "c1",
+                1,
+                "HSET",
+                &["h:0", "f1", "v1"],
+                ClientOutcome::Ok,
+                Some(RespValue::Int { val: 1 }),
+                90,
+                Some(110),
+            ),
+            mk_op(
+                2,
+                "c1",
+                2,
+                "EVAL",
+                &[
+                    script, "2", "h:0", "h:0", "PERSIST", "FIELDS", "2", "f1", "f0", "f1", "f1",
+                ],
+                ClientOutcome::Ok,
+                Some(RespValue::Array {
+                    elements: vec![
+                        RespValue::Array {
+                            elements: vec![
+                                RespValue::Bulk {
+                                    val: ByteStr::from("v1"),
+                                },
+                                RespValue::Nil,
+                            ],
+                        },
+                        RespValue::Int { val: 1 },
+                    ],
+                }),
+                190,
+                Some(210),
+            ),
+        ];
+        let sol = run_solver(&run);
+        assert!(
+            sol.violations.is_empty(),
+            "HGETEX PERSIST noop before HDEL on same hash key must not steal HDEL trace record: {:?}",
+            sol.violations
         );
     }
 }

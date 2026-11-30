@@ -987,6 +987,7 @@ fn apply_xclaim(
     let mut delivery_time_ms: Option<i64> = None;
     let mut retry_count: Option<u64> = None;
     let mut force = false;
+    let mut justid = false;
     let mut last_id: Option<StreamId> = None;
 
     while j < args.len() {
@@ -999,6 +1000,7 @@ fn apply_xclaim(
             force = true;
             j += 1;
         } else if opt.eq_ignore_ascii_case("JUSTID") {
+            justid = true;
             j += 1;
         } else if opt.eq_ignore_ascii_case("IDLE") {
             let idle = args
@@ -1042,6 +1044,7 @@ fn apply_xclaim(
         };
         let existing_entries = &stream.entries;
         if let Some(cg) = stream.groups.get_mut(group_name) {
+            cg.consumers.entry(consumer.to_vec()).or_default();
             if let Some(lid) = last_id {
                 if lid > cg.last_delivered_id {
                     cg.last_delivered_id = lid;
@@ -1049,10 +1052,20 @@ fn apply_xclaim(
             }
             let dtime = delivery_time_ms.unwrap_or(wall_ms);
             for id in ids {
+                if !existing_entries.contains_key(&id) {
+                    // `src/t_stream.c:3381-3395`: if an entry in the PEL was deleted via
+                    // `XDEL`/`XTRIM`, `XCLAIM` removes the dangling NACK from the PEL.
+                    cg.ack_id(id);
+                    continue;
+                }
                 if let Some(prev) = cg.pel.get(&id).cloned() {
-                    let next_cnt = retry_count.unwrap_or(prev.delivery_count.saturating_add(1));
+                    let next_cnt = retry_count.unwrap_or(if justid {
+                        prev.delivery_count
+                    } else {
+                        prev.delivery_count.saturating_add(1)
+                    });
                     cg.upsert_pel(id, consumer.to_vec(), dtime, next_cnt);
-                } else if force && existing_entries.contains_key(&id) {
+                } else if force {
                     let next_cnt = retry_count.unwrap_or(1);
                     cg.upsert_pel(id, consumer.to_vec(), dtime, next_cnt);
                 }
@@ -1657,7 +1670,7 @@ pub fn check_read_reply(
                 min_idle = Some(v);
                 idx += 2;
             }
-            if args.len() < idx + 3 {
+            if args.len() != idx + 3 && args.len() != idx + 4 {
                 return ReplyMatch::Mismatch("XPENDING extended invalid arity".into());
             }
             let (Some(start_id), Some(end_id), Some(count_i64)) = (
@@ -1669,9 +1682,17 @@ pub fn check_read_reply(
             };
             let count = count_i64.max(0) as usize;
             let filter_consumer = args.get(idx + 3).map(ByteStr::as_bytes);
-            if min_idle.is_some() {
-                // With IDLE filter, wall-clock window may include or exclude boundary entries;
-                // validate every returned entry belongs to the group/consumer PEL in range.
+            if min_idle.is_some_and(|m| m > 0) {
+                // With positive IDLE filter, wall-clock window may include or exclude boundary
+                // entries; validate count bound, strict ascending ID order, PEL membership,
+                // consumer match, non-negative elapsed_ms, and exact delivery_count.
+                if elements.len() > count {
+                    return ReplyMatch::Mismatch(format!(
+                        "XPENDING IDLE: len {} > count {count}",
+                        elements.len()
+                    ));
+                }
+                let mut prev_id: Option<StreamId> = None;
                 for item in elements {
                     let RespValue::Array { elements: row } = item else {
                         return ReplyMatch::Mismatch("XPENDING row not Array".into());
@@ -1685,15 +1706,26 @@ pub fn check_read_reply(
                     else {
                         return ReplyMatch::Mismatch("XPENDING row invalid ID".into());
                     };
+                    if prev_id.is_some_and(|p| id <= p) {
+                        return ReplyMatch::Mismatch(format!(
+                            "XPENDING row {id} not strictly ascending"
+                        ));
+                    }
+                    prev_id = Some(id);
                     let Some(pel_e) = cg.pel.get(&id) else {
                         return ReplyMatch::Mismatch(format!("XPENDING row {id} not in PEL"));
                     };
+                    let elapsed_ok = row[2].as_int().is_some_and(|ms| ms >= 0);
+                    let dc_ok = row[3].as_int().is_some_and(|dc| {
+                        dc == pel_e.delivery_count as i64 && (dc >= 1 || pel_e.delivery_count == 0)
+                    });
                     if id < start_id
                         || id > end_id
                         || row[1].as_bulk().map(ByteStr::as_bytes)
                             != Some(pel_e.consumer.as_slice())
                         || filter_consumer.is_some_and(|fc| fc != pel_e.consumer.as_slice())
-                        || row[3].as_int() != Some(pel_e.delivery_count as i64)
+                        || !elapsed_ok
+                        || !dc_ok
                     {
                         return ReplyMatch::Mismatch(format!("XPENDING row {id} mismatch"));
                     }
@@ -1723,13 +1755,21 @@ pub fn check_read_reply(
                 let RespValue::Array { elements: row } = item else {
                     return ReplyMatch::Mismatch(format!("XPENDING[{i}]: row not Array"));
                 };
+                let elapsed_ok = row
+                    .get(2)
+                    .and_then(RespValue::as_int)
+                    .is_some_and(|ms| ms >= 0);
+                let dc_ok = row.get(3).and_then(RespValue::as_int).is_some_and(|dc| {
+                    dc == exp_pel.delivery_count as i64 && (dc >= 1 || exp_pel.delivery_count == 0)
+                });
                 if row.len() != 4
                     || row[0]
                         .as_bulk()
                         .and_then(|b| StreamId::parse_strict(b.as_bytes()))
                         != Some(exp_id)
                     || row[1].as_bulk().map(ByteStr::as_bytes) != Some(exp_pel.consumer.as_slice())
-                    || row[3].as_int() != Some(exp_pel.delivery_count as i64)
+                    || !elapsed_ok
+                    || !dc_ok
                 {
                     return ReplyMatch::Mismatch(format!("XPENDING[{i}]: entry mismatch"));
                 }
@@ -1966,11 +2006,149 @@ pub fn check_write_reply(
             ReplyMatch::Match
         }
         "XCLAIM" => {
-            let RespValue::Array { .. } = reply else {
+            let RespValue::Array { elements } = reply else {
                 return ReplyMatch::Mismatch(format!("XCLAIM: expected Array, got {reply:?}"));
             };
             let _ = wall_range_ms;
-            ReplyMatch::Match
+            if args.len() < 5 {
+                return ReplyMatch::Mismatch("XCLAIM: invalid arity".into());
+            }
+            let Some(min_idle) = parse_valkey_i64(args[3].as_bytes()) else {
+                return ReplyMatch::Mismatch("XCLAIM: invalid min-idle".into());
+            };
+            let mut req_ids = Vec::new();
+            let mut j = 4;
+            while j < args.len() {
+                if let Some(id) = StreamId::parse_strict(args[j].as_bytes()) {
+                    req_ids.push(id);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut force = false;
+            let mut justid = false;
+            while j < args.len() {
+                let Some(opt) = args[j].as_str() else {
+                    return ReplyMatch::Mismatch("XCLAIM: non-UTF-8 option".into());
+                };
+                if opt.eq_ignore_ascii_case("FORCE") {
+                    force = true;
+                    j += 1;
+                } else if opt.eq_ignore_ascii_case("JUSTID") {
+                    justid = true;
+                    j += 1;
+                } else if opt.eq_ignore_ascii_case("IDLE")
+                    || opt.eq_ignore_ascii_case("TIME")
+                    || opt.eq_ignore_ascii_case("RETRYCOUNT")
+                    || opt.eq_ignore_ascii_case("LASTID")
+                {
+                    j += 2;
+                } else {
+                    return ReplyMatch::Mismatch(format!("XCLAIM: unknown option {opt}"));
+                }
+            }
+            let Some(KvEntry {
+                value: KvValue::Stream(prev_stream),
+                ..
+            }) = prev_state.get(db, args[0].as_bytes())
+            else {
+                return ReplyMatch::Mismatch("XCLAIM: prev key absent or non-stream".into());
+            };
+            let Some(prev_cg) = prev_stream.groups.get(args[1].as_bytes()) else {
+                return ReplyMatch::Mismatch("XCLAIM: prev group missing".into());
+            };
+
+            let claimable: Vec<ExpectedStreamEntry<'_>> = req_ids
+                .iter()
+                .filter_map(|id| {
+                    let fields = prev_stream.entries.get(id)?;
+                    if prev_cg.pel.contains_key(id) || force {
+                        Some((*id, Some(fields.as_slice())))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if min_idle <= 0 && elements.len() != claimable.len() {
+                return ReplyMatch::Mismatch(format!(
+                    "XCLAIM (min_idle<=0): reply len {} != claimable {}",
+                    elements.len(),
+                    claimable.len()
+                ));
+            }
+            if elements.len() > claimable.len() {
+                return ReplyMatch::Mismatch(format!(
+                    "XCLAIM: reply len {} > claimable {}",
+                    elements.len(),
+                    claimable.len()
+                ));
+            }
+
+            if justid {
+                let mut cursor = 0usize;
+                for (i, item) in elements.iter().enumerate() {
+                    let Some(got_id) = item
+                        .as_bulk()
+                        .and_then(|b| StreamId::parse_strict(b.as_bytes()))
+                    else {
+                        return ReplyMatch::Mismatch(format!(
+                            "XCLAIM JUSTID[{i}]: invalid StreamId {item:?}"
+                        ));
+                    };
+                    if min_idle <= 0 {
+                        if claimable[i].0 != got_id {
+                            return ReplyMatch::Mismatch(format!(
+                                "XCLAIM JUSTID[{i}]: got {got_id}, expected {}",
+                                claimable[i].0
+                            ));
+                        }
+                    } else {
+                        let Some(rel) =
+                            claimable[cursor..].iter().position(|(id, _)| *id == got_id)
+                        else {
+                            return ReplyMatch::Mismatch(format!(
+                                "XCLAIM JUSTID[{i}]: {got_id} not in remaining claimable IDs"
+                            ));
+                        };
+                        cursor += rel + 1;
+                    }
+                }
+                ReplyMatch::Match
+            } else if min_idle <= 0 {
+                check_stream_entry_list("XCLAIM", &claimable, elements)
+            } else {
+                let mut cursor = 0usize;
+                for (i, item) in elements.iter().enumerate() {
+                    let RespValue::Array { elements: pair } = item else {
+                        return ReplyMatch::Mismatch(format!("XCLAIM[{i}]: entry not Array"));
+                    };
+                    let Some(got_id) = pair
+                        .first()
+                        .and_then(RespValue::as_bulk)
+                        .and_then(|b| StreamId::parse_strict(b.as_bytes()))
+                    else {
+                        return ReplyMatch::Mismatch(format!("XCLAIM[{i}]: invalid entry ID"));
+                    };
+                    let Some(rel) = claimable[cursor..].iter().position(|(id, _)| *id == got_id)
+                    else {
+                        return ReplyMatch::Mismatch(format!(
+                            "XCLAIM[{i}]: {got_id} not in remaining claimable IDs"
+                        ));
+                    };
+                    let expected_entry = claimable[cursor + rel];
+                    cursor += rel + 1;
+                    if let ReplyMatch::Mismatch(m) = check_stream_entry_list(
+                        "XCLAIM",
+                        &[expected_entry],
+                        std::slice::from_ref(item),
+                    ) {
+                        return ReplyMatch::Mismatch(m);
+                    }
+                }
+                ReplyMatch::Match
+            }
         }
         _ => ReplyMatch::Mismatch(format!("unsupported stream write command {cmd_upper}")),
     }
@@ -2332,6 +2510,32 @@ pub fn is_valid_semantic_error(
                     || StreamId::parse_range_end(args[2].as_bytes()).is_none()
             }
             "XREAD" | "XREADGROUP" => parse_xread(cmd_upper, args).is_err(),
+            "XPENDING" => {
+                if args.len() == 2 {
+                    false
+                } else {
+                    let mut idx = 2;
+                    let bad_idle = if args
+                        .get(idx)
+                        .and_then(ByteStr::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("IDLE"))
+                    {
+                        let ok = args
+                            .get(idx + 1)
+                            .and_then(|a| parse_valkey_i64(a.as_bytes()))
+                            .is_some();
+                        idx += 2;
+                        !ok
+                    } else {
+                        false
+                    };
+                    bad_idle
+                        || (args.len() != idx + 3 && args.len() != idx + 4)
+                        || StreamId::parse_range_start(args[idx].as_bytes()).is_none()
+                        || StreamId::parse_range_end(args[idx + 1].as_bytes()).is_none()
+                        || parse_valkey_i64(args[idx + 2].as_bytes()).is_none()
+                }
+            }
             _ => false,
         },
         _ => false,

@@ -6,10 +6,13 @@
 
 //! Set command family model (`SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SMEMBERS`,
 //! `SUNION`/`SINTER`/`SDIFF`, `SUNIONSTORE`/`SINTERSTORE`/`SDIFFSTORE`, `SMOVE`, `SPOP`,
-//! `SRANDMEMBER`, `SINTERCARD`).
+//! `SRANDMEMBER`, `SINTERCARD`, `SSCAN`).
 
 use super::expiry::{is_plausibly_alive, is_plausibly_expired};
-use super::{parse_valkey_i64, DbId, KvEntry, KvState, KvValue, ModelError, ReplyMatch};
+use super::{
+    glob_match, has_invalid_scan_args, is_valid_scan_cursor, parse_valkey_i64, DbId, KvEntry,
+    KvState, KvValue, ModelError, ReplyMatch,
+};
 use dst_schema::{ByteStr, RespValue};
 use std::collections::BTreeSet;
 
@@ -547,6 +550,96 @@ pub fn check_read_reply(
                 }
             }
         }
+        "SSCAN" => {
+            if args.len() < 2 || !is_valid_scan_cursor(args[1].as_bytes()) {
+                return ReplyMatch::Mismatch("SSCAN: invalid arity or cursor".into());
+            }
+            let RespValue::Array { elements } = reply else {
+                return ReplyMatch::Mismatch(format!(
+                    "SSCAN: expected 2-element Array, got {reply:?}"
+                ));
+            };
+            if elements.len() != 2 {
+                return ReplyMatch::Mismatch("SSCAN: malformed cursor/items pair".into());
+            }
+            let Some(next_cursor) = elements[0].as_bulk() else {
+                return ReplyMatch::Mismatch("SSCAN: cursor is not Bulk".into());
+            };
+            if !is_valid_scan_cursor(next_cursor.as_bytes()) {
+                return ReplyMatch::Mismatch(format!(
+                    "SSCAN: invalid next_cursor {:?}",
+                    next_cursor
+                ));
+            }
+            let RespValue::Array { elements: items } = &elements[1] else {
+                return ReplyMatch::Mismatch("SSCAN: items payload is not Array".into());
+            };
+
+            let mut match_pat: Option<&[u8]> = None;
+            let mut i = 2;
+            while i < args.len() {
+                if let Some(tok) = args[i].as_str() {
+                    if tok.eq_ignore_ascii_case("MATCH") {
+                        match_pat = args.get(i + 1).map(ByteStr::as_bytes);
+                        i += 2;
+                        continue;
+                    } else if tok.eq_ignore_ascii_case("COUNT") {
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+
+            let entry = state.get(db, args[0].as_bytes());
+            if items.is_empty() {
+                if !is_plausibly_alive(entry, wall_range_ms) {
+                    return if next_cursor.as_bytes() == b"0" {
+                        ReplyMatch::Match
+                    } else {
+                        ReplyMatch::Mismatch(format!(
+                            "SSCAN: non-zero next_cursor {:?} for absent/expired key",
+                            next_cursor
+                        ))
+                    };
+                }
+                return if is_plausibly_expired(entry, wall_range_ms)
+                    || entry.is_some_and(|e| matches!(e.value, KvValue::Set(_)))
+                {
+                    ReplyMatch::Match
+                } else {
+                    ReplyMatch::Mismatch("SSCAN: empty reply for non-set key".into())
+                };
+            }
+
+            if !is_plausibly_alive(entry, wall_range_ms) {
+                return ReplyMatch::Mismatch(
+                    "SSCAN: non-empty reply for absent/expired key".into(),
+                );
+            }
+            let KvValue::Set(set) = &entry.unwrap().value else {
+                return ReplyMatch::Mismatch(format!(
+                    "SSCAN: non-set type {}",
+                    entry.unwrap().value.type_name()
+                ));
+            };
+            for elem in items {
+                let Some(m) = elem.as_bulk() else {
+                    return ReplyMatch::Mismatch("SSCAN: non-bulk member".into());
+                };
+                if let Some(pat) = match_pat {
+                    if !glob_match(pat, m.as_bytes()) {
+                        return ReplyMatch::Mismatch(
+                            "SSCAN: member does not match MATCH pattern".into(),
+                        );
+                    }
+                }
+                if !set.contains(m.as_bytes()) {
+                    return ReplyMatch::Mismatch("SSCAN: returned absent member".into());
+                }
+            }
+            ReplyMatch::Match
+        }
         _ => ReplyMatch::Mismatch(format!("unsupported set read command {cmd_upper}")),
     }
 }
@@ -793,6 +886,7 @@ pub fn is_valid_err(cmd_upper: &str, args: &[ByteStr]) -> bool {
         "SRANDMEMBER" => args
             .get(1)
             .is_some_and(|a| parse_valkey_i64(a.as_bytes()).is_none()),
+        "SSCAN" => has_invalid_scan_args(args, true, false, false, false),
         _ => false,
     }
 }

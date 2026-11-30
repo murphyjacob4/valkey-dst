@@ -17,17 +17,19 @@ use crate::eval::{
     WorkerRng,
 };
 use crate::monitor::parse_monitor_line;
+use crate::resp::can_encode_inline;
 use crate::tls::{
     build_client_hello_template, build_tls_client_config, resolve_server_name, TlsConnSpec,
 };
 use crate::tls_faults::TlsFaultRunner;
 use dst_schema::{
-    ByteStr, ClientDirectiveSpec, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
+    ArgExpr, ByteStr, ClientDirectiveSpec, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
     ClientTrackingMode, DirectorTraceRecord, EndpointSelector, ExplicitOpStep, FaultSchedule,
-    KeySlotSpec, NodeRoleHint, NodeSampleRecord, ObserverPoolSpec, PubSubSubKind, RedirectMode,
-    RespProtocolVersion, RespValue, SideEffectKind, SideEffectRecord, SimDiskCtrlCmd,
-    SimDiskCtrlResp, SimDiskEventRecord, SubOpRecord, TemplateMode, TrackingInvalidationMode,
-    WorkerTargetPolicy, WorkloadSpec, DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
+    KeyDataType, KeySlotSpec, NodeRoleHint, NodeSampleRecord, ObserverPoolSpec, PubSubSubKind,
+    RedirectMode, RespProtocolVersion, RespValue, SideEffectKind, SideEffectRecord, SimDiskCtrlCmd,
+    SimDiskCtrlResp, SimDiskEventRecord, SlowReaderSpec, SubOpRecord, TemplateMode,
+    TrackingInvalidationMode, WireFramingSpec, WorkerTargetPolicy, WorkloadSpec,
+    DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -128,6 +130,35 @@ fn is_script_command(cmd: &[u8]) -> bool {
         || cmd.eq_ignore_ascii_case(b"EVALSHA_RO")
         || cmd.eq_ignore_ascii_case(b"FCALL")
         || cmd.eq_ignore_ascii_case(b"FCALL_RO")
+}
+
+fn is_slow_reader_candidate_cmd(cmd: &[u8]) -> bool {
+    cmd.eq_ignore_ascii_case(b"GET")
+        || cmd.eq_ignore_ascii_case(b"MGET")
+        || cmd.eq_ignore_ascii_case(b"GETRANGE")
+        || cmd.eq_ignore_ascii_case(b"LRANGE")
+        || cmd.eq_ignore_ascii_case(b"HGETALL")
+        || cmd.eq_ignore_ascii_case(b"HGET")
+        || cmd.eq_ignore_ascii_case(b"HMGET")
+        || cmd.eq_ignore_ascii_case(b"HKEYS")
+        || cmd.eq_ignore_ascii_case(b"HVALS")
+        || cmd.eq_ignore_ascii_case(b"SMEMBERS")
+        || cmd.eq_ignore_ascii_case(b"ZRANGE")
+        || cmd.eq_ignore_ascii_case(b"ZREVRANGE")
+        || cmd.eq_ignore_ascii_case(b"XRANGE")
+        || cmd.eq_ignore_ascii_case(b"XREVRANGE")
+        || cmd.eq_ignore_ascii_case(b"XREAD")
+        || cmd.eq_ignore_ascii_case(b"SCAN")
+        || cmd.eq_ignore_ascii_case(b"HSCAN")
+        || cmd.eq_ignore_ascii_case(b"SSCAN")
+        || cmd.eq_ignore_ascii_case(b"ZSCAN")
+        || cmd.eq_ignore_ascii_case(b"SORT_RO")
+        || cmd.eq_ignore_ascii_case(b"GEOSEARCH")
+        || cmd.eq_ignore_ascii_case(b"EVAL_RO")
+        || cmd.eq_ignore_ascii_case(b"EVALSHA_RO")
+        || cmd.eq_ignore_ascii_case(b"FCALL_RO")
+        || cmd.eq_ignore_ascii_case(b"BITFIELD_RO")
+        || cmd.eq_ignore_ascii_case(b"DUMP")
 }
 
 fn resp_bytes(val: &RespValue) -> Option<ByteStr> {
@@ -473,11 +504,19 @@ struct RetryOp {
     payload: RetryPayload,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SubmitWireOpts {
+    inline: bool,
+    fragment: Option<(usize, u64, u16)>,
+    read_pause_until_us: Option<u64>,
+}
+
 /// A [`RespConn`] paired with its FIFO pending op queue and exact `obuf` accounting.
 struct ConnQueue {
     conn: RespConn,
     pending: VecDeque<PendingEntry>,
     abrupt_close_at_us: Option<u64>,
+    read_paused_until_us: Option<u64>,
     touched: bool,
 }
 
@@ -500,7 +539,23 @@ impl ConnQueue {
             conn,
             pending: VecDeque::new(),
             abrupt_close_at_us: None,
+            read_paused_until_us: None,
             touched,
+        }
+    }
+
+    fn is_read_paused(&self, now_us: u64, drain_start_us: u64) -> bool {
+        now_us < drain_start_us && self.read_paused_until_us.is_some_and(|t| now_us < t)
+    }
+
+    fn bump_deadlines_for_pause(&mut self, pause_until_us: u64, max_deadline_us: u64) {
+        let floor = pause_until_us.saturating_add(500_000).min(max_deadline_us);
+        for entry in &mut self.pending {
+            if let PendingEntry::UserOp(op) = entry {
+                if op.deadline_us < floor {
+                    op.deadline_us = floor;
+                }
+            }
         }
     }
 
@@ -531,7 +586,15 @@ impl ConnQueue {
     }
 
     fn queue_single(&mut self, meta: OpMeta<'_>, argv: &[ByteStr]) {
-        let (wire_seq, stream_start, _) = self.conn.queue_command(argv);
+        self.queue_single_framed(meta, argv, false);
+    }
+
+    fn queue_single_framed(&mut self, meta: OpMeta<'_>, argv: &[ByteStr], inline: bool) {
+        let (wire_seq, stream_start, _) = if inline {
+            self.conn.queue_inline_command(argv)
+        } else {
+            self.conn.queue_command(argv)
+        };
         let cmd = argv.first().cloned().unwrap_or_default();
         let args = argv.get(1..).map_or_else(Vec::new, <[ByteStr]>::to_vec);
         self.pending
@@ -700,6 +763,7 @@ impl ConnQueue {
     ) {
         let sent = self.conn.force_close(disc_us, backoff_us);
         self.abrupt_close_at_us = None;
+        self.read_paused_until_us = None;
         while let Some(entry) = self.pending.pop_front() {
             let PendingEntry::UserOp(op) = entry else {
                 continue;
@@ -859,6 +923,64 @@ fn maybe_build_redirect(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatefulScanKind {
+    Scan,
+    Hscan,
+    Sscan,
+    Zscan,
+}
+
+impl StatefulScanKind {
+    fn cmd_name(self) -> &'static str {
+        match self {
+            Self::Scan => "SCAN",
+            Self::Hscan => "HSCAN",
+            Self::Sscan => "SSCAN",
+            Self::Zscan => "ZSCAN",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveScanState {
+    kind: StatefulScanKind,
+    key: Option<ByteStr>,
+    slot: Option<u16>,
+    db: u32,
+    cursor: ByteStr,
+    inflight_op_id: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+enum StreamClaimPhase {
+    PendingLookup {
+        op_id: u64,
+        key: ByteStr,
+        slot: Option<u16>,
+        db: u32,
+    },
+    ReadyToClaim {
+        key: ByteStr,
+        slot: Option<u16>,
+        db: u32,
+        entry_id: ByteStr,
+    },
+    ClaimInFlight {
+        op_id: u64,
+        key: ByteStr,
+        slot: Option<u16>,
+        db: u32,
+        entry_id: ByteStr,
+    },
+    ReadyToAck {
+        key: ByteStr,
+        slot: Option<u16>,
+        db: u32,
+        entry_id: ByteStr,
+    },
+}
+
 enum WorkerKind {
     Generative {
         pool_idx: usize,
@@ -867,6 +989,8 @@ enum WorkerKind {
         load_burst_until_us: u64,
         forced_pipeline: Option<(u8, u32)>,
         forced_abrupt_disconnects: u32,
+        active_scan: Option<ActiveScanState>,
+        stream_claim: Option<StreamClaimPhase>,
     },
     Explicit {
         target_node_idx: usize,
@@ -1691,6 +1815,8 @@ impl Engine {
                         load_burst_until_us: 0,
                         forced_pipeline: None,
                         forced_abrupt_disconnects: 0,
+                        active_scan: None,
+                        stream_claim: None,
                     },
                 });
                 wid += 1;
@@ -1954,7 +2080,7 @@ impl Engine {
                 break;
             }
             let timeout_ms = self.compute_poll_timeout_ms(now_us);
-            let (mut pfds, entries) = self.build_poll_list();
+            let (mut pfds, entries) = self.build_poll_list(now_us);
             let rc = if pfds.is_empty() {
                 // SAFETY: empty pollfd pointer with nfds == 0 is standard POSIX timed wait.
                 unsafe { libc::poll(std::ptr::null_mut(), 0, timeout_ms) }
@@ -2016,6 +2142,16 @@ impl Engine {
                 if let Some(t) = nc.abrupt_close_at_us {
                     earliest = earliest.min(t);
                 }
+                if now_us < self.drain_start_us {
+                    if let Some(t) = nc.read_paused_until_us {
+                        if t > now_us {
+                            earliest = earliest.min(t);
+                        }
+                    }
+                    if let Some(t) = nc.conn.next_fragment_write_at_us() {
+                        earliest = earliest.min(t);
+                    }
+                }
             }
             if ready_phase && !w.has_in_flight() && now_us < self.drain_start_us {
                 match &w.kind {
@@ -2044,7 +2180,7 @@ impl Engine {
         ((earliest - now_us).div_ceil(1_000).min(MAX_POLL_MS as u64) as i32).max(1)
     }
 
-    fn build_poll_list(&self) -> (Vec<libc::pollfd>, Vec<PollEntry>) {
+    fn build_poll_list(&self, now_us: u64) -> (Vec<libc::pollfd>, Vec<PollEntry>) {
         let (mut pfds, mut entries) = (Vec::new(), Vec::new());
         let mut push = |opt: Option<(RawFd, i16)>, entry: PollEntry| {
             if let Some((fd, events)) = opt {
@@ -2060,8 +2196,9 @@ impl Engine {
         // 1. Workers, 2. Observers, 3. Bootstrap & Preload, 4. Admins, 5. SimDiskSub.
         for (worker_idx, w) in self.workers.iter().enumerate() {
             for (node_idx, nc) in w.node_conns.iter().enumerate() {
+                let pause_read = nc.is_read_paused(now_us, self.drain_start_us);
                 push(
-                    nc.conn.poll_events(),
+                    nc.conn.poll_events_with_options(now_us, pause_read),
                     PollEntry::WorkerConn {
                         worker_idx,
                         node_idx,
@@ -2151,7 +2288,13 @@ impl Engine {
                 return;
             }
         }
-        if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+        let read_paused =
+            self.workers[w_idx].node_conns[n_idx].is_read_paused(tick_us, self.drain_start_us);
+        let peer_err_or_hup = (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+        if (!read_paused && (rev & libc::POLLIN) != 0) || peer_err_or_hup {
+            if peer_err_or_hup {
+                self.workers[w_idx].node_conns[n_idx].read_paused_until_us = None;
+            }
             let out = self.workers[w_idx].node_conns[n_idx]
                 .conn
                 .read_and_decode(tick_us);
@@ -2187,30 +2330,34 @@ impl Engine {
                         }
                         self.workers[w_idx].node_conns[retry.target_node_idx].touched = true;
                         self.workers[w_idx].pending_retries.push_back(retry);
-                    } else if self.workers[w_idx]
-                        .pending_dump_restore
-                        .as_ref()
-                        .is_some_and(|pdr| pdr.dump_op_id == comp.op.op_id)
-                    {
-                        if let Some(mut pdr) = self.workers[w_idx].pending_dump_restore.take() {
-                            if tick_us < self.drain_start_us {
-                                if let RespValue::Bulk { val } = &comp.reply {
-                                    if !val.as_bytes().is_empty() {
-                                        for arg in &mut pdr.restore_argv {
-                                            if arg.as_bytes() == DUMP_PAYLOAD_PLACEHOLDER.as_bytes()
-                                            {
-                                                *arg = val.clone();
+                    } else {
+                        self.on_stateful_workflow_reply(w_idx, &comp);
+                        if self.workers[w_idx]
+                            .pending_dump_restore
+                            .as_ref()
+                            .is_some_and(|pdr| pdr.dump_op_id == comp.op.op_id)
+                        {
+                            if let Some(mut pdr) = self.workers[w_idx].pending_dump_restore.take() {
+                                if tick_us < self.drain_start_us {
+                                    if let RespValue::Bulk { val } = &comp.reply {
+                                        if !val.as_bytes().is_empty() {
+                                            for arg in &mut pdr.restore_argv {
+                                                if arg.as_bytes()
+                                                    == DUMP_PAYLOAD_PLACEHOLDER.as_bytes()
+                                                {
+                                                    *arg = val.clone();
+                                                }
                                             }
+                                            self.workers[w_idx].desired_db = pdr.db;
+                                            let _ = self.submit_single(
+                                                w_idx,
+                                                n_idx,
+                                                pdr.restore_slot,
+                                                &pdr.restore_argv,
+                                                tick_us,
+                                                pdr.abrupt_delay,
+                                            );
                                         }
-                                        self.workers[w_idx].desired_db = pdr.db;
-                                        let _ = self.submit_single(
-                                            w_idx,
-                                            n_idx,
-                                            pdr.restore_slot,
-                                            &pdr.restore_argv,
-                                            tick_us,
-                                            pdr.abrupt_delay,
-                                        );
                                     }
                                 }
                             }
@@ -2226,6 +2373,80 @@ impl Engine {
         }
     }
 
+    fn on_stateful_workflow_reply(&mut self, w_idx: usize, comp: &CompletedOp) {
+        let WorkerKind::Generative {
+            active_scan,
+            stream_claim,
+            ..
+        } = &mut self.workers[w_idx].kind
+        else {
+            return;
+        };
+        if let Some(scan) = active_scan.as_mut() {
+            if scan.inflight_op_id == Some(comp.op.op_id) {
+                let next_cursor = match &comp.reply {
+                    RespValue::Array { elements } if elements.len() == 2 => {
+                        resp_bytes(&elements[0]).filter(|c| !c.as_bytes().is_empty())
+                    }
+                    _ => None,
+                };
+                match next_cursor {
+                    Some(c) if c.as_bytes() != b"0" => {
+                        scan.cursor = c;
+                        scan.inflight_op_id = None;
+                    }
+                    _ => {
+                        *active_scan = None;
+                    }
+                }
+            }
+        }
+        let next_claim = match stream_claim.take() {
+            Some(StreamClaimPhase::PendingLookup {
+                op_id,
+                key,
+                slot,
+                db,
+            }) if op_id == comp.op.op_id => {
+                let first_id = match &comp.reply {
+                    RespValue::Array { elements } => elements.iter().find_map(|item| match item {
+                        RespValue::Array { elements: row } => row
+                            .first()
+                            .and_then(resp_bytes)
+                            .filter(|id| !id.as_bytes().is_empty()),
+                        _ => None,
+                    }),
+                    _ => None,
+                };
+                first_id.map(|entry_id| StreamClaimPhase::ReadyToClaim {
+                    key,
+                    slot,
+                    db,
+                    entry_id,
+                })
+            }
+            Some(StreamClaimPhase::ClaimInFlight {
+                op_id,
+                key,
+                slot,
+                db,
+                entry_id,
+            }) if op_id == comp.op.op_id => match &comp.reply {
+                RespValue::Array { elements } if !elements.is_empty() => {
+                    Some(StreamClaimPhase::ReadyToAck {
+                        key,
+                        slot,
+                        db,
+                        entry_id,
+                    })
+                }
+                _ => None,
+            },
+            other => other,
+        };
+        *stream_claim = next_claim;
+    }
+
     fn close_worker_conn(&mut self, w_idx: usize, n_idx: usize, disc_us: u64, reason: &str) {
         if self.workers[w_idx]
             .pending_dump_restore
@@ -2233,6 +2454,15 @@ impl Engine {
             .is_some_and(|pdr| pdr.target_node_idx == n_idx)
         {
             self.workers[w_idx].pending_dump_restore = None;
+        }
+        if let WorkerKind::Generative {
+            active_scan,
+            stream_claim,
+            ..
+        } = &mut self.workers[w_idx].kind
+        {
+            *active_scan = None;
+            *stream_claim = None;
         }
         self.workers[w_idx].node_conns[n_idx].close_and_drain(
             disc_us,
@@ -2940,6 +3170,32 @@ impl Engine {
     fn check_timeouts_and_abrupt_closes(&mut self, tick_us: u64) {
         for w_idx in 0..self.workers.len() {
             for n_idx in 0..self.workers[w_idx].node_conns.len() {
+                if tick_us >= self.drain_start_us {
+                    let nc = &mut self.workers[w_idx].node_conns[n_idx];
+                    nc.read_paused_until_us = None;
+                    if nc.conn.next_fragment_write_at_us().is_some() {
+                        nc.conn.clear_write_fragment();
+                        if let Some(err) = nc.flush_and_stamp(tick_us) {
+                            self.close_worker_conn(w_idx, n_idx, tick_us, &err);
+                            continue;
+                        }
+                    }
+                } else {
+                    let nc = &mut self.workers[w_idx].node_conns[n_idx];
+                    if nc.read_paused_until_us.is_some_and(|t| tick_us >= t) {
+                        nc.read_paused_until_us = None;
+                    }
+                    if nc
+                        .conn
+                        .next_fragment_write_at_us()
+                        .is_some_and(|t| tick_us >= t)
+                    {
+                        if let Some(err) = nc.flush_and_stamp(tick_us) {
+                            self.close_worker_conn(w_idx, n_idx, tick_us, &err);
+                            continue;
+                        }
+                    }
+                }
                 let nc = &self.workers[w_idx].node_conns[n_idx];
                 let reason = if nc
                     .conn
@@ -3939,26 +4195,424 @@ impl Engine {
         }
     }
 
-    fn step_generative_worker(&mut self, w_idx: usize, now_us: u64) -> Result<(), String> {
-        let (pool_idx, next_op_us, burst, forced_pipe, forced_abrupt, mut rng) =
-            match &self.workers[w_idx].kind {
-                WorkerKind::Generative {
-                    pool_idx,
+    fn roll_fragment_plan(
+        wf: Option<WireFramingSpec>,
+        op_timeout_us: u64,
+        now_us: u64,
+        drain_start_us: u64,
+        rng: &mut WorkerRng,
+    ) -> Option<(usize, u64, u16)> {
+        let wf = wf?;
+        if wf.fragment_prob_pct == 0 || now_us >= drain_start_us {
+            return None;
+        }
+        if rng.range_u64(0, 99) >= wf.fragment_prob_pct as u64 {
+            return None;
+        }
+        let min_c = wf.min_chunk_bytes.max(1) as u64;
+        let max_c = wf.max_chunk_bytes.max(min_c as u16) as u64;
+        let chunk_bytes = rng.range_u64(min_c, max_c) as usize;
+        let max_chunks: u16 = 24;
+        let raw_delay = rng.range_u64(wf.inter_chunk_delay_us.min, wf.inter_chunk_delay_us.max);
+        let max_safe_delay = (op_timeout_us / 4) / (max_chunks as u64);
+        let delay_us = raw_delay.min(max_safe_delay);
+        Some((chunk_bytes, delay_us, max_chunks))
+    }
+
+    fn roll_slow_reader_pause(
+        sr: Option<SlowReaderSpec>,
+        is_read_candidate: bool,
+        now_us: u64,
+        drain_start_us: u64,
+        rng: &mut WorkerRng,
+    ) -> Option<u64> {
+        let sr = sr?;
+        if !is_read_candidate || sr.pause_prob_pct == 0 || now_us >= drain_start_us {
+            return None;
+        }
+        if rng.range_u64(0, 99) >= sr.pause_prob_pct as u64 {
+            return None;
+        }
+        let dur = rng.range_u64(sr.pause_duration_us.min, sr.pause_duration_us.max);
+        let until = now_us.saturating_add(dur).min(drain_start_us);
+        (until > now_us).then_some(until)
+    }
+
+    fn build_stateful_scan_argv(
+        &self,
+        kind: StatefulScanKind,
+        key: Option<&ByteStr>,
+        cursor: &ByteStr,
+    ) -> Vec<ByteStr> {
+        let mut argv = Vec::with_capacity(5);
+        argv.push(ByteStr::from(kind.cmd_name()));
+        if let Some(k) = key {
+            argv.push(k.clone());
+        }
+        argv.push(cursor.clone());
+        argv.push(ByteStr::from("COUNT"));
+        argv.push(ByteStr::from("16"));
+        argv
+    }
+
+    fn draw_key_for_data_type(
+        &self,
+        data_type: KeyDataType,
+        ctx: &EvalContext<'_>,
+        rng: &mut WorkerRng,
+    ) -> Result<Option<(ByteStr, Option<u16>)>, String> {
+        let matching: Vec<&str> = self
+            .wl
+            .keyspaces
+            .iter()
+            .filter(|ks| ks.data_type == data_type)
+            .map(|ks| ks.id.as_str())
+            .collect();
+        if matching.is_empty() {
+            return Ok(None);
+        }
+        let ks_id = matching[(rng.next_u64() as usize) % matching.len()];
+        let expr = [ArgExpr::Key {
+            keyspace: ks_id.to_owned(),
+            bind: None,
+            same_slot_as: None,
+            distinct_from: None,
+        }];
+        let (argv, slot) = eval_argv(&expr, ctx, rng, &mut BTreeMap::new())?;
+        Ok(argv.into_iter().next().map(|k| (k, slot)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_step_stateful_workflow(
+        &mut self,
+        w_idx: usize,
+        pool_idx: usize,
+        desired_db: u32,
+        allowed_dbs: &[u32],
+        now_us: u64,
+        abrupt_delay: Option<u64>,
+        active_scan: &mut Option<ActiveScanState>,
+        stream_claim: &mut Option<StreamClaimPhase>,
+        rng: &mut WorkerRng,
+    ) -> Result<Option<bool>, String> {
+        let Some(sw) = self.wl.worker_pools[pool_idx].stateful_workflow else {
+            return Ok(None);
+        };
+        let wire_framing = self.wl.worker_pools[pool_idx].wire_framing;
+        let slow_reader = self.wl.worker_pools[pool_idx].slow_reader;
+        let op_timeout_us = self.workers[w_idx].op_timeout_us;
+        let worker_id = self.workers[w_idx].worker_id;
+        let hash_tags = HashTagTable::global();
+
+        // 1. Continue an in-progress stream claim/ack workflow first.
+        match stream_claim.clone() {
+            Some(StreamClaimPhase::ReadyToAck {
+                key,
+                slot,
+                db,
+                entry_id,
+            }) => {
+                let argv = vec![ByteStr::from("XACK"), key, ByteStr::from("g1"), entry_id];
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                    return Ok(Some(false));
+                };
+                let frag = Self::roll_fragment_plan(
+                    wire_framing,
+                    op_timeout_us,
+                    now_us,
+                    self.drain_start_us,
                     rng,
-                    next_op_us,
-                    load_burst_until_us,
-                    forced_pipeline,
-                    forced_abrupt_disconnects,
-                } => (
-                    *pool_idx,
-                    *next_op_us,
-                    now_us < *load_burst_until_us,
-                    *forced_pipeline,
-                    *forced_abrupt_disconnects,
-                    rng.clone(),
-                ),
-                WorkerKind::Explicit { .. } => return Ok(()),
+                );
+                let opts = SubmitWireOpts {
+                    inline: false,
+                    fragment: frag,
+                    read_pause_until_us: None,
+                };
+                self.workers[w_idx].desired_db = db;
+                if self
+                    .submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+                    .is_some()
+                {
+                    *stream_claim = None;
+                    return Ok(Some(true));
+                }
+                return Ok(Some(false));
+            }
+            Some(StreamClaimPhase::ReadyToClaim {
+                key,
+                slot,
+                db,
+                entry_id,
+            }) => {
+                let argv = vec![
+                    ByteStr::from("XCLAIM"),
+                    key.clone(),
+                    ByteStr::from("g1"),
+                    ByteStr::from("c2"),
+                    ByteStr::from("0"),
+                    entry_id.clone(),
+                ];
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                    return Ok(Some(false));
+                };
+                let frag = Self::roll_fragment_plan(
+                    wire_framing,
+                    op_timeout_us,
+                    now_us,
+                    self.drain_start_us,
+                    rng,
+                );
+                let opts = SubmitWireOpts {
+                    inline: false,
+                    fragment: frag,
+                    read_pause_until_us: None,
+                };
+                self.workers[w_idx].desired_db = db;
+                if let Some(op_id) =
+                    self.submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+                {
+                    *stream_claim = Some(StreamClaimPhase::ClaimInFlight {
+                        op_id,
+                        key,
+                        slot,
+                        db,
+                        entry_id,
+                    });
+                    return Ok(Some(true));
+                }
+                return Ok(Some(false));
+            }
+            _ => {}
+        }
+
+        // 2. Continue an active non-zero cursor scan on the current DB.
+        if let Some(scan) = active_scan.as_mut() {
+            if scan.db != desired_db {
+                *active_scan = None;
+            } else if scan.inflight_op_id.is_none() && scan.cursor.as_bytes() != b"0" {
+                let argv =
+                    self.build_stateful_scan_argv(scan.kind, scan.key.as_ref(), &scan.cursor);
+                let slot = scan.slot;
+                let db = scan.db;
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                    return Ok(Some(false));
+                };
+                let frag = Self::roll_fragment_plan(
+                    wire_framing,
+                    op_timeout_us,
+                    now_us,
+                    self.drain_start_us,
+                    rng,
+                );
+                let pause_until = Self::roll_slow_reader_pause(
+                    slow_reader,
+                    true,
+                    now_us,
+                    self.drain_start_us,
+                    rng,
+                );
+                let opts = SubmitWireOpts {
+                    inline: false,
+                    fragment: frag,
+                    read_pause_until_us: pause_until,
+                };
+                self.workers[w_idx].desired_db = db;
+                if let Some(op_id) =
+                    self.submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+                {
+                    scan.inflight_op_id = Some(op_id);
+                    return Ok(Some(true));
+                }
+                return Ok(Some(false));
+            }
+        }
+
+        // 3. Start a new stateful cursor scan or XPENDING -> XCLAIM -> XACK workflow.
+        let total_prob = sw.scan_prob_pct.saturating_add(sw.stream_claim_prob_pct);
+        if total_prob == 0 {
+            return Ok(None);
+        }
+        let roll = rng.range_u64(0, 99);
+        let ctx = EvalContext {
+            workload: &self.wl,
+            worker_id,
+            op_id: self.next_op_id,
+            sub_idx: 0,
+            cur_db: desired_db,
+            allowed_dbs,
+            hot_keys: &self.hot_keys,
+            hash_tags,
+        };
+
+        if sw.scan_prob_pct > 0 && roll < sw.scan_prob_pct as u64 {
+            let mut kinds = vec![StatefulScanKind::Scan];
+            if self
+                .wl
+                .keyspaces
+                .iter()
+                .any(|ks| ks.data_type == KeyDataType::Hash)
+            {
+                kinds.push(StatefulScanKind::Hscan);
+            }
+            if self
+                .wl
+                .keyspaces
+                .iter()
+                .any(|ks| ks.data_type == KeyDataType::Set)
+            {
+                kinds.push(StatefulScanKind::Sscan);
+            }
+            if self
+                .wl
+                .keyspaces
+                .iter()
+                .any(|ks| ks.data_type == KeyDataType::ZSet)
+            {
+                kinds.push(StatefulScanKind::Zscan);
+            }
+            let kind = kinds[(rng.next_u64() as usize) % kinds.len()];
+            let (key, slot) = match kind {
+                StatefulScanKind::Scan => (None, None),
+                StatefulScanKind::Hscan => {
+                    match self.draw_key_for_data_type(KeyDataType::Hash, &ctx, rng)? {
+                        Some((k, s)) => (Some(k), s),
+                        None => (None, None),
+                    }
+                }
+                StatefulScanKind::Sscan => {
+                    match self.draw_key_for_data_type(KeyDataType::Set, &ctx, rng)? {
+                        Some((k, s)) => (Some(k), s),
+                        None => (None, None),
+                    }
+                }
+                StatefulScanKind::Zscan => {
+                    match self.draw_key_for_data_type(KeyDataType::ZSet, &ctx, rng)? {
+                        Some((k, s)) => (Some(k), s),
+                        None => (None, None),
+                    }
+                }
             };
+            let eff_kind = if kind != StatefulScanKind::Scan && key.is_none() {
+                StatefulScanKind::Scan
+            } else {
+                kind
+            };
+            let cursor = ByteStr::from("0");
+            let argv = self.build_stateful_scan_argv(eff_kind, key.as_ref(), &cursor);
+            let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                return Ok(Some(false));
+            };
+            let frag = Self::roll_fragment_plan(
+                wire_framing,
+                op_timeout_us,
+                now_us,
+                self.drain_start_us,
+                rng,
+            );
+            let pause_until =
+                Self::roll_slow_reader_pause(slow_reader, true, now_us, self.drain_start_us, rng);
+            let opts = SubmitWireOpts {
+                inline: false,
+                fragment: frag,
+                read_pause_until_us: pause_until,
+            };
+            self.workers[w_idx].desired_db = desired_db;
+            if let Some(op_id) =
+                self.submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+            {
+                *active_scan = Some(ActiveScanState {
+                    kind: eff_kind,
+                    key,
+                    slot,
+                    db: desired_db,
+                    cursor,
+                    inflight_op_id: Some(op_id),
+                });
+                return Ok(Some(true));
+            }
+            return Ok(Some(false));
+        } else if sw.stream_claim_prob_pct > 0 && roll < total_prob as u64 {
+            if let Some((key, slot)) =
+                self.draw_key_for_data_type(KeyDataType::Stream, &ctx, rng)?
+            {
+                let claim_db = if allowed_dbs.contains(&0) {
+                    0
+                } else {
+                    desired_db
+                };
+                let argv = vec![
+                    ByteStr::from("XPENDING"),
+                    key.clone(),
+                    ByteStr::from("g1"),
+                    ByteStr::from("-"),
+                    ByteStr::from("+"),
+                    ByteStr::from("4"),
+                ];
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                    return Ok(Some(false));
+                };
+                let frag = Self::roll_fragment_plan(
+                    wire_framing,
+                    op_timeout_us,
+                    now_us,
+                    self.drain_start_us,
+                    rng,
+                );
+                let opts = SubmitWireOpts {
+                    inline: false,
+                    fragment: frag,
+                    read_pause_until_us: None,
+                };
+                self.workers[w_idx].desired_db = claim_db;
+                if let Some(op_id) =
+                    self.submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+                {
+                    *stream_claim = Some(StreamClaimPhase::PendingLookup {
+                        op_id,
+                        key,
+                        slot,
+                        db: claim_db,
+                    });
+                    return Ok(Some(true));
+                }
+                return Ok(Some(false));
+            }
+        }
+        Ok(None)
+    }
+
+    fn step_generative_worker(&mut self, w_idx: usize, now_us: u64) -> Result<(), String> {
+        let (
+            pool_idx,
+            next_op_us,
+            burst,
+            forced_pipe,
+            forced_abrupt,
+            mut active_scan,
+            mut stream_claim,
+            mut rng,
+        ) = match &self.workers[w_idx].kind {
+            WorkerKind::Generative {
+                pool_idx,
+                rng,
+                next_op_us,
+                load_burst_until_us,
+                forced_pipeline,
+                forced_abrupt_disconnects,
+                active_scan,
+                stream_claim,
+            } => (
+                *pool_idx,
+                *next_op_us,
+                now_us < *load_burst_until_us,
+                *forced_pipeline,
+                *forced_abrupt_disconnects,
+                active_scan.clone(),
+                stream_claim.clone(),
+                rng.clone(),
+            ),
+            WorkerKind::Explicit { .. } => return Ok(()),
+        };
         if !burst && now_us < next_op_us {
             return Ok(());
         }
@@ -3966,7 +4620,26 @@ impl Engine {
         if pool.weights.is_empty() {
             return Ok(());
         }
-        let allowed_dbs: &[u32] = if pool.dbs.is_empty() { &[0] } else { &pool.dbs };
+        let active_phase = if pool.traffic_phases.is_empty() {
+            None
+        } else {
+            let elapsed_ms = now_us.saturating_sub(self.start_us) / 1_000;
+            pool.traffic_phases
+                .iter()
+                .find(|ph| elapsed_ms >= ph.start_offset_ms && elapsed_ms < ph.end_offset_ms)
+                .copied()
+        };
+        let eff_pacing = active_phase.map_or(pool.pacing_us, |ph| ph.pacing_us);
+        let eff_pipeline = active_phase.map_or(pool.pipeline, |ph| ph.pipeline);
+        let wire_framing = pool.wire_framing;
+        let slow_reader = pool.slow_reader;
+        let has_stateful_wf = pool.stateful_workflow.is_some();
+
+        let allowed_dbs: Vec<u32> = if pool.dbs.is_empty() {
+            vec![0]
+        } else {
+            pool.dbs.clone()
+        };
         let mut desired_db = self.workers[w_idx].desired_db;
         if allowed_dbs.len() > 1
             && pool.db_switch_prob_pct > 0
@@ -3993,12 +4666,12 @@ impl Engine {
                 (1, false)
             }
         } else if !pipe_weights.is_empty()
-            && pool.pipeline.prob_pct > 0
-            && pool.pipeline.max_depth >= 2
-            && rng.range_u64(0, 99) < pool.pipeline.prob_pct as u64
+            && eff_pipeline.prob_pct > 0
+            && eff_pipeline.max_depth >= 2
+            && rng.range_u64(0, 99) < eff_pipeline.prob_pct as u64
         {
-            let min_d = pool.pipeline.min_depth.max(2) as u64;
-            let max_d = pool.pipeline.max_depth.max(min_d as u8) as u64;
+            let min_d = eff_pipeline.min_depth.max(2) as u64;
+            let max_d = eff_pipeline.max_depth.max(min_d as u8) as u64;
             (rng.range_u64(min_d, max_d) as usize, false)
         } else {
             (1, false)
@@ -4015,9 +4688,31 @@ impl Engine {
         });
 
         let worker_id = self.workers[w_idx].worker_id;
+        let op_timeout_us = self.workers[w_idx].op_timeout_us;
         let hash_tags = HashTagTable::global();
 
-        if depth >= 2 {
+        let mut stateful_submitted = false;
+        if depth == 1 && has_stateful_wf {
+            match self.try_step_stateful_workflow(
+                w_idx,
+                pool_idx,
+                desired_db,
+                &allowed_dbs,
+                now_us,
+                abrupt_delay,
+                &mut active_scan,
+                &mut stream_claim,
+                &mut rng,
+            )? {
+                Some(true) => stateful_submitted = true,
+                Some(false) => return Ok(()),
+                None => {}
+            }
+        }
+
+        if stateful_submitted {
+            // Handled above; commit rng/state and pacing below.
+        } else if depth >= 2 {
             let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, None, &mut rng) else {
                 return Ok(());
             };
@@ -4037,7 +4732,7 @@ impl Engine {
                     op_id: base_op + i as u64,
                     sub_idx: 0,
                     cur_db: desired_db,
-                    allowed_dbs,
+                    allowed_dbs: &allowed_dbs,
                     hot_keys: &self.hot_keys,
                     hash_tags,
                 };
@@ -4048,9 +4743,33 @@ impl Engine {
                     &mut BTreeMap::new(),
                 )?);
             }
+            let frag = Self::roll_fragment_plan(
+                wire_framing,
+                op_timeout_us,
+                now_us,
+                self.drain_start_us,
+                &mut rng,
+            );
+            let has_read = batch.iter().any(|(argv, _)| {
+                argv.first()
+                    .is_some_and(|c| is_slow_reader_candidate_cmd(c.as_bytes()))
+            });
+            let pause_until = Self::roll_slow_reader_pause(
+                slow_reader,
+                has_read,
+                now_us,
+                self.drain_start_us,
+                &mut rng,
+            );
+            let opts = SubmitWireOpts {
+                inline: false,
+                fragment: frag,
+                read_pause_until_us: pause_until,
+            };
             self.workers[w_idx].desired_db = desired_db;
-            self.submit_pipeline(w_idx, n_idx, &batch, now_us, abrupt_delay);
+            self.submit_pipeline_opts(w_idx, n_idx, &batch, now_us, abrupt_delay, opts);
         } else {
+            let pool = &self.wl.worker_pools[pool_idx];
             let mut dynamic_submitted = false;
             let dyn_multi = pool.dynamic_multi;
             let dyn_eval = pool.dynamic_eval;
@@ -4066,7 +4785,7 @@ impl Engine {
                     op_id: self.next_op_id,
                     sub_idx: 0,
                     cur_db: desired_db,
-                    allowed_dbs,
+                    allowed_dbs: &allowed_dbs,
                     hot_keys: &self.hot_keys,
                     hash_tags,
                 };
@@ -4092,8 +4811,20 @@ impl Engine {
                             else {
                                 return Ok(());
                             };
+                            let frag = Self::roll_fragment_plan(
+                                wire_framing,
+                                op_timeout_us,
+                                now_us,
+                                self.drain_start_us,
+                                &mut rng,
+                            );
+                            let opts = SubmitWireOpts {
+                                inline: false,
+                                fragment: frag,
+                                read_pause_until_us: None,
+                            };
                             self.workers[w_idx].desired_db = desired_db;
-                            if !self.submit_multi(
+                            if !self.submit_multi_opts(
                                 w_idx,
                                 n_idx,
                                 slot,
@@ -4101,6 +4832,7 @@ impl Engine {
                                 &ev.sub_commands,
                                 now_us,
                                 abrupt_delay,
+                                opts,
                             ) {
                                 return Ok(());
                             }
@@ -4144,15 +4876,42 @@ impl Engine {
                             else {
                                 return Ok(());
                             };
-                            self.workers[w_idx].desired_db = desired_db;
-                            if !self.submit_single(
-                                w_idx,
-                                n_idx,
-                                ev.slot,
-                                &ev.argv,
+                            let frag = Self::roll_fragment_plan(
+                                wire_framing,
+                                op_timeout_us,
                                 now_us,
-                                abrupt_delay,
-                            ) {
+                                self.drain_start_us,
+                                &mut rng,
+                            );
+                            let is_read = ev
+                                .argv
+                                .first()
+                                .is_some_and(|c| is_slow_reader_candidate_cmd(c.as_bytes()));
+                            let pause_until = Self::roll_slow_reader_pause(
+                                slow_reader,
+                                is_read,
+                                now_us,
+                                self.drain_start_us,
+                                &mut rng,
+                            );
+                            let opts = SubmitWireOpts {
+                                inline: false,
+                                fragment: frag,
+                                read_pause_until_us: pause_until,
+                            };
+                            self.workers[w_idx].desired_db = desired_db;
+                            if self
+                                .submit_single_opts(
+                                    w_idx,
+                                    n_idx,
+                                    ev.slot,
+                                    &ev.argv,
+                                    now_us,
+                                    abrupt_delay,
+                                    opts,
+                                )
+                                .is_none()
+                            {
                                 return Ok(());
                             }
                             dynamic_submitted = true;
@@ -4162,7 +4921,6 @@ impl Engine {
             }
             if !dynamic_submitted {
                 let pool = &self.wl.worker_pools[pool_idx];
-                let allowed_dbs: &[u32] = if pool.dbs.is_empty() { &[0] } else { &pool.dbs };
                 let weights: Vec<(usize, u32)> = pool
                     .weights
                     .iter()
@@ -4179,7 +4937,7 @@ impl Engine {
                     op_id: self.next_op_id,
                     sub_idx: 0,
                     cur_db: desired_db,
-                    allowed_dbs,
+                    allowed_dbs: &allowed_dbs,
                     hot_keys: &self.hot_keys,
                     hash_tags,
                 };
@@ -4191,8 +4949,44 @@ impl Engine {
                         else {
                             return Ok(());
                         };
+                        let inline = wire_framing.is_some_and(|wf| {
+                            wf.inline_prob_pct > 0
+                                && can_encode_inline(&argv)
+                                && rng.range_u64(0, 99) < wf.inline_prob_pct as u64
+                        });
+                        let frag = Self::roll_fragment_plan(
+                            wire_framing,
+                            op_timeout_us,
+                            now_us,
+                            self.drain_start_us,
+                            &mut rng,
+                        );
+                        let is_read = argv
+                            .first()
+                            .is_some_and(|c| is_slow_reader_candidate_cmd(c.as_bytes()));
+                        let pause_until = Self::roll_slow_reader_pause(
+                            slow_reader,
+                            is_read,
+                            now_us,
+                            self.drain_start_us,
+                            &mut rng,
+                        );
+                        let opts = SubmitWireOpts {
+                            inline,
+                            fragment: frag,
+                            read_pause_until_us: pause_until,
+                        };
                         self.workers[w_idx].desired_db = desired_db;
-                        self.submit_single(w_idx, n_idx, slot, &argv, now_us, abrupt_delay)
+                        self.submit_single_opts(
+                            w_idx,
+                            n_idx,
+                            slot,
+                            &argv,
+                            now_us,
+                            abrupt_delay,
+                            opts,
+                        )
+                        .is_some()
                     }
                     TemplateMode::MultiExec => {
                         let ev = eval_multi_exec(tpl, &ctx, &mut rng)?;
@@ -4201,8 +4995,20 @@ impl Engine {
                         else {
                             return Ok(());
                         };
+                        let frag = Self::roll_fragment_plan(
+                            wire_framing,
+                            op_timeout_us,
+                            now_us,
+                            self.drain_start_us,
+                            &mut rng,
+                        );
+                        let opts = SubmitWireOpts {
+                            inline: false,
+                            fragment: frag,
+                            read_pause_until_us: None,
+                        };
                         self.workers[w_idx].desired_db = desired_db;
-                        self.submit_multi(
+                        self.submit_multi_opts(
                             w_idx,
                             n_idx,
                             slot,
@@ -4210,6 +5016,7 @@ impl Engine {
                             &ev.sub_commands,
                             now_us,
                             abrupt_delay,
+                            opts,
                         )
                     }
                     TemplateMode::DumpRestore => {
@@ -4248,22 +5055,25 @@ impl Engine {
             }
         }
 
-        let pacing = self.wl.worker_pools[pool_idx].pacing_us;
         let delay = if burst {
             0
         } else {
-            rng.range_u64(pacing.min, pacing.max)
+            rng.range_u64(eff_pacing.min, eff_pacing.max)
         };
         if let WorkerKind::Generative {
             rng: w_rng,
             next_op_us,
             forced_pipeline,
             forced_abrupt_disconnects,
+            active_scan: w_scan,
+            stream_claim: w_claim,
             ..
         } = &mut self.workers[w_idx].kind
         {
             *w_rng = rng;
             *next_op_us = now_us.saturating_add(delay);
+            *w_scan = active_scan;
+            *w_claim = stream_claim;
             if used_forced_pipe {
                 if let Some((_, rem)) = forced_pipeline.as_mut() {
                     *rem = rem.saturating_sub(1);
@@ -4279,7 +5089,8 @@ impl Engine {
         Ok(())
     }
 
-    fn submit_single_with_op_id(
+    #[allow(clippy::too_many_arguments)]
+    fn submit_single_opts(
         &mut self,
         w_idx: usize,
         n_idx: usize,
@@ -4287,6 +5098,7 @@ impl Engine {
         argv: &[ByteStr],
         now_us: u64,
         abrupt_delay: Option<u64>,
+        opts: SubmitWireOpts,
     ) -> Option<u64> {
         self.workers[w_idx].node_conns[n_idx].touched = true;
         if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
@@ -4304,11 +5116,40 @@ impl Engine {
             now_us,
             timeout_us: self.workers[w_idx].op_timeout_us,
         };
+        let stop_time_us = self.stop_time_us;
         let nc = &mut self.workers[w_idx].node_conns[n_idx];
         nc.ensure_db(meta.db);
-        nc.queue_single(meta, argv);
+        nc.queue_single_framed(meta, argv, opts.inline);
+        if let Some((chunk_bytes, delay_us, max_chunks)) = opts.fragment {
+            nc.conn
+                .arm_write_fragment(chunk_bytes, delay_us, max_chunks, now_us);
+        }
+        if let Some(pause_until) = opts.read_pause_until_us {
+            nc.read_paused_until_us = Some(pause_until);
+            nc.bump_deadlines_for_pause(pause_until, stop_time_us);
+        }
         self.flush_and_arm_abrupt(w_idx, n_idx, now_us, abrupt_delay);
         Some(op_id)
+    }
+
+    fn submit_single_with_op_id(
+        &mut self,
+        w_idx: usize,
+        n_idx: usize,
+        slot: Option<u16>,
+        argv: &[ByteStr],
+        now_us: u64,
+        abrupt_delay: Option<u64>,
+    ) -> Option<u64> {
+        self.submit_single_opts(
+            w_idx,
+            n_idx,
+            slot,
+            argv,
+            now_us,
+            abrupt_delay,
+            SubmitWireOpts::default(),
+        )
     }
 
     fn submit_single(
@@ -4325,7 +5166,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn submit_multi(
+    fn submit_multi_opts(
         &mut self,
         w_idx: usize,
         n_idx: usize,
@@ -4334,6 +5175,7 @@ impl Engine {
         subs: &[(Vec<ByteStr>, Option<u16>)],
         now_us: u64,
         abrupt_delay: Option<u64>,
+        opts: SubmitWireOpts,
     ) -> bool {
         self.workers[w_idx].node_conns[n_idx].touched = true;
         if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
@@ -4354,17 +5196,46 @@ impl Engine {
         let nc = &mut self.workers[w_idx].node_conns[n_idx];
         nc.ensure_db(meta.db);
         nc.queue_multi(meta, watch_keys, subs);
+        if let Some((chunk_bytes, delay_us, max_chunks)) = opts.fragment {
+            nc.conn
+                .arm_write_fragment(chunk_bytes, delay_us, max_chunks, now_us);
+        }
         self.flush_and_arm_abrupt(w_idx, n_idx, now_us, abrupt_delay);
         true
     }
 
-    fn submit_pipeline(
+    #[allow(clippy::too_many_arguments)]
+    fn submit_multi(
+        &mut self,
+        w_idx: usize,
+        n_idx: usize,
+        slot: Option<u16>,
+        watch_keys: &[ByteStr],
+        subs: &[(Vec<ByteStr>, Option<u16>)],
+        now_us: u64,
+        abrupt_delay: Option<u64>,
+    ) -> bool {
+        self.submit_multi_opts(
+            w_idx,
+            n_idx,
+            slot,
+            watch_keys,
+            subs,
+            now_us,
+            abrupt_delay,
+            SubmitWireOpts::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_pipeline_opts(
         &mut self,
         w_idx: usize,
         n_idx: usize,
         batch: &[(Vec<ByteStr>, Option<u16>)],
         now_us: u64,
         abrupt_delay: Option<u64>,
+        opts: SubmitWireOpts,
     ) -> bool {
         self.workers[w_idx].node_conns[n_idx].touched = true;
         if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
@@ -4376,6 +5247,7 @@ impl Engine {
         let wid = self.workers[w_idx].worker_id;
         let db = self.workers[w_idx].desired_db;
         let timeout_us = self.workers[w_idx].op_timeout_us;
+        let stop_time_us = self.stop_time_us;
         let target_node = self.nodes[n_idx].spec.node_id.clone();
         let nc = &mut self.workers[w_idx].node_conns[n_idx];
         nc.ensure_db(db);
@@ -4395,8 +5267,34 @@ impl Engine {
                 argv,
             );
         }
+        if let Some((chunk_bytes, delay_us, max_chunks)) = opts.fragment {
+            nc.conn
+                .arm_write_fragment(chunk_bytes, delay_us, max_chunks, now_us);
+        }
+        if let Some(pause_until) = opts.read_pause_until_us {
+            nc.read_paused_until_us = Some(pause_until);
+            nc.bump_deadlines_for_pause(pause_until, stop_time_us);
+        }
         self.flush_and_arm_abrupt(w_idx, n_idx, now_us, abrupt_delay);
         true
+    }
+
+    fn submit_pipeline(
+        &mut self,
+        w_idx: usize,
+        n_idx: usize,
+        batch: &[(Vec<ByteStr>, Option<u16>)],
+        now_us: u64,
+        abrupt_delay: Option<u64>,
+    ) -> bool {
+        self.submit_pipeline_opts(
+            w_idx,
+            n_idx,
+            batch,
+            now_us,
+            abrupt_delay,
+            SubmitWireOpts::default(),
+        )
     }
 
     fn flush_and_arm_abrupt(

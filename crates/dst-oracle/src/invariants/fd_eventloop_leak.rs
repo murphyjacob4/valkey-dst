@@ -768,7 +768,7 @@ fn has_overlapping_client_op(
         if op.target_node != node_id {
             return false;
         }
-        let op_end = op.complete_us.unwrap_or(u64::MAX);
+        let op_end = op.complete_us.or(op.disconnect_us).unwrap_or(u64::MAX);
         op.invoke_us <= win_end_us && op_end >= win_start_us
     })
 }
@@ -778,7 +778,7 @@ fn has_overlapping_blocking_op(ctx: &CheckContext<'_>, node_id: &str, sample_t_u
         if op.target_node != node_id {
             return false;
         }
-        let op_end = op.complete_us.unwrap_or(u64::MAX);
+        let op_end = op.complete_us.or(op.disconnect_us).unwrap_or(u64::MAX);
         op.invoke_us <= sample_t_us
             && op_end >= sample_t_us
             && is_blocking_command(&op.cmd, &op.args)

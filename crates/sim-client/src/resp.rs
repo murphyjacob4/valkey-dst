@@ -120,6 +120,60 @@ pub fn encode_command_bytes(argv: &[ByteStr], out: &mut Vec<u8>) {
     }
 }
 
+/// Maximum total byte length emitted for a single inline protocol line (comfortably below
+/// Valkey's 64 KiB `PROTO_INLINE_MAX_SIZE`).
+const MAX_INLINE_CMD_BYTES: usize = 4096;
+
+/// Returns `true` if `argv` can be encoded losslessly using Valkey's inline text protocol
+/// (`CMD arg1 arg2\r\n`): non-empty tokens, safe printable ASCII with no whitespace/quotes/
+/// backslashes, command name does not start with `'*'`, and bounded line length.
+pub fn can_encode_inline(argv: &[ByteStr]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    if first.as_bytes().first().copied() == Some(b'*') {
+        return false;
+    }
+    let mut total = 2usize; // trailing \r\n
+    for (idx, arg) in argv.iter().enumerate() {
+        let bytes = arg.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|&b| (b'!'..=b'~').contains(&b) && !matches!(b, b'"' | b'\'' | b'\\'))
+        {
+            return false;
+        }
+        if idx > 0 {
+            total += 1; // space separator
+        }
+        total += bytes.len();
+        if total > MAX_INLINE_CMD_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+/// Encodes `argv` in Valkey inline text protocol (`CMD arg1 arg2\r\n`) into `out` when
+/// [`can_encode_inline`] holds, returning `true`; otherwise leaves `out` untouched and
+/// returns `false`.
+pub fn encode_inline_command_bytes(argv: &[ByteStr], out: &mut Vec<u8>) -> bool {
+    if !can_encode_inline(argv) {
+        return false;
+    }
+    for (idx, arg) in argv.iter().enumerate() {
+        if idx > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(arg.as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    true
+}
+
 /// Encodes any of the 14 [`RespValue`] variants to wire RESP2/RESP3 into `out`.
 pub fn encode_resp_value(val: &RespValue, out: &mut Vec<u8>) {
     match val {
@@ -696,6 +750,69 @@ mod tests {
             let mut wire = Vec::new();
             encode_resp_value(&val, &mut wire);
             prop_assert_eq!(decode_byte_by_byte(&wire), val);
+        }
+    }
+
+    #[test]
+    fn inline_command_encoder_accepts_safe_ascii_and_rejects_unsafe_tokens() {
+        let mut out = Vec::new();
+        assert!(encode_inline_command_bytes(
+            &[
+                ByteStr::from("SET"),
+                ByteStr::from("k:0"),
+                ByteStr::from("v1")
+            ],
+            &mut out
+        ));
+        assert_eq!(out, b"SET k:0 v1\r\n");
+
+        out.clear();
+        assert!(encode_inline_command_bytes(
+            &[ByteStr::from("PING")],
+            &mut out
+        ));
+        assert_eq!(out, b"PING\r\n");
+
+        for unsafe_argv in [
+            vec![ByteStr::from("SET"), ByteStr::from("k"), ByteStr::from("")],
+            vec![
+                ByteStr::from("SET"),
+                ByteStr::from("k"),
+                ByteStr::from("a b"),
+            ],
+            vec![
+                ByteStr::from("SET"),
+                ByteStr::from("k"),
+                ByteStr::from("a\r\nb"),
+            ],
+            vec![
+                ByteStr::from("SET"),
+                ByteStr::from("k"),
+                ByteStr::from(vec![0u8]),
+            ],
+            vec![
+                ByteStr::from("SET"),
+                ByteStr::from("k"),
+                ByteStr::from("a\"b"),
+            ],
+            vec![
+                ByteStr::from("SET"),
+                ByteStr::from("k"),
+                ByteStr::from("a\\b"),
+            ],
+            vec![
+                ByteStr::from("SET"),
+                ByteStr::from("k"),
+                ByteStr::from(vec![0xffu8]),
+            ],
+            vec![ByteStr::from("*1"), ByteStr::from("k")],
+        ] {
+            out.clear();
+            assert!(
+                !encode_inline_command_bytes(&unsafe_argv, &mut out),
+                "must reject unsafe inline argv {unsafe_argv:?}"
+            );
+            assert!(out.is_empty());
         }
     }
 }

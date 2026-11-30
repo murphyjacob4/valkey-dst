@@ -389,6 +389,32 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                     );
                 }
             }
+            ValueGenSpec::Binary {
+                min_bytes,
+                max_bytes,
+            } => {
+                if min_bytes > max_bytes || *max_bytes > 4 * 1024 * 1024 {
+                    return err(
+                        ValidationErrorKind::InvalidValueGeneratorConfig,
+                        format!(
+                            "value_generator `{gen_id}` binary requires 0 <= min_bytes <= max_bytes <= 4194304"
+                        ),
+                    );
+                }
+            }
+            ValueGenSpec::LargeBulk {
+                min_bytes,
+                max_bytes,
+            } => {
+                if *min_bytes == 0 || min_bytes > max_bytes || *max_bytes > 4 * 1024 * 1024 {
+                    return err(
+                        ValidationErrorKind::InvalidValueGeneratorConfig,
+                        format!(
+                            "value_generator `{gen_id}` large_bulk requires 1 <= min_bytes <= max_bytes <= 4194304"
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -779,6 +805,70 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                     ValidationErrorKind::InvalidWorkerPoolConfig,
                     format!(
                         "worker_pool `{}` has invalid dynamic_eval spec",
+                        pool.pool_id
+                    ),
+                );
+            }
+        }
+        if let Some(wf) = &pool.wire_framing {
+            if wf.fragment_prob_pct > 100
+                || wf.inline_prob_pct > 100
+                || wf.min_chunk_bytes > wf.max_chunk_bytes
+                || (wf.fragment_prob_pct > 0 && wf.min_chunk_bytes == 0)
+                || wf.inter_chunk_delay_us.min > wf.inter_chunk_delay_us.max
+            {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    format!(
+                        "worker_pool `{}` has invalid wire_framing spec",
+                        pool.pool_id
+                    ),
+                );
+            }
+        }
+        if let Some(sr) = &pool.slow_reader {
+            if sr.pause_prob_pct > 100
+                || sr.pause_duration_us.min > sr.pause_duration_us.max
+                || (sr.pause_prob_pct > 0 && sr.pause_duration_us.max == 0)
+            {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    format!(
+                        "worker_pool `{}` has invalid slow_reader spec",
+                        pool.pool_id
+                    ),
+                );
+            }
+        }
+        let mut prev_phase_end = 0u64;
+        for (p_idx, ph) in pool.traffic_phases.iter().enumerate() {
+            if ph.start_offset_ms >= ph.end_offset_ms
+                || (p_idx > 0 && ph.start_offset_ms < prev_phase_end)
+                || ph.pacing_us.min > ph.pacing_us.max
+                || ph.pipeline.prob_pct > 100
+                || ph.pipeline.min_depth > ph.pipeline.max_depth
+                || ph.pipeline.max_depth > 32
+                || (ph.pipeline.prob_pct > 0 && ph.pipeline.min_depth < 2)
+            {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    format!(
+                        "worker_pool `{}` has invalid traffic_phases[{p_idx}]",
+                        pool.pool_id
+                    ),
+                );
+            }
+            prev_phase_end = ph.end_offset_ms;
+        }
+        if let Some(sw) = &pool.stateful_workflow {
+            if sw.scan_prob_pct > 100
+                || sw.stream_claim_prob_pct > 100
+                || sw.scan_prob_pct.saturating_add(sw.stream_claim_prob_pct) > 100
+            {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    format!(
+                        "worker_pool `{}` has invalid stateful_workflow spec",
                         pool.pool_id
                     ),
                 );

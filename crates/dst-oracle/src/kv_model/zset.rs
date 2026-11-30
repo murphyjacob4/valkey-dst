@@ -6,12 +6,13 @@
 
 //! Sorted Set (`ZSetModel`) and command family model (`ZADD`, `ZREM`, `ZSCORE`, `ZMSCORE`,
 //! `ZCARD`, `ZCOUNT`, `ZLEXCOUNT`, `ZRANK`, `ZREVRANK`, `ZINCRBY`, `ZRANGE*`, `ZREVRANGE*`,
-//! `ZPOPMIN`, `ZPOPMAX`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `ZREMRANGEBY*`).
+//! `ZPOPMIN`, `ZPOPMAX`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `ZREMRANGEBY*`, `ZSCAN`).
 
 use super::expiry::{is_plausibly_alive, is_plausibly_expired};
 use super::{
-    floats_approx_eq, parse_blocking_timeout_secs, parse_valkey_i64, resp_as_ordered_f64, DbId,
-    KvEntry, KvState, KvValue, ModelError, OrderedF64, ReplyMatch,
+    floats_approx_eq, glob_match, has_invalid_scan_args, is_valid_scan_cursor,
+    parse_blocking_timeout_secs, parse_valkey_i64, resp_as_ordered_f64, DbId, KvEntry, KvState,
+    KvValue, ModelError, OrderedF64, ReplyMatch,
 };
 use dst_schema::{ByteStr, RespValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1014,6 +1015,131 @@ pub fn check_read_reply(
                 )),
             }
         }
+        "ZSCAN" => {
+            if args.len() < 2 || !is_valid_scan_cursor(args[1].as_bytes()) {
+                return ReplyMatch::Mismatch("ZSCAN: invalid arity or cursor".into());
+            }
+            let RespValue::Array { elements } = reply else {
+                return ReplyMatch::Mismatch(format!(
+                    "ZSCAN: expected 2-element Array, got {reply:?}"
+                ));
+            };
+            if elements.len() != 2 {
+                return ReplyMatch::Mismatch("ZSCAN: malformed cursor/items pair".into());
+            }
+            let Some(next_cursor) = elements[0].as_bulk() else {
+                return ReplyMatch::Mismatch("ZSCAN: cursor is not Bulk".into());
+            };
+            if !is_valid_scan_cursor(next_cursor.as_bytes()) {
+                return ReplyMatch::Mismatch(format!(
+                    "ZSCAN: invalid next_cursor {:?}",
+                    next_cursor
+                ));
+            }
+            let RespValue::Array { elements: items } = &elements[1] else {
+                return ReplyMatch::Mismatch("ZSCAN: items payload is not Array".into());
+            };
+
+            let mut match_pat: Option<&[u8]> = None;
+            let mut no_scores = false;
+            let mut i = 2;
+            while i < args.len() {
+                if let Some(tok) = args[i].as_str() {
+                    if tok.eq_ignore_ascii_case("MATCH") {
+                        match_pat = args.get(i + 1).map(ByteStr::as_bytes);
+                        i += 2;
+                        continue;
+                    } else if tok.eq_ignore_ascii_case("COUNT") {
+                        i += 2;
+                        continue;
+                    } else if tok.eq_ignore_ascii_case("NOSCORES") {
+                        no_scores = true;
+                        i += 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+
+            if items.is_empty() {
+                if !is_plausibly_alive(entry, wall_range_ms) {
+                    return if next_cursor.as_bytes() == b"0" {
+                        ReplyMatch::Match
+                    } else {
+                        ReplyMatch::Mismatch(format!(
+                            "ZSCAN: non-zero next_cursor {:?} for absent/expired key",
+                            next_cursor
+                        ))
+                    };
+                }
+                return if is_plausibly_expired(entry, wall_range_ms)
+                    || entry.is_some_and(|e| matches!(e.value, KvValue::ZSet(_)))
+                {
+                    ReplyMatch::Match
+                } else {
+                    ReplyMatch::Mismatch("ZSCAN: empty reply for non-zset key".into())
+                };
+            }
+
+            if !is_plausibly_alive(entry, wall_range_ms) {
+                return ReplyMatch::Mismatch(
+                    "ZSCAN: non-empty reply for absent/expired key".into(),
+                );
+            }
+            let KvValue::ZSet(z) = &entry.unwrap().value else {
+                return ReplyMatch::Mismatch(format!(
+                    "ZSCAN: non-zset type {}",
+                    entry.unwrap().value.type_name()
+                ));
+            };
+            if no_scores {
+                for elem in items {
+                    let Some(m) = elem.as_bulk() else {
+                        return ReplyMatch::Mismatch("ZSCAN: non-bulk member".into());
+                    };
+                    if let Some(pat) = match_pat {
+                        if !glob_match(pat, m.as_bytes()) {
+                            return ReplyMatch::Mismatch(
+                                "ZSCAN: member does not match MATCH pattern".into(),
+                            );
+                        }
+                    }
+                    if !z.contains(m.as_bytes()) {
+                        return ReplyMatch::Mismatch("ZSCAN: returned absent member".into());
+                    }
+                }
+            } else {
+                if !items.len().is_multiple_of(2) {
+                    return ReplyMatch::Mismatch("ZSCAN: odd items length".into());
+                }
+                for pair in items.chunks_exact(2) {
+                    let Some(m) = pair[0].as_bulk() else {
+                        return ReplyMatch::Mismatch("ZSCAN: non-bulk member".into());
+                    };
+                    if let Some(pat) = match_pat {
+                        if !glob_match(pat, m.as_bytes()) {
+                            return ReplyMatch::Mismatch(
+                                "ZSCAN: member does not match MATCH pattern".into(),
+                            );
+                        }
+                    }
+                    let Some(exp_score) = z.score(m.as_bytes()) else {
+                        return ReplyMatch::Mismatch("ZSCAN: returned absent member".into());
+                    };
+                    let Some(got_score) = resp_as_ordered_f64(&pair[1]) else {
+                        return ReplyMatch::Mismatch("ZSCAN: invalid score element".into());
+                    };
+                    if !floats_approx_eq(got_score.get(), exp_score.get()) {
+                        return ReplyMatch::Mismatch(format!(
+                            "ZSCAN: score mismatch got {} != expected {}",
+                            got_score.get(),
+                            exp_score.get()
+                        ));
+                    }
+                }
+            }
+            ReplyMatch::Match
+        }
         _ => ReplyMatch::Mismatch(format!("unsupported zset read command {cmd_upper}")),
     }
 }
@@ -1613,6 +1739,7 @@ pub fn is_valid_err(
         }
         "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX"
         | "ZREVRANGEBYLEX" => eval_zrange(&ZSetModel::new(), cmd_upper, args).is_err(),
+        "ZSCAN" => has_invalid_scan_args(args, true, false, false, true),
         _ => false,
     }
 }

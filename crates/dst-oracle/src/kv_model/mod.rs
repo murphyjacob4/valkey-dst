@@ -502,6 +502,66 @@ pub fn parse_valkey_i64(bytes: &[u8]) -> Option<i64> {
     s.parse::<i64>().ok()
 }
 
+/// Returns `true` iff `bytes` is a valid unsigned base-10 `SCAN`/`*SCAN` cursor (`u64`).
+pub(crate) fn is_valid_scan_cursor(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.iter().all(u8::is_ascii_digit)
+        && std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some()
+}
+
+/// Returns `true` iff `SCAN`/`HSCAN`/`SSCAN`/`ZSCAN` arguments would be rejected with `-ERR`
+/// by Valkey's `parseScanCursorOrReply` / `parseScanOptionsOrReply` (`src/db.c`).
+pub(crate) fn has_invalid_scan_args(
+    args: &[ByteStr],
+    has_key: bool,
+    allow_type: bool,
+    allow_novalues: bool,
+    allow_noscores: bool,
+) -> bool {
+    let cursor_idx = usize::from(has_key);
+    let Some(cursor) = args.get(cursor_idx) else {
+        return true;
+    };
+    if !is_valid_scan_cursor(cursor.as_bytes()) {
+        return true;
+    }
+    let mut i = cursor_idx + 1;
+    while i < args.len() {
+        let Some(tok) = args[i].as_str() else {
+            return true;
+        };
+        if tok.eq_ignore_ascii_case("MATCH") {
+            if i + 1 >= args.len() {
+                return true;
+            }
+            i += 2;
+        } else if tok.eq_ignore_ascii_case("COUNT") {
+            let Some(cnt) = args.get(i + 1).and_then(|a| parse_valkey_i64(a.as_bytes())) else {
+                return true;
+            };
+            if cnt < 1 {
+                return true;
+            }
+            i += 2;
+        } else if allow_type && tok.eq_ignore_ascii_case("TYPE") {
+            if i + 1 >= args.len() {
+                return true;
+            }
+            i += 2;
+        } else if (allow_novalues && tok.eq_ignore_ascii_case("NOVALUES"))
+            || (allow_noscores && tok.eq_ignore_ascii_case("NOSCORES"))
+        {
+            i += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn resp_as_ordered_f64(v: &RespValue) -> Option<OrderedF64> {
     match v {
         RespValue::Bulk { val } => OrderedF64::parse_valkey(val.as_bytes()),
@@ -1210,7 +1270,7 @@ fn wrongtype_target_keys<'a>(
             args.first().map(|k| ("hash", vec![k.as_bytes()]))
         }
         "SADD" | "SREM" | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SMEMBERS" | "SPOP"
-        | "SRANDMEMBER" => args.first().map(|k| ("set", vec![k.as_bytes()])),
+        | "SRANDMEMBER" | "SSCAN" => args.first().map(|k| ("set", vec![k.as_bytes()])),
         "SMOVE" => {
             let mut ks = Vec::new();
             if let Some(a) = args.first() {
@@ -1243,8 +1303,10 @@ fn wrongtype_target_keys<'a>(
         "ZADD" | "ZREM" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK"
         | "ZREVRANK" | "ZINCRBY" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
         | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZPOPMIN" | "ZPOPMAX"
-        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "GEOADD" | "GEODIST"
-        | "GEOPOS" | "GEOHASH" | "GEOSEARCH" => args.first().map(|k| ("zset", vec![k.as_bytes()])),
+        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZSCAN" | "GEOADD"
+        | "GEODIST" | "GEOPOS" | "GEOHASH" | "GEOSEARCH" => {
+            args.first().map(|k| ("zset", vec![k.as_bytes()]))
+        }
         "GEOSEARCHSTORE" => args.get(1).map(|k| ("zset", vec![k.as_bytes()])),
         "BZPOPMIN" | "BZPOPMAX" => {
             if args.len() >= 2 {
@@ -1452,14 +1514,15 @@ pub(crate) fn check_semantic_error(
             | "HEXPIRETIME" | "HPEXPIRETIME" | "HRANDFIELD" | "HSCAN" => {
                 hash::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
             }
-            "SPOP" | "SRANDMEMBER" => set::is_valid_err(cmd_upper, args),
+            "SCAN" => has_invalid_scan_args(args, false, true, false, false),
+            "SPOP" | "SRANDMEMBER" | "SSCAN" => set::is_valid_err(cmd_upper, args),
             "ZADD" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP"
             | "ZCOUNT" | "ZLEXCOUNT" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
-            | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" => {
+            | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZSCAN" => {
                 zset::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
             }
             "XADD" | "XGROUP" | "XSETID" | "XTRIM" | "XDEL" | "XACK" | "XRANGE" | "XREVRANGE"
-            | "XREAD" | "XREADGROUP" => {
+            | "XREAD" | "XREADGROUP" | "XPENDING" => {
                 stream::is_valid_semantic_error(state, db, cmd_upper, args, code, wall_range_ms)
             }
             _ => false,
@@ -1685,13 +1748,25 @@ pub fn check_read_reply(
             ReplyMatch::Match
         }
         "SCAN" => {
+            if args.is_empty() || !is_valid_scan_cursor(args[0].as_bytes()) {
+                return ReplyMatch::Mismatch("SCAN: invalid request cursor".into());
+            }
             let RespValue::Array { elements } = reply else {
                 return ReplyMatch::Mismatch(format!(
                     "SCAN: expected 2-element Array, got {reply:?}"
                 ));
             };
-            if elements.len() != 2 || elements[0].as_bulk().is_none() {
+            if elements.len() != 2 {
                 return ReplyMatch::Mismatch("SCAN: malformed cursor/keys pair".into());
+            }
+            let Some(next_cursor) = elements[0].as_bulk() else {
+                return ReplyMatch::Mismatch("SCAN: cursor is not Bulk".into());
+            };
+            if !is_valid_scan_cursor(next_cursor.as_bytes()) {
+                return ReplyMatch::Mismatch(format!(
+                    "SCAN: invalid next_cursor {:?}",
+                    next_cursor
+                ));
             }
             let RespValue::Array { elements: keys } = &elements[1] else {
                 return ReplyMatch::Mismatch("SCAN: keys payload is not Array".into());
@@ -1799,14 +1874,14 @@ pub fn check_read_reply(
 
         // Set reads.
         "SCARD" | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS" | "SUNION" | "SINTER" | "SDIFF"
-        | "SINTERCARD" | "SRANDMEMBER" => {
+        | "SINTERCARD" | "SRANDMEMBER" | "SSCAN" => {
             set::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
 
         // Sorted Set reads.
         "ZCARD" | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK" | "ZREVRANK"
         | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX"
-        | "ZREVRANGEBYLEX" => {
+        | "ZREVRANGEBYLEX" | "ZSCAN" => {
             zset::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
 

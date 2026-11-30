@@ -29,8 +29,8 @@ use crate::kv_model::{
     KvState,
 };
 use crate::linearizability::{
-    extract_geoadd_members, extract_hash_fields, extract_zadd_members, hsetex_ttl_mode,
-    is_definitely_noop_write_reply,
+    extract_geoadd_members, extract_hash_fields, extract_zadd_members, getex_allows_rec_cmd,
+    hgetex_allows_rec_cmd, hsetex_allows_rec_cmd, is_definitely_noop_write_reply, set_allows_del,
 };
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
@@ -1196,20 +1196,13 @@ fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool
         }
         "SET" => match e_cmd.as_str() {
             "SET" => mon_argv.get(2) == eu_argv.get(2),
-            "DEL" | "UNLINK" => true,
+            "DEL" | "UNLINK" => set_allows_del(&mon_argv[1..]),
             _ => false,
         },
-        "SETEX" | "PSETEX" => match e_cmd.as_str() {
-            "SET" => mon_argv.get(3) == eu_argv.get(2),
-            "DEL" | "UNLINK" => true,
-            _ => false,
-        },
-        "GETSET" => match e_cmd.as_str() {
-            "SET" => mon_argv.get(2) == eu_argv.get(2),
-            _ => false,
-        },
+        "SETEX" | "PSETEX" => e_cmd == "SET" && mon_argv.get(3) == eu_argv.get(2),
+        "GETSET" => e_cmd == "SET" && mon_argv.get(2) == eu_argv.get(2),
         "GETDEL" => matches!(e_cmd.as_str(), "DEL" | "UNLINK"),
-        "GETEX" => matches!(e_cmd.as_str(), "PEXPIREAT" | "PERSIST" | "DEL" | "UNLINK"),
+        "GETEX" => getex_allows_rec_cmd(&mon_argv[1..], &e_cmd),
         "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" => {
             matches!(
                 e_cmd.as_str(),
@@ -1225,26 +1218,15 @@ fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool
             !ef.is_empty() && ef.is_subset(&mf)
         }
         "HSETEX" => {
-            if !matches!(e_cmd.as_str(), "HSETEX" | "HSET" | "HDEL") {
+            if !hsetex_allows_rec_cmd(&mon_argv[1..], &e_cmd, &eu_argv[1..]) {
                 return false;
             }
             let mf = extract_hash_fields("HSETEX", &mon_argv[1..]);
             let ef = extract_hash_fields(&e_cmd, &eu_argv[1..]);
-            if ef.is_empty() || !ef.is_subset(&mf) {
-                return false;
-            }
-            if e_cmd == "HSETEX"
-                && hsetex_ttl_mode(&mon_argv[1..]) != hsetex_ttl_mode(&eu_argv[1..])
-            {
-                return false;
-            }
-            true
+            !ef.is_empty() && ef.is_subset(&mf)
         }
         "HGETEX" => {
-            if !matches!(
-                e_cmd.as_str(),
-                "HGETEX" | "HDEL" | "HPEXPIREAT" | "HPERSIST"
-            ) {
+            if !hgetex_allows_rec_cmd(&mon_argv[1..], &e_cmd) {
                 return false;
             }
             let mf = extract_hash_fields("HGETEX", &mon_argv[1..]);
@@ -1753,7 +1735,7 @@ fn check_keyspace_notify(
                     && op.db == db
                     && op.invoke_us <= se.recv_us
                     && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
-                    && xreadgroup_touches_key(op, key.as_bytes())
+                    && stream_lazy_consumer_touches_key(op, key.as_bytes())
             }))
             || (event.as_bytes().eq_ignore_ascii_case(b"ltrim")
                 && node_ops.iter().any(|(_, op)| {
@@ -1869,27 +1851,32 @@ fn xreadgroup_args_touch_key(args: &[ByteStr], key: &[u8]) -> bool {
     tail[..key_count].iter().any(|k| k.as_bytes() == key)
 }
 
-fn xreadgroup_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> bool {
-    if op.cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP") {
-        if matches!(op.reply, Some(RespValue::Error { .. })) {
-            return false;
+fn stream_lazy_consumer_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> bool {
+    let sub_matches = |cmd: &ByteStr, args: &[ByteStr]| -> bool {
+        if cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP") {
+            return xreadgroup_args_touch_key(args, key);
         }
-        return xreadgroup_args_touch_key(&op.args, key);
+        if cmd.as_bytes().eq_ignore_ascii_case(b"XCLAIM")
+            || cmd.as_bytes().eq_ignore_ascii_case(b"XAUTOCLAIM")
+        {
+            return args.first().is_some_and(|k| k.as_bytes() == key);
+        }
+        false
+    };
+    if sub_matches(&op.cmd, &op.args) {
+        return !matches!(op.reply, Some(RespValue::Error { .. }));
     }
     if op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI") {
         if let Some(sub_ops) = &op.sub_ops {
-            return sub_ops.iter().any(|sub| {
-                sub.cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP")
-                    && xreadgroup_args_touch_key(&sub.args, key)
-            });
+            return sub_ops.iter().any(|sub| sub_matches(&sub.cmd, &sub.args));
         }
     }
     let op_cmd_upper = op.cmd.to_lossy_string().to_ascii_uppercase();
     if let Some(plan) = parse_dynamic_script(&op_cmd_upper, &op.args) {
-        return plan.commands.iter().any(|sub| {
-            sub.cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP")
-                && xreadgroup_args_touch_key(&sub.args, key)
-        });
+        return plan
+            .commands
+            .iter()
+            .any(|sub| sub_matches(&sub.cmd, &sub.args));
     }
     false
 }
@@ -2041,14 +2028,15 @@ fn check_tracking_invalidation(
             .collect();
 
         if matching_eus.is_empty() {
-            // In Valkey (`src/t_stream.c:xreadCommand`), `XREADGROUP` lazily creates a 0-PEL
-            // consumer and calls `signalModifiedKey` (sending a tracking invalidation) even when
-            // no entries are delivered and nothing is propagated to AOF/replication.
+            // In Valkey (`src/t_stream.c:xreadCommand`, `xclaimCommand`, `xautoclaimCommand`),
+            // `XREADGROUP`/`XCLAIM`/`XAUTOCLAIM` lazily create a 0-PEL consumer and call
+            // `signalModifiedKey` (sending a tracking invalidation) even when no entries are
+            // delivered/claimed and nothing is propagated to AOF/replication.
             let corroborated_lazy_stream_consumer = node_ops.iter().any(|(_, op)| {
                 op.outcome != ClientOutcome::Failed
                     && op.invoke_us <= se.recv_us
                     && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
-                    && xreadgroup_touches_key(op, key.as_bytes())
+                    && stream_lazy_consumer_touches_key(op, key.as_bytes())
             });
             if corroborated_lazy_stream_consumer {
                 continue;
@@ -2153,11 +2141,11 @@ fn is_pure_read_command(cmd_upper: &str, args: &[ByteStr]) -> bool {
         | "HMGET" | "HGETALL" | "HLEN" | "HEXISTS" | "HSTRLEN" | "HKEYS" | "HVALS"
         | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" | "SCARD"
         | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS" | "SUNION" | "SINTER" | "SDIFF"
-        | "SRANDMEMBER" | "ZCARD" | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK"
-        | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE"
-        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "GEODIST" | "GEOPOS" | "GEOHASH" | "GEOSEARCH"
-        | "XLEN" | "XRANGE" | "XREVRANGE" | "XREAD" | "XPENDING" | "XINFO" | "KEYS" | "SCAN"
-        | "RANDOMKEY" | "DBSIZE" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => true,
+        | "SRANDMEMBER" | "SSCAN" | "ZCARD" | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT"
+        | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE"
+        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZSCAN" | "GEODIST" | "GEOPOS" | "GEOHASH"
+        | "GEOSEARCH" | "XLEN" | "XRANGE" | "XREVRANGE" | "XREAD" | "XPENDING" | "XINFO"
+        | "KEYS" | "SCAN" | "RANDOMKEY" | "DBSIZE" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => true,
         "GETEX" => args.len() == 1,
         "HGETEX" => hgetex_is_pure_read(args),
         "BITFIELD" => bitfield_is_pure_read(args),
@@ -2167,7 +2155,17 @@ fn is_pure_read_command(cmd_upper: &str, args: &[ByteStr]) -> bool {
                 .is_some_and(crate::kv_model::script::CatalogScript::is_read_only)
         }
         // `XREADGROUP` with non-`>` IDs reads PEL without mutating state.
-        "XREADGROUP" => !args.iter().any(|a| a.as_bytes() == b">"),
+        "XREADGROUP" => args
+            .iter()
+            .position(|a| a.as_bytes().eq_ignore_ascii_case(b"STREAMS"))
+            .is_some_and(|pos| {
+                let tail = &args[pos + 1..];
+                tail.len() >= 2
+                    && tail.len().is_multiple_of(2)
+                    && !tail[tail.len() / 2..]
+                        .iter()
+                        .any(|id| id.as_bytes() == b">")
+            }),
         _ => false,
     }
 }

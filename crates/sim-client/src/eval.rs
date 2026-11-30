@@ -18,6 +18,25 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 const ALNUM: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const BULK_ALPHABET: &[u8; 64] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+const BINARY_HOSTILE_TOKENS: &[&[u8]] = &[
+    b"\x00",
+    b"\r\n",
+    b"\n",
+    b"\r",
+    b"$3\r\n",
+    b"*2\r\n",
+    b":1\r\n",
+    b"-ERR\r\n",
+    b"+OK\r\n",
+    b"\"\\",
+    b"\\x00",
+    b"\t\x07\x08",
+    b"\x80\xfe\xff",
+    b"\xc0\xaf",
+    b"\xf0\x28\x8c\x28",
+];
 const WORKER_SEED_DOMAIN: u64 = 0x000D_57C1_1E47;
 
 /// Standard SplitMix64 mixing function used to initialize per-worker RNG streams.
@@ -776,6 +795,66 @@ fn eval_value(
             let idx = (rng.next_u64() as usize) % values.len();
             Ok(ByteStr::from(values[idx].as_str()))
         }
+        ValueGenSpec::Binary {
+            min_bytes,
+            max_bytes,
+        } => {
+            let target_len = if *min_bytes == 0 && rng.range_u64(0, 9) == 0 {
+                0
+            } else {
+                rng.range_u64(*min_bytes as u64, *max_bytes as u64) as usize
+            };
+            if target_len == 0 {
+                return Ok(ByteStr::from(Vec::new()));
+            }
+            let mut out = Vec::with_capacity(target_len);
+            while out.len() < target_len {
+                let rem = target_len - out.len();
+                let r = rng.next_u64();
+                if (r & 1) == 0 {
+                    let tok =
+                        BINARY_HOSTILE_TOKENS[((r >> 1) as usize) % BINARY_HOSTILE_TOKENS.len()];
+                    let take = rem.min(tok.len());
+                    out.extend_from_slice(&tok[..take]);
+                } else {
+                    out.push(((r >> 1) & 0xFF) as u8);
+                }
+            }
+            Ok(ByteStr::from(out))
+        }
+        ValueGenSpec::LargeBulk {
+            min_bytes,
+            max_bytes,
+        } => {
+            let target_len = rng.range_u64(*min_bytes as u64, *max_bytes as u64) as usize;
+            let prefix = format!("lb:{}:{}:{}:", ctx.op_id, ctx.worker_id, ctx.sub_idx);
+            let mut out = Vec::with_capacity(target_len);
+            let pbytes = prefix.as_bytes();
+            let take_p = target_len.min(pbytes.len());
+            out.extend_from_slice(&pbytes[..take_p]);
+            let mut seg_idx = 0usize;
+            while out.len() < target_len {
+                let seg_len = (target_len - out.len()).min(4096);
+                if seg_idx.is_multiple_of(2) {
+                    // Repeated-run segment (stresses RDB LZF compression & bulk copy paths).
+                    let fill = BULK_ALPHABET[(rng.next_u64() as usize) & 63];
+                    out.resize(out.len() + seg_len, fill);
+                } else {
+                    // High-entropy printable segment (incompressible, fast 8-bytes-per-draw).
+                    let end = out.len() + seg_len;
+                    while out.len() < end {
+                        let mut bits = rng.next_u64();
+                        let chunk = (end - out.len()).min(8);
+                        for _ in 0..chunk {
+                            out.push(BULK_ALPHABET[(bits & 63) as usize]);
+                            bits >>= 6;
+                        }
+                    }
+                }
+                seg_idx += 1;
+            }
+            Ok(ByteStr::from(out))
+        }
     }
 }
 
@@ -1514,5 +1593,102 @@ mod tests {
             assert!(ev.slot.is_some());
             assert_eq!(compute_cmd_slot(&ev.argv), ev.slot);
         }
+    }
+
+    #[test]
+    fn eval_binary_and_large_bulk_generators_are_deterministic_and_cover_hostile_bytes() {
+        let mut wl = sample_workload();
+        wl.value_generators.insert(
+            "v_bin".into(),
+            ValueGenSpec::Binary {
+                min_bytes: 0,
+                max_bytes: 64,
+            },
+        );
+        wl.value_generators.insert(
+            "v_huge".into(),
+            ValueGenSpec::LargeBulk {
+                min_bytes: 65_536,
+                max_bytes: 131_072,
+            },
+        );
+        let hot = BTreeMap::new();
+        let dbs = [0u32];
+        let ctx = EvalContext {
+            workload: &wl,
+            worker_id: 2,
+            op_id: 99,
+            sub_idx: 1,
+            cur_db: 0,
+            allowed_dbs: &dbs,
+            hot_keys: &hot,
+            hash_tags: HashTagTable::global(),
+        };
+
+        let bin_expr = vec![
+            ArgExpr::Lit { val: "SET".into() },
+            ArgExpr::Lit { val: "k:b".into() },
+            ArgExpr::Val {
+                gen: "v_bin".into(),
+            },
+        ];
+        let mut rng_a = WorkerRng::new(2026, 2);
+        let mut rng_b = WorkerRng::new(2026, 2);
+        let mut saw_empty = false;
+        let mut saw_nul = false;
+        let mut saw_crlf = false;
+        let mut saw_high = false;
+        let mut saw_resp_sigil = false;
+        for _ in 0..80 {
+            let (a, _) = eval_argv(&bin_expr, &ctx, &mut rng_a, &mut BTreeMap::new()).unwrap();
+            let (b, _) = eval_argv(&bin_expr, &ctx, &mut rng_b, &mut BTreeMap::new()).unwrap();
+            assert_eq!(a, b);
+            let bytes = a[2].as_bytes();
+            assert!(bytes.len() <= 64);
+            if bytes.is_empty() {
+                saw_empty = true;
+            }
+            if bytes.contains(&0) {
+                saw_nul = true;
+            }
+            if bytes.windows(2).any(|w| w == b"\r\n") {
+                saw_crlf = true;
+            }
+            if bytes.iter().any(|&x| x >= 0x80) {
+                saw_high = true;
+            }
+            if bytes
+                .iter()
+                .any(|&x| matches!(x, b'$' | b'*' | b'"' | b'\\'))
+            {
+                saw_resp_sigil = true;
+            }
+        }
+        assert!(
+            saw_empty && saw_nul && saw_crlf && saw_high && saw_resp_sigil,
+            "Binary generator must cover empty={saw_empty}, nul={saw_nul}, crlf={saw_crlf}, high={saw_high}, sigil={saw_resp_sigil}"
+        );
+
+        let huge_expr = vec![
+            ArgExpr::Lit { val: "SET".into() },
+            ArgExpr::Lit { val: "k:h".into() },
+            ArgExpr::Val {
+                gen: "v_huge".into(),
+            },
+        ];
+        let (h1, _) = eval_argv(&huge_expr, &ctx, &mut rng_a, &mut BTreeMap::new()).unwrap();
+        let (h2, _) = eval_argv(&huge_expr, &ctx, &mut rng_b, &mut BTreeMap::new()).unwrap();
+        assert_eq!(h1, h2);
+        let hb = h1[2].as_bytes();
+        assert!((65_536..=131_072).contains(&hb.len()));
+        assert!(hb.starts_with(b"lb:99:2:1:"));
+        // Repeated-run segment vs high-entropy segment sanity check.
+        assert!(hb[32..64].iter().all(|&b| b == hb[32]));
+        let unique_in_hi: std::collections::BTreeSet<u8> = hb[4200..4456].iter().copied().collect();
+        assert!(
+            unique_in_hi.len() >= 20,
+            "expected high-entropy segment, got only {} distinct bytes",
+            unique_in_hi.len()
+        );
     }
 }

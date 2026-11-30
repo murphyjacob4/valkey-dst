@@ -273,6 +273,10 @@ fn write_standalone_tls_skeleton(dir: &Path, worker_count: u32, no_quiesce: bool
             use_tls: true,
             dynamic_multi: None,
             dynamic_eval: None,
+            wire_framing: None,
+            slow_reader: None,
+            traffic_phases: Vec::new(),
+            stateful_workflow: None,
             weights: vec![TemplateWeight {
                 template_id: "get_k".into(),
                 weight: 1,

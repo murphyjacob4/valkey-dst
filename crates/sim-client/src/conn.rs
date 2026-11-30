@@ -6,7 +6,7 @@
 //! byte accounting (`bytes_sent_to_kernel`) and strict `wire_seq` handshake
 //! parity with Valkey's `resetClient` (`src/networking.c:3822`).
 
-use crate::resp::{encode_command_bytes, RespDecoder};
+use crate::resp::{encode_command_bytes, encode_inline_command_bytes, RespDecoder};
 use crate::tls::TlsConnSpec;
 use dst_schema::{ByteStr, ClientTrackingMode, RespProtocolVersion, RespValue, WorkerAuthSpec};
 use rustls::ClientConnection;
@@ -225,6 +225,15 @@ impl io::Write for RawFdIo {
     }
 }
 
+/// Active fragmented-write schedule dripping queued bytes in bounded chunks across `poll()` turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WriteFragmentPlan {
+    chunk_bytes: usize,
+    delay_us: u64,
+    next_write_at_us: u64,
+    remaining_chunks: u16,
+}
+
 /// Non-blocking RESP2/RESP3 connection with exact owned write-buffer accounting.
 pub struct RespConn {
     fd: Option<OwnedFd>,
@@ -247,6 +256,7 @@ pub struct RespConn {
     tls: Option<ClientConnection>,
     tls_plain_sent: u64,
     tls_inflight_plain_end: u64,
+    write_fragment: Option<WriteFragmentPlan>,
 }
 
 impl RespConn {
@@ -273,6 +283,7 @@ impl RespConn {
             tls: None,
             tls_plain_sent: 0,
             tls_inflight_plain_end: 0,
+            write_fragment: None,
         }
     }
 
@@ -319,16 +330,66 @@ impl RespConn {
             && now_us.saturating_sub(self.connect_start_us) >= timeout_us
     }
 
+    /// Returns `true` when fragmented writes are waiting for their inter-chunk timer.
+    pub fn is_fragment_write_delayed(&self, now_us: u64) -> bool {
+        self.state == ConnState::Ready
+            && self.write_pos < self.write_buf.len()
+            && self
+                .write_fragment
+                .is_some_and(|p| now_us < p.next_write_at_us)
+    }
+
+    /// Returns the next scheduled fragmented-write wakeup timestamp, if any.
+    pub fn next_fragment_write_at_us(&self) -> Option<u64> {
+        if self.state == ConnState::Ready && self.write_pos < self.write_buf.len() {
+            self.write_fragment.map(|p| p.next_write_at_us)
+        } else {
+            None
+        }
+    }
+
+    /// Arms chunked/fragmented write pacing for currently queued plaintext bytes.
+    pub fn arm_write_fragment(
+        &mut self,
+        chunk_bytes: usize,
+        delay_us: u64,
+        max_chunks: u16,
+        now_us: u64,
+    ) {
+        if self.state == ConnState::Ready && chunk_bytes > 0 && max_chunks > 0 {
+            self.write_fragment = Some(WriteFragmentPlan {
+                chunk_bytes,
+                delay_us,
+                next_write_at_us: now_us,
+                remaining_chunks: max_chunks,
+            });
+        }
+    }
+
+    /// Clears any active fragmented-write pacing so remaining bytes flush immediately.
+    pub fn clear_write_fragment(&mut self) {
+        self.write_fragment = None;
+    }
+
     /// Returns the `libc::poll` event mask for this connection, or `None` if disconnected.
     pub fn poll_events(&self) -> Option<(RawFd, i16)> {
+        self.poll_events_with_options(u64::MAX, false)
+    }
+
+    /// Returns the `libc::poll` event mask respecting fragmented-write timers and
+    /// slow-reader `POLLIN` pausing.
+    pub fn poll_events_with_options(&self, now_us: u64, pause_read: bool) -> Option<(RawFd, i16)> {
         let fd = self.raw_fd()?;
-        let events = if self.state == ConnState::Connecting {
-            libc::POLLOUT
-        } else if self.has_pending_write() {
-            libc::POLLIN | libc::POLLOUT
-        } else {
-            libc::POLLIN
-        };
+        if self.state == ConnState::Connecting {
+            return Some((fd, libc::POLLOUT));
+        }
+        let mut events = 0i16;
+        if !(self.state == ConnState::Ready && pause_read) {
+            events |= libc::POLLIN;
+        }
+        if self.has_pending_write() && !self.is_fragment_write_delayed(now_us) {
+            events |= libc::POLLOUT;
+        }
         Some((fd, events))
     }
 
@@ -511,6 +572,23 @@ impl RespConn {
         (wire_seq, stream_start, self.total_queued_bytes)
     }
 
+    /// Encodes `argv` using Valkey inline text protocol (`CMD arg1 arg2\r\n`) when eligible,
+    /// falling back to standard RESP multibulk if any token is not inline-safe.
+    ///
+    /// Returns `(wire_seq, stream_start, stream_end)`.
+    pub fn queue_inline_command(&mut self, argv: &[ByteStr]) -> (u64, u64, u64) {
+        let wire_seq = self.next_wire_seq;
+        self.next_wire_seq += 1;
+        let stream_start = self.total_queued_bytes;
+        let before = self.write_buf.len();
+        if !encode_inline_command_bytes(argv, &mut self.write_buf) {
+            encode_command_bytes(argv, &mut self.write_buf);
+        }
+        let encoded_len = (self.write_buf.len() - before) as u64;
+        self.total_queued_bytes += encoded_len;
+        (wire_seq, stream_start, self.total_queued_bytes)
+    }
+
     /// Exact total number of queued plaintext bytes accepted by the kernel `write(2)` syscall
     /// (or conservatively committed as soon as >= 1 byte of their enclosing TLS record reaches
     /// `write(2)`).
@@ -548,8 +626,9 @@ impl RespConn {
 
     /// Flushes queued RESP bytes (or pending TLS ciphertext) to the socket without blocking.
     ///
-    /// `pre_write_us` is accepted for caller clarity when stamping `invoke_us`.
-    pub fn flush_writes(&mut self, _pre_write_us: u64) -> WriteProgress {
+    /// When `write_fragment` is armed on a `Ready` connection, emits at most one bounded
+    /// chunk per call (honoring `next_write_at_us` inter-chunk pacing) across both TCP and TLS.
+    pub fn flush_writes(&mut self, pre_write_us: u64) -> WriteProgress {
         let Some(fd) = self.raw_fd() else {
             return WriteProgress {
                 bytes_sent: self.bytes_sent_to_kernel(),
@@ -558,15 +637,29 @@ impl RespConn {
             };
         };
 
+        let active_frag = if self.state == ConnState::Ready {
+            self.write_fragment
+        } else {
+            None
+        };
+
         if self.tls.is_some() {
             let (mut wrote_any, mut closed_err) = self.drain_tls_ciphertext(fd);
             if self.state != ConnState::TlsHandshake {
+                let mut chunks_fed = 0u16;
                 while closed_err.is_none()
                     && self.write_pos < self.write_buf.len()
                     && !self.tls.as_ref().is_some_and(|t| t.wants_write())
                 {
-                    let chunk_len =
-                        (self.write_buf.len() - self.write_pos).min(TLS_PLAINTEXT_CHUNK_MAX);
+                    let max_plain = if let Some(plan) = active_frag {
+                        if pre_write_us < plan.next_write_at_us || chunks_fed > 0 {
+                            break;
+                        }
+                        plan.chunk_bytes.min(TLS_PLAINTEXT_CHUNK_MAX)
+                    } else {
+                        TLS_PLAINTEXT_CHUNK_MAX
+                    };
+                    let chunk_len = (self.write_buf.len() - self.write_pos).min(max_plain);
                     let fed = {
                         let tls = self.tls.as_mut().expect("tls present");
                         tls.writer()
@@ -579,6 +672,7 @@ impl RespConn {
                         }
                         Ok(n) => {
                             self.write_pos += n;
+                            chunks_fed += 1;
                             self.tls_inflight_plain_end = self
                                 .total_queued_bytes
                                 .saturating_sub((self.write_buf.len() - self.write_pos) as u64);
@@ -592,10 +686,20 @@ impl RespConn {
                         }
                     }
                 }
+                if let Some(mut plan) = active_frag {
+                    if self.write_pos >= self.write_buf.len() || plan.remaining_chunks <= 1 {
+                        self.write_fragment = None;
+                    } else if chunks_fed > 0 {
+                        plan.remaining_chunks -= 1;
+                        plan.next_write_at_us = pre_write_us.saturating_add(plan.delay_us);
+                        self.write_fragment = Some(plan);
+                    }
+                }
             }
             if self.write_pos == self.write_buf.len() {
                 self.write_buf.clear();
                 self.write_pos = 0;
+                self.write_fragment = None;
             } else if self.write_pos > COMPACT_THRESHOLD {
                 self.write_buf.drain(..self.write_pos);
                 self.write_pos = 0;
@@ -609,21 +713,53 @@ impl RespConn {
 
         let mut wrote_any = false;
         let mut closed_err = None;
-        while self.write_pos < self.write_buf.len() {
-            match nonblocking_write(fd, &self.write_buf[self.write_pos..]) {
-                Ok(0) => {
-                    closed_err = Some("write_eof".into());
-                    break;
+        if let Some(mut plan) = active_frag {
+            if pre_write_us >= plan.next_write_at_us && self.write_pos < self.write_buf.len() {
+                let end = (self.write_pos + plan.chunk_bytes).min(self.write_buf.len());
+                loop {
+                    match nonblocking_write(fd, &self.write_buf[self.write_pos..end]) {
+                        Ok(0) => {
+                            closed_err = Some("write_eof".into());
+                            break;
+                        }
+                        Ok(n) => {
+                            self.write_pos += n;
+                            wrote_any = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            closed_err = Some(format!("write_err:{e}"));
+                            break;
+                        }
+                    }
                 }
-                Ok(n) => {
-                    self.write_pos += n;
-                    wrote_any = true;
+                if self.write_pos >= self.write_buf.len() || plan.remaining_chunks <= 1 {
+                    self.write_fragment = None;
+                } else if wrote_any {
+                    plan.remaining_chunks -= 1;
+                    plan.next_write_at_us = pre_write_us.saturating_add(plan.delay_us);
+                    self.write_fragment = Some(plan);
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    closed_err = Some(format!("write_err:{e}"));
-                    break;
+            }
+        } else {
+            while self.write_pos < self.write_buf.len() {
+                match nonblocking_write(fd, &self.write_buf[self.write_pos..]) {
+                    Ok(0) => {
+                        closed_err = Some("write_eof".into());
+                        break;
+                    }
+                    Ok(n) => {
+                        self.write_pos += n;
+                        wrote_any = true;
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        closed_err = Some(format!("write_err:{e}"));
+                        break;
+                    }
                 }
             }
         }
@@ -631,6 +767,7 @@ impl RespConn {
         if self.write_pos == self.write_buf.len() {
             self.write_buf.clear();
             self.write_pos = 0;
+            self.write_fragment = None;
         } else if self.write_pos > COMPACT_THRESHOLD {
             self.write_buf.drain(..self.write_pos);
             self.write_pos = 0;
@@ -873,6 +1010,7 @@ impl RespConn {
         self.hs_received = 0;
         self.tls_plain_sent = 0;
         self.tls_inflight_plain_end = 0;
+        self.write_fragment = None;
     }
 
     #[cfg(test)]
@@ -1116,5 +1254,67 @@ mod tests {
             r_bad.closed_err.as_deref(),
             Some("handshake_phase2_err:WRONGPASS")
         );
+    }
+
+    #[test]
+    fn fragmented_write_drips_one_byte_at_a_time_and_inline_encodes_cleanly() {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: valid 2-element stack array for AF_UNIX socketpair.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: both fds returned by socketpair(2) are valid owned descriptors.
+        let client_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let peer_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let mut conn = RespConn::from_ready_fd(client_fd, "c_frag");
+        let (seq0, s0, e0) = conn.queue_inline_command(&[
+            ByteStr::from("SET"),
+            ByteStr::from("k:0"),
+            ByteStr::from("v1"),
+        ]);
+        assert_eq!(seq0, 0);
+        assert_eq!(s0, 0);
+        assert_eq!(e0, 12); // "SET k:0 v1\r\n"
+
+        conn.arm_write_fragment(1, 500, 32, 1_000);
+        // Chunk 1 at t=1000 sends exactly 1 byte, schedules next at 1500.
+        let p1 = conn.flush_writes(1_000);
+        assert!(p1.wrote_any && p1.closed_err.is_none());
+        assert_eq!(p1.bytes_sent, 1);
+        assert!(conn.is_fragment_write_delayed(1_200));
+        assert_eq!(conn.next_fragment_write_at_us(), Some(1_500));
+
+        // Poll events suppress POLLOUT while delayed and suppress POLLIN when slow-paused.
+        let (_, ev_delayed) = conn.poll_events_with_options(1_200, true).unwrap();
+        assert_eq!(ev_delayed, 0);
+        let (_, ev_ready) = conn.poll_events_with_options(1_500, false).unwrap();
+        assert_eq!(ev_ready, libc::POLLIN | libc::POLLOUT);
+
+        // Before timer expires, flush_writes is a no-op.
+        let p_early = conn.flush_writes(1_499);
+        assert!(!p_early.wrote_any);
+        assert_eq!(p_early.bytes_sent, 1);
+
+        // Drain remaining 11 bytes one byte per 500us tick.
+        let mut t = 1_500;
+        for expected in 2..=12u64 {
+            let p = conn.flush_writes(t);
+            assert!(p.wrote_any && p.closed_err.is_none());
+            assert_eq!(p.bytes_sent, expected);
+            t += 500;
+        }
+        assert!(!conn.has_pending_write());
+        assert_eq!(conn.next_fragment_write_at_us(), None);
+
+        let mut received = [0u8; 32];
+        let n = nonblocking_read(peer_fd.as_raw_fd(), &mut received).expect("peer read");
+        assert_eq!(&received[..n], b"SET k:0 v1\r\n");
     }
 }

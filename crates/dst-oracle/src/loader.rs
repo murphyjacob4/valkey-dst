@@ -1045,6 +1045,10 @@ mod tests {
                 use_tls: false,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![TemplateWeight {
                     template_id: "set_k".into(),
                     weight: 1,

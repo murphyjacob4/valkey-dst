@@ -122,6 +122,10 @@ fn base_workload() -> WorkloadSpec {
             use_tls: false,
             dynamic_multi: None,
             dynamic_eval: None,
+            wire_framing: None,
+            slow_reader: None,
+            traffic_phases: Vec::new(),
+            stateful_workflow: None,
             weights: vec![TemplateWeight {
                 template_id: "set_k".into(),
                 weight: 10,
@@ -1528,6 +1532,250 @@ fn l1_dynamic_multi_and_dynamic_eval_validation_and_backward_compat_serde() {
         bad.worker_pools[0].dynamic_eval = Some(bad_de);
         assert_workload_err(&bad, ValidationErrorKind::InvalidWorkerPoolConfig);
     }
+}
+
+#[test]
+fn l2_adversarial_load_schema_validation_and_backward_compat_serde() {
+    let mut w = base_workload();
+    let s = base_schedule();
+
+    // Backward-compat: omitting L2 fields serializes without those keys and deserializes cleanly.
+    let raw = serde_json::to_string(&w).unwrap();
+    for key in [
+        "\"wire_framing\"",
+        "\"slow_reader\"",
+        "\"traffic_phases\"",
+        "\"stateful_workflow\"",
+    ] {
+        assert!(
+            !raw.contains(key),
+            "omitted L2 field {key} leaked into JSON"
+        );
+    }
+    let parsed: WorkloadSpec = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed.worker_pools[0].wire_framing, None);
+    assert_eq!(parsed.worker_pools[0].slow_reader, None);
+    assert!(parsed.worker_pools[0].traffic_phases.is_empty());
+    assert_eq!(parsed.worker_pools[0].stateful_workflow, None);
+
+    // Valid ValueGenSpec::{Binary, LargeBulk} and all 4 L2 pool specs roundtrip and validate.
+    w.value_generators.insert(
+        "v_bin".into(),
+        ValueGenSpec::Binary {
+            min_bytes: 0,
+            max_bytes: 64,
+        },
+    );
+    w.value_generators.insert(
+        "v_huge".into(),
+        ValueGenSpec::LargeBulk {
+            min_bytes: 65_536,
+            max_bytes: 131_072,
+        },
+    );
+    w.worker_pools[0].wire_framing = Some(WireFramingSpec {
+        fragment_prob_pct: 35,
+        min_chunk_bytes: 1,
+        max_chunk_bytes: 16,
+        inter_chunk_delay_us: RangeU64 { min: 0, max: 2000 },
+        inline_prob_pct: 15,
+    });
+    w.worker_pools[0].slow_reader = Some(SlowReaderSpec {
+        pause_prob_pct: 40,
+        pause_duration_us: RangeU64 {
+            min: 50_000,
+            max: 250_000,
+        },
+    });
+    w.worker_pools[0].traffic_phases = vec![
+        TrafficPhaseSpec {
+            start_offset_ms: 0,
+            end_offset_ms: 2000,
+            pacing_us: RangeU64 {
+                min: 10_000,
+                max: 30_000,
+            },
+            pipeline: PipelineSpec {
+                prob_pct: 20,
+                min_depth: 2,
+                max_depth: 4,
+            },
+        },
+        TrafficPhaseSpec {
+            start_offset_ms: 2000,
+            end_offset_ms: 5000,
+            pacing_us: RangeU64 {
+                min: 1_000,
+                max: 4_000,
+            },
+            pipeline: PipelineSpec {
+                prob_pct: 80,
+                min_depth: 12,
+                max_depth: 24,
+            },
+        },
+    ];
+    w.worker_pools[0].stateful_workflow = Some(StatefulWorkflowSpec {
+        scan_prob_pct: 60,
+        stream_claim_prob_pct: 40,
+    });
+    validate_pair(&w, &s).expect("valid L2 adversarial load pair must pass");
+    let rt: WorkloadSpec = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+    assert_eq!(rt, w);
+
+    // Invalid Binary / LargeBulk bounds rejected.
+    let mut bad = base_workload();
+    bad.value_generators.insert(
+        "bad_bin".into(),
+        ValueGenSpec::Binary {
+            min_bytes: 32,
+            max_bytes: 16,
+        },
+    );
+    assert_workload_err(&bad, ValidationErrorKind::InvalidValueGeneratorConfig);
+
+    let mut bad = base_workload();
+    bad.value_generators.insert(
+        "bad_huge_zero".into(),
+        ValueGenSpec::LargeBulk {
+            min_bytes: 0,
+            max_bytes: 1024,
+        },
+    );
+    assert_workload_err(&bad, ValidationErrorKind::InvalidValueGeneratorConfig);
+
+    let mut bad = base_workload();
+    bad.value_generators.insert(
+        "bad_huge_cap".into(),
+        ValueGenSpec::LargeBulk {
+            min_bytes: 1024,
+            max_bytes: 8 * 1024 * 1024,
+        },
+    );
+    assert_workload_err(&bad, ValidationErrorKind::InvalidValueGeneratorConfig);
+
+    // Invalid WireFramingSpec bounds rejected.
+    for bad_wf in [
+        WireFramingSpec {
+            fragment_prob_pct: 101,
+            min_chunk_bytes: 1,
+            max_chunk_bytes: 8,
+            inter_chunk_delay_us: RangeU64 { min: 0, max: 100 },
+            inline_prob_pct: 0,
+        },
+        WireFramingSpec {
+            fragment_prob_pct: 10,
+            min_chunk_bytes: 0,
+            max_chunk_bytes: 8,
+            inter_chunk_delay_us: RangeU64 { min: 0, max: 100 },
+            inline_prob_pct: 0,
+        },
+        WireFramingSpec {
+            fragment_prob_pct: 10,
+            min_chunk_bytes: 16,
+            max_chunk_bytes: 8,
+            inter_chunk_delay_us: RangeU64 { min: 0, max: 100 },
+            inline_prob_pct: 0,
+        },
+        WireFramingSpec {
+            fragment_prob_pct: 10,
+            min_chunk_bytes: 1,
+            max_chunk_bytes: 8,
+            inter_chunk_delay_us: RangeU64 { min: 500, max: 100 },
+            inline_prob_pct: 0,
+        },
+        WireFramingSpec {
+            fragment_prob_pct: 0,
+            min_chunk_bytes: 0,
+            max_chunk_bytes: 0,
+            inter_chunk_delay_us: RangeU64 { min: 0, max: 0 },
+            inline_prob_pct: 101,
+        },
+    ] {
+        let mut bad = base_workload();
+        bad.worker_pools[0].wire_framing = Some(bad_wf);
+        assert_workload_err(&bad, ValidationErrorKind::InvalidWorkerPoolConfig);
+    }
+
+    // Invalid SlowReaderSpec bounds rejected.
+    for bad_sr in [
+        SlowReaderSpec {
+            pause_prob_pct: 101,
+            pause_duration_us: RangeU64 { min: 100, max: 200 },
+        },
+        SlowReaderSpec {
+            pause_prob_pct: 20,
+            pause_duration_us: RangeU64 { min: 500, max: 100 },
+        },
+        SlowReaderSpec {
+            pause_prob_pct: 20,
+            pause_duration_us: RangeU64 { min: 0, max: 0 },
+        },
+    ] {
+        let mut bad = base_workload();
+        bad.worker_pools[0].slow_reader = Some(bad_sr);
+        assert_workload_err(&bad, ValidationErrorKind::InvalidWorkerPoolConfig);
+    }
+
+    // Invalid TrafficPhaseSpec (reversed range, overlapping phases, bad pipeline depth).
+    let mut bad = base_workload();
+    bad.worker_pools[0].traffic_phases = vec![TrafficPhaseSpec {
+        start_offset_ms: 2000,
+        end_offset_ms: 2000,
+        pacing_us: RangeU64 { min: 100, max: 200 },
+        pipeline: PipelineSpec {
+            prob_pct: 0,
+            min_depth: 2,
+            max_depth: 2,
+        },
+    }];
+    assert_workload_err(&bad, ValidationErrorKind::InvalidWorkerPoolConfig);
+
+    let mut bad = base_workload();
+    bad.worker_pools[0].traffic_phases = vec![
+        TrafficPhaseSpec {
+            start_offset_ms: 0,
+            end_offset_ms: 3000,
+            pacing_us: RangeU64 { min: 100, max: 200 },
+            pipeline: PipelineSpec {
+                prob_pct: 0,
+                min_depth: 2,
+                max_depth: 2,
+            },
+        },
+        TrafficPhaseSpec {
+            start_offset_ms: 2500,
+            end_offset_ms: 4000,
+            pacing_us: RangeU64 { min: 100, max: 200 },
+            pipeline: PipelineSpec {
+                prob_pct: 0,
+                min_depth: 2,
+                max_depth: 2,
+            },
+        },
+    ];
+    assert_workload_err(&bad, ValidationErrorKind::InvalidWorkerPoolConfig);
+
+    let mut bad = base_workload();
+    bad.worker_pools[0].traffic_phases = vec![TrafficPhaseSpec {
+        start_offset_ms: 0,
+        end_offset_ms: 2000,
+        pacing_us: RangeU64 { min: 100, max: 200 },
+        pipeline: PipelineSpec {
+            prob_pct: 50,
+            min_depth: 2,
+            max_depth: 33,
+        },
+    }];
+    assert_workload_err(&bad, ValidationErrorKind::InvalidWorkerPoolConfig);
+
+    // Invalid StatefulWorkflowSpec (sum > 100).
+    let mut bad = base_workload();
+    bad.worker_pools[0].stateful_workflow = Some(StatefulWorkflowSpec {
+        scan_prob_pct: 60,
+        stream_claim_prob_pct: 41,
+    });
+    assert_workload_err(&bad, ValidationErrorKind::InvalidWorkerPoolConfig);
 }
 
 proptest! {

@@ -16,10 +16,11 @@ use dst_schema::{
     PipelineSpec, PortFilter, PreExecErrorRules, PreloadHashTagMode, PreloadSpec, PubSubSubKind,
     QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy, ReleaseOrder, RespProtocolVersion,
     RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec,
-    SimDiskEventRecord, SimDiskOp, SimDiskPhase, TemplateMode, TemplateWeight, TlsFaultKind,
-    TlsFaultPoolSpec, TopologyMode, TopologySpec, TrackingInvalidationMode, ValueGenSpec,
-    WorkerAuthSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, ENV_BOOT_ID,
-    ENV_NODE_ID, ENV_TRACE_FILE, SCHEMA_VERSION_V1,
+    SimDiskEventRecord, SimDiskOp, SimDiskPhase, SlowReaderSpec, StatefulWorkflowSpec,
+    TemplateMode, TemplateWeight, TlsFaultKind, TlsFaultPoolSpec, TopologyMode, TopologySpec,
+    TrackingInvalidationMode, TrafficPhaseSpec, ValueGenSpec, WireFramingSpec, WorkerAuthSpec,
+    WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, ENV_BOOT_ID, ENV_NODE_ID,
+    ENV_TRACE_FILE, SCHEMA_VERSION_V1,
 };
 use serde::de::DeserializeOwned;
 use sim_client::crc16::key_hash_slot;
@@ -1295,6 +1296,10 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
         use_tls: false,
         dynamic_multi: None,
         dynamic_eval: None,
+        wire_framing: None,
+        slow_reader: None,
+        traffic_phases: Vec::new(),
+        stateful_workflow: None,
         weights: vec![TemplateWeight {
             template_id: "set".into(),
             weight: 1,
@@ -1942,6 +1947,10 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                 use_tls: false,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set".into(),
@@ -1982,6 +1991,10 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                 use_tls: false,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 100,
@@ -2424,6 +2437,10 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
                 use_tls: false,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 10,
@@ -2458,6 +2475,10 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
                 use_tls: false,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 10,
@@ -3145,6 +3166,10 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
             use_tls: false,
             dynamic_multi: None,
             dynamic_eval: None,
+            wire_framing: None,
+            slow_reader: None,
+            traffic_phases: Vec::new(),
+            stateful_workflow: None,
             weights: vec![TemplateWeight {
                 template_id: "blpop_disc".into(),
                 weight: 10,
@@ -3426,6 +3451,10 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
             use_tls: false,
             dynamic_multi: None,
             dynamic_eval: None,
+            wire_framing: None,
+            slow_reader: None,
+            traffic_phases: Vec::new(),
+            stateful_workflow: None,
             weights: vec![TemplateWeight {
                 template_id: tpl_id,
                 weight: 10,
@@ -4545,6 +4574,10 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                 use_tls: false,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set_s".into(),
@@ -4608,6 +4641,10 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                 use_tls: false,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "get_s".into(),
@@ -4667,6 +4704,10 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                 use_tls: false,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set_s".into(),
@@ -5150,6 +5191,10 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
                 use_tls: true,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set_large".into(),
@@ -5194,6 +5239,10 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
                 use_tls: true,
                 dynamic_multi: None,
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "eval_set".into(),
@@ -6056,6 +6105,10 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
                     allow_blocking_cmds: true,
                 }),
                 dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: all_weights.clone(),
             },
             WorkerPoolSpec {
@@ -6094,6 +6147,10 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
                     ro_prob_pct: 0,
                     allow_blocking_cmds: true,
                 }),
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: all_weights.clone(),
             },
             WorkerPoolSpec {
@@ -6132,6 +6189,10 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
                     ro_prob_pct: 100,
                     allow_blocking_cmds: true,
                 }),
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
                 weights: all_weights,
             },
         ],
@@ -6416,5 +6477,856 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
     assert!(
         matched_mutates >= 40,
         "expected >= 40 wire_seq-aligned mutations from dynamic MULTI/EVAL, got {matched_mutates}"
+    );
+}
+
+/// Phase L2 live `valkey-server` loopback test exercising adversarial client load:
+/// binary-hostile payloads (`\0`, `\r\n`, `$`, `*`, `"`, `\`, `0x80..0xFF`, empty `""`)
+/// with byte-identical `MONITOR` round-trip verification, 64KB-128KB `LargeBulk` payloads,
+/// 1-byte fragmented RESP writes over both TCP and TLS, inline text protocol, slow-reader
+/// `client-output-buffer-limit` disconnect + clean reconnect, multi-phase traffic shaping,
+/// real cursor-feeding `StatefulScan` (`SCAN`/`HSCAN`/`SSCAN`/`ZSCAN`), real
+/// `StatefulStreamClaim` (`XPENDING` -> `XCLAIM` -> `XACK`), and exact `(conn_id, wire_seq)`
+/// trace alignment.
+#[test]
+fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey() {
+    let Some(valkey_bin) = locate_live_valkey_server() else {
+        return;
+    };
+
+    let certs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("suites")
+        .join("certs");
+    let ca_crt = certs_dir.join("ca.crt");
+    let server_crt = certs_dir.join("server.crt");
+    let server_key = certs_dir.join("server.key");
+    let client_crt = certs_dir.join("client.crt");
+    let client_key = certs_dir.join("client.key");
+    assert!(ca_crt.exists(), "missing test CA cert {}", ca_crt.display());
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let out_dir = tmp.path().join("out");
+    let ctl_dir = tmp.path().join("ctl");
+    fs::create_dir_all(&data_dir).unwrap();
+    let trace_path = tmp.path().join("node_trace.jsonl");
+    let tcp_port = pick_ephemeral_port();
+    let tls_port = pick_ephemeral_port();
+
+    let conf_path = tmp.path().join("valkey.conf");
+    let conf_body = format!(
+        "bind 127.0.0.1\n\
+         port {tcp_port}\n\
+         tls-port {tls_port}\n\
+         tls-cert-file {}\n\
+         tls-key-file {}\n\
+         tls-ca-cert-file {}\n\
+         tls-auth-clients yes\n\
+         protected-mode no\n\
+         save \"\"\n\
+         appendonly no\n\
+         dir {}\n\
+         hz 100\n\
+         loglevel warning\n\
+         client-output-buffer-limit normal 256kb 128kb 1\n",
+        server_crt.display(),
+        server_key.display(),
+        ca_crt.display(),
+        data_dir.display(),
+    );
+    fs::write(&conf_path, conf_body).unwrap();
+
+    let child = Command::new(&valkey_bin)
+        .arg(&conf_path)
+        .env(ENV_NODE_ID, "n1")
+        .env(ENV_BOOT_ID, "1")
+        .env(ENV_TRACE_FILE, &trace_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live valkey-server for L2");
+    let _guard = ChildGuard(Some(child));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", tcp_port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            if matches!(
+                try_send_raw_resp(&mut s, &["PING"]),
+                Some(RespValue::Status { ref val }) if val.as_bytes() == b"PONG"
+            ) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live valkey-server failed to start"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Pre-seed datasets so SCAN/HSCAN/SSCAN/ZSCAN return real non-zero cursors,
+    // streams have real pending entries in consumer group g1, and huge keys exist
+    // immediately for slow-reader output-buffer backpressure.
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", tcp_port)).expect("connect seed socket");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        for i in 0..48 {
+            let k = format!("rh:{i}");
+            assert!(try_send_raw_resp(&mut s, &["SET", &k, "v"]).is_some());
+            let f = format!("f{i}");
+            assert!(try_send_raw_resp(&mut s, &["HSET", "h:0", &f, "hv"]).is_some());
+            let m = format!("m{i}");
+            assert!(try_send_raw_resp(&mut s, &["SADD", "set:0", &m]).is_some());
+            let sc = format!("{i}");
+            assert!(try_send_raw_resp(&mut s, &["ZADD", "z:0", &sc, &m]).is_some());
+        }
+        let huge_val = "H".repeat(120_000);
+        for i in 0..4 {
+            let k = format!("huge:{i}");
+            assert!(try_send_raw_resp(&mut s, &["SET", &k, &huge_val]).is_some());
+        }
+        for sk in ["x:0", "x:1"] {
+            assert!(
+                try_send_raw_resp(&mut s, &["XGROUP", "CREATE", sk, "g1", "0", "MKSTREAM"])
+                    .is_some()
+            );
+            for j in 0..12 {
+                let v = format!("p{j}");
+                assert!(try_send_raw_resp(&mut s, &["XADD", sk, "*", "f", &v]).is_some());
+            }
+            assert!(try_send_raw_resp(
+                &mut s,
+                &[
+                    "XREADGROUP",
+                    "GROUP",
+                    "g1",
+                    "c1",
+                    "COUNT",
+                    "12",
+                    "STREAMS",
+                    sk,
+                    ">",
+                ],
+            )
+            .is_some());
+        }
+    }
+
+    let lit = |s: &str| ArgExpr::Lit { val: s.into() };
+    let key = |ks: &str| ArgExpr::Key {
+        keyspace: ks.into(),
+        bind: None,
+        same_slot_as: None,
+        distinct_from: None,
+    };
+    let val = |g: &str| ArgExpr::Val { gen: g.into() };
+    let single =
+        |id: &str, mutates: bool, pipeline_eligible: bool, argv: Vec<ArgExpr>| CommandTemplate {
+            id: id.into(),
+            mode: TemplateMode::Single,
+            mutates_state_hint: mutates,
+            pipeline_eligible,
+            argv,
+            watch_keys: Vec::new(),
+            sub_commands: Vec::new(),
+        };
+
+    let mut value_generators = BTreeMap::new();
+    value_generators.insert(
+        "v_bin".into(),
+        ValueGenSpec::Binary {
+            min_bytes: 0,
+            max_bytes: 64,
+        },
+    );
+    value_generators.insert(
+        "v_huge".into(),
+        ValueGenSpec::LargeBulk {
+            min_bytes: 65_536,
+            max_bytes: 131_072,
+        },
+    );
+    value_generators.insert(
+        "v_small".into(),
+        ValueGenSpec::TaggedAscii {
+            min_bytes: 8,
+            max_bytes: 16,
+        },
+    );
+
+    let keyspaces = vec![
+        KeyspaceSpec {
+            id: "ks_bin".into(),
+            data_type: KeyDataType::String,
+            prefix: "bin:".into(),
+            count: 6,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_huge".into(),
+            data_type: KeyDataType::String,
+            prefix: "huge:".into(),
+            count: 4,
+            hot_key_bias_pct: 50,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_rehash".into(),
+            data_type: KeyDataType::String,
+            prefix: "rh:".into(),
+            count: 48,
+            hot_key_bias_pct: 10,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_hash".into(),
+            data_type: KeyDataType::Hash,
+            prefix: "h:".into(),
+            count: 1,
+            hot_key_bias_pct: 0,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_set".into(),
+            data_type: KeyDataType::Set,
+            prefix: "set:".into(),
+            count: 1,
+            hot_key_bias_pct: 0,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_zset".into(),
+            data_type: KeyDataType::ZSet,
+            prefix: "z:".into(),
+            count: 1,
+            hot_key_bias_pct: 0,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_stream".into(),
+            data_type: KeyDataType::Stream,
+            prefix: "x:".into(),
+            count: 2,
+            hot_key_bias_pct: 0,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+    ];
+
+    let templates = vec![
+        single(
+            "bin_set",
+            true,
+            true,
+            vec![lit("SET"), key("ks_bin"), val("v_bin")],
+        ),
+        single("bin_get", false, true, vec![lit("GET"), key("ks_bin")]),
+        single(
+            "huge_set",
+            true,
+            true,
+            vec![lit("SET"), key("ks_huge"), val("v_huge")],
+        ),
+        single("huge_get", false, true, vec![lit("GET"), key("ks_huge")]),
+        single(
+            "huge_mget",
+            false,
+            true,
+            vec![
+                lit("MGET"),
+                lit("huge:0"),
+                lit("huge:1"),
+                lit("huge:2"),
+                lit("huge:3"),
+            ],
+        ),
+        single("inline_incr", true, true, vec![lit("INCR"), lit("cnt:0")]),
+        single("inline_ping", false, true, vec![lit("PING")]),
+        single(
+            "st_xadd",
+            true,
+            true,
+            vec![
+                lit("XADD"),
+                key("ks_stream"),
+                lit("*"),
+                lit("f"),
+                val("v_small"),
+            ],
+        ),
+        single(
+            "st_xreadgroup",
+            true,
+            false,
+            vec![
+                lit("XREADGROUP"),
+                lit("GROUP"),
+                lit("g1"),
+                lit("c1"),
+                lit("COUNT"),
+                lit("4"),
+                lit("STREAMS"),
+                key("ks_stream"),
+                lit(">"),
+            ],
+        ),
+    ];
+
+    let wl = WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 2202,
+        suite: "l2_adversarial_loopback".into(),
+        timing: WorkloadTiming {
+            start_ms: 100,
+            fault_start_ms: 300,
+            fault_stop_ms: 2800,
+            stop_time_ms: 3400,
+            drain_lead_ms: 500,
+            op_timeout_ms: 2000,
+            no_quiesce: false,
+        },
+        nodes: vec![ClientNodeEndpoint {
+            node_id: "n1".into(),
+            ip: "127.0.0.1".into(),
+            port: tcp_port,
+            tls_port: Some(tls_port),
+            role_hint: NodeRoleHint::Primary,
+        }],
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 2000,
+            wait_repl_connected: false,
+            wait_cluster_ok: false,
+            init_commands: Vec::new(),
+        },
+        preload: PreloadSpec {
+            enabled: false,
+            target_node: "n1".into(),
+            db: 0,
+            key_prefix: "p:".into(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 32,
+            trigger_bgrewriteaof_min_bytes: None,
+            stop_on_oom: false,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces,
+        value_generators,
+        command_templates: templates,
+        worker_pools: vec![
+            WorkerPoolSpec {
+                pool_id: "pool_bin_frag_inline".into(),
+                count: 2,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp3,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 5_000,
+                    max: 10_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
+                wire_framing: Some(WireFramingSpec {
+                    fragment_prob_pct: 60,
+                    min_chunk_bytes: 1,
+                    max_chunk_bytes: 2,
+                    inter_chunk_delay_us: RangeU64 { min: 150, max: 350 },
+                    inline_prob_pct: 60,
+                }),
+                slow_reader: None,
+                traffic_phases: vec![
+                    TrafficPhaseSpec {
+                        start_offset_ms: 0,
+                        end_offset_ms: 700,
+                        pacing_us: RangeU64 {
+                            min: 8_000,
+                            max: 15_000,
+                        },
+                        pipeline: PipelineSpec {
+                            prob_pct: 0,
+                            min_depth: 2,
+                            max_depth: 2,
+                        },
+                    },
+                    TrafficPhaseSpec {
+                        start_offset_ms: 700,
+                        end_offset_ms: 1500,
+                        pacing_us: RangeU64 {
+                            min: 2_000,
+                            max: 4_000,
+                        },
+                        pipeline: PipelineSpec {
+                            prob_pct: 50,
+                            min_depth: 3,
+                            max_depth: 6,
+                        },
+                    },
+                    TrafficPhaseSpec {
+                        start_offset_ms: 1500,
+                        end_offset_ms: 2000,
+                        pacing_us: RangeU64 {
+                            min: 40_000,
+                            max: 60_000,
+                        },
+                        pipeline: PipelineSpec {
+                            prob_pct: 0,
+                            min_depth: 2,
+                            max_depth: 2,
+                        },
+                    },
+                    TrafficPhaseSpec {
+                        start_offset_ms: 2000,
+                        end_offset_ms: 2800,
+                        pacing_us: RangeU64 {
+                            min: 2_000,
+                            max: 5_000,
+                        },
+                        pipeline: PipelineSpec {
+                            prob_pct: 40,
+                            min_depth: 2,
+                            max_depth: 5,
+                        },
+                    },
+                ],
+                stateful_workflow: None,
+                weights: vec![
+                    TemplateWeight {
+                        template_id: "bin_set".into(),
+                        weight: 35,
+                    },
+                    TemplateWeight {
+                        template_id: "bin_get".into(),
+                        weight: 20,
+                    },
+                    TemplateWeight {
+                        template_id: "huge_set".into(),
+                        weight: 10,
+                    },
+                    TemplateWeight {
+                        template_id: "huge_get".into(),
+                        weight: 10,
+                    },
+                    TemplateWeight {
+                        template_id: "inline_incr".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "inline_ping".into(),
+                        weight: 10,
+                    },
+                ],
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_tls_frag".into(),
+                count: 1,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 15_000,
+                    max: 25_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                use_tls: true,
+                dynamic_multi: None,
+                dynamic_eval: None,
+                wire_framing: Some(WireFramingSpec {
+                    fragment_prob_pct: 100,
+                    min_chunk_bytes: 1,
+                    max_chunk_bytes: 3,
+                    inter_chunk_delay_us: RangeU64 { min: 150, max: 350 },
+                    inline_prob_pct: 35,
+                }),
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
+                weights: vec![
+                    TemplateWeight {
+                        template_id: "bin_set".into(),
+                        weight: 40,
+                    },
+                    TemplateWeight {
+                        template_id: "huge_get".into(),
+                        weight: 30,
+                    },
+                    TemplateWeight {
+                        template_id: "inline_incr".into(),
+                        weight: 30,
+                    },
+                ],
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_slow_reader".into(),
+                count: 2,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 10_000,
+                    max: 20_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 80,
+                    min_depth: 16,
+                    max_depth: 20,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: Some(3000),
+                auth: None,
+                use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: Some(SlowReaderSpec {
+                    pause_prob_pct: 55,
+                    pause_duration_us: RangeU64 {
+                        min: 1_200_000,
+                        max: 1_500_000,
+                    },
+                }),
+                traffic_phases: Vec::new(),
+                stateful_workflow: None,
+                weights: vec![
+                    TemplateWeight {
+                        template_id: "huge_mget".into(),
+                        weight: 85,
+                    },
+                    TemplateWeight {
+                        template_id: "inline_ping".into(),
+                        weight: 15,
+                    },
+                ],
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_stateful".into(),
+                count: 2,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp3,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 8_000,
+                    max: 15_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
+                wire_framing: None,
+                slow_reader: None,
+                traffic_phases: Vec::new(),
+                stateful_workflow: Some(StatefulWorkflowSpec {
+                    scan_prob_pct: 55,
+                    stream_claim_prob_pct: 40,
+                }),
+                weights: vec![
+                    TemplateWeight {
+                        template_id: "st_xadd".into(),
+                        weight: 50,
+                    },
+                    TemplateWeight {
+                        template_id: "st_xreadgroup".into(),
+                        weight: 50,
+                    },
+                ],
+            },
+        ],
+        observer_pools: vec![ObserverPoolSpec::Monitor {
+            observer_id: "obs_mon".into(),
+            target: EndpointSelector::Node {
+                node_id: "n1".into(),
+            },
+        }],
+        tls: Some(ClientTlsSpec {
+            ca_cert_path: ca_crt.to_string_lossy().into_owned(),
+            client_cert_path: Some(client_crt.to_string_lossy().into_owned()),
+            client_key_path: Some(client_key.to_string_lossy().into_owned()),
+            server_name: Some("localhost".into()),
+        }),
+        tls_fault_pools: Vec::new(),
+        explicit_worker_ops: None,
+    };
+    dst_schema::validate_workload(&wl).expect("L2 loopback workload must validate");
+
+    let wl_path = tmp.path().join("workload.json");
+    fs::write(&wl_path, serde_json::to_vec_pretty(&wl).unwrap()).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_sim_client"))
+        .args([
+            "--workload",
+            wl_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--ctl-dir",
+            ctl_dir.to_str().unwrap(),
+            "--simdisk-ctrl",
+            "none",
+            "--origin-ns",
+            "now",
+        ])
+        .status()
+        .expect("run sim_client");
+    assert!(status.success(), "sim_client L2 loopback failed: {status}");
+
+    let ops: Vec<ClientHistoryRecord> = read_jsonl(&out_dir.join("client_history.jsonl"));
+    let side_effects: Vec<SideEffectRecord> = read_jsonl(&out_dir.join("side_effects.jsonl"));
+    assert!(!ops.is_empty(), "expected non-empty client_history.jsonl");
+
+    // 1. Binary-hostile values round-tripped cleanly AND matched MONITOR byte-for-byte.
+    let mut bin_set_vals: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut saw_nul = false;
+    let mut saw_crlf = false;
+    let mut saw_high = false;
+    let mut saw_empty = false;
+    let mut large_sets = 0usize;
+    let mut large_gets = 0usize;
+    let mut tls_ok = 0usize;
+    let mut nonzero_scan_cursors = 0usize;
+    let mut xpending_ok = 0usize;
+    let mut xclaim_ok = 0usize;
+    let mut xack_ok = 0usize;
+
+    // Track slow-reader per-worker disconnect followed by clean reconnect Ok.
+    // Worker IDs by pool order: 0..=1 pool_bin_frag_inline, 2 pool_tls_frag,
+    // 3..=4 pool_slow_reader, 5..=6 pool_stateful.
+    let mut sr_saw_unknown: BTreeSet<u32> = BTreeSet::new();
+    let mut sr_recovered_ok = 0usize;
+
+    for op in &ops {
+        let cmd = op.cmd.to_lossy_string().to_ascii_uppercase();
+        if op.worker_id == 2 && op.outcome == ClientOutcome::Ok {
+            tls_ok += 1;
+        }
+        if (3..=4).contains(&op.worker_id) {
+            if op.outcome == ClientOutcome::Unknown {
+                sr_saw_unknown.insert(op.worker_id);
+            } else if op.outcome == ClientOutcome::Ok && sr_saw_unknown.contains(&op.worker_id) {
+                sr_recovered_ok += 1;
+            }
+        }
+        if op.outcome == ClientOutcome::Ok {
+            if cmd == "SET" && op.args.len() >= 2 {
+                let k = op.args[0].as_bytes();
+                let v = op.args[1].as_bytes();
+                if k.starts_with(b"bin:") {
+                    if v.contains(&0x00) {
+                        saw_nul = true;
+                    }
+                    if v.windows(2).any(|w| w == b"\r\n") {
+                        saw_crlf = true;
+                    }
+                    if v.iter().any(|&b| b >= 0x80) {
+                        saw_high = true;
+                    }
+                    if v.is_empty() {
+                        saw_empty = true;
+                    }
+                    bin_set_vals.insert(v.to_vec());
+                } else if k.starts_with(b"huge:") && (65_536..=131_072).contains(&v.len()) {
+                    large_sets += 1;
+                }
+            } else if cmd == "GET"
+                && op
+                    .args
+                    .first()
+                    .is_some_and(|k| k.as_bytes().starts_with(b"huge:"))
+            {
+                if let Some(RespValue::Bulk { val }) = &op.reply {
+                    if (65_536..=131_072).contains(&val.as_bytes().len()) {
+                        large_gets += 1;
+                    }
+                }
+            } else if cmd == "SCAN" {
+                if let Some(cur) = op.args.first() {
+                    if cur.as_bytes() != b"0" {
+                        nonzero_scan_cursors += 1;
+                    }
+                }
+            } else if matches!(cmd.as_str(), "HSCAN" | "SSCAN" | "ZSCAN") {
+                if let Some(cur) = op.args.get(1) {
+                    if cur.as_bytes() != b"0" {
+                        nonzero_scan_cursors += 1;
+                    }
+                }
+            } else if cmd == "XPENDING" {
+                xpending_ok += 1;
+            } else if cmd == "XCLAIM" {
+                assert!(
+                    op.args
+                        .get(4)
+                        .is_some_and(|id| id.as_bytes().contains(&b'-')),
+                    "expected real stream ID in XCLAIM, got {:?}",
+                    op.args
+                );
+                xclaim_ok += 1;
+            } else if cmd == "XACK" {
+                assert!(
+                    op.args
+                        .get(2)
+                        .is_some_and(|id| id.as_bytes().contains(&b'-')),
+                    "expected real stream ID in XACK, got {:?}",
+                    op.args
+                );
+                xack_ok += 1;
+            }
+        }
+        // Zero syntax/protocol errors across all pools!
+        if let Some(RespValue::Error { val, .. }) = &op.reply {
+            let msg = val.to_lossy_string().to_ascii_lowercase();
+            for forbidden in [
+                "syntax error",
+                "protocol error",
+                "unknown command",
+                "wrong number",
+            ] {
+                assert!(
+                    !msg.contains(forbidden),
+                    "L2 adversarial op tripped unexpected `{forbidden}`: {op:?}"
+                );
+            }
+        }
+    }
+
+    assert!(
+        saw_nul && saw_crlf && saw_high && saw_empty,
+        "expected binary hostile coverage: nul={saw_nul} crlf={saw_crlf} high={saw_high} empty={saw_empty}"
+    );
+    assert!(
+        large_sets >= 2 && large_gets >= 2,
+        "expected >=2 LargeBulk SET ({large_sets}) and GET ({large_gets})"
+    );
+    assert!(
+        tls_ok >= 10,
+        "expected >=10 Ok fragmented TLS ops, got {tls_ok}"
+    );
+    assert!(
+        !sr_saw_unknown.is_empty() && sr_recovered_ok > 0,
+        "expected slow-reader client-output-buffer-limit disconnect ({:?}) AND clean post-reconnect Ok ({sr_recovered_ok})",
+        sr_saw_unknown
+    );
+    assert!(
+        nonzero_scan_cursors >= 2,
+        "expected >=2 real non-zero cursor follow-ups in StatefulScan, got {nonzero_scan_cursors}"
+    );
+    assert!(
+        xpending_ok >= 1 && xclaim_ok >= 1 && xack_ok >= 1,
+        "expected full StatefulStreamClaim chain: xpending={xpending_ok} xclaim={xclaim_ok} xack={xack_ok}"
+    );
+
+    // Verify MONITOR observer unescaped binary-hostile SET values byte-for-byte identically.
+    let mut mon_binary_exact_matches = 0usize;
+    for se in &side_effects {
+        if let SideEffectKind::Monitor { argv, .. } = &se.kind {
+            if argv.len() >= 3
+                && argv[0].as_bytes().eq_ignore_ascii_case(b"SET")
+                && argv[1].as_bytes().starts_with(b"bin:")
+            {
+                let v = argv[2].as_bytes();
+                if (v.contains(&0x00) || v.iter().any(|&b| b >= 0x80)) && bin_set_vals.contains(v) {
+                    mon_binary_exact_matches += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        mon_binary_exact_matches >= 5,
+        "expected >=5 byte-exact binary MONITOR unescape matches, got {mon_binary_exact_matches}"
+    );
+
+    // Exact (conn_id, wire_seq) trace alignment between Valkey node_trace.jsonl and client_history.jsonl.
+    let traces: Vec<NodeTraceRecord> = read_jsonl(&trace_path);
+    let mut op_by_conn_seq: BTreeMap<(&str, u64), &ClientHistoryRecord> = BTreeMap::new();
+    for op in &ops {
+        if let Some(ws) = op.wire_seq {
+            op_by_conn_seq.insert((op.conn_id.as_str(), ws), op);
+        }
+    }
+    let mut matched_mutates = 0usize;
+    for rec in &traces {
+        if let NodeTracePayload::Mutate(m) = &rec.payload {
+            if m.cause != MutateCause::Client {
+                continue;
+            }
+            if let (Some(cid), Some(ws)) = (m.conn_id.as_deref(), m.wire_seq) {
+                if cid.starts_with('c') {
+                    let op = op_by_conn_seq.get(&(cid, ws)).unwrap_or_else(|| {
+                        panic!(
+                            "L2 adversarial mutate ({cid}, {ws}) missing from client_history (wire_seq drift!)"
+                        )
+                    });
+                    assert_ne!(op.outcome, ClientOutcome::Failed);
+                    matched_mutates += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        matched_mutates >= 30,
+        "expected >= 30 wire_seq-aligned mutations from L2 adversarial load, got {matched_mutates}"
     );
 }

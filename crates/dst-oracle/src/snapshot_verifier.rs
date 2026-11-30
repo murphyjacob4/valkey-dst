@@ -28,11 +28,13 @@ use tempfile::{Builder, TempDir};
 /// timestamps never expire during RDB/AOF loading or inspection.
 pub const VERIFY_FIXED_REALTIME_MS: &str = "1000";
 
-const READY_TIMEOUT: Duration = Duration::from_secs(5);
+const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
-const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const PIPELINE_MAX_KEYS: usize = 512;
+const PIPELINE_MAX_VALUE_KEYS: usize = 32;
 const PIPELINE_MAX_BYTES: usize = 64 * 1024;
+const SOCKET_READ_CHUNK_BYTES: usize = 64 * 1024;
 const STDERR_DIAG_MAX_BYTES: usize = 4096;
 
 /// Resolved executable paths required for mandatory two-stage snapshot verification.
@@ -1598,7 +1600,7 @@ impl UnixRespClient {
     fn new(stream: UnixStream) -> Self {
         Self {
             stream,
-            read_buf: Vec::with_capacity(16 * 1024),
+            read_buf: Vec::with_capacity(SOCKET_READ_CHUNK_BYTES),
             read_pos: 0,
             write_buf: Vec::with_capacity(16 * 1024),
         }
@@ -1622,6 +1624,10 @@ impl UnixRespClient {
         self.write_buf.clear();
 
         for cmd in cmds {
+            if batch_count > 0 && self.write_buf.len() >= PIPELINE_MAX_BYTES {
+                self.flush_pipeline_batch(batch_count, &mut results)?;
+                batch_count = 0;
+            }
             encode_command(cmd, &mut self.write_buf);
             batch_count += 1;
             if batch_count >= PIPELINE_MAX_KEYS * 2 || self.write_buf.len() >= PIPELINE_MAX_BYTES {
@@ -1651,7 +1657,7 @@ impl UnixRespClient {
     }
 
     fn read_reply(&mut self) -> Result<RespValue, String> {
-        let mut chunk = [0u8; 16 * 1024];
+        let mut chunk = [0u8; SOCKET_READ_CHUNK_BYTES];
         loop {
             match RespDecoder::try_decode(&self.read_buf[self.read_pos..]) {
                 Ok(Some((val, consumed))) => {
@@ -1659,7 +1665,9 @@ impl UnixRespClient {
                     if self.read_pos == self.read_buf.len() {
                         self.read_buf.clear();
                         self.read_pos = 0;
-                    } else if self.read_pos >= 64 * 1024 {
+                    } else if self.read_pos >= 128 * 1024
+                        || (self.read_pos >= 64 * 1024 && self.read_pos * 2 >= self.read_buf.len())
+                    {
                         self.read_buf.drain(..self.read_pos);
                         self.read_pos = 0;
                     }
@@ -1923,9 +1931,10 @@ fn inspect_db_keys(
         }
     }
 
-    // Pass 2: Pipeline canonical value readers by type in chunks of 512 keys.
+    // Pass 2: Pipeline canonical value readers by type in bounded chunks so large 128KB bulks
+    // keep Valkey's reply buffer and per-batch socket reads comfortably bounded.
     let mut entries = BTreeMap::new();
-    for chunk in metas.chunks(PIPELINE_MAX_KEYS) {
+    for chunk in metas.chunks(PIPELINE_MAX_VALUE_KEYS) {
         let mut cmds: Vec<Vec<&[u8]>> = Vec::with_capacity(chunk.len());
         let mut meta_cmd_counts: Vec<(&KeyMeta, usize)> = Vec::with_capacity(chunk.len());
 

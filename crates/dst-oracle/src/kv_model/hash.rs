@@ -12,8 +12,9 @@
 
 use super::expiry::{is_plausibly_alive, is_plausibly_expired, ExpireFlags};
 use super::{
-    floats_approx_eq, format_valkey_f64, glob_match, parse_valkey_i64, resp_as_ordered_f64,
-    resp_is_ok, DbId, KvEntry, KvState, KvValue, ModelError, OrderedF64, ReplyMatch,
+    floats_approx_eq, format_valkey_f64, glob_match, has_invalid_scan_args, is_valid_scan_cursor,
+    parse_valkey_i64, resp_as_ordered_f64, resp_is_ok, DbId, KvEntry, KvState, KvValue, ModelError,
+    OrderedF64, ReplyMatch,
 };
 use dst_schema::{ByteStr, RespValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1631,14 +1632,20 @@ fn check_hscan_reply(
     reply: &RespValue,
     wall_range_ms: (i64, i64),
 ) -> ReplyMatch {
-    if args.len() < 2 {
-        return ReplyMatch::Mismatch("HSCAN: invalid arity".into());
+    if args.len() < 2 || !is_valid_scan_cursor(args[1].as_bytes()) {
+        return ReplyMatch::Mismatch("HSCAN: invalid arity or cursor".into());
     }
     let RespValue::Array { elements } = reply else {
         return ReplyMatch::Mismatch(format!("HSCAN: expected 2-element Array, got {reply:?}"));
     };
-    if elements.len() != 2 || elements[0].as_bulk().is_none() {
+    if elements.len() != 2 {
         return ReplyMatch::Mismatch("HSCAN: malformed cursor/items pair".into());
+    }
+    let Some(next_cursor) = elements[0].as_bulk() else {
+        return ReplyMatch::Mismatch("HSCAN: cursor is not Bulk".into());
+    };
+    if !is_valid_scan_cursor(next_cursor.as_bytes()) {
+        return ReplyMatch::Mismatch(format!("HSCAN: invalid next_cursor {:?}", next_cursor));
     }
     let RespValue::Array { elements: items } = &elements[1] else {
         return ReplyMatch::Mismatch("HSCAN: items payload is not Array".into());
@@ -1666,6 +1673,16 @@ fn check_hscan_reply(
     }
 
     if items.is_empty() {
+        if !is_plausibly_alive(entry, wall_range_ms) {
+            return if next_cursor.as_bytes() == b"0" {
+                ReplyMatch::Match
+            } else {
+                ReplyMatch::Mismatch(format!(
+                    "HSCAN: non-zero next_cursor {:?} for absent/expired key",
+                    next_cursor
+                ))
+            };
+        }
         return if is_plausibly_expired(entry, wall_range_ms)
             || entry.is_some_and(|e| matches!(e.value, KvValue::Hash(_)))
         {
@@ -2654,7 +2671,7 @@ pub fn is_valid_err(
                 || (args.len() >= 2 && parse_valkey_i64(args[1].as_bytes()).is_none())
                 || (args.len() == 3 && !args[2].as_bytes().eq_ignore_ascii_case(b"WITHVALUES"))
         }
-        "HSCAN" => args.len() < 2 || parse_valkey_i64(args[1].as_bytes()).is_none(),
+        "HSCAN" => has_invalid_scan_args(args, true, false, true, false),
         _ => false,
     }
 }

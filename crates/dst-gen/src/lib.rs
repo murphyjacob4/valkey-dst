@@ -247,6 +247,17 @@ pub struct FeatureWorkloadProfile {
     /// composition of blocking commands inside transactions and Lua scripts.
     #[serde(default)]
     pub dynamic_tx_lua: bool,
+    /// Enables Phase L2 realistic and adversarial client load generation: binary-hostile
+    /// (`\0`, `\r\n`, RESP delimiters, `0x80..0xFF`, empty `""`) and 64KB-128KB `LargeBulk`
+    /// value generators, a 256-384 key `ks_rehash` keyspace for real dict rehashing +
+    /// `activedefrag`, 16-24 worker fan-in (`pool_burst_fanin`) with multi-phase bursty
+    /// `traffic_phases` (including depth 12-24 pipelines), fragmented + inline wire framing,
+    /// slow-reader `POLLIN` deferral (`pool_slow_reader`) paired with `client-output-buffer-limit
+    /// normal 256kb 128kb 1` on ~50% of seeds, stateful cursor-walking `SCAN`/`HSCAN`/`SSCAN`/
+    /// `ZSCAN` and `XPENDING -> XCLAIM -> XACK` workflows (`pool_stateful`), `maxmemory >= 16mb`,
+    /// and TLS (`tls-port 6380` + `tls-replication yes`) on ~35% of seeds.
+    #[serde(default)]
+    pub adversarial_load: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -321,6 +332,17 @@ pub struct SwarmCoverageDims {
     /// composition of blocking commands inside transactions and Lua scripts.
     #[serde(default)]
     pub dynamic_tx_lua: bool,
+    /// Enables Phase L2 realistic and adversarial client load generation: binary-hostile
+    /// (`\0`, `\r\n`, RESP delimiters, `0x80..0xFF`, empty `""`) and 64KB-128KB `LargeBulk`
+    /// value generators, a 256-384 key `ks_rehash` keyspace for real dict rehashing +
+    /// `activedefrag`, 16-24 worker fan-in (`pool_burst_fanin`) with multi-phase bursty
+    /// `traffic_phases` (including depth 12-24 pipelines), fragmented + inline wire framing,
+    /// slow-reader `POLLIN` deferral (`pool_slow_reader`) paired with `client-output-buffer-limit
+    /// normal 256kb 128kb 1` on ~50% of seeds, stateful cursor-walking `SCAN`/`HSCAN`/`SSCAN`/
+    /// `ZSCAN` and `XPENDING -> XCLAIM -> XACK` workflows (`pool_stateful`), `maxmemory >= 16mb`,
+    /// and TLS (`tls-port 6380` + `tls-replication yes`) on ~35% of seeds.
+    #[serde(default)]
+    pub adversarial_load: bool,
 }
 
 /// Options controlling [`generate_run`].

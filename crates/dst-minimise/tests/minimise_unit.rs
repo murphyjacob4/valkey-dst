@@ -153,6 +153,10 @@ fn make_worker_pool(pool_id: &str, count: u32) -> WorkerPoolSpec {
         use_tls: false,
         dynamic_multi: None,
         dynamic_eval: None,
+        wire_framing: None,
+        slow_reader: None,
+        traffic_phases: Vec::new(),
+        stateful_workflow: None,
         weights: vec![TemplateWeight {
             template_id: "set_kv".to_owned(),
             weight: 10,
