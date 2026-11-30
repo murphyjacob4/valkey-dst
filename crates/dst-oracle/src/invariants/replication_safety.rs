@@ -830,17 +830,51 @@ impl Invariant for ReplicationReplicaConvergence {
                 }
             }
 
+            // Compare loaded Valkey Function libraries (`FUNCTION LOAD`/`DELETE`/`FLUSH`).
+            let mut func_missing_count = 0usize;
+            let mut func_extra_count = 0usize;
+            let mut func_mismatch_count = 0usize;
+            let mut sample_func_diffs: Vec<String> = Vec::new();
+            for (name, p_code) in p_state.functions() {
+                match r_state.functions().get(name) {
+                    None => {
+                        func_missing_count += 1;
+                        if sample_func_diffs.len() < 8 {
+                            sample_func_diffs.push(format!("missing:{name}"));
+                        }
+                    }
+                    Some(r_code) if r_code != p_code => {
+                        func_mismatch_count += 1;
+                        if sample_func_diffs.len() < 8 {
+                            sample_func_diffs.push(format!("code_mismatch:{name}"));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            for name in r_state.functions().keys() {
+                if !p_state.functions().contains_key(name) {
+                    func_extra_count += 1;
+                    if sample_func_diffs.len() < 8 {
+                        sample_func_diffs.push(format!("extra:{name}"));
+                    }
+                }
+            }
+
             if missing_count > 0
                 || extra_count > 0
                 || mismatch_count > 0
                 || expiry_mismatch_count > 0
+                || func_missing_count > 0
+                || func_extra_count > 0
+                || func_mismatch_count > 0
             {
                 let dbs_vec: Vec<DbId> = divergent_dbs.into_iter().collect();
                 out.emit(Violation {
                     invariant: self.name(),
                     category: self.category(),
                     message: format!(
-                        "replica `{replica_id}` diverged from primary `{primary_nid}` across DB(s) {:?} after quiesce (missing={missing_count}, extra={extra_count}, value_mismatch={mismatch_count}, expiry_mismatch={expiry_mismatch_count})",
+                        "replica `{replica_id}` diverged from primary `{primary_nid}` across DB(s) {:?} after quiesce (missing={missing_count}, extra={extra_count}, value_mismatch={mismatch_count}, expiry_mismatch={expiry_mismatch_count}, func_missing={func_missing_count}, func_extra={func_extra_count}, func_mismatch={func_mismatch_count})",
                         dbs_vec
                     ),
                     node_id: Some(replica_id.clone()),
@@ -856,10 +890,14 @@ impl Invariant for ReplicationReplicaConvergence {
                         "extra_count": extra_count,
                         "mismatch_count": mismatch_count,
                         "expiry_mismatch_count": expiry_mismatch_count,
+                        "function_missing_count": func_missing_count,
+                        "function_extra_count": func_extra_count,
+                        "function_mismatch_count": func_mismatch_count,
                         "sample_missing": missing_on_replica,
                         "sample_extra": extra_on_replica,
                         "sample_mismatches": value_mismatches,
                         "sample_expiry_mismatches": expiry_mismatches,
+                        "sample_function_diffs": sample_func_diffs,
                     }),
                 });
             }
@@ -2124,11 +2162,20 @@ fn collect_read_candidate_indices(
         }
     }
     let key_set: BTreeSet<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    let is_fcall = op.cmd.as_bytes().eq_ignore_ascii_case(b"FCALL")
+        || op.cmd.as_bytes().eq_ignore_ascii_case(b"FCALL_RO");
     for eu in &tl.units {
         if eu.timeline_idx < lo_idx || eu.timeline_idx > hi_idx {
             continue;
         }
-        let touches = eu.touched_all_dbs
+        let touches_fn = is_fcall
+            && eu.records.iter().any(|r| {
+                r.argv
+                    .first()
+                    .is_some_and(|c| c.as_bytes().eq_ignore_ascii_case(b"FUNCTION"))
+            });
+        let touches = touches_fn
+            || eu.touched_all_dbs
             || eu.touched_all_in_db.contains(&op.db)
             || eu
                 .touched_keys

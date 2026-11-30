@@ -40,10 +40,12 @@ fn identical_seed_produces_byte_identical_json() {
         "persistence_single",
         "engine_stress",
         "hash_expiry",
+        "scripting_functions",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
         "replication_hash_expiry",
+        "replication_scripting_functions",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -434,10 +436,12 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "persistence_single",
         "engine_stress",
         "hash_expiry",
+        "scripting_functions",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
         "replication_hash_expiry",
+        "replication_scripting_functions",
     ] {
         assert!(
             loaded_profiles.contains(required),
@@ -2579,6 +2583,446 @@ fn m2_hash_expiry_and_replication_hash_expiry_all_12_commands() {
         report_repl.uncovered_pairs,
         Vec::<String>::new(),
         "replication_hash_expiry uncovered pairs: {:?}",
+        report_repl.uncovered_pairs
+    );
+}
+
+fn sha1_hex(input: &[u8]) -> String {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4]
+    )
+}
+
+#[test]
+fn m3_scripting_functions_and_replication_profiles_catalog_and_matrix() {
+    use dst_gen::generator::{
+        DSTLIB_CODE, DSTTMP_V1_CODE, DSTTMP_V2_CODE, EVAL_CAS_SCRIPT, EVAL_CAS_SHA1,
+        EVAL_ENCODE_LOOP_SCRIPT, EVAL_ENCODE_LOOP_SHA1, EVAL_PARTIAL_ERR_SCRIPT,
+        EVAL_PARTIAL_ERR_SHA1, EVAL_RO_READ_SCRIPT, EVAL_RO_READ_SHA1,
+    };
+    use dst_schema::EndpointSelector;
+
+    // 1. Independently verify RFC 3174 SHA-1 helper and all 4 script SHA-1 constants.
+    assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    let expected_shas: BTreeMap<&str, &str> = BTreeMap::from([
+        (EVAL_CAS_SHA1, EVAL_CAS_SCRIPT),
+        (EVAL_ENCODE_LOOP_SHA1, EVAL_ENCODE_LOOP_SCRIPT),
+        (EVAL_RO_READ_SHA1, EVAL_RO_READ_SCRIPT),
+        (EVAL_PARTIAL_ERR_SHA1, EVAL_PARTIAL_ERR_SCRIPT),
+    ]);
+    for (&sha, &script) in &expected_shas {
+        assert_eq!(sha.len(), 40);
+        assert!(sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(
+            sha1_hex(script.as_bytes()),
+            sha,
+            "SHA-1 mismatch for script `{script}`"
+        );
+    }
+
+    // 2. Profile JSON parity with builtin_profile().
+    let standalone_prof =
+        load_profile_from_file(&suites_root().join("profiles/scripting_functions.json"))
+            .expect("load scripting_functions.json");
+    assert_eq!(
+        standalone_prof,
+        builtin_profile("scripting_functions").unwrap()
+    );
+    assert!(standalone_prof.scripting_functions);
+    assert!(standalone_prof.encoding_churn);
+
+    let repl_prof = load_profile_from_file(
+        &suites_root().join("profiles/replication_scripting_functions.json"),
+    )
+    .expect("load replication_scripting_functions.json");
+    assert_eq!(
+        repl_prof,
+        builtin_profile("replication_scripting_functions").unwrap()
+    );
+    assert!(repl_prof.scripting_functions);
+    assert!(repl_prof.encoding_churn);
+    assert!(repl_prof.enable_wait_commands);
+
+    let core_cmds: BTreeSet<&str> = [
+        "EVAL",
+        "EVALSHA",
+        "EVAL_RO",
+        "EVALSHA_RO",
+        "SCRIPT",
+        "FUNCTION",
+        "FCALL",
+        "FCALL_RO",
+    ]
+    .into_iter()
+    .collect();
+    let ro_script_cmds: BTreeSet<&str> =
+        ["EVAL_RO", "EVALSHA_RO", "FCALL_RO"].into_iter().collect();
+    let forbidden_reader_cmds: BTreeSet<&str> = ["EVAL", "EVALSHA", "FCALL", "FUNCTION", "SCRIPT"]
+        .into_iter()
+        .collect();
+
+    // 3. Structural & catalog verification on both standalone and replication profiles.
+    for prof_name in ["scripting_functions", "replication_scripting_functions"] {
+        let prof = builtin_profile(prof_name).unwrap();
+        let is_repl = prof_name == "replication_scripting_functions";
+        let run = generate_run(&GenOptions {
+            seed: 42,
+            profile: prof,
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+        assert!(run.coverage.scripting_functions);
+
+        // Bootstrap init_commands: dstlib loaded ONCE on n1 with reapply_on_run_id_change=false
+        // BEFORE SAVE; all 4 scripts pre-loaded with reapply_on_run_id_change=false.
+        let init = &run.workload.bootstrap.init_commands;
+        let dstlib_pos = init
+            .iter()
+            .position(|ic| {
+                ic.argv == ["FUNCTION", "LOAD", "REPLACE", DSTLIB_CODE]
+                    && ic.target
+                        == EndpointSelector::Node {
+                            node_id: "n1".to_owned(),
+                        }
+                    && !ic.reapply_on_run_id_change
+            })
+            .unwrap_or_else(|| {
+                panic!("{prof_name} missing bootstrap FUNCTION LOAD REPLACE dstlib on n1")
+            });
+        let save_pos = init
+            .iter()
+            .position(|ic| ic.argv == ["SAVE"] && !ic.reapply_on_run_id_change)
+            .unwrap_or_else(|| panic!("{prof_name} missing bootstrap SAVE"));
+        assert!(
+            dstlib_pos < save_pos,
+            "{prof_name} bootstrap dstlib load must precede SAVE so dump.rdb contains RDB_OPCODE_FUNCTION2"
+        );
+        if is_repl {
+            let wait_pos = init
+                .iter()
+                .position(|ic| {
+                    ic.argv.first().is_some_and(|s| s == "WAIT")
+                        && ic.target
+                            == EndpointSelector::Node {
+                                node_id: "n1".to_owned(),
+                            }
+                        && !ic.reapply_on_run_id_change
+                })
+                .expect("replication bootstrap must WAIT after FUNCTION LOAD dstlib");
+            assert!(dstlib_pos < wait_pos && wait_pos < save_pos);
+        }
+        let expected_script_target = if is_repl {
+            EndpointSelector::AllNodes
+        } else {
+            EndpointSelector::Node {
+                node_id: "n1".to_owned(),
+            }
+        };
+        for &script in expected_shas.values() {
+            assert!(
+                init.iter().any(|ic| {
+                    ic.argv == ["SCRIPT", "LOAD", script]
+                        && ic.target == expected_script_target
+                        && !ic.reapply_on_run_id_change
+                }),
+                "{prof_name} missing bootstrap SCRIPT LOAD for `{script}`"
+            );
+        }
+
+        // Templates: all core commands, valid SHA-1s, valid dsttmp v1/v2, reader-pool isolation.
+        let mut seen_cmds: BTreeSet<String> = BTreeSet::new();
+        let mut seen_evalsha_digests: BTreeSet<String> = BTreeSet::new();
+        let mut seen_fn_subcmds: BTreeSet<String> = BTreeSet::new();
+        let mut seen_script_subcmds: BTreeSet<String> = BTreeSet::new();
+        let mut saw_dsttmp_v1 = false;
+        let mut saw_dsttmp_v2 = false;
+        let mut saw_fn_load_noreplace = false;
+        let mut tpl_cmd_by_id: BTreeMap<String, String> = BTreeMap::new();
+
+        for tpl in &run.workload.command_templates {
+            let Some(ArgExpr::Lit { val: cmd }) = tpl.argv.first() else {
+                continue;
+            };
+            tpl_cmd_by_id.insert(tpl.id.clone(), cmd.clone());
+            if !core_cmds.contains(cmd.as_str()) {
+                continue;
+            }
+            seen_cmds.insert(cmd.clone());
+            match cmd.as_str() {
+                "EVALSHA" | "EVALSHA_RO" => {
+                    let Some(ArgExpr::Lit { val: sha }) = tpl.argv.get(1) else {
+                        panic!("{prof_name} template `{}` missing literal SHA", tpl.id);
+                    };
+                    assert!(
+                        expected_shas.contains_key(sha.as_str()),
+                        "{prof_name} template `{}` uses unrecognized SHA `{sha}`",
+                        tpl.id
+                    );
+                    seen_evalsha_digests.insert(sha.clone());
+                }
+                "FUNCTION" => {
+                    if let Some(ArgExpr::Lit { val: sub }) = tpl.argv.get(1) {
+                        seen_fn_subcmds.insert(sub.clone());
+                        if sub == "LOAD" {
+                            if tpl.argv.len() == 3 {
+                                saw_fn_load_noreplace = true;
+                            }
+                            if let Some(ArgExpr::Lit { val: code }) = tpl.argv.last() {
+                                if code == DSTTMP_V1_CODE {
+                                    saw_dsttmp_v1 = true;
+                                } else if code == DSTTMP_V2_CODE {
+                                    saw_dsttmp_v2 = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                "SCRIPT" => {
+                    if let Some(ArgExpr::Lit { val: sub }) = tpl.argv.get(1) {
+                        seen_script_subcmds.insert(sub.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let seen_refs: BTreeSet<&str> = seen_cmds.iter().map(String::as_str).collect();
+        assert_eq!(
+            seen_refs, core_cmds,
+            "{prof_name} missing script/function commands"
+        );
+        assert_eq!(
+            seen_evalsha_digests.len(),
+            4,
+            "{prof_name} must exercise EVALSHA/EVALSHA_RO across all 4 catalog scripts"
+        );
+        assert!(seen_fn_subcmds.contains("LOAD") && seen_fn_subcmds.contains("DELETE"));
+        assert!(seen_script_subcmds.contains("LOAD") && seen_script_subcmds.contains("FLUSH"));
+        assert!(saw_dsttmp_v1 && saw_dsttmp_v2 && saw_fn_load_noreplace);
+
+        for pool in &run.workload.worker_pools {
+            if pool.pool_id == "pool_readers" || pool.pool_id == "pool_replica_readers" {
+                let pool_cmds: BTreeSet<&str> = pool
+                    .weights
+                    .iter()
+                    .filter_map(|tw| tpl_cmd_by_id.get(&tw.template_id).map(String::as_str))
+                    .collect();
+                for ro in &ro_script_cmds {
+                    assert!(
+                        pool_cmds.contains(ro),
+                        "{prof_name} pool `{}` missing read-only command {ro}",
+                        pool.pool_id
+                    );
+                }
+                for bad in &forbidden_reader_cmds {
+                    assert!(
+                        !pool_cmds.contains(bad),
+                        "{prof_name} pool `{}` must not emit write/admin command {bad}",
+                        pool.pool_id
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Untouched baseline profiles must remain free of scripting_functions templates.
+    for untouched in ["smoke", "persistence_single"] {
+        let run = generate_run(&GenOptions {
+            seed: 7,
+            profile: builtin_profile(untouched).unwrap(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        assert!(!run.coverage.scripting_functions);
+        for tpl in &run.workload.command_templates {
+            if let Some(ArgExpr::Lit { val }) = tpl.argv.first() {
+                assert!(
+                    !core_cmds.contains(val.as_str()),
+                    "{untouched} should not emit {val}"
+                );
+            }
+        }
+    }
+
+    // 5. Sweep standalone scripting_functions across 250 seeds + pairwise matrix.
+    let mut saw_fn_flush_seed = false;
+    let mut saw_pure_bootstrap_seed = false;
+    let mut saw_bgsave = false;
+    let mut saw_bgrewrite = false;
+    let mut saw_forkless = false;
+    let mut saw_clock_jump = false;
+    for seed in 1u64..=250 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: standalone_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("scripting_functions seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair scripting_functions");
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        assert_eq!(
+            cfg.get("hash-max-listpack-entries"),
+            Some(&vec!["4".to_owned()])
+        );
+        assert_eq!(
+            cfg.get("list-max-listpack-size"),
+            Some(&vec!["2".to_owned()])
+        );
+        for ks_id in ["ks_str", "ks_hash", "ks_list"] {
+            assert!(run.workload.keyspaces.iter().any(|k| k.id == ks_id));
+        }
+        let has_fn_flush = run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "fn_flush");
+        let has_dstlib_reload = run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "fn_load_dstlib_replace");
+        assert_eq!(
+            has_fn_flush, has_dstlib_reload,
+            "FUNCTION FLUSH and dstlib reload must be paired (seed={seed})"
+        );
+        if has_fn_flush {
+            saw_fn_flush_seed = true;
+        } else {
+            saw_pure_bootstrap_seed = true;
+        }
+        if run.coverage.bg_op == "bgsave" {
+            saw_bgsave = true;
+        }
+        if run.coverage.bg_op == "bgrewriteaof" {
+            saw_bgrewrite = true;
+        }
+        if cfg.get("forkless-policy") == Some(&vec!["prefer-forkless".to_owned()]) {
+            saw_forkless = true;
+        }
+        if run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::ClockJump)
+        {
+            saw_clock_jump = true;
+        }
+    }
+    assert!(saw_fn_flush_seed && saw_pure_bootstrap_seed);
+    assert!(saw_bgsave && saw_bgrewrite && saw_forkless && saw_clock_jump);
+
+    let report_standalone =
+        compute_pairwise_matrix(&standalone_prof, &(1..=250).collect::<Vec<_>>())
+            .expect("scripting_functions pairwise matrix");
+    assert_eq!(
+        report_standalone.uncovered_pairs,
+        Vec::<String>::new(),
+        "scripting_functions uncovered pairs: {:?}",
+        report_standalone.uncovered_pairs
+    );
+
+    // 6. Sweep replication_scripting_functions across 300 seeds + pairwise matrix.
+    let mut saw_2node = false;
+    let mut saw_3node_star = false;
+    let mut saw_3node_chained = false;
+    for seed in 1u64..=300 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_scripting_functions seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule)
+            .expect("validate_pair replication_scripting_functions");
+        // Replication seeds keep dstlib strictly single-shot bootstrap (no FUNCTION FLUSH).
+        assert!(!run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "fn_flush" || t.id == "fn_load_dstlib_replace"));
+        let expected_wait = if run.coverage.chained_replication {
+            "1"
+        } else if run.schedule.topology.nodes.len() == 3 {
+            "2"
+        } else {
+            "1"
+        };
+        assert!(run
+            .workload
+            .bootstrap
+            .init_commands
+            .iter()
+            .any(|ic| ic.argv == ["WAIT", expected_wait, "2000"]));
+        match run.schedule.topology.nodes.len() {
+            2 => saw_2node = true,
+            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 => saw_3node_star = true,
+            other => panic!("unexpected node count {other}"),
+        }
+    }
+    assert!(saw_2node && saw_3node_star && saw_3node_chained);
+
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+        .expect("replication_scripting_functions pairwise matrix");
+    assert_eq!(
+        report_repl.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_scripting_functions uncovered pairs: {:?}",
         report_repl.uncovered_pairs
     );
 }

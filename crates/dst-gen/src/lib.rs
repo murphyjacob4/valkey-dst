@@ -178,6 +178,12 @@ pub struct FeatureWorkloadProfile {
     /// `HSETEX`, `HGETEX`, `HGETDEL`), always keeping `KeyDataType::Hash` active.
     #[serde(default)]
     pub hash_field_expiry: bool,
+    /// Enables Lua scripting (`EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `SCRIPT LOAD`,
+    /// `SCRIPT FLUSH`) and Valkey Functions (`FUNCTION LOAD [REPLACE]`, `FUNCTION DELETE`,
+    /// `FUNCTION FLUSH`, `FCALL`, `FCALL_RO`), always keeping `String`, `Hash`, and `List`
+    /// keyspaces active.
+    #[serde(default)]
+    pub scripting_functions: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -221,6 +227,8 @@ pub struct SwarmCoverageDims {
     pub chained_replication: bool,
     #[serde(default)]
     pub hash_field_expiry: bool,
+    #[serde(default)]
+    pub scripting_functions: bool,
 }
 
 /// Options controlling [`generate_run`].

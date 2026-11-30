@@ -10,6 +10,7 @@
 pub mod expiry;
 pub mod hash;
 pub mod list;
+pub mod script;
 pub mod set;
 pub mod stream;
 pub mod string;
@@ -263,10 +264,12 @@ impl DbTable {
     }
 }
 
-/// Multi-database Valkey state container (`0..dbnum`, default `16`).
+/// Multi-database Valkey state container (`0..dbnum`, default `16`) plus loaded Valkey
+/// Function libraries (`library_name -> full source code including shebang`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvState {
     dbs: Vec<DbTable>,
+    functions: BTreeMap<String, String>,
 }
 
 impl Default for KvState {
@@ -280,7 +283,16 @@ impl KvState {
         let n = dbnum.max(1) as usize;
         Self {
             dbs: vec![DbTable::new(); n],
+            functions: BTreeMap::new(),
         }
+    }
+
+    pub fn functions(&self) -> &BTreeMap<String, String> {
+        &self.functions
+    }
+
+    pub fn functions_mut(&mut self) -> &mut BTreeMap<String, String> {
+        &mut self.functions
     }
 
     pub fn empty() -> Self {
@@ -838,10 +850,12 @@ pub fn apply_propagated_argv(
             Ok(Vec::new())
         }
 
+        "FUNCTION" => script::apply_function_cmd(state, args),
+
         // Non-data / administrative commands that may appear in traces/AOF safely as no-ops.
         "PING" | "PUBLISH" | "SPUBLISH" | "CONFIG" | "CLIENT" | "WAIT" | "WAITAOF" | "BGSAVE"
         | "BGREWRITEAOF" | "SAVE" | "MULTI" | "EXEC" | "DISCARD" | "REPLCONF" | "SCRIPT"
-        | "FUNCTION" | "DEBUG" | "READONLY" | "READWRITE" | "AUTH" | "HELLO" => Ok(Vec::new()),
+        | "DEBUG" | "READONLY" | "READWRITE" | "AUTH" | "HELLO" => Ok(Vec::new()),
 
         _ => Err(ModelError::UnknownCommand(cmd_upper)),
     }
@@ -1373,6 +1387,13 @@ pub fn check_read_reply(
         return ReplyMatch::Mismatch("invalid command name".into());
     };
 
+    if matches!(
+        cmd_upper.as_str(),
+        "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" | "EVAL" | "EVALSHA" | "FCALL"
+    ) {
+        return script::check_script_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms);
+    }
+
     if let Some((code, _)) = reply.as_error() {
         return check_semantic_error(state, db, &cmd_upper, args, code, wall_range_ms);
     }
@@ -1771,6 +1792,23 @@ pub fn is_valid_noop_write_reply(
     let Some(cmd_upper) = cmd_to_upper(cmd) else {
         return false;
     };
+
+    if cmd_upper == "FUNCTION" {
+        return script::is_valid_noop_function_reply(state, args, reply);
+    }
+    if matches!(
+        cmd_upper.as_str(),
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
+    ) {
+        return script::is_valid_noop_script_reply(
+            state,
+            db,
+            &cmd_upper,
+            args,
+            reply,
+            wall_range_ms,
+        );
+    }
 
     if let Some((code, _)) = reply.as_error() {
         return check_semantic_error(state, db, &cmd_upper, args, code, wall_range_ms).is_match();

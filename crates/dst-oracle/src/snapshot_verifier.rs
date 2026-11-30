@@ -162,6 +162,7 @@ pub struct ObservedNodesConf {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObservedSnapshot {
     pub dbs: BTreeMap<u32, BTreeMap<Vec<u8>, ObservedEntry>>,
+    pub functions: BTreeMap<String, String>,
     pub nodes_conf: Option<ObservedNodesConf>,
     pub issues: Vec<SnapshotIssue>,
 }
@@ -536,10 +537,11 @@ pub fn verify_snapshot(
     let nodes_conf = run_stage1_static_checks(bins, req, work_dir.path(), &mut issues)?;
 
     // Stage 2: Live `valkey-server` over Unix socket with pinned realtime clock.
-    let dbs = run_stage2_live_inspect(bins, req, work_dir.path(), &mut issues)?;
+    let (dbs, functions) = run_stage2_live_inspect(bins, req, work_dir.path(), &mut issues)?;
 
     Ok(ObservedSnapshot {
         dbs,
+        functions,
         nodes_conf,
         issues,
     })
@@ -1172,12 +1174,17 @@ impl Drop for ChildGuard {
     }
 }
 
+type Stage2Observed = (
+    BTreeMap<u32, BTreeMap<Vec<u8>, ObservedEntry>>,
+    BTreeMap<String, String>,
+);
+
 fn run_stage2_live_inspect(
     bins: &SnapshotVerifierBins,
     req: &SnapshotVerifyRequest<'_>,
     work_dir: &Path,
     issues: &mut Vec<SnapshotIssue>,
-) -> Result<BTreeMap<u32, BTreeMap<Vec<u8>, ObservedEntry>>, OracleError> {
+) -> Result<Stage2Observed, OracleError> {
     let sock_path = work_dir.join("verify.sock");
     let stderr_path = work_dir.join("verify_stderr.log");
     let stderr_file = File::create(&stderr_path).map_err(|source| OracleError::Io {
@@ -1298,7 +1305,7 @@ fn run_stage2_live_inspect(
     let mut client = match wait_for_server_ready(&sock_path, &stderr_path, &mut guard, req, issues)
     {
         Some(c) => c,
-        None => return Ok(BTreeMap::new()),
+        None => return Ok((BTreeMap::new(), BTreeMap::new())),
     };
 
     let inspect_dbnum = if req.cluster_mode { 1 } else { req.dbnum };
@@ -1315,12 +1322,25 @@ fn run_stage2_live_inspect(
             BTreeMap::new()
         }
     };
+    let functions = match inspect_functions(&mut client) {
+        Ok(map) => map,
+        Err(msg) => {
+            issues.push(SnapshotIssue {
+                stage: SnapshotCheckStage::Inspect,
+                message: format!("snapshot FUNCTION LIST WITHCODE inspection failed: {msg}"),
+                path: None,
+                exit_code: None,
+                detail: read_diag_file(&stderr_path),
+            });
+            BTreeMap::new()
+        }
+    };
 
     client.send_shutdown_nosave();
     drop(client);
     let _ = guard.wait_with_timeout(SHUTDOWN_WAIT_TIMEOUT);
 
-    Ok(dbs)
+    Ok((dbs, functions))
 }
 
 fn read_diag_file(path: &Path) -> Option<String> {
@@ -1494,6 +1514,75 @@ impl UnixRespClient {
         let _ = self.stream.write_all(&self.write_buf);
         let _ = self.stream.shutdown(Shutdown::Write);
     }
+}
+
+fn inspect_functions(client: &mut UnixRespClient) -> Result<BTreeMap<String, String>, String> {
+    let reply = client.send_cmd(&[b"FUNCTION", b"LIST", b"WITHCODE"])?;
+    parse_function_list_withcode(&reply)
+}
+
+fn parse_function_list_withcode(reply: &RespValue) -> Result<BTreeMap<String, String>, String> {
+    let RespValue::Array { elements } = reply else {
+        return Err(format!(
+            "FUNCTION LIST WITHCODE returned non-array: {reply:?}"
+        ));
+    };
+    let mut out = BTreeMap::new();
+    for item in elements {
+        let mut lib_name: Option<String> = None;
+        let mut lib_code: Option<String> = None;
+        match item {
+            RespValue::Map { entries } => {
+                for [k, v] in entries {
+                    let Some(ks) = k.as_bulk().and_then(|b| b.as_str()) else {
+                        continue;
+                    };
+                    if ks.eq_ignore_ascii_case("library_name") {
+                        lib_name = v.as_bulk().and_then(|b| b.as_str()).map(ToOwned::to_owned);
+                    } else if ks.eq_ignore_ascii_case("library_code") {
+                        lib_code = v.as_bulk().and_then(|b| b.as_str()).map(ToOwned::to_owned);
+                    }
+                }
+            }
+            RespValue::Array { elements: pairs } => {
+                if pairs.len() % 2 != 0 {
+                    return Err(format!(
+                        "FUNCTION LIST WITHCODE library entry has odd length {}",
+                        pairs.len()
+                    ));
+                }
+                for chunk in pairs.chunks_exact(2) {
+                    let Some(ks) = chunk[0].as_bulk().and_then(|b| b.as_str()) else {
+                        continue;
+                    };
+                    if ks.eq_ignore_ascii_case("library_name") {
+                        lib_name = chunk[1]
+                            .as_bulk()
+                            .and_then(|b| b.as_str())
+                            .map(ToOwned::to_owned);
+                    } else if ks.eq_ignore_ascii_case("library_code") {
+                        lib_code = chunk[1]
+                            .as_bulk()
+                            .and_then(|b| b.as_str())
+                            .map(ToOwned::to_owned);
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "FUNCTION LIST WITHCODE library entry is neither Array nor Map: {other:?}"
+                ));
+            }
+        }
+        let name = lib_name.ok_or_else(|| {
+            "FUNCTION LIST WITHCODE library entry missing `library_name`".to_owned()
+        })?;
+        let code = lib_code.ok_or_else(|| {
+            format!("FUNCTION LIST WITHCODE library `{name}` missing `library_code`")
+        })?;
+        out.insert(name, code);
+    }
+    Ok(out)
 }
 
 fn inspect_all_dbs(

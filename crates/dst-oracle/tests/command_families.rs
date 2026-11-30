@@ -518,6 +518,17 @@ impl SyntheticRunBuilder {
     }
 
     fn push_monitor(&mut self, node_id: &str, recv_us: u64, db: u32, argv: &[&str]) {
+        self.push_monitor_from(node_id, recv_us, db, "11.0.0.10:50000", argv);
+    }
+
+    fn push_monitor_from(
+        &mut self,
+        node_id: &str,
+        recv_us: u64,
+        db: u32,
+        client_addr: &str,
+        argv: &[&str],
+    ) {
         let seq = self.next_se_seq;
         self.next_se_seq += 1;
         self.side_effects.push(SideEffectRecord {
@@ -529,10 +540,85 @@ impl SyntheticRunBuilder {
             kind: SideEffectKind::Monitor {
                 server_ts_raw: format!("{}.000000", 946684800 + recv_us / 1_000_000),
                 db,
-                client_addr: "11.0.0.10:50000".into(),
+                client_addr: client_addr.to_owned(),
                 argv: argv.iter().map(|s| bs(s)).collect(),
             },
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_script_eu_op(
+        &mut self,
+        node_id: &str,
+        boot_id: u32,
+        conn_id: &str,
+        db: u32,
+        cmd: &str,
+        args: &[&str],
+        prop_sub_argvs: &[&[&str]],
+        outcome: ClientOutcome,
+        error: Option<&str>,
+        reply: Option<RespValue>,
+        invoke_us: u64,
+        exec_us: u64,
+        complete_us: u64,
+    ) -> u64 {
+        let op_id = self.next_op_id;
+        self.next_op_id += 1;
+        let wseq = self.alloc_wire_seq(conn_id);
+        let wall_ms = SHADOW_EPOCH_MS + (exec_us / 1_000) as i64;
+        if !prop_sub_argvs.is_empty() {
+            self.repl_off += 60;
+            for (tx_i, sub_argv) in prop_sub_argvs.iter().enumerate() {
+                let seq = self.alloc_node_seq(node_id, boot_id);
+                self.node_traces
+                    .entry(node_id.to_owned())
+                    .or_default()
+                    .push(NodeTraceRecord {
+                        node_id: node_id.to_owned(),
+                        boot_id,
+                        seq,
+                        t_us: exec_us,
+                        wall_ms,
+                        payload: NodeTracePayload::Mutate(MutateRecord {
+                            conn_id: Some(conn_id.to_owned()),
+                            wire_seq: Some(wseq),
+                            tx_index: tx_i as u32,
+                            cause: MutateCause::Client,
+                            db: db as i32,
+                            slot: -1,
+                            argv: sub_argv.iter().map(|s| bs(s)).collect(),
+                            aof: None,
+                            repl: Some(ReplAnchor {
+                                replid: REPLID_A.to_owned(),
+                                end_off: self.repl_off,
+                            }),
+                            migration_job: None,
+                        }),
+                    });
+            }
+        }
+        self.client_ops.push(ClientHistoryRecord {
+            op_id,
+            attempt: 1,
+            worker_id: 0,
+            pipe_id: None,
+            target_node: node_id.to_owned(),
+            conn_id: conn_id.to_owned(),
+            wire_seq: Some(wseq),
+            slot: None,
+            db,
+            cmd: bs(cmd),
+            args: args.iter().map(|s| bs(s)).collect(),
+            sub_ops: None,
+            outcome,
+            error: error.map(str::to_owned),
+            reply,
+            invoke_us,
+            complete_us: Some(complete_us),
+            disconnect_us: None,
+        });
+        op_id
     }
 
     fn push_keyspace_notify(&mut self, node_id: &str, recv_us: u64, db: u32, key: &str, ev: &str) {
@@ -3283,6 +3369,7 @@ fn diff_observed_vs_expected_covers_all_types_expiry_and_streams() {
 
     let mut observed = ObservedSnapshot {
         dbs: BTreeMap::from([(0, db0)]),
+        functions: BTreeMap::new(),
         nodes_conf: None,
         issues: vec![],
     };
@@ -4492,4 +4579,1231 @@ fn m2_live_snapshot_hash_field_expiry_roundtrip_and_tamper_detection() {
         "dropped hash field TTL in final RDB snapshot must fail PersistenceIntegrity, got: {:?}",
         report.violations
     );
+}
+
+const M3_DSTLIB_CODE: &str = "#!lua name=dstlib\nserver.register_function('dst_get_set', function(KEYS, ARGV) local old = server.call('GET', KEYS[1]); server.call('SET', KEYS[1], ARGV[1]); return {old, ARGV[1]} end)\nserver.register_function{function_name='dst_ro_get2', callback=function(KEYS, ARGV) return {server.call('GET', KEYS[1]), server.call('GET', KEYS[2])} end, flags={'no-writes'}}\nserver.register_function('dst_multi_rmw', function(KEYS, ARGV) server.call('SET', KEYS[1], ARGV[1]); server.call('HSET', KEYS[2], ARGV[2], ARGV[3]); server.call('RPUSH', KEYS[3], ARGV[1]); return server.call('LLEN', KEYS[3]) end)\nserver.register_function('dst_partial_err', function(KEYS, ARGV) server.call('SET', KEYS[1], ARGV[1]); return server.call('INCR', KEYS[2]) end)";
+
+const M3_DSTTMP_V1_CODE: &str = "#!lua name=dsttmp\nserver.register_function{function_name='dst_tmp_read', callback=function(KEYS, ARGV) return {'v1', server.call('GET', KEYS[1])} end, flags={'no-writes'}}";
+
+const M3_DSTTMP_V2_CODE: &str = "#!lua name=dsttmp\nserver.register_function{function_name='dst_tmp_read', callback=function(KEYS, ARGV) return {'v2', server.call('GET', KEYS[1])} end, flags={'no-writes'}}";
+
+const M3_DSTDEL_CODE: &str =
+    "#!lua name=dstdel\nserver.register_function('dst_del_fn', function(KEYS, ARGV) return 1 end)";
+
+#[test]
+fn m3_function_shebang_kv_state_replay_and_script_replies() {
+    use dst_oracle::kv_model::script::{
+        check_function_write_reply, check_script_cmd_reply, is_valid_noop_function_reply,
+        parse_function_shebang_lib_name, EVAL_CAS_BODY, EVAL_CAS_SHA1, EVAL_RO_READ_BODY,
+        EVAL_RO_READ_SHA1,
+    };
+    use dst_oracle::kv_model::{apply_propagated_argv, KvState};
+
+    assert_eq!(
+        parse_function_shebang_lib_name(M3_DSTLIB_CODE).unwrap(),
+        "dstlib"
+    );
+    assert_eq!(
+        parse_function_shebang_lib_name("#!lua NAME=\"my_lib_1\"\nreturn 1").unwrap(),
+        "my_lib_1"
+    );
+    assert!(parse_function_shebang_lib_name("return 1").is_err());
+    assert!(parse_function_shebang_lib_name("#!lua name=dstlib").is_err());
+    assert!(parse_function_shebang_lib_name("#!lua\nreturn 1").is_err());
+    assert!(parse_function_shebang_lib_name("#!lua name=a name=b\nreturn 1").is_err());
+    assert!(parse_function_shebang_lib_name("#!lua name=bad-lib\nreturn 1").is_err());
+
+    let mut st = KvState::new(16);
+    apply_propagated_argv(
+        &mut st,
+        0,
+        &[bs("FUNCTION"), bs("LOAD"), bs(M3_DSTLIB_CODE)],
+        1000,
+        &[],
+    )
+    .unwrap();
+    apply_propagated_argv(
+        &mut st,
+        0,
+        &[
+            bs("FUNCTION"),
+            bs("LOAD"),
+            bs("REPLACE"),
+            bs(M3_DSTTMP_V1_CODE),
+        ],
+        1000,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(st.functions().len(), 2);
+    assert_eq!(
+        st.functions().get("dsttmp").map(String::as_str),
+        Some(M3_DSTTMP_V1_CODE)
+    );
+
+    // Replace `dsttmp` with v2.
+    assert!(check_function_write_reply(
+        &st,
+        &[bs("LOAD"), bs("REPLACE"), bs(M3_DSTTMP_V2_CODE)],
+        &bulk("dsttmp")
+    )
+    .is_match());
+    assert!(!check_function_write_reply(
+        &st,
+        &[bs("LOAD"), bs(M3_DSTTMP_V2_CODE)],
+        &bulk("dsttmp")
+    )
+    .is_match());
+    assert!(is_valid_noop_function_reply(
+        &st,
+        &[bs("LOAD"), bs(M3_DSTTMP_V2_CODE)],
+        &resp_err("ERR", "Library 'dsttmp' already exists")
+    ));
+    apply_propagated_argv(
+        &mut st,
+        0,
+        &[
+            bs("FUNCTION"),
+            bs("LOAD"),
+            bs("REPLACE"),
+            bs(M3_DSTTMP_V2_CODE),
+        ],
+        1000,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        st.functions().get("dsttmp").map(String::as_str),
+        Some(M3_DSTTMP_V2_CODE)
+    );
+
+    // `FLUSHDB` and `FLUSHALL` must NOT clear Valkey Functions (`EMPTYDB_NOFUNCTIONS`).
+    apply_propagated_argv(&mut st, 0, &[bs("SET"), bs("k"), bs("v")], 1000, &[]).unwrap();
+    apply_propagated_argv(&mut st, 0, &[bs("FLUSHDB")], 1000, &[]).unwrap();
+    apply_propagated_argv(&mut st, 0, &[bs("FLUSHALL")], 1000, &[]).unwrap();
+    assert!(st.get(0, b"k").is_none());
+    assert_eq!(st.functions().len(), 2);
+
+    // `FUNCTION DELETE` removes one library; deleting again is a valid `-ERR` no-op.
+    assert!(
+        check_function_write_reply(&st, &[bs("DELETE"), bs("dsttmp")], &status_ok()).is_match()
+    );
+    apply_propagated_argv(
+        &mut st,
+        0,
+        &[bs("FUNCTION"), bs("DELETE"), bs("dsttmp")],
+        1000,
+        &[],
+    )
+    .unwrap();
+    assert!(!st.functions().contains_key("dsttmp"));
+    assert!(st.functions().contains_key("dstlib"));
+    assert!(is_valid_noop_function_reply(
+        &st,
+        &[bs("DELETE"), bs("dsttmp")],
+        &resp_err("ERR", "Library not found")
+    ));
+    assert!(!is_valid_noop_function_reply(
+        &st,
+        &[bs("DELETE"), bs("dstlib")],
+        &resp_err("ERR", "Library not found")
+    ));
+
+    // `FUNCTION FLUSH SYNC` clears all remaining libraries.
+    apply_propagated_argv(
+        &mut st,
+        0,
+        &[bs("FUNCTION"), bs("FLUSH"), bs("SYNC")],
+        1000,
+        &[],
+    )
+    .unwrap();
+    assert!(st.functions().is_empty());
+
+    // `SCRIPT LOAD` / `SCRIPT FLUSH` reply validation.
+    assert!(check_script_cmd_reply(&[bs("FLUSH"), bs("ASYNC")], &status_ok()).is_match());
+    assert!(
+        check_script_cmd_reply(&[bs("LOAD"), bs(EVAL_CAS_BODY)], &bulk(EVAL_CAS_SHA1)).is_match()
+    );
+    assert!(
+        !check_script_cmd_reply(&[bs("LOAD"), bs(EVAL_CAS_BODY)], &bulk(EVAL_RO_READ_SHA1))
+            .is_match()
+    );
+    assert!(check_script_cmd_reply(
+        &[bs("LOAD"), bs(EVAL_RO_READ_BODY)],
+        &bulk(EVAL_RO_READ_SHA1)
+    )
+    .is_match());
+}
+
+#[test]
+fn m3_live_snapshot_verifier_functions_rdb_aof_and_persistence_integrity_negative() {
+    use dst_oracle::diff_observed_vs_expected;
+    use dst_oracle::kv_model::{apply_propagated_argv, KvState};
+    use dst_oracle::snapshot_verifier::{verify_snapshot, SnapshotVerifyRequest};
+
+    let Some(bins) = locate_live_bins() else {
+        return;
+    };
+
+    // 1. Live Stage-1 + Stage-2 (`FUNCTION LIST WITHCODE`) verification across BOTH RDB
+    //    (`RDB_OPCODE_FUNCTION2`) and AOF (`FUNCTION LOAD`) snapshots!
+    for &appendonly in &[false, true] {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("gen.sock");
+        let log_f = File::create(dir.path().join("gen.log")).unwrap();
+        let log_f2 = log_f.try_clone().unwrap();
+
+        let mut cmd = Command::new(&bins.valkey_server);
+        cmd.env("LD_PRELOAD", &bins.simfaults_preload)
+            .env("SIMFAULTS_FIXED_REALTIME_MS", "946684800000")
+            .arg("--dir")
+            .arg(dir.path())
+            .args([
+                "--port",
+                "0",
+                "--unixsocket",
+                sock.to_str().unwrap(),
+                "--unixsocketperm",
+                "700",
+                "--appendonly",
+                if appendonly { "yes" } else { "no" },
+                "--appendfsync",
+                "always",
+                "--dbfilename",
+                "dump.rdb",
+                "--save",
+                "",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_f))
+            .stderr(Stdio::from(log_f2));
+
+        let mut child = cmd
+            .spawn()
+            .expect("spawn live valkey-server for M3 functions");
+        let mut client = LiveRespClient::connect_with_retry(&sock, &mut child);
+        let mut guard = LiveChildGuard(Some(child));
+
+        assert_eq!(
+            client
+                .cmd(&[b"FUNCTION", b"LOAD", M3_DSTLIB_CODE.as_bytes()])
+                .unwrap(),
+            bulk("dstlib")
+        );
+        assert_eq!(
+            client
+                .cmd(&[
+                    b"FUNCTION",
+                    b"LOAD",
+                    b"REPLACE",
+                    M3_DSTTMP_V1_CODE.as_bytes()
+                ])
+                .unwrap(),
+            bulk("dsttmp")
+        );
+        assert_eq!(
+            client
+                .cmd(&[
+                    b"FUNCTION",
+                    b"LOAD",
+                    b"REPLACE",
+                    M3_DSTTMP_V2_CODE.as_bytes()
+                ])
+                .unwrap(),
+            bulk("dsttmp")
+        );
+        assert_eq!(
+            client
+                .cmd(&[b"FUNCTION", b"LOAD", M3_DSTDEL_CODE.as_bytes()])
+                .unwrap(),
+            bulk("dstdel")
+        );
+        assert_eq!(
+            client.cmd(&[b"FUNCTION", b"DELETE", b"dstdel"]).unwrap(),
+            status_ok()
+        );
+        assert_eq!(
+            client
+                .cmd(&[b"FCALL", b"dst_get_set", b"1", b"s:fn", b"val_1"])
+                .unwrap(),
+            resp_array(vec![RespValue::Nil, bulk("val_1")])
+        );
+        if !appendonly {
+            assert_eq!(client.cmd(&[b"SAVE"]).unwrap(), status_ok());
+        }
+        client.shutdown_nosave();
+        if let Some(mut c) = guard.0.take() {
+            let _ = c.wait();
+        }
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_file(dir.path().join("gen.log"));
+
+        let mut expected = KvState::new(16);
+        apply_propagated_argv(
+            &mut expected,
+            0,
+            &[bs("FUNCTION"), bs("LOAD"), bs(M3_DSTLIB_CODE)],
+            946_684_800_000,
+            &[],
+        )
+        .unwrap();
+        apply_propagated_argv(
+            &mut expected,
+            0,
+            &[
+                bs("FUNCTION"),
+                bs("LOAD"),
+                bs("REPLACE"),
+                bs(M3_DSTTMP_V2_CODE),
+            ],
+            946_684_800_000,
+            &[],
+        )
+        .unwrap();
+        apply_propagated_argv(
+            &mut expected,
+            0,
+            &[bs("SET"), bs("s:fn"), bs("val_1")],
+            946_684_800_000,
+            &[],
+        )
+        .unwrap();
+
+        let req = SnapshotVerifyRequest::new(dir.path(), appendonly);
+        let mut observed = verify_snapshot(&bins, &req).expect("verify_snapshot succeeded");
+        assert!(
+            observed.issues.is_empty(),
+            "unexpected snapshot issues (appendonly={appendonly}): {:?}",
+            observed.issues
+        );
+        assert_eq!(observed.functions.len(), 2);
+        assert_eq!(
+            observed.functions.get("dstlib").map(String::as_str),
+            Some(M3_DSTLIB_CODE)
+        );
+        assert_eq!(
+            observed.functions.get("dsttmp").map(String::as_str),
+            Some(M3_DSTTMP_V2_CODE)
+        );
+        assert!(!observed.functions.contains_key("dstdel"));
+        assert!(
+            diff_observed_vs_expected(&observed, &expected).is_empty(),
+            "expected zero diffs (appendonly={appendonly}), got: {:?}",
+            diff_observed_vs_expected(&observed, &expected)
+        );
+
+        // Tamper 1: Drop `dstlib` -> `missing_function_library`.
+        let mut drop_obs = observed.clone();
+        drop_obs.functions.remove("dstlib");
+        let drop_diffs = diff_observed_vs_expected(&drop_obs, &expected);
+        assert_eq!(drop_diffs.len(), 1);
+        assert_eq!(drop_diffs[0].kind, "missing_function_library");
+
+        // Tamper 2: Roll back `dsttmp` to v1 -> `function_library_code_mismatch`.
+        let mut stale_obs = observed.clone();
+        stale_obs
+            .functions
+            .insert("dsttmp".to_owned(), M3_DSTTMP_V1_CODE.to_owned());
+        let stale_diffs = diff_observed_vs_expected(&stale_obs, &expected);
+        assert_eq!(stale_diffs.len(), 1);
+        assert_eq!(stale_diffs[0].kind, "function_library_code_mismatch");
+
+        // Tamper 3: Inject extra phantom library -> `extra_function_library`.
+        observed
+            .functions
+            .insert("dstdel".to_owned(), M3_DSTDEL_CODE.to_owned());
+        let extra_diffs = diff_observed_vs_expected(&observed, &expected);
+        assert_eq!(extra_diffs.len(), 1);
+        assert_eq!(extra_diffs[0].kind, "extra_function_library");
+    }
+
+    // 2. End-to-end `PersistenceIntegrity` negative control: trace loaded `dstlib` + `dsttmp` v2,
+    //    but the materialized `final` RDB snapshot dropped `dstlib` -> MUST fail `PersistenceIntegrity`!
+    let mut b = SyntheticRunBuilder::new(false, "everysec");
+    b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+    b.push_write_op(
+        "n1",
+        1,
+        "w0",
+        0,
+        "FUNCTION",
+        &["LOAD", M3_DSTLIB_CODE],
+        None,
+        bulk("dstlib"),
+        1_000_000,
+        1_010_000,
+        1_020_000,
+        None,
+    );
+    b.push_write_op(
+        "n1",
+        1,
+        "w0",
+        0,
+        "FUNCTION",
+        &["LOAD", "REPLACE", M3_DSTTMP_V2_CODE],
+        None,
+        bulk("dsttmp"),
+        1_100_000,
+        1_110_000,
+        1_120_000,
+        None,
+    );
+    let run_dir = b.write_to_disk();
+    let snap_dir = run_dir.join("snapshots/n1/final");
+    fs::create_dir_all(&snap_dir).unwrap();
+    {
+        let sock = snap_dir.join("tamper_fn.sock");
+        let log_f = File::create(snap_dir.join("tamper_fn.log")).unwrap();
+        let log_f2 = log_f.try_clone().unwrap();
+        let mut child = Command::new(&bins.valkey_server)
+            .env("LD_PRELOAD", &bins.simfaults_preload)
+            .env("SIMFAULTS_FIXED_REALTIME_MS", "946684800000")
+            .arg("--dir")
+            .arg(&snap_dir)
+            .args([
+                "--port",
+                "0",
+                "--unixsocket",
+                sock.to_str().unwrap(),
+                "--unixsocketperm",
+                "700",
+                "--appendonly",
+                "no",
+                "--dbfilename",
+                "dump.rdb",
+                "--save",
+                "",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_f))
+            .stderr(Stdio::from(log_f2))
+            .spawn()
+            .expect("spawn tamper_fn server");
+        let mut client = LiveRespClient::connect_with_retry(&sock, &mut child);
+        let mut guard = LiveChildGuard(Some(child));
+        // Only save `dsttmp` v1 (missing `dstlib` AND stale `dsttmp`)!
+        assert_eq!(
+            client
+                .cmd(&[b"FUNCTION", b"LOAD", M3_DSTTMP_V1_CODE.as_bytes()])
+                .unwrap(),
+            bulk("dsttmp")
+        );
+        assert_eq!(client.cmd(&[b"SAVE"]).unwrap(), status_ok());
+        client.shutdown_nosave();
+        if let Some(mut c) = guard.0.take() {
+            let _ = c.wait();
+        }
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_file(snap_dir.join("tamper_fn.log"));
+    }
+
+    let cfg = OracleConfig {
+        valkey_bin_dir: Some(bins.valkey_server.parent().unwrap().to_path_buf()),
+        preload_shim_dir: Some(bins.simfaults_preload.parent().unwrap().to_path_buf()),
+        verify_snapshots: true,
+        enabled_plugins: vec![],
+    };
+    let report = check_run_dir(&run_dir, &cfg, &PluginRegistry::new()).unwrap();
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.invariant == "PersistenceIntegrity"),
+        "dropped/stale Valkey Function library in final RDB must fail PersistenceIntegrity, got: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn m3_script_and_function_linearizability_replies_partial_err_and_monitor_corroboration() {
+    use dst_oracle::kv_model::script::{
+        EVAL_CAS_BODY, EVAL_CAS_SHA1, EVAL_ENCODE_LOOP_BODY, EVAL_ENCODE_LOOP_SHA1,
+        EVAL_PARTIAL_ERR_BODY, EVAL_PARTIAL_ERR_SHA1, EVAL_RO_READ_BODY, EVAL_RO_READ_SHA1,
+    };
+
+    let no_snap_cfg = OracleConfig {
+        valkey_bin_dir: None,
+        preload_shim_dir: None,
+        verify_snapshots: false,
+        enabled_plugins: vec![],
+    };
+
+    // 1. Positive end-to-end run exercising all 9 catalog scripts/functions, partial-write error
+    //    semantics, `FUNCTION LOAD REPLACE`/`DELETE`, `SCRIPT LOAD`/`FLUSH` + `-NOSCRIPT`, and
+    //    outer + inner `[db lua]` `MONITOR` corroboration.
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+
+        // Load `dstlib` & `dsttmp` v1.
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FUNCTION",
+            &["LOAD", M3_DSTLIB_CODE],
+            None,
+            bulk("dstlib"),
+            500_000,
+            510_000,
+            520_000,
+            None,
+        );
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FUNCTION",
+            &["LOAD", "REPLACE", M3_DSTTMP_V1_CODE],
+            None,
+            bulk("dsttmp"),
+            530_000,
+            540_000,
+            550_000,
+            None,
+        );
+        // `SCRIPT LOAD` catalog scripts.
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "SCRIPT",
+            &["LOAD", EVAL_CAS_BODY],
+            ClientOutcome::Ok,
+            Some(bulk(EVAL_CAS_SHA1)),
+            None,
+            560_000,
+            Some(570_000),
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "SCRIPT",
+            &["LOAD", EVAL_ENCODE_LOOP_BODY],
+            ClientOutcome::Ok,
+            Some(bulk(EVAL_ENCODE_LOOP_SHA1)),
+            None,
+            575_000,
+            Some(585_000),
+        );
+
+        // `FCALL dst_get_set 1 s:0 v1` -> [Nil, "v1"].
+        b.push_script_eu_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FCALL",
+            &["dst_get_set", "1", "s:0", "v1"],
+            &[&["SET", "s:0", "v1"]],
+            ClientOutcome::Ok,
+            None,
+            Some(resp_array(vec![RespValue::Nil, bulk("v1")])),
+            1_000_000,
+            1_010_000,
+            1_020_000,
+        );
+        b.push_monitor(
+            "n1",
+            1_011_000,
+            0,
+            &["FCALL", "dst_get_set", "1", "s:0", "v1"],
+        );
+        b.push_monitor_from("n1", 1_011_000, 0, "lua", &["GET", "s:0"]);
+        b.push_monitor_from("n1", 1_011_000, 0, "lua", &["SET", "s:0", "v1"]);
+
+        // `FCALL_RO dst_tmp_read 1 s:0` -> ["v1", "v1"].
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "FCALL_RO",
+            &["dst_tmp_read", "1", "s:0"],
+            ClientOutcome::Ok,
+            Some(resp_array(vec![bulk("v1"), bulk("v1")])),
+            None,
+            1_100_000,
+            Some(1_120_000),
+        );
+        b.push_monitor(
+            "n1",
+            1_110_000,
+            0,
+            &["FCALL_RO", "dst_tmp_read", "1", "s:0"],
+        );
+        b.push_monitor_from("n1", 1_110_000, 0, "lua", &["GET", "s:0"]);
+
+        // Replace `dsttmp` with v2, then `FCALL_RO dst_tmp_read` -> ["v2", "v1"].
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FUNCTION",
+            &["LOAD", "REPLACE", M3_DSTTMP_V2_CODE],
+            None,
+            bulk("dsttmp"),
+            1_200_000,
+            1_210_000,
+            1_220_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "FCALL_RO",
+            &["dst_tmp_read", "1", "s:0"],
+            ClientOutcome::Ok,
+            Some(resp_array(vec![bulk("v2"), bulk("v1")])),
+            None,
+            1_300_000,
+            Some(1_320_000),
+        );
+
+        // Delete `dsttmp`, then `FCALL_RO dst_tmp_read` -> Unknown(-ERR Function not found).
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FUNCTION",
+            &["DELETE", "dsttmp"],
+            None,
+            status_ok(),
+            1_400_000,
+            1_410_000,
+            1_420_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "FCALL_RO",
+            &["dst_tmp_read", "1", "s:0"],
+            ClientOutcome::Unknown,
+            Some(resp_err("ERR", "Function not found")),
+            Some("script_runtime_err"),
+            1_500_000,
+            Some(1_520_000),
+        );
+        b.push_monitor(
+            "n1",
+            1_510_000,
+            0,
+            &["FCALL_RO", "dst_tmp_read", "1", "s:0"],
+        );
+
+        // `FCALL dst_multi_rmw 3 s:1 h:0 l:0 mval f0 hv0` -> Int(1).
+        b.push_script_eu_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FCALL",
+            &[
+                "dst_multi_rmw",
+                "3",
+                "s:1",
+                "h:0",
+                "l:0",
+                "mval",
+                "f0",
+                "hv0",
+            ],
+            &[
+                &["SET", "s:1", "mval"],
+                &["HSET", "h:0", "f0", "hv0"],
+                &["RPUSH", "l:0", "mval"],
+            ],
+            ClientOutcome::Ok,
+            None,
+            Some(resp_int(1)),
+            1_600_000,
+            1_610_000,
+            1_620_000,
+        );
+        b.push_monitor(
+            "n1",
+            1_611_000,
+            0,
+            &[
+                "FCALL",
+                "dst_multi_rmw",
+                "3",
+                "s:1",
+                "h:0",
+                "l:0",
+                "mval",
+                "f0",
+                "hv0",
+            ],
+        );
+        b.push_monitor_from("n1", 1_611_000, 0, "lua", &["SET", "s:1", "mval"]);
+        b.push_monitor_from("n1", 1_611_000, 0, "lua", &["HSET", "h:0", "f0", "hv0"]);
+        b.push_monitor_from("n1", 1_611_000, 0, "lua", &["RPUSH", "l:0", "mval"]);
+        b.push_monitor_from("n1", 1_611_000, 0, "lua", &["LLEN", "l:0"]);
+
+        // `FCALL_RO dst_ro_get2 2 s:0 s:1` -> ["v1", "mval"].
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "FCALL_RO",
+            &["dst_ro_get2", "2", "s:0", "s:1"],
+            ClientOutcome::Ok,
+            Some(resp_array(vec![bulk("v1"), bulk("mval")])),
+            None,
+            1_700_000,
+            Some(1_720_000),
+        );
+
+        // `FCALL dst_partial_err 2 s:p h:0 pval`: `SET s:p pval` commits, `INCR h:0` raises WRONGTYPE
+        // -> `ClientOutcome::Unknown` with partial EU `[SET s:p pval]`.
+        b.push_script_eu_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FCALL",
+            &["dst_partial_err", "2", "s:p", "h:0", "pval"],
+            &[&["SET", "s:p", "pval"]],
+            ClientOutcome::Unknown,
+            Some("script_runtime_err"),
+            Some(resp_err(
+                "WRONGTYPE",
+                "Operation against a key holding the wrong kind of value",
+            )),
+            1_800_000,
+            1_810_000,
+            1_820_000,
+        );
+        b.push_monitor(
+            "n1",
+            1_811_000,
+            0,
+            &["FCALL", "dst_partial_err", "2", "s:p", "h:0", "pval"],
+        );
+        b.push_monitor_from("n1", 1_811_000, 0, "lua", &["SET", "s:p", "pval"]);
+        b.push_monitor_from("n1", 1_811_000, 0, "lua", &["INCR", "h:0"]);
+
+        // Subsequent `GET s:p` sees committed prefix `"pval"`.
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "GET",
+            &["s:p"],
+            ClientOutcome::Ok,
+            Some(bulk("pval")),
+            None,
+            1_900_000,
+            Some(1_920_000),
+        );
+
+        // `EVALSHA eval_cas` miss (returns 0, no EU) then hit (returns 1, mutates `s:0` -> "v2").
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "EVALSHA",
+            &[EVAL_CAS_SHA1, "1", "s:0", "wrong_expected", "v_never"],
+            ClientOutcome::Ok,
+            Some(resp_int(0)),
+            None,
+            2_000_000,
+            Some(2_020_000),
+        );
+        b.push_monitor(
+            "n1",
+            2_010_000,
+            0,
+            &[
+                "EVALSHA",
+                EVAL_CAS_SHA1,
+                "1",
+                "s:0",
+                "wrong_expected",
+                "v_never",
+            ],
+        );
+        b.push_monitor_from("n1", 2_010_000, 0, "lua", &["GET", "s:0"]);
+
+        b.push_script_eu_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "EVALSHA",
+            &[EVAL_CAS_SHA1, "1", "s:0", "v1", "v2"],
+            &[&["SET", "s:0", "v2"]],
+            ClientOutcome::Ok,
+            None,
+            Some(resp_int(1)),
+            2_100_000,
+            2_110_000,
+            2_120_000,
+        );
+
+        // `EVAL eval_encode_loop` adds 2 fields to `h:0` -> `HLEN` == 3.
+        b.push_script_eu_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "EVAL",
+            &[EVAL_ENCODE_LOOP_BODY, "1", "h:0", "2", "px"],
+            &[
+                &["HSET", "h:0", "lf1", "px1"],
+                &["HSET", "h:0", "lf2", "px2"],
+            ],
+            ClientOutcome::Ok,
+            None,
+            Some(resp_int(3)),
+            2_200_000,
+            2_210_000,
+            2_220_000,
+        );
+
+        // `EVAL_RO` & `EVALSHA_RO` `eval_ro_read` -> ["v2", 3].
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "EVAL_RO",
+            &[EVAL_RO_READ_BODY, "2", "s:0", "h:0"],
+            ClientOutcome::Ok,
+            Some(resp_array(vec![bulk("v2"), resp_int(3)])),
+            None,
+            2_300_000,
+            Some(2_320_000),
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "EVALSHA_RO",
+            &[EVAL_RO_READ_SHA1, "2", "s:0", "h:0"],
+            ClientOutcome::Ok,
+            Some(resp_array(vec![bulk("v2"), resp_int(3)])),
+            None,
+            2_350_000,
+            Some(2_370_000),
+        );
+
+        // `EVAL eval_partial_err` succeeding when `KEYS[2]` is absent (`INCR s:cnt` -> 1).
+        b.push_script_eu_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "EVAL",
+            &[EVAL_PARTIAL_ERR_BODY, "2", "s:p2", "s:cnt", "okval"],
+            &[&["SET", "s:p2", "okval"], &["INCR", "s:cnt"]],
+            ClientOutcome::Ok,
+            None,
+            Some(resp_int(1)),
+            2_400_000,
+            2_410_000,
+            2_420_000,
+        );
+
+        // `SCRIPT FLUSH` followed by `EVALSHA` `-NOSCRIPT` pre-exec rejection (`Failed`), still fed to MONITOR!
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "SCRIPT",
+            &["FLUSH", "SYNC"],
+            ClientOutcome::Ok,
+            Some(status_ok()),
+            None,
+            2_500_000,
+            Some(2_510_000),
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "EVALSHA",
+            &[EVAL_PARTIAL_ERR_SHA1, "2", "s:p2", "s:cnt", "nope"],
+            ClientOutcome::Failed,
+            Some(resp_err("NOSCRIPT", "No matching script. Please use EVAL.")),
+            Some("preexec:NOSCRIPT"),
+            2_520_000,
+            Some(2_530_000),
+        );
+        b.push_monitor(
+            "n1",
+            2_525_000,
+            0,
+            &[
+                "EVALSHA",
+                EVAL_PARTIAL_ERR_SHA1,
+                "2",
+                "s:p2",
+                "s:cnt",
+                "nope",
+            ],
+        );
+
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report.ok,
+            "full M3 catalog + partial-err + MONITOR lua corroboration must pass, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 2. Negative control A: stale `FCALL_RO dst_tmp_read` returning `"v1"` AFTER
+    //    `FUNCTION LOAD REPLACE dsttmp (v2)` completed -> MUST fail `Linearizable`!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FUNCTION",
+            &["LOAD", "REPLACE", M3_DSTTMP_V1_CODE],
+            None,
+            bulk("dsttmp"),
+            500_000,
+            510_000,
+            520_000,
+            None,
+        );
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FUNCTION",
+            &["LOAD", "REPLACE", M3_DSTTMP_V2_CODE],
+            None,
+            bulk("dsttmp"),
+            600_000,
+            610_000,
+            620_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "FCALL_RO",
+            &["dst_tmp_read", "1", "s:0"],
+            ClientOutcome::Ok,
+            Some(resp_array(vec![bulk("v1"), RespValue::Nil])),
+            None,
+            700_000,
+            Some(720_000),
+        );
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "Linearizable"),
+            "stale dsttmp v1 reply after v2 replace must fail Linearizable, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 3. Negative control B: `FCALL_RO dst_ro_get2` returning `-ERR Function not found` (`Unknown`)
+    //    while `dstlib` was continuously loaded -> MUST fail `Linearizable`!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FUNCTION",
+            &["LOAD", M3_DSTLIB_CODE],
+            None,
+            bulk("dstlib"),
+            500_000,
+            510_000,
+            520_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "FCALL_RO",
+            &["dst_ro_get2", "2", "s:0", "s:1"],
+            ClientOutcome::Unknown,
+            Some(resp_err("ERR", "Function not found")),
+            Some("script_runtime_err"),
+            700_000,
+            Some(720_000),
+        );
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "Linearizable"),
+            "Function not found while dstlib is loaded must fail Linearizable, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 4. Negative control C: `EVAL eval_cas` returning `1` with NO EU -> MUST fail `Linearizable`!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "EVAL",
+            &[EVAL_CAS_BODY, "1", "s:0", "x", "y"],
+            ClientOutcome::Ok,
+            Some(resp_int(1)),
+            None,
+            700_000,
+            Some(720_000),
+        );
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "Linearizable"),
+            "eval_cas returning 1 without an EU must fail Linearizable, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 5. Negative control D: `FCALL dst_get_set` returning wrong `old` value -> MUST fail `Linearizable`!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FUNCTION",
+            &["LOAD", M3_DSTLIB_CODE],
+            None,
+            bulk("dstlib"),
+            500_000,
+            510_000,
+            520_000,
+            None,
+        );
+        b.push_script_eu_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "FCALL",
+            &["dst_get_set", "1", "s:0", "v1"],
+            &[&["SET", "s:0", "v1"]],
+            ClientOutcome::Ok,
+            None,
+            Some(resp_array(vec![bulk("phantom_old"), bulk("v1")])),
+            700_000,
+            710_000,
+            720_000,
+        );
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "Linearizable"),
+            "dst_get_set returning wrong old value must fail Linearizable, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 6. Negative control E: Phantom `[0 lua]` MONITOR command with no active outer script ->
+    //    MUST fail `NoLostVisibility`!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_monitor_from("n1", 900_000, 0, "lua", &["SET", "s:ghost", "bad"]);
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "NoLostVisibility"),
+            "phantom [lua] MONITOR command without outer script must fail NoLostVisibility, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 7. Pattern A (positive + negative): Unknown abrupt-disconnect `HSET`/`HINCRBY` on a key
+    //    holding `String("1")` (from `INCR` on an absent hash key) fails with `-WRONGTYPE` -> PASS;
+    //    the same Unknown `HSET`/`HINCRBY` on a valid absent/hash key with no EU -> MUST FAIL!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            1,
+            "INCR",
+            &["h:0"],
+            None,
+            resp_int(1),
+            500_000,
+            510_000,
+            520_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c2",
+            1,
+            "HSET",
+            &["h:0", "f1", "v1"],
+            ClientOutcome::Unknown,
+            None,
+            Some("abrupt_disconnect_fin"),
+            600_000,
+            None,
+        );
+        b.push_monitor("n1", 610_000, 1, &["HSET", "h:0", "f1", "v1"]);
+        b.push_unpinned_op(
+            "n1",
+            "c3",
+            1,
+            "HINCRBY",
+            &["h:0", "n1", "-14"],
+            ClientOutcome::Unknown,
+            None,
+            Some("abrupt_disconnect_fin"),
+            700_000,
+            None,
+        );
+        b.push_monitor("n1", 710_000, 1, &["HINCRBY", "h:0", "n1", "-14"]);
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report.ok,
+            "Unknown abrupt-disconnect HSET/HINCRBY hitting WRONGTYPE must pass NoLostVisibility, got: {:?}",
+            report.violations
+        );
+    }
+    {
+        // Negative control: `h:valid` is absent (NOT wrongtype!), so uncommitted Unknown `HSET`
+        // MUST still fail `NoLostVisibility`.
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_unpinned_op(
+            "n1",
+            "c2",
+            1,
+            "HSET",
+            &["h:valid", "f1", "v1"],
+            ClientOutcome::Unknown,
+            None,
+            Some("abrupt_disconnect_fin"),
+            600_000,
+            None,
+        );
+        b.push_monitor("n1", 610_000, 1, &["HSET", "h:valid", "f1", "v1"]);
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "NoLostVisibility"),
+            "uncommitted Unknown HSET on absent key (not WRONGTYPE) must fail NoLostVisibility, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 8. Pattern B (positive + negative): compat-mode `EVAL eval_cas` failing with
+    //    `preexec:NOREPLICAS` executes inner read-only `[lua] GET` before inner `SET` is rejected ->
+    //    PASS; any mutating `[lua] SET` under a `Failed` outer script MUST still fail `NoLostVisibility`!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            1,
+            "EVAL",
+            &[EVAL_CAS_BODY, "1", "s:10", "cas0", "cas3"],
+            ClientOutcome::Failed,
+            Some(resp_err(
+                "NOREPLICAS",
+                "Not enough good replicas to write. script: on @user_script:1.",
+            )),
+            Some("preexec:NOREPLICAS"),
+            600_000,
+            Some(620_000),
+        );
+        b.push_monitor(
+            "n1",
+            610_000,
+            1,
+            &["EVAL", EVAL_CAS_BODY, "1", "s:10", "cas0", "cas3"],
+        );
+        b.push_monitor_from("n1", 610_000, 1, "lua", &["GET", "s:10"]);
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report.ok,
+            "inner read-only [lua] GET before Failed preexec:NOREPLICAS EVAL must pass, got: {:?}",
+            report.violations
+        );
+    }
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            1,
+            "EVAL",
+            &[EVAL_CAS_BODY, "1", "s:10", "cas0", "cas3"],
+            ClientOutcome::Failed,
+            Some(resp_err("NOREPLICAS", "Not enough good replicas to write.")),
+            Some("preexec:NOREPLICAS"),
+            600_000,
+            Some(620_000),
+        );
+        b.push_monitor(
+            "n1",
+            610_000,
+            1,
+            &["EVAL", EVAL_CAS_BODY, "1", "s:10", "cas0", "cas3"],
+        );
+        b.push_monitor_from("n1", 610_000, 1, "lua", &["SET", "s:10", "cas3"]);
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "NoLostVisibility"),
+            "mutating [lua] SET under Failed outer EVAL must fail NoLostVisibility, got: {:?}",
+            report.violations
+        );
+    }
 }

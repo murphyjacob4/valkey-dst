@@ -458,6 +458,64 @@ pub fn diff_observed_vs_expected(
         }
     }
 
+    // Diff loaded Valkey Function libraries (`FUNCTION LIST WITHCODE` vs modeled `KvState.functions`).
+    for (name, exp_code) in expected.functions() {
+        match observed.functions.get(name) {
+            None => {
+                diffs.push(SnapshotStateDiff {
+                    db: 0,
+                    key: Some(ByteStr::from(format!("function:{name}"))),
+                    kind: "missing_function_library",
+                    message: format!(
+                        "expected Valkey Function library `{name}` (len={}) missing from live snapshot",
+                        exp_code.len()
+                    ),
+                    evidence: serde_json::json!({
+                        "library_name": name,
+                        "expected_code_len": exp_code.len(),
+                    }),
+                });
+            }
+            Some(obs_code) if obs_code != exp_code => {
+                diffs.push(SnapshotStateDiff {
+                    db: 0,
+                    key: Some(ByteStr::from(format!("function:{name}"))),
+                    kind: "function_library_code_mismatch",
+                    message: format!(
+                        "Valkey Function library `{name}` code mismatch (observed_len={}, expected_len={})",
+                        obs_code.len(),
+                        exp_code.len()
+                    ),
+                    evidence: serde_json::json!({
+                        "library_name": name,
+                        "observed_code_len": obs_code.len(),
+                        "expected_code_len": exp_code.len(),
+                        "observed_code": obs_code,
+                        "expected_code": exp_code,
+                    }),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for (name, obs_code) in &observed.functions {
+        if !expected.functions().contains_key(name) {
+            diffs.push(SnapshotStateDiff {
+                db: 0,
+                key: Some(ByteStr::from(format!("function:{name}"))),
+                kind: "extra_function_library",
+                message: format!(
+                    "unexpected extra Valkey Function library `{name}` (len={}) present in live snapshot",
+                    obs_code.len()
+                ),
+                evidence: serde_json::json!({
+                    "library_name": name,
+                    "observed_code_len": obs_code.len(),
+                }),
+            });
+        }
+    }
+
     diffs
 }
 

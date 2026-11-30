@@ -1,0 +1,41 @@
+{
+  "profile_id": "scripting_functions",
+  "description": "Single-node Lua scripting (EVAL/EVALSHA/EVAL_RO/EVALSHA_RO/SCRIPT LOAD/SCRIPT FLUSH) and Valkey Functions (FUNCTION LOAD/DELETE/FLUSH, FCALL/FCALL_RO) sweep verifying RDB_OPCODE_FUNCTION2 + AOF durability, partial-write errors, encoding-churn loops, ClockJump, BGSAVE/forkless-RDB/BGREWRITEAOF, and crash/disk faults.",
+  "topology_mode": "standalone",
+  "node_count_choices": [],
+  "enable_wait_commands": false,
+  "plugins": [],
+  "persistence_modes": [
+    "aof_always",
+    "aof_everysec",
+    "rdb_only",
+    "hybrid_aof_rdb",
+    "dynamic_toggle"
+  ],
+  "fault_classes": [
+    "disk_stall",
+    "disk_delay",
+    "disk_errno",
+    "crash_drop",
+    "crash_land",
+    "crash_unsynced_prefix",
+    "process_pause",
+    "clock_jump",
+    "clock_skew",
+    "admin_reconfig",
+    "background_save",
+    "background_rewrite",
+    "client_churn",
+    "recovery_io_error"
+  ],
+  "io_threads_choices": [1, 2, 4],
+  "server_conf_overrides": {},
+  "extra_info_sections": [],
+  "extra_command_templates": [],
+  "extra_director_actions": [],
+  "allow_fsync_dir_eio_during_bgrewrite": false,
+  "encoding_churn": true,
+  "enable_activedefrag": false,
+  "hash_field_expiry": false,
+  "scripting_functions": true
+}

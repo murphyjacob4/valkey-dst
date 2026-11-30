@@ -4482,3 +4482,378 @@ fn replication_read_monotonicity_allows_post_wait_internal_hdel_and_rejects_stal
         );
     }
 }
+
+#[test]
+fn replication_replica_convergence_catches_missing_stale_and_extra_function_libraries() {
+    const DSTLIB: &str = "#!lua name=dstlib\nserver.register_function{function_name='dst_ro_get2', callback=function(KEYS, ARGV) return {server.call('GET', KEYS[1]), server.call('GET', KEYS[2])} end, flags={'no-writes'}}";
+    const DSTTMP_V1: &str = "#!lua name=dsttmp\nserver.register_function{function_name='dst_tmp_read', callback=function(KEYS, ARGV) return {'v1', server.call('GET', KEYS[1])} end, flags={'no-writes'}}";
+    const DSTTMP_V2: &str = "#!lua name=dsttmp\nserver.register_function{function_name='dst_tmp_read', callback=function(KEYS, ARGV) return {'v2', server.call('GET', KEYS[1])} end, flags={'no-writes'}}";
+
+    // Positive: Primary loads `dstlib` + `dsttmp` v2 and sets `s:0=val0`; replica replicates all
+    // three, `WAIT 1 1000 -> 1`, and replica executes `FCALL_RO dst_tmp_read` -> ["v2", "val0"]
+    // and `FCALL_RO dst_ro_get2` -> ["val0", Nil] -> MUST PASS!
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["FUNCTION", "LOAD", DSTLIB],
+                    Some((REPLID_1, 100)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_100_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["FUNCTION", "LOAD", "REPLACE", DSTTMP_V2],
+                    Some((REPLID_1, 200)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    4,
+                    1_200_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    0,
+                    &["SET", "s:0", "val0"],
+                    Some((REPLID_1, 240)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["FUNCTION", "LOAD", DSTLIB],
+                    Some((REPLID_1, 100)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    1_120_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["FUNCTION", "LOAD", "REPLACE", DSTTMP_V2],
+                    Some((REPLID_1, 200)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    5,
+                    1_220_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "s:0", "val0"],
+                    Some((REPLID_1, 240)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_010_000,
+                    &["FUNCTION", "LOAD", DSTLIB],
+                    bulk("dstlib"),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    1_090_000,
+                    1_110_000,
+                    &["FUNCTION", "LOAD", "REPLACE", DSTTMP_V2],
+                    bulk("dsttmp"),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    0,
+                    1_190_000,
+                    1_210_000,
+                    &["SET", "s:0", "val0"],
+                    status_ok(),
+                ),
+                ok_op(
+                    4,
+                    "n1",
+                    "c1",
+                    4,
+                    0,
+                    1_220_000,
+                    1_250_000,
+                    &["WAIT", "1", "1000"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    5,
+                    "n2",
+                    "c2",
+                    1,
+                    0,
+                    1_300_000,
+                    1_320_000,
+                    &["FCALL_RO", "dst_tmp_read", "1", "s:0"],
+                    resp_array(vec![bulk("v2"), bulk("val0")]),
+                ),
+                ok_op(
+                    6,
+                    "n2",
+                    "c2",
+                    2,
+                    0,
+                    1_340_000,
+                    1_360_000,
+                    &["FCALL_RO", "dst_ro_get2", "2", "s:0", "s:missing"],
+                    resp_array(vec![bulk("val0"), RespValue::Nil]),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 240),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    240,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report.ok,
+            "converged function libraries + WAIT-synced FCALL_RO on replica must pass, got: {:?}",
+            report.violations
+        );
+    }
+
+    // Negative controls: identical DB keys, but replica diverges on Valkey Functions
+    // (missing `dstlib`, stale `dsttmp` v1 vs v2, or extra undeleted `dsttmp`).
+    for &(label, mode) in &[
+        ("missing_function_lib", 0u8),
+        ("stale_function_code", 1u8),
+        ("extra_undeleted_function_lib", 2u8),
+    ] {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        let mut p_recs = vec![
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &["FUNCTION", "LOAD", "REPLACE", DSTTMP_V1],
+                Some((REPLID_1, 100)),
+            ),
+        ];
+        let mut r_recs = vec![
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+        ];
+        let mut ops = vec![ok_op(
+            1,
+            "n1",
+            "c1",
+            1,
+            0,
+            990_000,
+            1_010_000,
+            &["FUNCTION", "LOAD", "REPLACE", DSTTMP_V1],
+            bulk("dsttmp"),
+        )];
+        let final_off = match mode {
+            0 => {
+                // Replica misses `dsttmp` entirely (0 replicated ops).
+                100
+            }
+            1 => {
+                // Primary replaces with v2, replica stays on v1.
+                p_recs.push(mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_200_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["FUNCTION", "LOAD", "REPLACE", DSTTMP_V2],
+                    Some((REPLID_1, 200)),
+                ));
+                r_recs.push(mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["FUNCTION", "LOAD", "REPLACE", DSTTMP_V1],
+                    Some((REPLID_1, 100)),
+                ));
+                ops.push(ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    1_190_000,
+                    1_210_000,
+                    &["FUNCTION", "LOAD", "REPLACE", DSTTMP_V2],
+                    bulk("dsttmp"),
+                ));
+                200
+            }
+            _ => {
+                // Primary deletes `dsttmp`, replica still has `dsttmp` v1.
+                p_recs.push(mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_200_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["FUNCTION", "DELETE", "dsttmp"],
+                    Some((REPLID_1, 140)),
+                ));
+                r_recs.push(mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["FUNCTION", "LOAD", "REPLACE", DSTTMP_V1],
+                    Some((REPLID_1, 100)),
+                ));
+                ops.push(ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    1_190_000,
+                    1_210_000,
+                    &["FUNCTION", "DELETE", "dsttmp"],
+                    status_ok(),
+                ));
+                140
+            }
+        };
+        write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &p_recs);
+        write_jsonl(&dir.path().join("traces/n2/node_trace.jsonl"), &r_recs);
+        write_jsonl(&dir.path().join("client_history.jsonl"), &ops);
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, final_off),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    100,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        let v = report
+            .violations
+            .iter()
+            .find(|v| v.invariant == "ReplicationReplicaConvergence")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{label}: function divergence must fail ReplicationReplicaConvergence, got: {:?}",
+                    report.violations
+                )
+            });
+        let expected_field = match mode {
+            0 => "function_missing_count",
+            1 => "function_mismatch_count",
+            _ => "function_extra_count",
+        };
+        assert_eq!(
+            v.evidence.get(expected_field).and_then(|x| x.as_u64()),
+            Some(1),
+            "{label}: expected {expected_field} == 1 in evidence {:?}",
+            v.evidence
+        );
+    }
+}

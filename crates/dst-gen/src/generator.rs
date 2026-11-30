@@ -99,6 +99,52 @@ pub(crate) const LAZYFREE_MODES: &[&str] = &["off", "all", "mixed"];
 const SHADOW_EPOCH_SEC: i64 = 946_684_800;
 const SHADOW_EPOCH_MS: i64 = 946_684_800_000;
 
+/// M3 persistent Valkey Function library (`#!lua name=dstlib`) loaded once during bootstrap
+/// with `reapply_on_run_id_change: false` so crashes/reboots exercise `RDB_OPCODE_FUNCTION2`
+/// and AOF function durability.
+pub const DSTLIB_CODE: &str = concat!(
+    "#!lua name=dstlib\n",
+    "server.register_function('dst_get_set', function(KEYS, ARGV) local old = server.call('GET', KEYS[1]); server.call('SET', KEYS[1], ARGV[1]); return {old, ARGV[1]} end)\n",
+    "server.register_function{function_name='dst_ro_get2', callback=function(KEYS, ARGV) return {server.call('GET', KEYS[1]), server.call('GET', KEYS[2])} end, flags={'no-writes'}}\n",
+    "server.register_function('dst_multi_rmw', function(KEYS, ARGV) server.call('SET', KEYS[1], ARGV[1]); server.call('HSET', KEYS[2], ARGV[2], ARGV[3]); server.call('RPUSH', KEYS[3], ARGV[1]); return server.call('LLEN', KEYS[3]) end)\n",
+    "server.register_function('dst_partial_err', function(KEYS, ARGV) server.call('SET', KEYS[1], ARGV[1]); return server.call('INCR', KEYS[2]) end)",
+);
+
+/// M3 churn Valkey Function library (`#!lua name=dsttmp`, v1) replaced/deleted mid-workload.
+pub const DSTTMP_V1_CODE: &str = concat!(
+    "#!lua name=dsttmp\n",
+    "server.register_function{function_name='dst_tmp_read', callback=function(KEYS, ARGV) return {'v1', server.call('GET', KEYS[1])} end, flags={'no-writes'}}",
+);
+
+/// M3 churn Valkey Function library (`#!lua name=dsttmp`, v2) testing `FUNCTION LOAD REPLACE`
+/// overwrite durability across RDB/AOF/replication.
+pub const DSTTMP_V2_CODE: &str = concat!(
+    "#!lua name=dsttmp\n",
+    "server.register_function{function_name='dst_tmp_read', callback=function(KEYS, ARGV) return {'v2', server.call('GET', KEYS[1])} end, flags={'no-writes'}}",
+);
+
+/// M3 Lua script: conditional compare-and-set (`EVAL` / `EVALSHA`).
+pub const EVAL_CAS_SCRIPT: &str = "local cur = server.call('GET', KEYS[1]); if (not cur) or cur == ARGV[1] then server.call('SET', KEYS[1], ARGV[2]); return 1 else return 0 end";
+/// Exact lowercase SHA-1 digest of [`EVAL_CAS_SCRIPT`].
+pub const EVAL_CAS_SHA1: &str = "912cd46104d75637129fec2999e59375c3243f66";
+
+/// M3 Lua script: multi-field hash growth crossing `hash-max-listpack-entries` in one EU.
+pub const EVAL_ENCODE_LOOP_SCRIPT: &str = "local n = tonumber(ARGV[1]); for i=1,n do server.call('HSET', KEYS[1], 'lf'..i, ARGV[2]..i) end; return server.call('HLEN', KEYS[1])";
+/// Exact lowercase SHA-1 digest of [`EVAL_ENCODE_LOOP_SCRIPT`].
+pub const EVAL_ENCODE_LOOP_SHA1: &str = "6323bc3c680a9185b3cb475cd0d7ef1fa1c3e2a5";
+
+/// M3 Lua script: read-only multi-type query (`EVAL_RO` / `EVALSHA_RO` on primary & replicas).
+pub const EVAL_RO_READ_SCRIPT: &str =
+    "return {server.call('GET', KEYS[1]), server.call('HLEN', KEYS[2])}";
+/// Exact lowercase SHA-1 digest of [`EVAL_RO_READ_SCRIPT`].
+pub const EVAL_RO_READ_SHA1: &str = "e7734d67e2c36722ea2f59b9e0a7880a7cad3cb4";
+
+/// M3 Lua script: intentional mid-script error after a committed `SET` (`EVAL` / `EVALSHA`).
+pub const EVAL_PARTIAL_ERR_SCRIPT: &str =
+    "server.call('SET', KEYS[1], ARGV[1]); return server.call('INCR', KEYS[2])";
+/// Exact lowercase SHA-1 digest of [`EVAL_PARTIAL_ERR_SCRIPT`].
+pub const EVAL_PARTIAL_ERR_SHA1: &str = "4c3b6869248b4e653cd103ba22e920c903c41f47";
+
 /// Derives an independent 256-bit `ChaCha8Rng` stream from `(seed, domain_tag)`.
 pub(crate) fn derive_domain_rng(seed: u64, domain_tag: &str) -> ChaCha8Rng {
     let mut hasher = Sha256::new();
@@ -293,6 +339,7 @@ struct TopoChoice {
     min_replicas_to_write: bool,
     chained_replication: bool,
     hash_field_expiry: bool,
+    scripting_functions: bool,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
 
@@ -687,6 +734,7 @@ fn build_topology_choice(
         min_replicas_to_write: eff_min_replicas,
         chained_replication,
         hash_field_expiry: opts.profile.hash_field_expiry,
+        scripting_functions: opts.profile.scripting_functions,
         valkey_config: cfg,
     })
 }
@@ -2600,12 +2648,18 @@ fn build_workload_spec(
     rng: &mut ChaCha8Rng,
 ) -> WorkloadSpec {
     // 1. Swarm-select active data types, always including String (dedicated hash-expiry
-    //    profiles focus tightly on String + Hash for high field-TTL op density; general
-    //    encoding_churn profiles always include all four collection types).
-    let is_dedicated_hash_expiry = topo.hash_field_expiry && !topo.activedefrag;
+    //    profiles focus tightly on String + Hash for high field-TTL op density; dedicated
+    //    scripting/functions profiles focus on String + Hash + List; general encoding_churn
+    //    profiles always include all four collection types).
+    let is_dedicated_hash_expiry =
+        topo.hash_field_expiry && !topo.activedefrag && !topo.scripting_functions;
+    let is_dedicated_scripting =
+        topo.scripting_functions && !topo.hash_field_expiry && !topo.activedefrag;
     let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
     if is_dedicated_hash_expiry {
         active_types.push(KeyDataType::Hash);
+    } else if is_dedicated_scripting {
+        active_types.extend([KeyDataType::Hash, KeyDataType::List]);
     } else if topo.encoding_churn {
         active_types.extend([
             KeyDataType::List,
@@ -2635,6 +2689,14 @@ fn build_workload_spec(
         active_types.extend(optional_types.into_iter().take(extra_type_count));
         if topo.hash_field_expiry && !active_types.contains(&KeyDataType::Hash) {
             active_types.push(KeyDataType::Hash);
+        }
+        if topo.scripting_functions {
+            if !active_types.contains(&KeyDataType::Hash) {
+                active_types.push(KeyDataType::Hash);
+            }
+            if !active_types.contains(&KeyDataType::List) {
+                active_types.push(KeyDataType::List);
+            }
         }
     }
 
@@ -2786,7 +2848,11 @@ fn build_workload_spec(
             max_bytes: 32,
         },
     );
-    if topo.encoding_churn || topo.activedefrag || topo.hash_field_expiry {
+    if topo.encoding_churn
+        || topo.activedefrag
+        || topo.hash_field_expiry
+        || topo.scripting_functions
+    {
         // <= 12 bytes stays below hash/zset-max-listpack-value (16) so collections grow inside
         // listpack (and HASH_LISTPACK_EX) before crossing entry-count or big-value thresholds.
         value_generators.insert(
@@ -2912,6 +2978,38 @@ fn build_workload_spec(
             "v_hsetex_cond".to_owned(),
             ValueGenSpec::EnumSet {
                 values: vec!["FNX".to_owned(), "FXX".to_owned()],
+            },
+        );
+    }
+    if topo.scripting_functions {
+        // M3: Compact value sets so `eval_cas` exercises all 3 branches (missing, match,
+        // mismatch), `eval_encode_loop` crosses both entry-count and value-size listpack
+        // thresholds, and `SCRIPT FLUSH` / `FUNCTION FLUSH` exercise both SYNC and ASYNC.
+        value_generators.insert(
+            "v_cas_val".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "cas0".to_owned(),
+                    "cas1".to_owned(),
+                    "cas2".to_owned(),
+                    "cas3".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_lua_prefix".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "p".to_owned(),
+                    "v".to_owned(),
+                    "longprefix_exceeds16_".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_flush_mode".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["SYNC".to_owned(), "ASYNC".to_owned()],
             },
         );
     }
@@ -4519,6 +4617,467 @@ fn build_workload_spec(
         );
     }
 
+    if topo.scripting_functions {
+        // M3: Deterministic Lua scripting (EVAL/EVALSHA/EVAL_RO/EVALSHA_RO/SCRIPT LOAD/FLUSH)
+        // and Valkey Functions (FUNCTION LOAD [REPLACE]/DELETE/FLUSH, FCALL/FCALL_RO) suite.
+        let is_multi_node =
+            is_cluster || (topo.topology_mode == TopologyMode::Replication && topo.node_count >= 2);
+        let hf = || ArgExpr::Field {
+            prefix: "f".to_owned(),
+            count: 8,
+        };
+
+        // 1. Persistent Valkey Function library (`dstlib`, loaded once in bootstrap).
+        add_tpl(
+            single_tpl(
+                "fn_fcall_get_set",
+                true,
+                true,
+                vec![
+                    lit("FCALL"),
+                    lit("dst_get_set"),
+                    lit("1"),
+                    key_expr("ks_str"),
+                    val_expr("v_small"),
+                ],
+            ),
+            14,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "fn_fcall_ro_get2",
+                false,
+                true,
+                vec![
+                    lit("FCALL_RO"),
+                    lit("dst_ro_get2"),
+                    lit("2"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_str", "k1")
+                    } else {
+                        key_distinct("ks_str", "k1")
+                    },
+                ],
+            ),
+            8,
+            18,
+        );
+        add_tpl(
+            single_tpl(
+                "fn_fcall_multi_rmw",
+                true,
+                true,
+                vec![
+                    lit("FCALL"),
+                    lit("dst_multi_rmw"),
+                    lit("3"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_same_slot("ks_hash", "k1")
+                    } else {
+                        key_expr("ks_hash")
+                    },
+                    if is_cluster {
+                        key_same_slot("ks_list", "k1")
+                    } else {
+                        key_expr("ks_list")
+                    },
+                    val_expr("v_small"),
+                    hf(),
+                    val_expr("v_tiny"),
+                ],
+            ),
+            12,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "fn_fcall_partial_err_str",
+                true,
+                true,
+                vec![
+                    lit("FCALL"),
+                    lit("dst_partial_err"),
+                    lit("2"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_str", "k1")
+                    } else {
+                        key_distinct("ks_str", "k1")
+                    },
+                    val_expr("v_small"),
+                ],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "fn_fcall_partial_err_wrongtype",
+                true,
+                true,
+                vec![
+                    lit("FCALL"),
+                    lit("dst_partial_err"),
+                    lit("2"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_same_slot("ks_hash", "k1")
+                    } else {
+                        key_expr("ks_hash")
+                    },
+                    val_expr("v_small"),
+                ],
+            ),
+            6,
+            0,
+        );
+
+        // 2. Mid-workload Valkey Function churn library (`dsttmp` v1/v2 + DELETE + optional FLUSH).
+        add_tpl(
+            single_tpl(
+                "fn_load_dsttmp_v1",
+                true,
+                false,
+                vec![
+                    lit("FUNCTION"),
+                    lit("LOAD"),
+                    lit("REPLACE"),
+                    lit(DSTTMP_V1_CODE),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "fn_load_dsttmp_v2",
+                true,
+                false,
+                vec![
+                    lit("FUNCTION"),
+                    lit("LOAD"),
+                    lit("REPLACE"),
+                    lit(DSTTMP_V2_CODE),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "fn_load_dsttmp_v1_noreplace",
+                true,
+                false,
+                vec![lit("FUNCTION"), lit("LOAD"), lit(DSTTMP_V1_CODE)],
+            ),
+            3,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "fn_delete_dsttmp",
+                true,
+                false,
+                vec![lit("FUNCTION"), lit("DELETE"), lit("dsttmp")],
+            ),
+            4,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "fn_fcall_ro_tmp_read",
+                false,
+                true,
+                vec![
+                    lit("FCALL_RO"),
+                    lit("dst_tmp_read"),
+                    lit("1"),
+                    key_expr("ks_str"),
+                ],
+            ),
+            8,
+            14,
+        );
+
+        // Dedicated standalone FUNCTION FLUSH churn seeds (~25%): pair FUNCTION FLUSH with a
+        // mid-run dstlib reload while keeping the other ~75% standalone seeds (and 100% of
+        // replication seeds) strictly testing single-shot bootstrap dstlib durability.
+        if !is_multi_node && rng_pct(rng, 25) {
+            add_tpl(
+                single_tpl(
+                    "fn_flush",
+                    true,
+                    false,
+                    vec![lit("FUNCTION"), lit("FLUSH"), val_expr("v_flush_mode")],
+                ),
+                1,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "fn_load_dstlib_replace",
+                    true,
+                    false,
+                    vec![
+                        lit("FUNCTION"),
+                        lit("LOAD"),
+                        lit("REPLACE"),
+                        lit(DSTLIB_CODE),
+                    ],
+                ),
+                4,
+                0,
+            );
+        }
+
+        // 3. Lua EVAL / EVALSHA / EVAL_RO / EVALSHA_RO + SCRIPT LOAD / SCRIPT FLUSH.
+        add_tpl(
+            single_tpl(
+                "lua_eval_cas",
+                true,
+                true,
+                vec![
+                    lit("EVAL"),
+                    lit(EVAL_CAS_SCRIPT),
+                    lit("1"),
+                    key_expr("ks_str"),
+                    val_expr("v_cas_val"),
+                    val_expr("v_cas_val"),
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_evalsha_cas",
+                true,
+                true,
+                vec![
+                    lit("EVALSHA"),
+                    lit(EVAL_CAS_SHA1),
+                    lit("1"),
+                    key_expr("ks_str"),
+                    val_expr("v_cas_val"),
+                    val_expr("v_cas_val"),
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_eval_encode_loop",
+                true,
+                true,
+                vec![
+                    lit("EVAL"),
+                    lit(EVAL_ENCODE_LOOP_SCRIPT),
+                    lit("1"),
+                    key_expr("ks_hash"),
+                    ArgExpr::Int { min: 1, max: 8 },
+                    val_expr("v_lua_prefix"),
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_evalsha_encode_loop",
+                true,
+                true,
+                vec![
+                    lit("EVALSHA"),
+                    lit(EVAL_ENCODE_LOOP_SHA1),
+                    lit("1"),
+                    key_expr("ks_hash"),
+                    ArgExpr::Int { min: 1, max: 8 },
+                    val_expr("v_lua_prefix"),
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_eval_ro_read",
+                false,
+                true,
+                vec![
+                    lit("EVAL_RO"),
+                    lit(EVAL_RO_READ_SCRIPT),
+                    lit("2"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_same_slot("ks_hash", "k1")
+                    } else {
+                        key_expr("ks_hash")
+                    },
+                ],
+            ),
+            8,
+            16,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_evalsha_ro_read",
+                false,
+                true,
+                vec![
+                    lit("EVALSHA_RO"),
+                    lit(EVAL_RO_READ_SHA1),
+                    lit("2"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_same_slot("ks_hash", "k1")
+                    } else {
+                        key_expr("ks_hash")
+                    },
+                ],
+            ),
+            8,
+            16,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_eval_partial_err_str",
+                true,
+                true,
+                vec![
+                    lit("EVAL"),
+                    lit(EVAL_PARTIAL_ERR_SCRIPT),
+                    lit("2"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_str", "k1")
+                    } else {
+                        key_distinct("ks_str", "k1")
+                    },
+                    val_expr("v_small"),
+                ],
+            ),
+            5,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_eval_partial_err_wrongtype",
+                true,
+                true,
+                vec![
+                    lit("EVAL"),
+                    lit(EVAL_PARTIAL_ERR_SCRIPT),
+                    lit("2"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_same_slot("ks_hash", "k1")
+                    } else {
+                        key_expr("ks_hash")
+                    },
+                    val_expr("v_small"),
+                ],
+            ),
+            4,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_evalsha_partial_err_str",
+                true,
+                true,
+                vec![
+                    lit("EVALSHA"),
+                    lit(EVAL_PARTIAL_ERR_SHA1),
+                    lit("2"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_str", "k1")
+                    } else {
+                        key_distinct("ks_str", "k1")
+                    },
+                    val_expr("v_small"),
+                ],
+            ),
+            5,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_evalsha_partial_err_wrongtype",
+                true,
+                true,
+                vec![
+                    lit("EVALSHA"),
+                    lit(EVAL_PARTIAL_ERR_SHA1),
+                    lit("2"),
+                    key_bind("ks_str", "k1"),
+                    if is_cluster {
+                        key_same_slot("ks_hash", "k1")
+                    } else {
+                        key_expr("ks_hash")
+                    },
+                    val_expr("v_small"),
+                ],
+            ),
+            4,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_script_load_cas",
+                false,
+                false,
+                vec![lit("SCRIPT"), lit("LOAD"), lit(EVAL_CAS_SCRIPT)],
+            ),
+            2,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_script_load_encode",
+                false,
+                false,
+                vec![lit("SCRIPT"), lit("LOAD"), lit(EVAL_ENCODE_LOOP_SCRIPT)],
+            ),
+            2,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_script_load_ro",
+                false,
+                false,
+                vec![lit("SCRIPT"), lit("LOAD"), lit(EVAL_RO_READ_SCRIPT)],
+            ),
+            2,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_script_load_partial",
+                false,
+                false,
+                vec![lit("SCRIPT"), lit("LOAD"), lit(EVAL_PARTIAL_ERR_SCRIPT)],
+            ),
+            2,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "lua_script_flush",
+                false,
+                false,
+                vec![lit("SCRIPT"), lit("FLUSH"), val_expr("v_flush_mode")],
+            ),
+            2,
+            0,
+        );
+    }
+
     // Series 2: optional WAIT / WAITAOF replication quorum templates on primary writer pools.
     if opts.profile.enable_wait_commands {
         add_tpl(
@@ -4928,19 +5487,72 @@ fn build_workload_spec(
         })
         .collect();
 
-    // Bootstrap SAVE fsyncs the root data directory so `appendonlydir/` and `dump.rdb`
-    // survive CrashPolicy::Drop on boot 1.
-    let mut init_commands = vec![InitCmdSpec {
-        target: if is_multi {
-            EndpointSelector::AllNodes
-        } else {
-            EndpointSelector::Node {
+    let mut init_commands: Vec<InitCmdSpec> = Vec::new();
+    let all_or_n1 = if is_multi {
+        EndpointSelector::AllNodes
+    } else {
+        EndpointSelector::Node {
+            node_id: NODE_ID.to_owned(),
+        }
+    };
+    if topo.scripting_functions {
+        // Load persistent `dstlib` once on primary with `reapply_on_run_id_change: false` BEFORE
+        // bootstrap `SAVE` so `RDB_OPCODE_FUNCTION2` and AOF durability are genuinely tested
+        // across crashes/reboots (including RdbOnly boot-1 CrashDrop) rather than masked by
+        // re-bootstrap.
+        init_commands.push(InitCmdSpec {
+            target: EndpointSelector::Node {
                 node_id: NODE_ID.to_owned(),
-            }
-        },
+            },
+            argv: vec![
+                "FUNCTION".to_owned(),
+                "LOAD".to_owned(),
+                "REPLACE".to_owned(),
+                DSTLIB_CODE.to_owned(),
+            ],
+            reapply_on_run_id_change: false,
+        });
+        if is_repl {
+            let direct_replicas = if topo.chained_replication {
+                1
+            } else {
+                topo.node_count - 1
+            };
+            init_commands.push(InitCmdSpec {
+                target: EndpointSelector::Node {
+                    node_id: NODE_ID.to_owned(),
+                },
+                argv: vec![
+                    "WAIT".to_owned(),
+                    direct_replicas.to_string(),
+                    "2000".to_owned(),
+                ],
+                reapply_on_run_id_change: false,
+            });
+        }
+        // Pre-load all 4 Lua scripts into each node's local script cache (`SCRIPT LOAD` does not
+        // replicate) so `EVALSHA` / `EVALSHA_RO` hit immediately on primary & replicas while
+        // `reapply_on_run_id_change: false` lets crashes and `SCRIPT FLUSH` exercise `-NOSCRIPT`.
+        for script in [
+            EVAL_CAS_SCRIPT,
+            EVAL_ENCODE_LOOP_SCRIPT,
+            EVAL_RO_READ_SCRIPT,
+            EVAL_PARTIAL_ERR_SCRIPT,
+        ] {
+            init_commands.push(InitCmdSpec {
+                target: all_or_n1.clone(),
+                argv: vec!["SCRIPT".to_owned(), "LOAD".to_owned(), script.to_owned()],
+                reapply_on_run_id_change: false,
+            });
+        }
+    }
+    // Bootstrap SAVE fsyncs the root data directory so `appendonlydir/` and `dump.rdb`
+    // survive CrashPolicy::Drop on boot 1 (and persists `dstlib` into `dump.rdb`).
+    init_commands.push(InitCmdSpec {
+        target: all_or_n1,
         argv: vec!["SAVE".to_owned()],
         reapply_on_run_id_change: false,
-    }];
+    });
     if is_cluster {
         // Form a direct mesh across all 3 primaries and pair each replica directly with its
         // primary so cluster bus handshakes converge immediately.
@@ -5209,6 +5821,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         min_replicas_to_write: topo.min_replicas_to_write,
         chained_replication: topo.chained_replication,
         hash_field_expiry: topo.hash_field_expiry,
+        scripting_functions: topo.scripting_functions,
     };
 
     Ok(GeneratedRun {

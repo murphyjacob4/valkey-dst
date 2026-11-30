@@ -10,6 +10,10 @@
 use crate::clock::ClockModel;
 use crate::durability::{is_aof_wait_rewrite_eu, ExecutionUnit, NodeTimeline};
 use crate::kv_model::hash::{hgetex_has_persist, hgetex_is_pure_read, hsetex_has_expiry};
+use crate::kv_model::script::{
+    check_function_write_reply, check_mutating_script_reply, check_script_cmd_reply,
+    identify_catalog_script, is_mutating_function_subcmd, CatalogScript,
+};
 use crate::kv_model::{
     apply_propagated_argv, check_read_reply, check_write_reply, extract_op_keys,
     is_plausibly_expired, is_valid_noop_write_reply, parse_valkey_i64, CustomCommandModel,
@@ -58,6 +62,8 @@ struct VersionSpan {
 struct VersionIndex {
     max_idx: usize,
     spans_by_key: BTreeMap<(DbId, Vec<u8>), Vec<VersionSpan>>,
+    /// State indices where `KvState.functions` changed (always includes `0`).
+    function_change_starts: Vec<usize>,
 }
 
 impl VersionIndex {
@@ -65,6 +71,7 @@ impl VersionIndex {
         let max_idx = timeline.states.len().saturating_sub(1);
         let mut active: BTreeMap<(DbId, Vec<u8>), VersionSpan> = BTreeMap::new();
         let mut closed: BTreeMap<(DbId, Vec<u8>), Vec<VersionSpan>> = BTreeMap::new();
+        let mut function_change_starts: Vec<usize> = vec![0];
 
         // Seed state 0 if non-empty.
         if let Some(s0) = timeline.states.first() {
@@ -96,6 +103,9 @@ impl VersionIndex {
 
         for s in 1..=max_idx {
             let state = &timeline.states[s];
+            if state.functions() != timeline.states[s - 1].functions() {
+                function_change_starts.push(s);
+            }
             if let Some(&boot_id) = boot_at_state.get(&s) {
                 // Reboot transition: diff all keys in `active` UNION all keys in `states[s]`.
                 let crash_snap = timeline
@@ -211,6 +221,7 @@ impl VersionIndex {
         Self {
             max_idx,
             spans_by_key: closed,
+            function_change_starts,
         }
     }
 
@@ -480,12 +491,29 @@ pub fn solve_linearizability(
             }
 
             if op.outcome == ClientOutcome::Unknown {
+                let cmd_upper = cmd_to_upper(op.cmd.as_bytes()).unwrap_or_default();
                 if let Some((u_idx, eu_id)) = wire_match {
                     let eu = &timeline.units[u_idx];
                     matched_units.insert(eu_id.clone());
                     sol.matched_eu_by_attempt
                         .insert((op.op_id, op.attempt), eu_id.clone());
                     sol.matched_eu_by_op.insert(op.op_id, eu_id.clone());
+                    if matches!(cmd_upper.as_str(), "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO") {
+                        sol.violations.push(LinearizabilityViolation {
+                            invariant: "Linearizable",
+                            node_id: Some(node_id.clone()),
+                            op_id: Some(op.op_id),
+                            eu_id: Some(eu_id.clone()),
+                            message: format!(
+                                "read-only script op_id={} ({cmd_upper}) unexpectedly emitted client mutation EU",
+                                op.op_id
+                            ),
+                            evidence: serde_json::json!({
+                                "cmd": cmd_upper,
+                                "eu_id": eu_id,
+                            }),
+                        });
+                    }
                     if eu.t_us < op.invoke_us {
                         sol.violations.push(LinearizabilityViolation {
                             invariant: "Linearizable",
@@ -501,6 +529,45 @@ pub fn solve_linearizability(
                                 "eu_t_us": eu.t_us,
                             }),
                         });
+                    }
+                } else if matches!(cmd_upper.as_str(), "FCALL" | "FCALL_RO") {
+                    // Verify that `-ERR Function not found` only occurs when the required Valkey
+                    // Function library was plausibly absent during `[invoke_us, complete_us]`.
+                    if let (Some(comp_us), Some(RespValue::Error { code, val })) =
+                        (op.complete_us, &op.reply)
+                    {
+                        if code.eq_ignore_ascii_case("ERR")
+                            && val.to_lossy_string().contains("Function not found")
+                        {
+                            if let Some(lib) = identify_catalog_script(&cmd_upper, &op.args)
+                                .and_then(CatalogScript::required_library)
+                            {
+                                if !function_lib_plausibly_absent_during(
+                                    timeline,
+                                    lib,
+                                    op.invoke_us,
+                                    comp_us,
+                                ) {
+                                    sol.violations.push(LinearizabilityViolation {
+                                        invariant: "Linearizable",
+                                        node_id: Some(node_id.clone()),
+                                        op_id: Some(op.op_id),
+                                        eu_id: None,
+                                        message: format!(
+                                            "{cmd_upper} op_id={} returned Function not found while library `{lib}` was loaded throughout [{}, {}]us",
+                                            op.op_id, op.invoke_us, comp_us
+                                        ),
+                                        evidence: serde_json::json!({
+                                            "cmd": cmd_upper,
+                                            "library": lib,
+                                            "invoke_us": op.invoke_us,
+                                            "complete_us": comp_us,
+                                            "reply": op.reply,
+                                        }),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
                 continue;
@@ -562,6 +629,125 @@ pub fn solve_linearizability(
                 continue;
             }
 
+            // Valkey Functions management commands (`FUNCTION LOAD/DELETE/FLUSH` mutate `KvState.functions`).
+            if cmd_upper == "FUNCTION" {
+                if is_mutating_function_subcmd(&op.args) {
+                    match wire_match {
+                        Some((u_idx, eu_id)) => {
+                            let eu = &timeline.units[u_idx];
+                            matched_units.insert(eu_id.clone());
+                            sol.matched_eu_by_attempt
+                                .insert((op.op_id, op.attempt), eu_id.clone());
+                            sol.matched_eu_by_op.insert(op.op_id, eu_id.clone());
+                            check_time_bounds(op, eu, comp_us, node_id, &mut sol.violations);
+                            if let Some(reply) = &op.reply {
+                                if let ReplyMatch::Mismatch(reason) = check_function_write_reply(
+                                    &timeline.states[eu.timeline_idx - 1],
+                                    &op.args,
+                                    reply,
+                                ) {
+                                    sol.violations.push(LinearizabilityViolation {
+                                        invariant: "Linearizable",
+                                        node_id: Some(node_id.clone()),
+                                        op_id: Some(op.op_id),
+                                        eu_id: Some(eu_id.clone()),
+                                        message: format!(
+                                            "FUNCTION op_id={} reply mismatch: {reason}",
+                                            op.op_id
+                                        ),
+                                        evidence: serde_json::json!({
+                                            "args": op.args,
+                                            "reply": reply,
+                                            "reason": reason,
+                                        }),
+                                    });
+                                }
+                            }
+                            pinned_by_node
+                                .entry(node_id.clone())
+                                .or_default()
+                                .push(PinnedOp {
+                                    op_id: op.op_id,
+                                    attempt: op.attempt,
+                                    invoke_us: op.invoke_us,
+                                    complete_us: comp_us,
+                                    timeline_idx: eu.timeline_idx,
+                                    eu_id,
+                                    observed_pre_keys: Vec::new(),
+                                });
+                            sol.lin_point_by_attempt
+                                .insert((op.op_id, op.attempt), eu.timeline_idx);
+                        }
+                        None => {
+                            if op
+                                .reply
+                                .as_ref()
+                                .is_some_and(|r| matches!(r, RespValue::Error { .. }))
+                            {
+                                unpinned_ok_by_node
+                                    .entry(node_id.clone())
+                                    .or_default()
+                                    .push(op);
+                            } else {
+                                sol.violations.push(LinearizabilityViolation {
+                                    invariant: "Linearizable",
+                                    node_id: Some(node_id.clone()),
+                                    op_id: Some(op.op_id),
+                                    eu_id: None,
+                                    message: format!(
+                                        "acked mutating FUNCTION op_id={} missing from node_trace",
+                                        op.op_id
+                                    ),
+                                    evidence: serde_json::json!({
+                                        "args": op.args,
+                                        "reply": op.reply,
+                                        "conn_id": op.conn_id,
+                                        "wire_seq": op.wire_seq,
+                                    }),
+                                });
+                            }
+                        }
+                    }
+                } else if let Some((u_idx, eu_id)) = wire_match {
+                    let eu = &timeline.units[u_idx];
+                    matched_units.insert(eu_id.clone());
+                    sol.matched_eu_by_attempt
+                        .insert((op.op_id, op.attempt), eu_id.clone());
+                    sol.matched_eu_by_op.insert(op.op_id, eu_id.clone());
+                    check_time_bounds(op, eu, comp_us, node_id, &mut sol.violations);
+                }
+                continue;
+            }
+
+            // `SCRIPT LOAD`/`FLUSH` do not propagate to AOF/repl; still verify their replies.
+            if cmd_upper == "SCRIPT" {
+                if let Some((u_idx, eu_id)) = wire_match {
+                    let eu = &timeline.units[u_idx];
+                    matched_units.insert(eu_id.clone());
+                    sol.matched_eu_by_attempt
+                        .insert((op.op_id, op.attempt), eu_id.clone());
+                    sol.matched_eu_by_op.insert(op.op_id, eu_id.clone());
+                    check_time_bounds(op, eu, comp_us, node_id, &mut sol.violations);
+                }
+                if let Some(reply) = &op.reply {
+                    if let ReplyMatch::Mismatch(reason) = check_script_cmd_reply(&op.args, reply) {
+                        sol.violations.push(LinearizabilityViolation {
+                            invariant: "Linearizable",
+                            node_id: Some(node_id.clone()),
+                            op_id: Some(op.op_id),
+                            eu_id: None,
+                            message: format!("SCRIPT op_id={} reply mismatch: {reason}", op.op_id),
+                            evidence: serde_json::json!({
+                                "args": op.args,
+                                "reply": reply,
+                                "reason": reason,
+                            }),
+                        });
+                    }
+                }
+                continue;
+            }
+
             // Skip non-KV control/admin commands from KV verification, but still record any
             // wire match (e.g., PUBLISH propagated to replicas) so reverse matching stays exact.
             if is_control_or_admin_cmd(&cmd_upper) {
@@ -576,29 +762,75 @@ pub fn solve_linearizability(
                 continue;
             }
 
-            // Script commands (EVAL/EVALSHA/FCALL): pin if mutated, otherwise skip arbitrary reply check.
+            // Script & Valkey Function execution (`EVAL*`/`FCALL*`): verify catalog write replies
+            // when pinned to an EU, and route `_RO` / catalog no-op replies into Phase B.
             if is_script_cmd(&cmd_upper) {
-                if let Some((u_idx, eu_id)) = wire_match {
-                    let eu = &timeline.units[u_idx];
-                    matched_units.insert(eu_id.clone());
-                    sol.matched_eu_by_attempt
-                        .insert((op.op_id, op.attempt), eu_id.clone());
-                    sol.matched_eu_by_op.insert(op.op_id, eu_id.clone());
-                    check_time_bounds(op, eu, comp_us, node_id, &mut sol.violations);
-                    pinned_by_node
-                        .entry(node_id.clone())
-                        .or_default()
-                        .push(PinnedOp {
-                            op_id: op.op_id,
-                            attempt: op.attempt,
-                            invoke_us: op.invoke_us,
-                            complete_us: comp_us,
-                            timeline_idx: eu.timeline_idx,
-                            eu_id,
-                            observed_pre_keys: Vec::new(),
-                        });
-                    sol.lin_point_by_attempt
-                        .insert((op.op_id, op.attempt), eu.timeline_idx);
+                match wire_match {
+                    Some((u_idx, eu_id)) => {
+                        let eu = &timeline.units[u_idx];
+                        matched_units.insert(eu_id.clone());
+                        sol.matched_eu_by_attempt
+                            .insert((op.op_id, op.attempt), eu_id.clone());
+                        sol.matched_eu_by_op.insert(op.op_id, eu_id.clone());
+                        check_time_bounds(op, eu, comp_us, node_id, &mut sol.violations);
+                        let wall_range = clock.wall_clock_range_ms(node_id, op.invoke_us, comp_us);
+                        let observed_pre_keys = if let Some(reply) = &op.reply {
+                            let (m, obs) = check_mutating_script_reply(
+                                &timeline.states[eu.timeline_idx - 1],
+                                &timeline.states[eu.timeline_idx],
+                                op.db,
+                                &cmd_upper,
+                                &op.args,
+                                reply,
+                                wall_range,
+                            );
+                            if let ReplyMatch::Mismatch(reason) = m {
+                                sol.violations.push(LinearizabilityViolation {
+                                    invariant: "Linearizable",
+                                    node_id: Some(node_id.clone()),
+                                    op_id: Some(op.op_id),
+                                    eu_id: Some(eu_id.clone()),
+                                    message: format!(
+                                        "{cmd_upper} op_id={} reply mismatch against EU state: {reason}",
+                                        op.op_id
+                                    ),
+                                    evidence: serde_json::json!({
+                                        "cmd": cmd_upper,
+                                        "args": op.args,
+                                        "reply": reply,
+                                        "reason": reason,
+                                    }),
+                                });
+                            }
+                            obs
+                        } else {
+                            Vec::new()
+                        };
+                        pinned_by_node
+                            .entry(node_id.clone())
+                            .or_default()
+                            .push(PinnedOp {
+                                op_id: op.op_id,
+                                attempt: op.attempt,
+                                invoke_us: op.invoke_us,
+                                complete_us: comp_us,
+                                timeline_idx: eu.timeline_idx,
+                                eu_id,
+                                observed_pre_keys,
+                            });
+                        sol.lin_point_by_attempt
+                            .insert((op.op_id, op.attempt), eu.timeline_idx);
+                    }
+                    None => {
+                        if matches!(cmd_upper.as_str(), "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO")
+                            || identify_catalog_script(&cmd_upper, &op.args).is_some()
+                        {
+                            unpinned_ok_by_node
+                                .entry(node_id.clone())
+                                .or_default()
+                                .push(op);
+                        }
+                    }
                 }
                 continue;
             }
@@ -1785,14 +2017,24 @@ fn compute_single_cmd_intervals(
         }
     };
 
+    let depends_on_functions = matches!(cmd_upper, "FCALL" | "FCALL_RO" | "FUNCTION");
+
     match extract_op_keys(cmd_upper.as_bytes(), args) {
         KeyAccess::ReadKeys(keys) | KeyAccess::WriteKeys(keys) if keys.len() == 1 => {
             let k = &keys[0];
-            let iv = eval_single_key_intervals(db, k, timeline, vindex, matches_state);
+            let iv = if depends_on_functions {
+                eval_intervals_with_fn_changes(db, &keys, timeline, vindex, matches_state)
+            } else {
+                eval_single_key_intervals(db, k, timeline, vindex, matches_state)
+            };
             (iv, vec![(db, k.clone())])
         }
         KeyAccess::ReadKeys(keys) | KeyAccess::WriteKeys(keys) if keys.len() > 1 => {
-            let iv = eval_multi_key_intervals(db, &keys, timeline, vindex, matches_state);
+            let iv = if depends_on_functions {
+                eval_intervals_with_fn_changes(db, &keys, timeline, vindex, matches_state)
+            } else {
+                eval_multi_key_intervals(db, &keys, timeline, vindex, matches_state)
+            };
             let obs = keys.into_iter().map(|k| (db, k)).collect();
             (iv, obs)
         }
@@ -1820,13 +2062,109 @@ fn compute_single_cmd_intervals(
             (coalesce_intervals(raw), obs)
         }
         KeyAccess::Keyless | KeyAccess::ReadKeys(_) | KeyAccess::WriteKeys(_) => {
-            if matches_state(&timeline.states[0]) {
+            if depends_on_functions {
+                let iv = eval_intervals_with_fn_changes(db, &[], timeline, vindex, matches_state);
+                (iv, Vec::new())
+            } else if matches_state(&timeline.states[0]) {
                 (vec![(0, vindex.max_idx)], Vec::new())
             } else {
                 (Vec::new(), Vec::new())
             }
         }
     }
+}
+
+fn eval_intervals_with_fn_changes<F>(
+    db: DbId,
+    keys: &[Vec<u8>],
+    timeline: &NodeTimeline,
+    vindex: &VersionIndex,
+    mut pred: F,
+) -> Intervals
+where
+    F: FnMut(&KvState) -> bool,
+{
+    let mut starts: BTreeSet<usize> = BTreeSet::new();
+    starts.insert(0);
+    for &fs in &vindex.function_change_starts {
+        starts.insert(fs);
+    }
+    for k in keys {
+        if let Some(spans) = vindex.spans_for(db, k) {
+            for sp in spans {
+                starts.insert(sp.start_idx);
+            }
+        }
+    }
+    let bp: Vec<usize> = starts.into_iter().collect();
+    let mut raw = Vec::new();
+    for (i, &a) in bp.iter().enumerate() {
+        let b = bp
+            .get(i + 1)
+            .map_or(vindex.max_idx, |&next| next.saturating_sub(1));
+        if a <= b && pred(&timeline.states[a]) {
+            raw.push((a, b));
+        }
+    }
+    coalesce_intervals(raw)
+}
+
+/// Returns `true` if `lib` was absent from `timeline.states[s].functions()` for at least one
+/// state `s` in the active boot whose lifetime overlaps `[invoke_us, complete_us]`.
+fn function_lib_plausibly_absent_during(
+    timeline: &NodeTimeline,
+    lib: &str,
+    invoke_us: u64,
+    complete_us: u64,
+) -> bool {
+    let Some(boot) = timeline.boots.iter().rev().find(|b| b.t_us <= complete_us) else {
+        return true;
+    };
+    let Some(&boot_start_idx) = timeline.boot_start_state_idx.get(&boot.boot_id) else {
+        return true;
+    };
+    let boot_end_idx = timeline
+        .boots
+        .iter()
+        .find(|b| b.boot_id > boot.boot_id)
+        .and_then(|next_b| timeline.boot_start_state_idx.get(&next_b.boot_id).copied())
+        .map(|next_idx| next_idx.saturating_sub(1))
+        .unwrap_or_else(|| timeline.states.len().saturating_sub(1));
+
+    let mut state_start_t: BTreeMap<usize, u64> = BTreeMap::new();
+    state_start_t.insert(boot_start_idx, boot.t_us);
+    for eu in &timeline.units {
+        if eu.id.boot_id == boot.boot_id {
+            state_start_t.insert(eu.timeline_idx, eu.t_us);
+        }
+    }
+    for rs in &timeline.repl_syncs {
+        if rs.boot_id == boot.boot_id && rs.full_sync {
+            if let Some(&s_idx) = timeline.full_sync_state_indices.get(&(rs.boot_id, rs.seq)) {
+                state_start_t.insert(s_idx, rs.t_us);
+            }
+        }
+    }
+
+    let mut cur_t = boot.t_us;
+    let mut times: Vec<(usize, u64)> = Vec::new();
+    for s in boot_start_idx..=boot_end_idx {
+        if let Some(&t) = state_start_t.get(&s) {
+            cur_t = cur_t.max(t);
+        }
+        times.push((s, cur_t));
+    }
+    for i in 0..times.len() {
+        let (s, start_t) = times[i];
+        let end_t = times.get(i + 1).map_or(u64::MAX, |&(_, nt)| nt);
+        if start_t <= complete_us
+            && end_t >= invoke_us
+            && !timeline.states[s].functions().contains_key(lib)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn eval_single_key_intervals<F>(
@@ -2682,8 +3020,6 @@ fn is_control_or_admin_cmd(cmd_upper: &str) -> bool {
             | "READONLY"
             | "READWRITE"
             | "ASKING"
-            | "SCRIPT"
-            | "FUNCTION"
             | "WATCH"
             | "UNWATCH"
             | "DISCARD"
@@ -2717,6 +3053,14 @@ fn is_pure_read_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
     }
     if cmd_upper == "HGETEX" {
         return hgetex_is_pure_read(args);
+    }
+    if matches!(cmd_upper, "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO") {
+        return true;
+    }
+    if is_script_cmd(cmd_upper)
+        && identify_catalog_script(cmd_upper, args).is_some_and(CatalogScript::is_read_only)
+    {
+        return true;
     }
     matches!(
         cmd_upper,

@@ -406,4 +406,65 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn compute_cmd_slot_covers_lua_scripts_and_valkey_functions() {
+        let tag = HashTagTable::global().tag_for_slot(255);
+        let k1 = format!("{{{tag}}}:s:0");
+        let k2 = format!("{{{tag}}}:h:0");
+        let k3 = format!("{{{tag}}}:l:0");
+        let other = format!("{{{}}}:s:1", HashTagTable::global().tag_for_slot(256));
+        let sha = "e7734d67e2c36722ea2f59b9e0a7880a7cad3cb4";
+
+        // Same-slot script & function invocations return the uniform slot.
+        for argv in [
+            vec!["EVAL", "return 1", "1", &k1, "arg1"],
+            vec!["EVALSHA", sha, "2", &k1, &k2],
+            vec!["EVAL_RO", "return 1", "2", &k1, &k2],
+            vec!["EVALSHA_RO", sha, "2", &k1, &k2],
+            vec![
+                "FCALL",
+                "dst_multi_rmw",
+                "3",
+                &k1,
+                &k2,
+                &k3,
+                "v1",
+                "f0",
+                "v2",
+            ],
+            vec!["FCALL_RO", "dst_ro_get2", "2", &k1, &k2],
+        ] {
+            assert_eq!(
+                compute_cmd_slot(&bs(&argv)),
+                Some(255),
+                "expected slot 255 for {argv:?}"
+            );
+        }
+
+        // Cross-slot, zero-key, truncated, and keyless management commands return None.
+        for argv in [
+            vec!["EVALSHA", sha, "2", &k1, &other],
+            vec!["EVALSHA_RO", sha, "2", &k1, &other],
+            vec!["FCALL", "dst_partial_err", "2", &k1, &other, "v1"],
+            vec!["FCALL_RO", "dst_ro_get2", "2", &k1, &other],
+            vec!["FCALL", "dst_get_set", "0"],
+            vec!["FCALL", "dst_get_set", "2", &k1],
+            vec!["FUNCTION", "LOAD", "REPLACE", "#!lua name=dstlib\n"],
+            vec!["FUNCTION", "DELETE", "dsttmp"],
+            vec!["FUNCTION", "FLUSH", "SYNC"],
+            vec!["FUNCTION", "FLUSH", "ASYNC"],
+            vec!["FUNCTION", "LIST", "WITHCODE"],
+            vec!["SCRIPT", "LOAD", "return 1"],
+            vec!["SCRIPT", "FLUSH"],
+            vec!["SCRIPT", "FLUSH", "SYNC"],
+            vec!["SCRIPT", "EXISTS", sha],
+        ] {
+            assert_eq!(
+                compute_cmd_slot(&bs(&argv)),
+                None,
+                "expected None for {argv:?}"
+            );
+        }
+    }
 }

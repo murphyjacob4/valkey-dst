@@ -36,6 +36,18 @@ type TrackingCursor = BTreeMap<Vec<u8>, usize>;
 /// Per-observer active `WATCH` state tracked by `client_addr`: `(boot_id, watch_recv_us, keys)`.
 type MonitorWatchMap = BTreeMap<String, (Option<u32>, u64, Vec<Vec<u8>>)>;
 
+/// Active outer `EVAL*`/`FCALL*` execution tracked per `(node_id, observer_id)` so immediately
+/// following `[db lua]` `MONITOR` frames emitted by inner `server.call()` calls are corroborated
+/// 1-to-1 against the outer script's client op and `ExecutionUnit`.
+struct ActiveLuaMonitorCtx {
+    boot_id: Option<u32>,
+    outer_op_id: u64,
+    outer_outcome: ClientOutcome,
+    outer_is_catalog: bool,
+    outer_eu_id: Option<ExecutionUnitId>,
+    used_sub_indices: BTreeSet<usize>,
+}
+
 /// Bookkeeping / administrative commands logged by `MONITOR` that do not touch keyspace state.
 const IGNORED_MONITOR_CMDS: &[&str] = &[
     "ACL",
@@ -204,6 +216,8 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
         let mut tr_cursor: TrackingCursor = BTreeMap::new();
         // `client_addr -> (boot_id, watch_recv_us, watched_keys)` for MONITOR WATCH/EXEC tracking.
         let mut monitor_watches: MonitorWatchMap = BTreeMap::new();
+        // Active outer `EVAL*`/`FCALL*` context for immediately following `[db lua]` MONITOR frames.
+        let mut active_lua_ctx: Option<ActiveLuaMonitorCtx> = None;
 
         for (rec_idx, se) in records.iter().enumerate() {
             match &se.kind {
@@ -241,6 +255,7 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                         &mut used_op_slots,
                         &mut used_unattributed_subs,
                         &mut monitor_watches,
+                        &mut active_lua_ctx,
                         out,
                     );
                 }
@@ -294,6 +309,7 @@ fn check_monitor_frame(
     used_op_slots: &mut BTreeSet<(usize, Option<usize>)>,
     used_unattributed_subs: &mut BTreeSet<(ExecutionUnitId, usize)>,
     monitor_watches: &mut MonitorWatchMap,
+    active_lua_ctx: &mut Option<ActiveLuaMonitorCtx>,
     out: &mut ViolationSink,
 ) {
     let Some(cmd_raw) = argv.first() else {
@@ -321,6 +337,26 @@ fn check_monitor_frame(
     let cmd_upper = cmd_raw.to_lossy_string().to_ascii_uppercase();
     let active_boot_info = timeline.and_then(|tl| active_boot_at(tl, se.recv_us));
     let active_boot_id = active_boot_info.map(|(bid, _)| bid);
+
+    // Inner `server.call()` commands from Lua scripts / Valkey Functions appear with
+    // `client_addr == "lua"` immediately following their outer `EVAL*`/`FCALL*` frame.
+    if client_addr == "lua" {
+        check_lua_monitor_frame(
+            node_id,
+            observer_id,
+            se,
+            db,
+            &cmd_upper,
+            argv,
+            active_boot_id,
+            timeline,
+            active_lua_ctx,
+            out,
+        );
+        return;
+    }
+    *active_lua_ctx = None;
+
     if cmd_upper == "WATCH" && argv.len() >= 2 && !client_addr.is_empty() {
         let keys: Vec<Vec<u8>> = argv[1..].iter().map(|k| k.as_bytes().to_vec()).collect();
         let entry = monitor_watches
@@ -375,6 +411,7 @@ fn check_monitor_frame(
             }
             if argv_matches_cmd_args(argv, &op.cmd, &op.args) {
                 used_op_slots.insert((op_idx, None));
+                maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, op, None);
                 return;
             }
         }
@@ -392,6 +429,13 @@ fn check_monitor_frame(
         used_op_slots,
     ) {
         used_op_slots.insert((op_idx, sub_slot));
+        maybe_arm_lua_ctx(
+            active_lua_ctx,
+            active_boot_id,
+            &cmd_upper,
+            op,
+            Some(eu_id.clone()),
+        );
         if let Some(tl) = timeline {
             if let Some(eu) = tl.unit(&eu_id) {
                 check_monitor_eu_survived(
@@ -483,6 +527,7 @@ fn check_monitor_frame(
         // Pure read commands (including arbitrary-arity MGET, GET, HGET, LRANGE, PTTL, etc.).
         if is_pure_read_command(&cmd_upper, &argv[1..]) {
             used_op_slots.insert((op_idx, sub_slot));
+            maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, op, None);
             return;
         }
 
@@ -491,6 +536,18 @@ fn check_monitor_frame(
         if op.outcome == ClientOutcome::Ok && is_valid_non_mutating_ok_op(op, &cmd_upper, sub_slot)
         {
             used_op_slots.insert((op_idx, sub_slot));
+            maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, op, None);
+            return;
+        }
+
+        // `Unknown` script/function (`EVAL*`/`FCALL*`) that errored before mutating (e.g.
+        // `-ERR Function not found`, `-WRONGTYPE`, `-OOM`) or disconnected before reply.
+        if op.outcome == ClientOutcome::Unknown
+            && sub_slot.is_none()
+            && is_script_monitor_cmd(&cmd_upper)
+        {
+            used_op_slots.insert((op_idx, sub_slot));
+            maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, op, None);
             return;
         }
 
@@ -556,11 +613,27 @@ fn check_monitor_frame(
         // Finding #4: Valkey feeds `EXEC` to `MONITOR` (`src/multi.c:194`, `src/server.c:call`)
         // before aborting with `-EXECABORT` or `WATCH` dirty-CAS `Nil`, both of which
         // `sim_client` classifies as `Failed`.
+        // Similarly, `evalCommand`/`evalShaCommand`/`fcallCommandGeneric` (`src/eval.c:698,712`,
+        // `src/functions.c:661`) feed `EVAL*`/`FCALL*` to `MONITOR` *before* checking `-NOSCRIPT`
+        // or running `scriptPrepareForRun()` (`-READONLY`, `-MISCONF`, `-NOREPLICAS`, `-OOM`, etc.).
         if cmd_upper == "EXEC"
             && sub_slot.is_none()
             && (is_execabort_error(failed_op) || is_watch_aborted_error(failed_op))
         {
             used_op_slots.insert((op_idx, sub_slot));
+            return;
+        }
+        if is_script_monitor_cmd(&cmd_upper)
+            && sub_slot.is_none()
+            && is_script_preexec_monitor_error(failed_op)
+        {
+            used_op_slots.insert((op_idx, sub_slot));
+            // Compat-mode `EVAL`/`EVALSHA` (no `#!lua` flags) can execute read-only inner
+            // `server.call()` commands (e.g. `GET` in `eval_cas`) before a subsequent inner write
+            // is rejected by `processCommand` (e.g. `-NOREPLICAS`/`-OOM`/`-READONLY`). Arm
+            // `active_lua_ctx` with `outer_eu_id: None` so inner pure reads are corroborated while
+            // any mutating `[lua]` command remains strictly rejected.
+            maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, failed_op, None);
             return;
         }
         used_op_slots.insert((op_idx, sub_slot));
@@ -641,6 +714,193 @@ fn check_monitor_frame(
             "argv": argv,
         }),
     });
+}
+
+fn is_script_monitor_cmd(cmd_upper: &str) -> bool {
+    matches!(
+        cmd_upper,
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
+    )
+}
+
+fn is_script_preexec_monitor_error(op: &ClientHistoryRecord) -> bool {
+    let code_ok = |c: &str| {
+        matches!(
+            c,
+            "NOSCRIPT"
+                | "READONLY"
+                | "MISCONF"
+                | "NOREPLICAS"
+                | "OOM"
+                | "MASTERDOWN"
+                | "BUSY"
+                | "ERR"
+                | "CLUSTERDOWN"
+                | "TRYAGAIN"
+                | "CROSSSLOT"
+        )
+    };
+    if let Some(RespValue::Error { code, .. }) = &op.reply {
+        if code_ok(&code.to_ascii_uppercase()) {
+            return true;
+        }
+    }
+    if let Some(err) = &op.error {
+        if let Some(rest) = err.strip_prefix("preexec:") {
+            if code_ok(&rest.to_ascii_uppercase()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn maybe_arm_lua_ctx(
+    active_lua_ctx: &mut Option<ActiveLuaMonitorCtx>,
+    boot_id: Option<u32>,
+    cmd_upper: &str,
+    op: &ClientHistoryRecord,
+    eu_id: Option<ExecutionUnitId>,
+) {
+    if is_script_monitor_cmd(cmd_upper) {
+        *active_lua_ctx = Some(ActiveLuaMonitorCtx {
+            boot_id,
+            outer_op_id: op.op_id,
+            outer_outcome: op.outcome,
+            outer_is_catalog: crate::kv_model::script::identify_catalog_script(cmd_upper, &op.args)
+                .is_some(),
+            outer_eu_id: eu_id,
+            used_sub_indices: BTreeSet::new(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_lua_monitor_frame(
+    node_id: &str,
+    observer_id: &str,
+    se: &SideEffectRecord,
+    db: DbId,
+    cmd_upper: &str,
+    argv: &[ByteStr],
+    active_boot_id: Option<u32>,
+    timeline: Option<&NodeTimeline>,
+    active_lua_ctx: &mut Option<ActiveLuaMonitorCtx>,
+    out: &mut ViolationSink,
+) {
+    let Some(lua_ctx) = active_lua_ctx
+        .as_mut()
+        .filter(|c| c.boot_id == active_boot_id)
+    else {
+        out.emit(Violation {
+            invariant: "NoLostVisibility",
+            category: InvariantCategory::Safety,
+            message: format!(
+                "MONITOR observer `{observer_id}` seq={} observed phantom [lua] command `{cmd_upper}` on db={db} without an active outer script",
+                se.seq
+            ),
+            node_id: Some(node_id.to_owned()),
+            op_id: None,
+            eu_id: None,
+            evidence: serde_json::json!({
+                "seq": se.seq,
+                "observer_id": observer_id,
+                "recv_us": se.recv_us,
+                "db": db,
+                "argv": argv,
+            }),
+        });
+        return;
+    };
+
+    if IGNORED_MONITOR_CMDS.binary_search(&cmd_upper).is_ok()
+        || is_pure_read_command(cmd_upper, &argv[1..])
+    {
+        return;
+    }
+
+    if let (Some(tl), Some(ref eu_id)) = (timeline, &lua_ctx.outer_eu_id) {
+        if let Some(eu) = tl.unit(eu_id) {
+            if let Some((sub_idx, _)) = eu.records.iter().enumerate().find(|(idx, sub)| {
+                !lua_ctx.used_sub_indices.contains(idx)
+                    && sub.db == db
+                    && (argv_eq(&sub.argv, argv) || lua_rewritten_argv_matches(argv, &sub.argv))
+            }) {
+                lua_ctx.used_sub_indices.insert(sub_idx);
+                check_monitor_eu_survived(
+                    node_id,
+                    observer_id,
+                    se,
+                    argv,
+                    Some(lua_ctx.outer_op_id),
+                    tl,
+                    eu,
+                    out,
+                );
+                return;
+            }
+        }
+    }
+
+    if lua_ctx.outer_outcome == ClientOutcome::Unknown
+        || (lua_ctx.outer_outcome == ClientOutcome::Ok && !lua_ctx.outer_is_catalog)
+    {
+        return;
+    }
+
+    out.emit(Violation {
+        invariant: "NoLostVisibility",
+        category: InvariantCategory::Safety,
+        message: format!(
+            "MONITOR observer `{observer_id}` seq={} observed uncommitted [lua] mutating command `{cmd_upper}` inside Ok catalog script op_id={}",
+            se.seq, lua_ctx.outer_op_id
+        ),
+        node_id: Some(node_id.to_owned()),
+        op_id: Some(lua_ctx.outer_op_id),
+        eu_id: lua_ctx.outer_eu_id.clone(),
+        evidence: serde_json::json!({
+            "seq": se.seq,
+            "observer_id": observer_id,
+            "recv_us": se.recv_us,
+            "db": db,
+            "argv": argv,
+            "outer_op_id": lua_ctx.outer_op_id,
+        }),
+    });
+}
+
+/// Matches relative-TTL commands logged by `[lua]` MONITOR against their propagated absolute-TTL
+/// argv in `ExecutionUnit.records` (e.g. `SET k v EX 5` -> `SET k v PXAT ...`, `EXPIRE` -> `PEXPIREAT`).
+fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool {
+    let (Some(m_cmd), Some(e_cmd)) = (
+        mon_argv.first().and_then(ByteStr::as_str),
+        eu_argv.first().and_then(ByteStr::as_str),
+    ) else {
+        return false;
+    };
+    let same_key = mon_argv.get(1).is_some() && mon_argv.get(1) == eu_argv.get(1);
+    if !same_key {
+        return false;
+    }
+    if (m_cmd.eq_ignore_ascii_case("EXPIRE")
+        || m_cmd.eq_ignore_ascii_case("PEXPIRE")
+        || m_cmd.eq_ignore_ascii_case("EXPIREAT"))
+        && e_cmd.eq_ignore_ascii_case("PEXPIREAT")
+    {
+        return true;
+    }
+    if (m_cmd.eq_ignore_ascii_case("HEXPIRE")
+        || m_cmd.eq_ignore_ascii_case("HPEXPIRE")
+        || m_cmd.eq_ignore_ascii_case("HEXPIREAT"))
+        && e_cmd.eq_ignore_ascii_case("HPEXPIREAT")
+    {
+        return true;
+    }
+    (m_cmd.eq_ignore_ascii_case("SET")
+        || m_cmd.eq_ignore_ascii_case("SETEX")
+        || m_cmd.eq_ignore_ascii_case("PSETEX"))
+        && e_cmd.eq_ignore_ascii_case("SET")
+        && mon_argv.get(2) == eu_argv.get(2)
 }
 
 fn active_boot_at(timeline: &NodeTimeline, t_us: u64) -> Option<(u32, u64)> {
@@ -1393,6 +1653,10 @@ fn is_pure_read_command(cmd_upper: &str, args: &[ByteStr]) -> bool {
         | "EVALSHA_RO" | "FCALL_RO" => true,
         "GETEX" => args.len() == 1,
         "HGETEX" => hgetex_is_pure_read(args),
+        "EVAL" | "EVALSHA" | "FCALL" => {
+            crate::kv_model::script::identify_catalog_script(cmd_upper, args)
+                .is_some_and(crate::kv_model::script::CatalogScript::is_read_only)
+        }
         // `XREADGROUP` with non-`>` IDs reads PEL without mutating state.
         "XREADGROUP" => !args.iter().any(|a| a.as_bytes() == b">"),
         _ => false,
@@ -1510,12 +1774,15 @@ fn is_plausible_unknown_noop_write(
     cmd_upper: &str,
     recv_us: u64,
 ) -> bool {
-    // Only conditionally-noop single commands can legitimately execute with 0 mutations.
+    // Conditionally-noop single writes and state-justified semantic rejections (`-WRONGTYPE`,
+    // `-ERR`, e.g. `HSET`/`HINCRBY` on a key holding a `String`, or `INCR`/`HINCRBY` on a
+    // non-integer value) can legitimately feed `MONITOR` and execute with 0 mutations when the
+    // client abruptly disconnects before reading the reply (`outcome == Unknown`).
     let is_hash_array_noop_cmd = matches!(
         cmd_upper,
         "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HGETDEL" | "HGETEX"
     );
-    let candidate_replies: Vec<RespValue> = if is_hash_array_noop_cmd {
+    let mut candidate_replies: Vec<RespValue> = if is_hash_array_noop_cmd {
         Vec::new()
     } else {
         match cmd_upper {
@@ -1532,22 +1799,10 @@ fn is_plausible_unknown_noop_write(
                 }
                 v
             }
-            "RENAME" => vec![
-                RespValue::Status {
-                    val: ByteStr::from("OK"),
-                },
-                RespValue::Error {
-                    code: "ERR".to_owned(),
-                    val: ByteStr::from("ERR"),
-                },
-            ],
-            "RENAMENX" => vec![
-                RespValue::Int { val: 0 },
-                RespValue::Error {
-                    code: "ERR".to_owned(),
-                    val: ByteStr::from("ERR"),
-                },
-            ],
+            "RENAME" => vec![RespValue::Status {
+                val: ByteStr::from("OK"),
+            }],
+            "RENAMENX" => vec![RespValue::Int { val: 0 }],
             "SET" | "GETDEL" | "GETEX" | "LPOP" | "RPOP" | "LMOVE" | "RPOPLPUSH" | "SPOP" => {
                 vec![RespValue::Nil]
             }
@@ -1572,15 +1827,19 @@ fn is_plausible_unknown_noop_write(
                     code: "NOGROUP".to_owned(),
                     val: ByteStr::from("NOGROUP"),
                 },
-                RespValue::Error {
-                    code: "ERR".to_owned(),
-                    val: ByteStr::from("ERR"),
-                },
             ],
             "ZPOPMIN" | "ZPOPMAX" => vec![RespValue::Array { elements: vec![] }],
-            _ => return false,
+            _ => Vec::new(),
         }
     };
+    candidate_replies.push(RespValue::Error {
+        code: "WRONGTYPE".to_owned(),
+        val: ByteStr::from("WRONGTYPE"),
+    });
+    candidate_replies.push(RespValue::Error {
+        code: "ERR".to_owned(),
+        val: ByteStr::from("ERR"),
+    });
 
     let wall_range = ctx
         .clock
