@@ -728,12 +728,32 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                 mode,
                 arm_interval_ms,
                 probe_keyspaces,
+                prefixes,
+                optin,
                 ..
             } => {
                 if *mode == ClientTrackingMode::Off {
                     return err(
                         ValidationErrorKind::InvalidObserverConfig,
                         format!("tracking_probe observer `{oid}` mode cannot be off"),
+                    );
+                }
+                if *optin && *mode != ClientTrackingMode::Standard {
+                    return err(
+                        ValidationErrorKind::InvalidObserverConfig,
+                        format!("tracking_probe observer `{oid}` optin requires standard mode"),
+                    );
+                }
+                if !prefixes.is_empty() && *mode != ClientTrackingMode::Bcast {
+                    return err(
+                        ValidationErrorKind::InvalidObserverConfig,
+                        format!("tracking_probe observer `{oid}` prefixes require bcast mode"),
+                    );
+                }
+                if prefixes.iter().any(String::is_empty) {
+                    return err(
+                        ValidationErrorKind::InvalidObserverConfig,
+                        format!("tracking_probe observer `{oid}` prefixes must be non-empty"),
                     );
                 }
                 if *mode == ClientTrackingMode::Standard
@@ -1022,6 +1042,14 @@ fn validate_arg_expr(
                 return err(
                     ValidationErrorKind::InvalidTemplateConfig,
                     format!("template `{tpl_id}` Field requires count >= 1"),
+                );
+            }
+        }
+        ArgExpr::Seq { prefix } => {
+            if prefix.trim().is_empty() {
+                return err(
+                    ValidationErrorKind::InvalidTemplateConfig,
+                    format!("template `{tpl_id}` Seq requires non-empty prefix"),
                 );
             }
         }

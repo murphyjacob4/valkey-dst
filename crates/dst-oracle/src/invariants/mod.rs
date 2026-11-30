@@ -19,13 +19,15 @@ pub mod process_crash;
 pub mod recovery_liveness;
 pub mod replica_lineage;
 pub mod replication_safety;
+pub mod side_effect_completeness;
 pub mod wait_durability;
 
 use crate::plugin::Invariant;
 
-/// Returns all 22 built-in invariants in deterministic order (including `ClientPauseSafety`,
-/// all 9 Cluster invariants gated automatically on `TopologyMode::Cluster`, and 2 Replication
-/// convergence/monotonicity invariants gated automatically on `TopologyMode::Replication`).
+/// Returns all 24 built-in invariants in deterministic order (including `ClientPauseSafety`,
+/// `TrackingCompleteness`, `PubSubCompleteness`, all 9 Cluster invariants gated automatically on
+/// `TopologyMode::Cluster`, and 2 Replication convergence/monotonicity invariants gated
+/// automatically on `TopologyMode::Replication`).
 pub fn stock_invariants() -> Vec<Box<dyn Invariant>> {
     vec![
         Box::new(history_integrity::HistoryIntegrity),
@@ -33,6 +35,8 @@ pub fn stock_invariants() -> Vec<Box<dyn Invariant>> {
         Box::new(process_crash::ProcessCrash),
         Box::new(acked_durable::AckedDurable),
         Box::new(no_lost_visibility::NoLostVisibility),
+        Box::new(side_effect_completeness::TrackingCompleteness),
+        Box::new(side_effect_completeness::PubSubCompleteness),
         Box::new(linearizable::Linearizable),
         Box::new(multi_atomic::MultiAtomic),
         Box::new(client_pause::ClientPauseSafety),

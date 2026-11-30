@@ -28,10 +28,13 @@ pub enum ConnState {
 }
 
 /// Handshake options applied on every new TCP incarnation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeConfig {
     pub protocol: RespProtocolVersion,
     pub tracking: ClientTrackingMode,
+    pub tracking_prefixes: Vec<String>,
+    pub tracking_noloop: bool,
+    pub tracking_optin: bool,
     pub send_readonly_on_replica: bool,
 }
 
@@ -40,6 +43,9 @@ impl Default for HandshakeConfig {
         Self {
             protocol: RespProtocolVersion::Resp2,
             tracking: ClientTrackingMode::Off,
+            tracking_prefixes: Vec::new(),
+            tracking_noloop: false,
+            tracking_optin: false,
             send_readonly_on_replica: false,
         }
     }
@@ -361,21 +367,34 @@ impl RespConn {
         match self.handshake.tracking {
             ClientTrackingMode::Off => {}
             ClientTrackingMode::Standard => {
-                let cmd = [
+                let mut cmd = vec![
                     ByteStr::from("CLIENT"),
                     ByteStr::from("TRACKING"),
                     ByteStr::from("ON"),
                 ];
+                if self.handshake.tracking_optin {
+                    cmd.push(ByteStr::from("OPTIN"));
+                }
+                if self.handshake.tracking_noloop {
+                    cmd.push(ByteStr::from("NOLOOP"));
+                }
                 self.queue_command(&cmd);
                 count += 1;
             }
             ClientTrackingMode::Bcast => {
-                let cmd = [
+                let mut cmd = vec![
                     ByteStr::from("CLIENT"),
                     ByteStr::from("TRACKING"),
                     ByteStr::from("ON"),
                     ByteStr::from("BCAST"),
                 ];
+                for pfx in &self.handshake.tracking_prefixes {
+                    cmd.push(ByteStr::from("PREFIX"));
+                    cmd.push(ByteStr::from(pfx.as_str()));
+                }
+                if self.handshake.tracking_noloop {
+                    cmd.push(ByteStr::from("NOLOOP"));
+                }
                 self.queue_command(&cmd);
                 count += 1;
             }

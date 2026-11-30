@@ -337,8 +337,99 @@ fn rejects_invalid_multi_exec_observer_and_explicit_scripts() {
         mode: ClientTrackingMode::Off,
         arm_interval_ms: 100,
         probe_keyspaces: vec!["ks".into()],
+        prefixes: Vec::new(),
+        noloop: false,
+        optin: false,
     });
     assert_workload_err(&w, ValidationErrorKind::InvalidObserverConfig);
+
+    // optin rejected in bcast mode; prefixes rejected in standard mode; empty prefix rejected.
+    let mut w = base_workload();
+    w.observer_pools.push(ObserverPoolSpec::TrackingProbe {
+        observer_id: "tp_bad_optin".into(),
+        target: EndpointSelector::AllNodes,
+        mode: ClientTrackingMode::Bcast,
+        arm_interval_ms: 100,
+        probe_keyspaces: Vec::new(),
+        prefixes: Vec::new(),
+        noloop: false,
+        optin: true,
+    });
+    assert_workload_err(&w, ValidationErrorKind::InvalidObserverConfig);
+
+    let mut w = base_workload();
+    let ks_id = w.keyspaces[0].id.clone();
+    w.observer_pools.push(ObserverPoolSpec::TrackingProbe {
+        observer_id: "tp_bad_pfx".into(),
+        target: EndpointSelector::AllNodes,
+        mode: ClientTrackingMode::Standard,
+        arm_interval_ms: 100,
+        probe_keyspaces: vec![ks_id.clone()],
+        prefixes: vec!["s:".into()],
+        noloop: false,
+        optin: false,
+    });
+    assert_workload_err(&w, ValidationErrorKind::InvalidObserverConfig);
+
+    let mut w = base_workload();
+    w.observer_pools.push(ObserverPoolSpec::TrackingProbe {
+        observer_id: "tp_empty_pfx".into(),
+        target: EndpointSelector::AllNodes,
+        mode: ClientTrackingMode::Bcast,
+        arm_interval_ms: 100,
+        probe_keyspaces: Vec::new(),
+        prefixes: vec![String::new()],
+        noloop: false,
+        optin: false,
+    });
+    assert_workload_err(&w, ValidationErrorKind::InvalidObserverConfig);
+
+    // Valid BCAST PREFIX + NOLOOP and Standard OPTIN + ArgExpr::Seq validate cleanly.
+    let mut w = base_workload();
+    w.observer_pools.push(ObserverPoolSpec::TrackingProbe {
+        observer_id: "tp_bcast_ok".into(),
+        target: EndpointSelector::AllNodes,
+        mode: ClientTrackingMode::Bcast,
+        arm_interval_ms: 0,
+        probe_keyspaces: Vec::new(),
+        prefixes: vec!["s:".into(), "h:".into()],
+        noloop: true,
+        optin: false,
+    });
+    w.observer_pools.push(ObserverPoolSpec::TrackingProbe {
+        observer_id: "tp_optin_ok".into(),
+        target: EndpointSelector::AllNodes,
+        mode: ClientTrackingMode::Standard,
+        arm_interval_ms: 200,
+        probe_keyspaces: vec![ks_id],
+        prefixes: Vec::new(),
+        noloop: false,
+        optin: true,
+    });
+    w.command_templates.push(CommandTemplate {
+        id: "pub_seq".into(),
+        mode: TemplateMode::Single,
+        mutates_state_hint: false,
+        pipeline_eligible: true,
+        argv: vec![
+            ArgExpr::Lit {
+                val: "PUBLISH".into(),
+            },
+            ArgExpr::Lit { val: "ch:0".into() },
+            ArgExpr::Seq {
+                prefix: "ps".into(),
+            },
+        ],
+        watch_keys: Vec::new(),
+        sub_commands: Vec::new(),
+    });
+    validate_workload(&w).expect("valid M6 TrackingProbe and ArgExpr::Seq must validate");
+
+    // Empty ArgExpr::Seq prefix rejected.
+    w.command_templates.last_mut().unwrap().argv[2] = ArgExpr::Seq {
+        prefix: "   ".into(),
+    };
+    assert_workload_err(&w, ValidationErrorKind::InvalidTemplateConfig);
 
     let mut w = base_workload();
     w.explicit_worker_ops = Some(vec![ExplicitWorkerScript {

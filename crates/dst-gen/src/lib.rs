@@ -170,6 +170,12 @@ pub struct FeatureWorkloadProfile {
     /// when every write sub-op hits `BFOVERFLOW_FAIL`).
     #[serde(default)]
     pub allow_bitfield_overflow_fail_unpropagated_bug: bool,
+    /// Opt-in flag allowing `SWAPDB` when `CLIENT TRACKING` observers are active, which hits
+    /// upstream Valkey 9.2.0 Bug #17 (`src/db.c:1828-1871`: `dbSwapDatabases()` omits
+    /// `trackingInvalidateKeysOnFlush()`, leaving permanently stale client-side caches across
+    /// Standard, OPTIN, and BCAST tracking modes).
+    #[serde(default)]
+    pub allow_swapdb_tracking_stale_cache_bug: bool,
     /// Forces encoding-transition stress mode (low listpack/intset/quicklist thresholds,
     /// all four collection types active, and grow/shrink encoding-churn templates). When
     /// `false`, non-smoke profiles still sample encoding-churn mode on a subset of seeds.
@@ -208,6 +214,14 @@ pub struct FeatureWorkloadProfile {
     /// dedicated `ks_bitmap`, `ks_hll`, `ks_geo`, `ks_restore`, and `ks_num` keyspaces.
     #[serde(default)]
     pub extended_types: bool,
+    /// Enables side-effect completeness workloads & observers: `Standard`, `BCAST PREFIX`, and
+    /// `OPTIN`/`NOLOOP` `TrackingProbe` observers plus `SUBSCRIBE`/`PSUBSCRIBE`/`SSUBSCRIBE`
+    /// `PubSub` observers (on both primary and replicas under `Replication`), paired with
+    /// monotonic `PUBLISH`/`SPUBLISH` (`ArgExpr::Seq`) and tracking-stress mutations (`SET`,
+    /// `DEL`, short-TTL expiry, hash-field expiry `HSETEX`/`HEXPIRE`, `RENAME`, `COPY`,
+    /// `FLUSHDB`, and eviction).
+    #[serde(default)]
+    pub side_effects_completeness: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -257,6 +271,8 @@ pub struct SwarmCoverageDims {
     pub blocking_and_pause: bool,
     #[serde(default)]
     pub extended_types: bool,
+    #[serde(default)]
+    pub side_effects_completeness: bool,
 }
 
 /// Options controlling [`generate_run`].

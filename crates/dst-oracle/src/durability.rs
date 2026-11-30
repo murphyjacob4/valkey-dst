@@ -108,6 +108,18 @@ pub fn is_readonly_pfcount_eu(eu: &ExecutionUnit) -> bool {
         })
 }
 
+/// Returns `true` iff every sub-op in `eu` is a Pub/Sub propagation (`PUBLISH` or `SPUBLISH`),
+/// which propagates strictly with `PROPAGATE_REPL` and never writes to AOF (`src/pubsub.c:680,774`).
+pub fn is_pubsub_only_eu(eu: &ExecutionUnit) -> bool {
+    !eu.records.is_empty()
+        && eu.records.iter().all(|r| {
+            r.argv.first().is_some_and(|a| {
+                a.as_bytes().eq_ignore_ascii_case(b"PUBLISH")
+                    || a.as_bytes().eq_ignore_ascii_case(b"SPUBLISH")
+            })
+        })
+}
+
 /// Lifecycle boot incarnation metadata and reconstructed starting `KvState`.
 #[derive(Debug, Clone)]
 pub struct BootRecord {

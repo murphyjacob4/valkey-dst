@@ -638,6 +638,140 @@ static void child_fork_safety(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * Preloaded sub-case 7: Multi-threaded clock fast-path & zero-starvation stress
+ * -------------------------------------------------------------------------- */
+
+struct mtClockWorker {
+    atomic_bool *stop;
+    atomic_uint_fast64_t iters;
+    atomic_int_fast64_t max_rt_ms;
+    atomic_bool mono_regressed;
+};
+
+static void *mt_clock_spinner_fn(void *arg) {
+    struct mtClockWorker *w = (struct mtClockWorker *)arg;
+    struct timespec prev_m = {0, 0};
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &prev_m) == 0);
+    int64_t prev_m_ns = (int64_t)prev_m.tv_sec * 1000000000LL + (int64_t)prev_m.tv_nsec;
+    uint64_t count = 0;
+    int64_t max_rt = INT64_MIN;
+
+    while (!atomic_load_explicit(w->stop, memory_order_acquire)) {
+        struct timespec m = {0, 0};
+        struct timespec r = {0, 0};
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &m) == 0);
+        CHECK(clock_gettime(CLOCK_REALTIME, &r) == 0);
+        int64_t m_ns = (int64_t)m.tv_sec * 1000000000LL + (int64_t)m.tv_nsec;
+        if (m_ns < prev_m_ns) {
+            atomic_store_explicit(&w->mono_regressed, true, memory_order_release);
+            break;
+        }
+        prev_m_ns = m_ns;
+        int64_t r_ms = ts_ms(&r);
+        if (r_ms > max_rt) max_rt = r_ms;
+
+        if ((count & 63u) == 0u) {
+            struct timeval tv = {0, 0};
+            struct timespec ut = {0, 0};
+            CHECK(gettimeofday(&tv, NULL) == 0);
+            CHECK(time(NULL) > 0);
+            CHECK(timespec_get(&ut, TIME_UTC) == TIME_UTC);
+        }
+        count++;
+        if ((count & 255u) == 0u) {
+            atomic_store_explicit(&w->iters, count, memory_order_relaxed);
+        }
+    }
+    atomic_store_explicit(&w->iters, count, memory_order_release);
+    atomic_store_explicit(&w->max_rt_ms, max_rt, memory_order_release);
+    return NULL;
+}
+
+static void child_mt_clock_stress(void) {
+    const char *ready_fd_env = getenv("TEST_LIVE_READY_FD");
+    CHECK(ready_fd_env != NULL);
+    int ready_fd = atoi(ready_fd_env);
+
+    int64_t rt0 = now_rt_ms();
+    struct timespec m0_ts = {0, 0};
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &m0_ts) == 0);
+    int64_t prev_m_ns = (int64_t)m0_ts.tv_sec * 1000000000LL + (int64_t)m0_ts.tv_nsec;
+
+    atomic_bool stop;
+    atomic_init(&stop, false);
+
+    enum {
+        N_SPINNERS = 3
+    };
+    struct mtClockWorker workers[N_SPINNERS];
+    pthread_t threads[N_SPINNERS];
+    for (int i = 0; i < N_SPINNERS; i++) {
+        workers[i].stop = &stop;
+        atomic_init(&workers[i].iters, 0);
+        atomic_init(&workers[i].max_rt_ms, INT64_MIN);
+        atomic_init(&workers[i].mono_regressed, false);
+        CHECK(pthread_create(&threads[i], NULL, mt_clock_spinner_fn, &workers[i]) == 0);
+    }
+
+    /* Signal parent that all 3 IO-thread-style clock spinners are hammering. */
+    char ok = 'R';
+    CHECK(write(ready_fd, &ok, 1) == 1);
+    CHECK(close(ready_fd) == 0);
+
+    /* Phase 1: Main thread queries clocks while spinners hammer across static CLOCK_SKEW
+     * (20..120ms, +200000ppm), static CLOCK_STEP (60ms, +500ms both), live CLOCK_STEP
+     * (+5s realtime), and live PAUSE (150..230ms, freeze_monotonic=1). */
+    uint64_t main_iters = 0;
+    bool reached_post_pause = false;
+    for (int poll_i = 0; poll_i < 2000; poll_i++) {
+        struct timespec m = {0, 0};
+        struct timespec r = {0, 0};
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &m) == 0);
+        CHECK(clock_gettime(CLOCK_REALTIME, &r) == 0);
+        int64_t m_ns = (int64_t)m.tv_sec * 1000000000LL + (int64_t)m.tv_nsec;
+        CHECK(m_ns >= prev_m_ns);
+        prev_m_ns = m_ns;
+        main_iters++;
+
+        if (ts_ms(&r) - rt0 >= 5780) {
+            reached_post_pause = true;
+            break;
+        }
+        struct timespec brief = {0, 1000000L};
+        (void)nanosleep(&brief, NULL);
+    }
+    CHECK(reached_post_pause);
+
+    /* Phase 2: Post-pause zero-starvation burst — main thread completes 20,000
+     * clock_gettime() calls under full 3-spinner contention without being starved. */
+    int64_t burst_start_ms = now_mono_ms();
+    for (int i = 0; i < 20000; i++) {
+        struct timespec m = {0, 0};
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &m) == 0);
+        int64_t m_ns = (int64_t)m.tv_sec * 1000000000LL + (int64_t)m.tv_nsec;
+        CHECK(m_ns >= prev_m_ns);
+        prev_m_ns = m_ns;
+        main_iters++;
+    }
+    int64_t burst_elapsed_ms = now_mono_ms() - burst_start_ms;
+    CHECK(burst_elapsed_ms < 2000);
+
+    atomic_store_explicit(&stop, true, memory_order_release);
+    for (int i = 0; i < N_SPINNERS; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+        CHECK(!atomic_load_explicit(&workers[i].mono_regressed, memory_order_acquire));
+        uint64_t w_iters = atomic_load_explicit(&workers[i].iters, memory_order_acquire);
+        int64_t w_max_rt = atomic_load_explicit(&workers[i].max_rt_ms, memory_order_acquire);
+        CHECK(w_iters >= 10000);
+        CHECK(w_max_rt - rt0 >= 5500);
+    }
+    CHECK(main_iters >= 20000);
+
+    printf("PASS: test_simfaults (multi-threaded clock fast-path & zero-starvation stress, burst=%" PRId64 "ms)\n",
+           burst_elapsed_ms);
+}
+
+/* --------------------------------------------------------------------------
  * Parent test orchestrator
  * -------------------------------------------------------------------------- */
 
@@ -797,6 +931,72 @@ static void run_live_reload_test(const char *self_exe, const char *so_path, cons
     CHECK(strstr(trace, "\"event\":\"pause_exit\"") != NULL);
 }
 
+static void run_mt_clock_stress_test(const char *self_exe, const char *so_path, const char *tmpdir) {
+    char cfg_path[PATH_MAX];
+    char live_path[PATH_MAX];
+    char trace_path[PATH_MAX];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/mt_stress.cfg", tmpdir);
+    snprintf(live_path, sizeof(live_path), "%s/mt_stress.live", tmpdir);
+    snprintf(trace_path, sizeof(trace_path), "%s/mt_stress_trace.jsonl", tmpdir);
+    (void)unlink(live_path);
+    (void)unlink(trace_path);
+
+    write_file_str(cfg_path,
+                   "CLOCK_SKEW 20 120 200000 both\n"
+                   "CLOCK_STEP 60 500000 both\n");
+
+    int ready_pipe[2];
+    CHECK(pipe(ready_pipe) == 0);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        close(ready_pipe[0]);
+        char fd_str[32];
+        snprintf(fd_str, sizeof(fd_str), "%d", ready_pipe[1]);
+        CHECK(setenv("LD_PRELOAD", so_path, 1) == 0);
+        CHECK(setenv("LD_BIND_NOW", "1", 1) == 0);
+        CHECK(setenv("TEST_SIMFAULTS_MODE", "mt_clock_stress", 1) == 0);
+        CHECK(setenv("TEST_LIVE_READY_FD", fd_str, 1) == 0);
+        CHECK(setenv("SIMFAULTS_NODE_ID", "n_mt", 1) == 0);
+        CHECK(setenv("SIMFAULTS_ORIGIN_NS", "now", 1) == 0);
+        CHECK(setenv("SIMFAULTS_CFG", cfg_path, 1) == 0);
+        CHECK(setenv("SIMFAULTS_LIVE", live_path, 1) == 0);
+        CHECK(setenv("SIMFAULTS_TRACE_FILE", trace_path, 1) == 0);
+        (void)unsetenv("SIMFAULTS_FIXED_REALTIME_MS");
+        (void)unsetenv("SIMFAULTS_NODE_MAP");
+        (void)unsetenv("VALKEY_DST_BOOT_ID");
+        execl(self_exe, self_exe, (char *)NULL);
+        _exit(127);
+    }
+    close(ready_pipe[1]);
+
+    char ready_byte = 0;
+    CHECK(read(ready_pipe[0], &ready_byte, 1) == 1 && ready_byte == 'R');
+    close(ready_pipe[0]);
+
+    struct timespec gap1 = {0, 30 * 1000000L};
+    (void)nanosleep(&gap1, NULL);
+    append_file_str(live_path, "CLOCK_STEP 0 5000000 realtime\n");
+
+    struct timespec gap2 = {0, 50 * 1000000L};
+    (void)nanosleep(&gap2, NULL);
+    append_file_str(live_path, "PAUSE 150 230 1\n");
+
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    char trace[4096];
+    CHECK(read_file_str(trace_path, trace, sizeof(trace)) > 0);
+    CHECK(strstr(trace, "\"node_id\":\"n_mt\"") != NULL);
+    CHECK(strstr(trace, "\"event\":\"clock_skew\",\"clock\":\"both\",\"ppm\":200000,\"start_ms\":20,\"end_ms\":120") != NULL);
+    CHECK(strstr(trace, "\"event\":\"clock_step\",\"clock\":\"both\",\"delta_us\":500000") != NULL);
+    CHECK(strstr(trace, "\"event\":\"clock_step\",\"clock\":\"realtime\",\"delta_us\":5000000") != NULL);
+    CHECK(count_substr(trace, "\"event\":\"pause_enter\"") == 1);
+    CHECK(count_substr(trace, "\"event\":\"pause_exit\"") == 1);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     const char *mode = getenv("TEST_SIMFAULTS_MODE");
@@ -823,6 +1023,10 @@ int main(int argc, char **argv) {
         }
         if (strcmp(mode, "fork_safety") == 0) {
             child_fork_safety();
+            return 0;
+        }
+        if (strcmp(mode, "mt_clock_stress") == 0) {
+            child_mt_clock_stress();
             return 0;
         }
         if (strcmp(mode, "noop") == 0) {
@@ -1028,6 +1232,10 @@ int main(int argc, char **argv) {
         printf("PASS: test_simfaults (reboot clock catch-up trace emission & deduplication)\n");
     }
 
+    /* Case I: Multi-threaded clock fast-path & zero-starvation stress under concurrent
+     * CLOCK_SKEW + CLOCK_STEP + live rule updates + PAUSE (3 spinners + main thread). */
+    run_mt_clock_stress_test(argv[0], so_path, tmpdir);
+
     /* Cleanup temporary files. */
     char clean_path[PATH_MAX];
     const char *tmp_files[] = {
@@ -1042,6 +1250,9 @@ int main(int argc, char **argv) {
         "fork_trace.jsonl",
         "reboot.live",
         "reboot_trace.jsonl",
+        "mt_stress.cfg",
+        "mt_stress.live",
+        "mt_stress_trace.jsonl",
     };
     for (size_t i = 0; i < sizeof(tmp_files) / sizeof(tmp_files[0]); i++) {
         snprintf(clean_path, sizeof(clean_path), "%s/%s", tmpdir, tmp_files[i]);

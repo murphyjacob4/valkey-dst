@@ -680,6 +680,24 @@ pub enum SideEffectKind {
         flush: bool,
         keys: Option<Vec<ByteStr>>,
     },
+    TrackingArm {
+        mode: TrackingInvalidationMode,
+        db: u32,
+        keys: Vec<ByteStr>,
+        prefixes: Vec<ByteStr>,
+        #[serde(default)]
+        noloop: bool,
+        #[serde(default)]
+        optin: bool,
+    },
+    #[serde(rename = "pubsub_subscribe_ack")]
+    PubSubSubscribeAck {
+        sub_kind: PubSubSubKind,
+        target: ByteStr,
+    },
+    ObserverDisconnect {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,6 +765,31 @@ impl Serialize for SideEffectRecord {
                 map.serialize_entry("mode", mode)?;
                 map.serialize_entry("flush", flush)?;
                 map.serialize_entry("keys", keys)?;
+            }
+            SideEffectKind::TrackingArm {
+                mode,
+                db,
+                keys,
+                prefixes,
+                noloop,
+                optin,
+            } => {
+                map.serialize_entry("kind", "tracking_arm")?;
+                map.serialize_entry("mode", mode)?;
+                map.serialize_entry("db", db)?;
+                map.serialize_entry("keys", keys)?;
+                map.serialize_entry("prefixes", prefixes)?;
+                map.serialize_entry("noloop", noloop)?;
+                map.serialize_entry("optin", optin)?;
+            }
+            SideEffectKind::PubSubSubscribeAck { sub_kind, target } => {
+                map.serialize_entry("kind", "pubsub_subscribe_ack")?;
+                map.serialize_entry("sub_kind", sub_kind)?;
+                map.serialize_entry("target", target)?;
+            }
+            SideEffectKind::ObserverDisconnect { reason } => {
+                map.serialize_entry("kind", "observer_disconnect")?;
+                map.serialize_entry("reason", reason)?;
             }
         }
         map.end()

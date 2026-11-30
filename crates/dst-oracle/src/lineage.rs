@@ -337,12 +337,20 @@ impl ReplicationLineageDag {
                                 cur_replid = repl.replid.clone();
                                 0
                             };
+                            // `PUBLISH` / `SPUBLISH` propagate strictly to replicas (`PROPAGATE_REPL`)
+                            // and write 0 bytes to AOF (`src/pubsub.c:680,774`), so they never block
+                            // AOF durability of surrounding data mutations in the replication stream.
+                            let effective_durable_us = if crate::durability::is_pubsub_only_eu(eu) {
+                                Some(eu.t_us)
+                            } else {
+                                eu.durable_us
+                            };
                             let unit = ReplUnit {
                                 eu_id: eu.id.clone(),
                                 prev_off,
                                 end_off: repl.end_off,
                                 t_us: eu.t_us,
-                                durable_us: eu.durable_us,
+                                durable_us: effective_durable_us,
                             };
                             cur_offset = repl.end_off;
 

@@ -35,6 +35,18 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <linux/futex.h>
+#endif
+
+#ifndef FUTEX_WAIT_PRIVATE
+#define FUTEX_WAIT_PRIVATE 128
+#endif
+
+#ifndef FUTEX_WAKE_PRIVATE
+#define FUTEX_WAKE_PRIVATE 129
+#endif
+
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -216,10 +228,61 @@ struct simfaultsCondSlot {
     bool occupied;
 };
 
+/* Fair FIFO futex-backed ticket lock eliminating glibc pthread_mutex barge-in lock
+ * convoys when spinning IO threads contend with Valkey's main thread. */
+struct simfaultsFairLock {
+    _Atomic uint32_t next_ticket;
+    _Atomic uint32_t now_serving;
+};
+
+_Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t), "futex word must be 32-bit");
+
+#define SIMFAULTS_SNAP_IN_PAUSE (1u << 0)
+#define SIMFAULTS_SNAP_MONO_FROZEN (1u << 1)
+#define SIMFAULTS_SNAP_FIXED_RT (1u << 2)
+#define SIMFAULTS_SNAP_HAS_PARTITION (1u << 3)
+
+/* Atomic C11 seqlock snapshot of piecewise-linear clock & pause state between rule
+ * breakpoints so clock_gettime/gettimeofday/time/timespec_get run lock-free even
+ * while CLOCK_SET/CLOCK_STEP/CLOCK_SKEW rules are active. */
+struct simfaultsClockSnap {
+    _Atomic uint64_t seq;
+    _Atomic int64_t cursor_sim_ns;
+    _Atomic int64_t v_rt_ns;
+    _Atomic int64_t v_mono_ns;
+    _Atomic int64_t rt_skew_rem;
+    _Atomic int64_t mono_skew_rem;
+    _Atomic int64_t rt_ppm;
+    _Atomic int64_t mono_ppm;
+    _Atomic int64_t next_rule_sim_ns;
+    _Atomic int64_t next_live_poll_sim_ns;
+    _Atomic uint32_t flags;
+};
+
+struct simfaultsClockSnapPlain {
+    int64_t cursor_sim_ns;
+    int64_t v_rt_ns;
+    int64_t v_mono_ns;
+    int64_t rt_skew_rem;
+    int64_t mono_skew_rem;
+    int64_t rt_ppm;
+    int64_t mono_ppm;
+    int64_t next_rule_sim_ns;
+    int64_t next_live_poll_sim_ns;
+    uint32_t flags;
+};
+
+enum simfaultsClockQuery {
+    SIMFAULTS_QUERY_PAUSE_ONLY = 0,
+    SIMFAULTS_QUERY_REALTIME = 1,
+    SIMFAULTS_QUERY_MONOTONIC = 2,
+    SIMFAULTS_QUERY_BOOTTIME = 3,
+};
+
 static struct simfaultsState {
     struct simfaultsSyms syms;
     /* Strict lock order: lock -> fd_lock -> cond_lock. */
-    pthread_mutex_t lock;
+    struct simfaultsFairLock lock;
     pthread_mutex_t fd_lock;
     pthread_mutex_t cond_lock;
 
@@ -279,7 +342,7 @@ static struct simfaultsState {
     struct simfaultsCondSlot cond_table[SIMFAULTS_COND_TABLE_CAP];
     size_t cond_count;
 } simfaults = {
-    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .lock = {0, 0},
     .fd_lock = PTHREAD_MUTEX_INITIALIZER,
     .cond_lock = PTHREAD_MUTEX_INITIALIZER,
     .live_fd = -1,
@@ -288,10 +351,13 @@ static struct simfaultsState {
     .is_fork_child = false,
 };
 
-/* Lock-free fast-path atomics avoiding mutex overhead on non-INET FDs and partition-free runs. */
+/* Lock-free fast-path atomics avoiding mutex overhead on non-INET FDs, clock queries, and partition-free runs. */
 static _Atomic uint8_t g_fd_is_inet[SIMFAULTS_MAX_FDS];
 static _Atomic uint8_t g_fd_is_epoll[SIMFAULTS_MAX_FDS];
 static _Atomic uint32_t g_partition_rule_count = 0;
+static _Atomic uint32_t g_clock_or_pause_rule_count = 0;
+static _Atomic uint32_t g_live_poll_busy = 0;
+static struct simfaultsClockSnap g_clock_snap;
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 static __thread int tls_in_shim = 0;
@@ -332,6 +398,52 @@ static ssize_t raw_read_fd(int fd, void *buf, size_t len) {
 static int raw_close_fd(int fd) {
     if (simfaults.syms.close_f) return simfaults.syms.close_f(fd);
     return (int)syscall(SYS_close, fd);
+}
+
+static inline void raw_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected) {
+    if (simfaults.syms.syscall_f) {
+        (void)simfaults.syms.syscall_f(SYS_futex, (void *)uaddr, (long)FUTEX_WAIT_PRIVATE, (long)expected, NULL, NULL, 0L);
+    } else {
+        (void)syscall(SYS_futex, (void *)uaddr, (long)FUTEX_WAIT_PRIVATE, (long)expected, NULL, NULL, 0L);
+    }
+}
+
+static inline void raw_futex_wake_all(_Atomic uint32_t *uaddr) {
+    if (simfaults.syms.syscall_f) {
+        (void)simfaults.syms.syscall_f(SYS_futex, (void *)uaddr, (long)FUTEX_WAKE_PRIVATE, (long)INT_MAX, NULL, NULL, 0L);
+    } else {
+        (void)syscall(SYS_futex, (void *)uaddr, (long)FUTEX_WAKE_PRIVATE, (long)INT_MAX, NULL, NULL, 0L);
+    }
+}
+
+static void simfaults_state_lock(void) {
+    uint32_t my_ticket = atomic_fetch_add_explicit(&simfaults.lock.next_ticket, 1u, memory_order_seq_cst);
+    uint32_t cur = atomic_load_explicit(&simfaults.lock.now_serving, memory_order_seq_cst);
+    if (cur == my_ticket) return;
+
+    int saved_errno = errno;
+    while (cur != my_ticket) {
+        raw_futex_wait(&simfaults.lock.now_serving, cur);
+        cur = atomic_load_explicit(&simfaults.lock.now_serving, memory_order_seq_cst);
+    }
+    errno = saved_errno;
+}
+
+static void simfaults_state_unlock(void) {
+    uint32_t next = atomic_fetch_add_explicit(&simfaults.lock.now_serving, 1u, memory_order_seq_cst) + 1u;
+    uint32_t tail = atomic_load_explicit(&simfaults.lock.next_ticket, memory_order_seq_cst);
+    if (tail != next) {
+        int saved_errno = errno;
+        raw_futex_wake_all(&simfaults.lock.now_serving);
+        errno = saved_errno;
+    }
+}
+
+/* Fork child inherits only the calling thread (which owned simfaults.lock across fork);
+ * discard any ghost parent waiters so the child never stalls on parent ticket numbers. */
+static void simfaults_state_lock_reset_child(void) {
+    atomic_store_explicit(&simfaults.lock.next_ticket, 0u, memory_order_relaxed);
+    atomic_store_explicit(&simfaults.lock.now_serving, 0u, memory_order_release);
 }
 
 static void simfaults_fatal(const char *msg) {
@@ -655,6 +767,9 @@ static void add_rule_locked(const SimfaultsRule *rule) {
                      rule->u.heal.dst.node);
             simfaults_fatal(msg);
         }
+    } else if (rule->kind == SIMFAULTS_RULE_CLOCK_SET || rule->kind == SIMFAULTS_RULE_CLOCK_STEP ||
+               rule->kind == SIMFAULTS_RULE_CLOCK_SKEW || rule->kind == SIMFAULTS_RULE_PAUSE) {
+        atomic_fetch_add_explicit(&g_clock_or_pause_rule_count, 1u, memory_order_release);
     }
 
     simfaults.rule_count++;
@@ -717,12 +832,15 @@ static void load_cfg_file_locked(const char *path) {
 
 static void reload_live_locked(int64_t now_sim, bool force) {
     if (!simfaults.live_enabled) return;
-    if (!force && simfaults.last_live_poll_sim_ns != INT64_MIN &&
-        now_sim >= simfaults.last_live_poll_sim_ns &&
-        (now_sim - simfaults.last_live_poll_sim_ns) < SIMFAULTS_LIVE_FAST_POLL_NS) {
-        return;
+    if (!force && simfaults.last_live_poll_sim_ns != INT64_MIN) {
+        if (now_sim < simfaults.last_live_poll_sim_ns ||
+            (now_sim - simfaults.last_live_poll_sim_ns) < SIMFAULTS_LIVE_FAST_POLL_NS) {
+            return;
+        }
     }
-    simfaults.last_live_poll_sim_ns = now_sim;
+    if (simfaults.last_live_poll_sim_ns == INT64_MIN || now_sim > simfaults.last_live_poll_sim_ns) {
+        simfaults.last_live_poll_sim_ns = now_sim;
+    }
 
     if (simfaults.live_fd < 0) {
         int fd = raw_open_ro(simfaults.live_path);
@@ -948,6 +1066,13 @@ static void advance_clocks_locked(int64_t target_sim_ns) {
     if (target_sim_ns < simfaults.cursor_sim_ns) {
         target_sim_ns = simfaults.cursor_sim_ns;
     }
+    if (simfaults.rule_count == 0) {
+        int64_t dt = target_sim_ns - simfaults.cursor_sim_ns;
+        simfaults.v_rt_ns += dt;
+        simfaults.v_mono_ns += dt;
+        simfaults.cursor_sim_ns = target_sim_ns;
+        return;
+    }
 
     for (;;) {
         apply_due_events_at_cursor_locked();
@@ -1057,11 +1182,175 @@ static int64_t next_pause_start_after_locked(int64_t sim_ns) {
     return best;
 }
 
-static void simfaults_maybe_pause(void) {
-    int saved_errno = errno;
-    bool entered = false;
+static void publish_clock_snap_locked(void) {
+    int64_t cur = simfaults.cursor_sim_ns;
+    int64_t rt_ppm = 0;
+    int64_t mono_ppm = 0;
+    bool mono_frozen = false;
+    bool in_pause = simfaults.in_pause_episode;
+    int64_t next_rule = INT64_MAX;
 
-    pthread_mutex_lock(&simfaults.lock);
+    if (atomic_load_explicit(&g_clock_or_pause_rule_count, memory_order_relaxed) != 0u) {
+        rt_ppm = active_skew_ppm_locked(cur, SIMFAULTS_CLOCK_REALTIME);
+        mono_frozen = is_mono_frozen_locked(cur);
+        if (!mono_frozen) {
+            mono_ppm = active_skew_ppm_locked(cur, SIMFAULTS_CLOCK_MONOTONIC);
+        }
+        if (!in_pause) {
+            int64_t ps = 0;
+            int64_t pe = 0;
+            bool pf = false;
+            in_pause = compute_merged_pause_locked(cur, &ps, &pe, &pf);
+        }
+        next_rule = find_next_clock_breakpoint_locked(cur, INT64_MAX);
+        int64_t next_pause = next_pause_start_after_locked(cur);
+        if (next_pause < next_rule) next_rule = next_pause;
+    }
+
+    bool has_partition = atomic_load_explicit(&g_partition_rule_count, memory_order_relaxed) != 0u;
+    if (has_partition) {
+        int64_t next_part = find_next_partition_transition_after_locked(cur);
+        if (next_part < next_rule) next_rule = next_part;
+    }
+
+    int64_t next_live_poll = INT64_MAX;
+    if (simfaults.live_enabled) {
+        if (simfaults.last_live_poll_sim_ns == INT64_MIN) {
+            next_live_poll = INT64_MIN;
+        } else if (simfaults.last_live_poll_sim_ns > INT64_MAX - SIMFAULTS_LIVE_FAST_POLL_NS) {
+            next_live_poll = INT64_MAX;
+        } else {
+            next_live_poll = simfaults.last_live_poll_sim_ns + SIMFAULTS_LIVE_FAST_POLL_NS;
+        }
+    }
+
+    uint32_t flags = 0u;
+    if (in_pause) flags |= SIMFAULTS_SNAP_IN_PAUSE;
+    if (mono_frozen) flags |= SIMFAULTS_SNAP_MONO_FROZEN;
+    if (simfaults.fixed_rt_enabled) flags |= SIMFAULTS_SNAP_FIXED_RT;
+    if (has_partition) flags |= SIMFAULTS_SNAP_HAS_PARTITION;
+
+    uint64_t seq = atomic_load_explicit(&g_clock_snap.seq, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.seq, seq + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+
+    atomic_store_explicit(&g_clock_snap.cursor_sim_ns, cur, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.v_rt_ns, simfaults.v_rt_ns, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.v_mono_ns, simfaults.v_mono_ns, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.rt_skew_rem, simfaults.rt_skew_rem, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.mono_skew_rem, simfaults.mono_skew_rem, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.rt_ppm, rt_ppm, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.mono_ppm, mono_ppm, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.next_rule_sim_ns, next_rule, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.next_live_poll_sim_ns, next_live_poll, memory_order_relaxed);
+    atomic_store_explicit(&g_clock_snap.flags, flags, memory_order_relaxed);
+
+    atomic_store_explicit(&g_clock_snap.seq, seq + 2u, memory_order_release);
+}
+
+static bool try_read_clock_snap(struct simfaultsClockSnapPlain *out) {
+    for (int tries = 0; tries < 8; tries++) {
+        uint64_t s1 = atomic_load_explicit(&g_clock_snap.seq, memory_order_acquire);
+        if (s1 == 0u || (s1 & 1u) != 0u) {
+            if (tries >= 3) return false;
+            continue;
+        }
+        out->cursor_sim_ns = atomic_load_explicit(&g_clock_snap.cursor_sim_ns, memory_order_relaxed);
+        out->v_rt_ns = atomic_load_explicit(&g_clock_snap.v_rt_ns, memory_order_relaxed);
+        out->v_mono_ns = atomic_load_explicit(&g_clock_snap.v_mono_ns, memory_order_relaxed);
+        out->rt_skew_rem = atomic_load_explicit(&g_clock_snap.rt_skew_rem, memory_order_relaxed);
+        out->mono_skew_rem = atomic_load_explicit(&g_clock_snap.mono_skew_rem, memory_order_relaxed);
+        out->rt_ppm = atomic_load_explicit(&g_clock_snap.rt_ppm, memory_order_relaxed);
+        out->mono_ppm = atomic_load_explicit(&g_clock_snap.mono_ppm, memory_order_relaxed);
+        out->next_rule_sim_ns = atomic_load_explicit(&g_clock_snap.next_rule_sim_ns, memory_order_relaxed);
+        out->next_live_poll_sim_ns = atomic_load_explicit(&g_clock_snap.next_live_poll_sim_ns, memory_order_relaxed);
+        out->flags = atomic_load_explicit(&g_clock_snap.flags, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&g_clock_snap.seq, memory_order_relaxed);
+        if (s1 == s2) return true;
+    }
+    return false;
+}
+
+static int64_t eval_clock_from_snap(const struct simfaultsClockSnapPlain *snap,
+                                    int64_t now_sim,
+                                    enum simfaultsClockQuery query) {
+    if (query == SIMFAULTS_QUERY_PAUSE_ONLY) return 0;
+    if (query == SIMFAULTS_QUERY_REALTIME && (snap->flags & SIMFAULTS_SNAP_FIXED_RT) != 0u) {
+        return simfaults.fixed_rt_ns;
+    }
+    int64_t dt = (now_sim > snap->cursor_sim_ns) ? (now_sim - snap->cursor_sim_ns) : 0;
+    if (query == SIMFAULTS_QUERY_REALTIME) {
+        if (snap->rt_ppm == 0) return snap->v_rt_ns + dt;
+        __int128 num = (__int128)dt * (__int128)snap->rt_ppm + (__int128)snap->rt_skew_rem;
+        int64_t extra = (int64_t)(num / 1000000);
+        return snap->v_rt_ns + dt + extra;
+    }
+    int64_t v = snap->v_mono_ns;
+    if ((snap->flags & SIMFAULTS_SNAP_MONO_FROZEN) == 0u) {
+        if (snap->mono_ppm == 0) {
+            v += dt;
+        } else {
+            __int128 num = (__int128)dt * (__int128)snap->mono_ppm + (__int128)snap->mono_skew_rem;
+            int64_t extra = (int64_t)(num / 1000000);
+            v += dt + extra;
+            if (v < 0) v = 0;
+        }
+    }
+    if (query == SIMFAULTS_QUERY_BOOTTIME) {
+        v += simfaults.init_boottime_offset_ns;
+    }
+    return v;
+}
+
+static int64_t read_query_locked(enum simfaultsClockQuery query) {
+    switch (query) {
+    case SIMFAULTS_QUERY_PAUSE_ONLY: return 0;
+    case SIMFAULTS_QUERY_REALTIME:
+        return simfaults.fixed_rt_enabled ? simfaults.fixed_rt_ns : simfaults.v_rt_ns;
+    case SIMFAULTS_QUERY_MONOTONIC:
+        return simfaults.v_mono_ns;
+    case SIMFAULTS_QUERY_BOOTTIME:
+        return simfaults.v_mono_ns + simfaults.init_boottime_offset_ns;
+    }
+    return 0;
+}
+
+static bool try_clock_fast_path(enum simfaultsClockQuery query,
+                                bool check_pause,
+                                int64_t *out_ns,
+                                bool *claimed_live_poll_out) {
+    *claimed_live_poll_out = false;
+    int64_t now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
+    struct simfaultsClockSnapPlain snap;
+    if (!try_read_clock_snap(&snap)) return false;
+    if (check_pause && (snap.flags & SIMFAULTS_SNAP_IN_PAUSE) != 0u) return false;
+    if (now_sim >= snap.next_rule_sim_ns) return false;
+    if (now_sim < snap.next_live_poll_sim_ns) {
+        *out_ns = eval_clock_from_snap(&snap, now_sim, query);
+        return true;
+    }
+    /* Single-winner atomic exchange for the 1ms SIMFAULTS_LIVE poll so concurrent
+     * threads never pile onto simfaults.lock while one winner executes pread(). */
+    if (atomic_exchange_explicit(&g_live_poll_busy, 1u, memory_order_acq_rel) != 0u) {
+        *out_ns = eval_clock_from_snap(&snap, now_sim, query);
+        return true;
+    }
+    *claimed_live_poll_out = true;
+    return false;
+}
+
+static int64_t simfaults_pause_and_read_clock(enum simfaultsClockQuery query) {
+    int saved_errno = errno;
+    int64_t fast_ns = 0;
+    bool we_own_live_poll = false;
+    if (try_clock_fast_path(query, true, &fast_ns, &we_own_live_poll)) {
+        errno = saved_errno;
+        return fast_ns;
+    }
+
+    bool entered = false;
+    simfaults_state_lock();
     for (;;) {
         int64_t now_raw_mono = raw_clock_ns(CLOCK_MONOTONIC);
         int64_t now_sim = now_raw_mono - simfaults.origin_ns;
@@ -1087,9 +1376,15 @@ static void simfaults_maybe_pause(void) {
                                           dur_us);
                 }
             }
-            pthread_mutex_unlock(&simfaults.lock);
+            publish_clock_snap_locked();
+            if (we_own_live_poll) {
+                atomic_store_explicit(&g_live_poll_busy, 0u, memory_order_release);
+                we_own_live_poll = false;
+            }
+            int64_t result = read_query_locked(query);
+            simfaults_state_unlock();
             errno = saved_errno;
-            return;
+            return result;
         }
 
         if (!entered) {
@@ -1111,18 +1406,54 @@ static void simfaults_maybe_pause(void) {
             if (m_freeze) simfaults.pause_ep_freeze_mono = true;
         }
 
+        publish_clock_snap_locked();
+        if (we_own_live_poll) {
+            atomic_store_explicit(&g_live_poll_busy, 0u, memory_order_release);
+            we_own_live_poll = false;
+        }
+
         int64_t wake_sim = m_end;
         if (simfaults.live_enabled && wake_sim - now_sim > SIMFAULTS_LIVE_POLL_SLICE_NS) {
             wake_sim = now_sim + SIMFAULTS_LIVE_POLL_SLICE_NS;
         }
         int64_t wake_abs_mono = simfaults.origin_ns + wake_sim;
-        pthread_mutex_unlock(&simfaults.lock);
+        simfaults_state_unlock();
 
         struct timespec wake_ts = ns_to_ts(wake_abs_mono);
         (void)simfaults.syms.clock_nanosleep_f(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake_ts, NULL);
 
-        pthread_mutex_lock(&simfaults.lock);
+        simfaults_state_lock();
     }
+}
+
+static int64_t simfaults_read_clock_no_pause(enum simfaultsClockQuery query) {
+    if (query == SIMFAULTS_QUERY_REALTIME && simfaults.fixed_rt_enabled) {
+        return simfaults.fixed_rt_ns;
+    }
+    int saved_errno = errno;
+    int64_t fast_ns = 0;
+    bool we_own_live_poll = false;
+    if (try_clock_fast_path(query, false, &fast_ns, &we_own_live_poll)) {
+        errno = saved_errno;
+        return fast_ns;
+    }
+
+    simfaults_state_lock();
+    int64_t now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
+    reload_live_locked(now_sim, false);
+    advance_clocks_locked(now_sim);
+    publish_clock_snap_locked();
+    if (we_own_live_poll) {
+        atomic_store_explicit(&g_live_poll_busy, 0u, memory_order_release);
+    }
+    int64_t result = read_query_locked(query);
+    simfaults_state_unlock();
+    errno = saved_errno;
+    return result;
+}
+
+static void simfaults_maybe_pause(void) {
+    (void)simfaults_pause_and_read_clock(SIMFAULTS_QUERY_PAUSE_ONLY);
 }
 
 /* --------------------------------------------------------------------------
@@ -1225,7 +1556,7 @@ static void simfaults_atfork_prepare(void) {
      * closing internal RPC FDs via RTLD_NEXT before simfaults_atfork_child runs)
      * never self-deadlocks on simfaults.fd_lock. */
     tls_in_shim++;
-    pthread_mutex_lock(&simfaults.lock);
+    simfaults_state_lock();
     pthread_mutex_lock(&simfaults.fd_lock);
     pthread_mutex_lock(&simfaults.cond_lock);
 }
@@ -1233,7 +1564,7 @@ static void simfaults_atfork_prepare(void) {
 static void simfaults_atfork_parent(void) {
     pthread_mutex_unlock(&simfaults.cond_lock);
     pthread_mutex_unlock(&simfaults.fd_lock);
-    pthread_mutex_unlock(&simfaults.lock);
+    simfaults_state_unlock();
     tls_in_shim--;
 }
 
@@ -1241,15 +1572,17 @@ static void simfaults_atfork_child(void) {
     simfaults.is_fork_child = true;
     simfaults.pause_active_threads = 0;
     simfaults.in_pause_episode = false;
+    atomic_store_explicit(&g_live_poll_busy, 0u, memory_order_relaxed);
     /* Fork children (e.g. BGSAVE / BGREWRITEAOF) must not duplicate parent
      * clock/pause/partition transitions into SIMFAULTS_TRACE_FILE. */
     if (simfaults.trace_fd >= 0) {
         (void)raw_close_fd(simfaults.trace_fd);
         simfaults.trace_fd = -1;
     }
+    publish_clock_snap_locked();
     pthread_mutex_unlock(&simfaults.cond_lock);
     pthread_mutex_unlock(&simfaults.fd_lock);
-    pthread_mutex_unlock(&simfaults.lock);
+    simfaults_state_lock_reset_child();
     tls_in_shim = 0;
 }
 
@@ -1627,6 +1960,7 @@ static void simfaults_init_impl(void) {
         mark_already_logged_rules_locked(trace_env);
     }
     advance_clocks_locked(init_sim_ns);
+    publish_clock_snap_locked();
 
     (void)pthread_atfork(simfaults_atfork_prepare, simfaults_atfork_parent, simfaults_atfork_child);
 
@@ -1647,24 +1981,11 @@ __attribute__((constructor)) static void simfaults_ctor(void) {
  * -------------------------------------------------------------------------- */
 
 static int64_t read_virtual_realtime_ns(void) {
-    if (simfaults.fixed_rt_enabled) return simfaults.fixed_rt_ns;
-    pthread_mutex_lock(&simfaults.lock);
-    int64_t now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
-    reload_live_locked(now_sim, false);
-    advance_clocks_locked(now_sim);
-    int64_t v = simfaults.v_rt_ns;
-    pthread_mutex_unlock(&simfaults.lock);
-    return v;
+    return simfaults_read_clock_no_pause(SIMFAULTS_QUERY_REALTIME);
 }
 
 static int64_t read_virtual_monotonic_ns(bool is_boottime) {
-    pthread_mutex_lock(&simfaults.lock);
-    int64_t now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
-    reload_live_locked(now_sim, false);
-    advance_clocks_locked(now_sim);
-    int64_t v = simfaults.v_mono_ns + (is_boottime ? simfaults.init_boottime_offset_ns : 0);
-    pthread_mutex_unlock(&simfaults.lock);
-    return v;
+    return simfaults_read_clock_no_pause(is_boottime ? SIMFAULTS_QUERY_BOOTTIME : SIMFAULTS_QUERY_MONOTONIC);
 }
 
 /* Computes the maximum real-time wait slice (ns) before the next pause transition,
@@ -1672,10 +1993,11 @@ static int64_t read_virtual_monotonic_ns(bool is_boottime) {
  * Returns -1 when caller asked for an infinite wait and no capping is needed. */
 static int64_t compute_wait_slice_ns(bool infinite, int64_t target_v_mono_ns, bool *expired_out) {
     *expired_out = false;
-    pthread_mutex_lock(&simfaults.lock);
+    simfaults_state_lock();
     int64_t now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
     reload_live_locked(now_sim, false);
     advance_clocks_locked(now_sim);
+    publish_clock_snap_locked();
 
     int64_t next_pause = next_pause_start_after_locked(now_sim);
     int64_t pause_delta = (next_pause < INT64_MAX) ? (next_pause - now_sim) : INT64_MAX;
@@ -1688,13 +2010,13 @@ static int64_t compute_wait_slice_ns(bool infinite, int64_t target_v_mono_ns, bo
         if (simfaults.live_enabled && slice > SIMFAULTS_LIVE_POLL_SLICE_NS) {
             slice = SIMFAULTS_LIVE_POLL_SLICE_NS;
         }
-        pthread_mutex_unlock(&simfaults.lock);
+        simfaults_state_unlock();
         return (slice < INT64_MAX) ? slice : -1;
     }
 
     int64_t rem_v = target_v_mono_ns - simfaults.v_mono_ns;
     if (rem_v <= 0) {
-        pthread_mutex_unlock(&simfaults.lock);
+        simfaults_state_unlock();
         *expired_out = true;
         return 0;
     }
@@ -1719,7 +2041,7 @@ static int64_t compute_wait_slice_ns(bool infinite, int64_t target_v_mono_ns, bo
         slice = SIMFAULTS_LIVE_POLL_SLICE_NS;
     }
     if (slice <= 0) slice = 1;
-    pthread_mutex_unlock(&simfaults.lock);
+    simfaults_state_unlock();
     return slice;
 }
 
@@ -1744,13 +2066,14 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
     }
 
     tls_in_shim++;
-    simfaults_maybe_pause();
     int rc = 0;
     if (is_realtime_clock(clk_id)) {
-        *tp = ns_to_ts(read_virtual_realtime_ns());
+        *tp = ns_to_ts(simfaults_pause_and_read_clock(SIMFAULTS_QUERY_REALTIME));
     } else if (is_monotonic_clock(clk_id)) {
-        *tp = ns_to_ts(read_virtual_monotonic_ns(is_boottime_clock(clk_id)));
+        enum simfaultsClockQuery q = is_boottime_clock(clk_id) ? SIMFAULTS_QUERY_BOOTTIME : SIMFAULTS_QUERY_MONOTONIC;
+        *tp = ns_to_ts(simfaults_pause_and_read_clock(q));
     } else {
+        simfaults_maybe_pause();
         rc = simfaults.syms.clock_gettime_f(clk_id, tp);
     }
     tls_in_shim--;
@@ -1762,8 +2085,11 @@ int gettimeofday(struct timeval *tv, void *tz) {
     if (tls_in_shim > 0) return simfaults.syms.gettimeofday_f(tv, tz);
 
     tls_in_shim++;
-    simfaults_maybe_pause();
-    if (!ptr_is_null(tv)) *tv = ns_to_tv(read_virtual_realtime_ns());
+    if (!ptr_is_null(tv)) {
+        *tv = ns_to_tv(simfaults_pause_and_read_clock(SIMFAULTS_QUERY_REALTIME));
+    } else {
+        simfaults_maybe_pause();
+    }
     if (tz) memset(tz, 0, sizeof(struct timezone));
     tls_in_shim--;
     return 0;
@@ -1774,8 +2100,7 @@ time_t time(time_t *tloc) {
     if (tls_in_shim > 0) return simfaults.syms.time_f(tloc);
 
     tls_in_shim++;
-    simfaults_maybe_pause();
-    struct timespec ts = ns_to_ts(read_virtual_realtime_ns());
+    struct timespec ts = ns_to_ts(simfaults_pause_and_read_clock(SIMFAULTS_QUERY_REALTIME));
     if (tloc) *tloc = ts.tv_sec;
     tls_in_shim--;
     return ts.tv_sec;
@@ -1795,8 +2120,7 @@ int timespec_get(struct timespec *ts, int base) {
     if (ptr_is_null(ts)) return 0;
 
     tls_in_shim++;
-    simfaults_maybe_pause();
-    *ts = ns_to_ts(read_virtual_realtime_ns());
+    *ts = ns_to_ts(simfaults_pause_and_read_clock(SIMFAULTS_QUERY_REALTIME));
     tls_in_shim--;
     return TIME_UTC;
 }
@@ -1877,16 +2201,17 @@ static int simfaults_sleep_common(clockid_t clockid, int flags, const struct tim
     for (;;) {
         simfaults_maybe_pause();
 
-        pthread_mutex_lock(&simfaults.lock);
+        simfaults_state_lock();
         int64_t now_raw_mono = raw_clock_ns(CLOCK_MONOTONIC);
         int64_t now_sim = now_raw_mono - simfaults.origin_ns;
         reload_live_locked(now_sim, false);
         advance_clocks_locked(now_sim);
+        publish_clock_snap_locked();
 
         int64_t now_v = is_rt ? simfaults.v_rt_ns : (simfaults.v_mono_ns + (is_boot ? simfaults.init_boottime_offset_ns : 0));
         int64_t rem_v = target_v_ns - now_v;
         if (rem_v <= 0) {
-            pthread_mutex_unlock(&simfaults.lock);
+            simfaults_state_unlock();
             return 0;
         }
 
@@ -1913,7 +2238,7 @@ static int simfaults_sleep_common(clockid_t clockid, int flags, const struct tim
         }
         if (slice <= 0) slice = 1;
         int64_t wake_abs = now_raw_mono + slice;
-        pthread_mutex_unlock(&simfaults.lock);
+        simfaults_state_unlock();
 
         struct timespec wake_ts = ns_to_ts(wake_abs);
         int rc = simfaults.syms.clock_nanosleep_f(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake_ts, NULL);
@@ -2172,12 +2497,21 @@ static struct simfaultsBlockState query_peer_block_state(uint32_t local_ip, uint
         return st;
     }
 
+    int64_t fast_now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
+    struct simfaultsClockSnapPlain snap;
+    if (try_read_clock_snap(&snap) &&
+        (snap.flags & SIMFAULTS_SNAP_HAS_PARTITION) == 0u &&
+        fast_now_sim < snap.next_live_poll_sim_ns) {
+        return st;
+    }
+
     uint32_t self_ip = simfaults.has_self_ipv4 ? simfaults.self_ipv4_net : local_ip;
 
-    pthread_mutex_lock(&simfaults.lock);
+    simfaults_state_lock();
     int64_t now_sim = raw_clock_ns(CLOCK_MONOTONIC) - simfaults.origin_ns;
     reload_live_locked(now_sim, false);
     advance_clocks_locked(now_sim);
+    publish_clock_snap_locked();
 
     for (size_t i = 0; i < simfaults.rule_count; i++) {
         const struct simfaultsRuleEntry *e = &simfaults.rules[i];
@@ -2211,7 +2545,7 @@ static struct simfaultsBlockState query_peer_block_state(uint32_t local_ip, uint
             }
         }
     }
-    pthread_mutex_unlock(&simfaults.lock);
+    simfaults_state_unlock();
     return st;
 }
 
@@ -3736,17 +4070,18 @@ int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const s
 
     int rc = 0;
     for (;;) {
-        pthread_mutex_lock(&simfaults.lock);
+        simfaults_state_lock();
         int64_t now_raw_mono = raw_clock_ns(CLOCK_MONOTONIC);
         int64_t now_sim = now_raw_mono - simfaults.origin_ns;
         reload_live_locked(now_sim, false);
         advance_clocks_locked(now_sim);
+        publish_clock_snap_locked();
 
         int64_t now_v = is_rt ? simfaults.v_rt_ns
                               : (simfaults.v_mono_ns + (is_boottime_clock(clk) ? simfaults.init_boottime_offset_ns : 0));
         int64_t rem_v = target_v_ns - now_v;
         if (rem_v <= 0) {
-            pthread_mutex_unlock(&simfaults.lock);
+            simfaults_state_unlock();
             rc = ETIMEDOUT;
             break;
         }
@@ -3773,7 +4108,7 @@ int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const s
 
         int64_t raw_clk_now = is_rt ? raw_clock_ns(CLOCK_REALTIME) : now_raw_mono;
         struct timespec real_abs = ns_to_ts(raw_clk_now + slice);
-        pthread_mutex_unlock(&simfaults.lock);
+        simfaults_state_unlock();
 
         rc = simfaults.syms.pthread_cond_timedwait_f(cond, mutex, &real_abs);
         if (rc != ETIMEDOUT) break;

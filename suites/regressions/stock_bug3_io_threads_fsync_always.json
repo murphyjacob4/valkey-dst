@@ -18,8 +18,8 @@
     "timing": {
       "start_ms": 1000,
       "fault_start_ms": 2500,
-      "fault_stop_ms": 5600,
-      "stop_time_ms": 9000,
+      "fault_stop_ms": 4000,
+      "stop_time_ms": 6000,
       "drain_lead_ms": 300,
       "op_timeout_ms": 1500,
       "no_quiesce": false
@@ -52,7 +52,7 @@
       "target_node": "n1",
       "db": 0,
       "key_prefix": "p:",
-      "key_count": 8,
+      "key_count": 4,
       "hash_tag_mode": {
         "mode": "none"
       },
@@ -89,83 +89,10 @@
         "OOM"
       ]
     },
-    "keyspaces": [
-      {
-        "id": "ks_str",
-        "data_type": "string",
-        "prefix": "s:",
-        "count": 8,
-        "hot_key_bias_pct": 25,
-        "slot_spec": {
-          "mode": "untagged"
-        }
-      }
-    ],
-    "value_generators": {
-      "v_str": {
-        "kind": "tagged_ascii",
-        "min_bytes": 24,
-        "max_bytes": 48
-      }
-    },
-    "command_templates": [
-      {
-        "id": "str_set",
-        "mode": "single",
-        "mutates_state_hint": true,
-        "pipeline_eligible": true,
-        "argv": [
-          { "kind": "lit", "val": "SET" },
-          { "kind": "key", "keyspace": "ks_str" },
-          { "kind": "val", "gen": "v_str" }
-        ]
-      },
-      {
-        "id": "str_get",
-        "mode": "single",
-        "mutates_state_hint": false,
-        "pipeline_eligible": true,
-        "argv": [
-          { "kind": "lit", "val": "GET" },
-          { "kind": "key", "keyspace": "ks_str" }
-        ]
-      }
-    ],
-    "worker_pools": [
-      {
-        "pool_id": "pool_writers",
-        "count": 6,
-        "target": {
-          "kind": "fixed_node",
-          "node_id": "n1"
-        },
-        "protocol": "resp3",
-        "tracking": "bcast",
-        "dbs": [0],
-        "db_switch_prob_pct": 0,
-        "pacing_us": {
-          "min": 500,
-          "max": 2000
-        },
-        "pipeline": {
-          "prob_pct": 80,
-          "min_depth": 2,
-          "max_depth": 6
-        },
-        "abrupt_disconnect": {
-          "prob_pct": 0,
-          "mechanism": "close_fin",
-          "delay_after_send_us": {
-            "min": 0,
-            "max": 0
-          }
-        },
-        "weights": [
-          { "template_id": "str_set", "weight": 80 },
-          { "template_id": "str_get", "weight": 20 }
-        ]
-      }
-    ],
+    "keyspaces": [],
+    "value_generators": {},
+    "command_templates": [],
+    "worker_pools": [],
     "observer_pools": [
       {
         "kind": "info_sampler",
@@ -178,12 +105,109 @@
         "sections": ["server", "persistence", "replication", "stats"]
       },
       {
-        "kind": "monitor",
-        "observer_id": "obs_monitor",
+        "kind": "pub_sub",
+        "observer_id": "obs_dummy_ps1",
         "target": {
           "kind": "node",
           "node_id": "n1"
-        }
+        },
+        "protocol": "resp2",
+        "patterns": [],
+        "channels": ["dummy_bug3"],
+        "sharded_channels": []
+      },
+      {
+        "kind": "pub_sub",
+        "observer_id": "obs_dummy_ps2",
+        "target": {
+          "kind": "node",
+          "node_id": "n1"
+        },
+        "protocol": "resp2",
+        "patterns": [],
+        "channels": ["dummy_bug3"],
+        "sharded_channels": []
+      },
+      {
+        "kind": "pub_sub",
+        "observer_id": "obs_dummy_ps3",
+        "target": {
+          "kind": "node",
+          "node_id": "n1"
+        },
+        "protocol": "resp2",
+        "patterns": [],
+        "channels": ["dummy_bug3"],
+        "sharded_channels": []
+      }
+    ],
+    "explicit_worker_ops": [
+      {
+        "worker_id": 0,
+        "target_node": "n1",
+        "protocol": "resp2",
+        "tracking": "off",
+        "steps": [
+          { "step": "wait_until_us", "t_us": 2650000 },
+          {
+            "step": "pipeline",
+            "commands": [
+              ["SET", "s:trigger", "v_trigger"],
+              ["EVAL", "return redis.call('PUBLISH','dummy_bug3',string.rep('x',20000))", "0"]
+            ],
+            "mutates_hints": [true, false]
+          }
+        ]
+      },
+      {
+        "worker_id": 1,
+        "target_node": "n1",
+        "protocol": "resp3",
+        "tracking": "bcast",
+        "steps": [
+          { "step": "wait_until_us", "t_us": 2650000 },
+          { "step": "single", "argv": ["SET", "s:victim1", "must_be_durable_1"], "mutates_hint": true }
+        ]
+      },
+      {
+        "worker_id": 2,
+        "target_node": "n1",
+        "protocol": "resp3",
+        "tracking": "bcast",
+        "steps": [
+          { "step": "wait_until_us", "t_us": 2650000 },
+          { "step": "single", "argv": ["SET", "s:victim2", "must_be_durable_2"], "mutates_hint": true }
+        ]
+      },
+      {
+        "worker_id": 3,
+        "target_node": "n1",
+        "protocol": "resp3",
+        "tracking": "bcast",
+        "steps": [
+          { "step": "wait_until_us", "t_us": 2650000 },
+          { "step": "single", "argv": ["SET", "s:victim3", "must_be_durable_3"], "mutates_hint": true }
+        ]
+      },
+      {
+        "worker_id": 4,
+        "target_node": "n1",
+        "protocol": "resp3",
+        "tracking": "bcast",
+        "steps": [
+          { "step": "wait_until_us", "t_us": 2650000 },
+          { "step": "single", "argv": ["SET", "s:victim4", "must_be_durable_4"], "mutates_hint": true }
+        ]
+      },
+      {
+        "worker_id": 5,
+        "target_node": "n1",
+        "protocol": "resp3",
+        "tracking": "bcast",
+        "steps": [
+          { "step": "wait_until_us", "t_us": 2650000 },
+          { "step": "single", "argv": ["SET", "s:victim5", "must_be_durable_5"], "mutates_hint": true }
+        ]
       }
     ]
   },
@@ -213,7 +237,9 @@
             "appendfsync": ["always"],
             "appendonly": ["yes"],
             "auto-aof-rewrite-percentage": ["0"],
+            "client-output-buffer-limit": ["pubsub 1024 1024 0"],
             "io-threads": ["2"],
+            "io-threads-always-active": ["yes"],
             "save": [""]
           }
         }
@@ -221,12 +247,12 @@
     },
     "quiesce": {
       "fault_start_ms": 2500,
-      "fault_stop_ms": 5600,
-      "settle_ms": 600,
-      "quiesce_lead_ms": 400,
-      "liveness_bound_ms": 1200,
-      "liveness_sustain_ms": 500,
-      "stop_time_ms": 9000,
+      "fault_stop_ms": 4000,
+      "settle_ms": 400,
+      "quiesce_lead_ms": 300,
+      "liveness_bound_ms": 800,
+      "liveness_sustain_ms": 300,
+      "stop_time_ms": 6000,
       "no_quiesce": false
     },
     "expected_violations": [
@@ -254,9 +280,9 @@
           },
           "ops": ["fdatasync"],
           "path_glob": "appendonlydir/*.incr.aof",
-          "min_us": 20000,
-          "max_us": 30000,
-          "duration_ms": 2400
+          "min_us": 200000,
+          "max_us": 200000,
+          "duration_ms": 1200
         }
       },
       {
@@ -264,11 +290,11 @@
         "rng_seed": 5002,
         "trigger": {
           "kind": "time",
-          "at_ms": 4600
+          "at_ms": 2950
         },
         "window": {
           "after_ms": 2500,
-          "until_ms": 5000,
+          "until_ms": 3500,
           "delay_ms": 0
         },
         "action": {

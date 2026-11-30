@@ -1,0 +1,230 @@
+{
+  "schema_version": 1,
+  "id": "stock_bug17_swapdb_missing_tracking_invalidation",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #17 (src/db.c:1828-1871): dbSwapDatabases() (called by SWAPDB db1 db2) invokes touchAllWatchedKeysInDb(), scanDatabaseForDeletedKeys(), and scanDatabaseForReadyKeys(), but completely omits trackingInvalidateKeysOnFlush() (unlike swapMainDbWithTempDb() at src/db.c:1921). Any CLIENT TRACKING client (Standard, OPTIN, OPTOUT, or BCAST) caching key s:0 in db 0 receives zero invalidation when SWAPDB 0 1 swaps in db 1's keyspace, permanently serving stale cached values with zero disk faults or crashes.",
+  "plugins": [],
+  "required_violations": [
+    "TrackingCompleteness"
+  ],
+  "allowed_extra_violations": [],
+  "workload": {
+    "schema_version": 1,
+    "seed": 81017,
+    "suite": "stock_bug17_swapdb_missing_tracking_invalidation",
+    "timing": {
+      "start_ms": 1000,
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4000,
+      "stop_time_ms": 6000,
+      "drain_lead_ms": 400,
+      "op_timeout_ms": 1500,
+      "no_quiesce": false
+    },
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.1",
+        "port": 6379,
+        "role_hint": "primary"
+      }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 4000,
+      "wait_repl_connected": false,
+      "wait_cluster_ok": false,
+      "init_commands": []
+    },
+    "preload": {
+      "enabled": false,
+      "target_node": "n1",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 0,
+      "hash_tag_mode": {
+        "mode": "none"
+      },
+      "value_bytes": 16,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "none",
+      "max_hops": 0,
+      "update_slot_table_on_moved": false,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING",
+        "READONLY",
+        "MASTERDOWN",
+        "MOVED",
+        "ASK",
+        "TRYAGAIN",
+        "CROSSSLOT",
+        "CLUSTERDOWN",
+        "NOREPLICAS",
+        "MISCONF",
+        "BUSY",
+        "EXECABORT",
+        "NOSCRIPT",
+        "NOPERM",
+        "NOAUTH",
+        "WRONGPASS",
+        "UNBLOCKED"
+      ],
+      "single_command_codes": [
+        "OOM"
+      ]
+    },
+    "keyspaces": [
+      {
+        "id": "ks_str",
+        "data_type": "string",
+        "prefix": "s:",
+        "count": 2,
+        "hot_key_bias_pct": 0,
+        "slot_spec": {
+          "mode": "untagged"
+        }
+      }
+    ],
+    "value_generators": {},
+    "command_templates": [],
+    "worker_pools": [],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": {
+          "kind": "all_nodes"
+        },
+        "interval_ms": 100,
+        "sections": ["server", "persistence", "replication", "stats"]
+      },
+      {
+        "kind": "tracking_probe",
+        "observer_id": "obs_trk_std",
+        "target": {
+          "kind": "node",
+          "node_id": "n1"
+        },
+        "mode": "standard",
+        "arm_interval_ms": 200,
+        "probe_keyspaces": ["ks_str"]
+      },
+      {
+        "kind": "tracking_probe",
+        "observer_id": "obs_trk_bcast",
+        "target": {
+          "kind": "node",
+          "node_id": "n1"
+        },
+        "mode": "bcast",
+        "arm_interval_ms": 0,
+        "probe_keyspaces": [],
+        "prefixes": ["s:"]
+      }
+    ],
+    "explicit_worker_ops": [
+      {
+        "worker_id": 0,
+        "target_node": "n1",
+        "protocol": "resp2",
+        "tracking": "off",
+        "steps": [
+          {
+            "step": "wait_until_us",
+            "t_us": 1200000
+          },
+          {
+            "step": "select_db",
+            "db": 0
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:0", "val_in_db0"],
+            "mutates_hint": true
+          },
+          {
+            "step": "select_db",
+            "db": 1
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:0", "val_in_db1"],
+            "mutates_hint": true
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 2600000
+          },
+          {
+            "step": "single",
+            "argv": ["SWAPDB", "0", "1"],
+            "mutates_hint": true
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 3400000
+          },
+          {
+            "step": "select_db",
+            "db": 0
+          },
+          {
+            "step": "single",
+            "argv": ["GET", "s:0"],
+            "mutates_hint": false
+          }
+        ]
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 81017,
+    "scenario": "stock_bug17_swapdb_missing_tracking_invalidation",
+    "topology": {
+      "mode": "standalone",
+      "switch_latency_us": 1000,
+      "simdisk": {
+        "ip": "11.0.0.100",
+        "data_port": 19001,
+        "ctrl_port": 19002
+      },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 300,
+          "valkey_config": {
+            "appendonly": ["no"],
+            "databases": ["4"],
+            "io-threads": ["1"],
+            "save": [""]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4000,
+      "settle_ms": 400,
+      "quiesce_lead_ms": 300,
+      "liveness_bound_ms": 800,
+      "liveness_sustain_ms": 300,
+      "stop_time_ms": 6000,
+      "no_quiesce": false
+    },
+    "expected_violations": [
+      "TrackingCompleteness"
+    ],
+    "sometimes_assertions": [],
+    "atoms": []
+  }
+}

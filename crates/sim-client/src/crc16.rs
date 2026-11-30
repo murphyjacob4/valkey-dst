@@ -175,7 +175,7 @@ pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
         | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZRANDMEMBER" | "ZSCAN"
         | "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK" | "XPENDING"
         | "XCLAIM" | "XAUTOCLAIM" | "PFADD" | "GEOADD" | "GEODIST" | "GEOHASH" | "GEOPOS"
-        | "GEOSEARCH" => argv.get(1).map(|k| key_hash_slot(k.as_bytes())),
+        | "GEOSEARCH" | "SPUBLISH" => argv.get(1).map(|k| key_hash_slot(k.as_bytes())),
 
         // Two-key commands at argv[1] and argv[2].
         "COPY" | "RENAME" | "RENAMENX" | "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "BRPOPLPUSH"

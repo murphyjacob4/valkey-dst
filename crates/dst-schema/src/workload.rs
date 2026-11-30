@@ -306,6 +306,10 @@ pub enum ArgExpr {
         prefix: String,
         count: u32,
     },
+    /// Evaluates deterministically to `<prefix>:<worker_id>:<op_seq>` (strictly monotonic per worker).
+    Seq {
+        prefix: String,
+    },
     OtherDb,
 }
 
@@ -392,6 +396,10 @@ pub struct TemplateWeight {
     pub weight: u32,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObserverPoolSpec {
@@ -413,6 +421,12 @@ pub enum ObserverPoolSpec {
         mode: ClientTrackingMode,
         arm_interval_ms: u64,
         probe_keyspaces: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prefixes: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        noloop: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        optin: bool,
     },
     ScanPttlReader {
         observer_id: String,

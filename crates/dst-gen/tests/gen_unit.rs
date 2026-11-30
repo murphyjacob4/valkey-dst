@@ -43,6 +43,7 @@ fn identical_seed_produces_byte_identical_json() {
         "scripting_functions",
         "blocking_and_pause",
         "extended_types",
+        "side_effects_completeness",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -50,6 +51,7 @@ fn identical_seed_produces_byte_identical_json() {
         "replication_scripting_functions",
         "replication_blocking_and_pause",
         "replication_extended_types",
+        "replication_side_effects_completeness",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -443,6 +445,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "scripting_functions",
         "blocking_and_pause",
         "extended_types",
+        "side_effects_completeness",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -450,6 +453,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "replication_scripting_functions",
         "replication_blocking_and_pause",
         "replication_extended_types",
+        "replication_side_effects_completeness",
     ] {
         assert!(
             loaded_profiles.contains(required),
@@ -460,8 +464,8 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     // 2. Regressions.
     let regression_files = json_files_in(&root.join("regressions"));
     assert!(
-        regression_files.len() >= 13,
-        "expected >= 13 regression bundles, found {}",
+        regression_files.len() >= 14,
+        "expected >= 14 regression bundles, found {}",
         regression_files.len()
     );
     let mut loaded_regressions: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -546,6 +550,10 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             "PersistenceIntegrity".to_owned(),
             "Linearizable".to_owned()
         ])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug17_swapdb_missing_tracking_invalidation"),
+        Some(&vec!["TrackingCompleteness".to_owned()])
     );
 
     // 3. Non-clustering negative controls.
@@ -3792,6 +3800,376 @@ fn m5_extended_types_and_replication_profiles_and_matrix() {
         report_repl.uncovered_pairs,
         Vec::<String>::new(),
         "replication_extended_types uncovered pairs: {:?}",
+        report_repl.uncovered_pairs
+    );
+}
+
+#[test]
+fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
+    use dst_schema::{ClientTrackingMode, EndpointSelector, RespProtocolVersion};
+
+    // 1. JSON files match builtin_profile() field-for-field.
+    let standalone_prof =
+        load_profile_from_file(&suites_root().join("profiles/side_effects_completeness.json"))
+            .expect("load side_effects_completeness.json");
+    assert_eq!(
+        standalone_prof,
+        builtin_profile("side_effects_completeness").expect("builtin side_effects_completeness")
+    );
+    assert!(standalone_prof.side_effects_completeness);
+    assert!(!standalone_prof.allow_swapdb_tracking_stale_cache_bug);
+
+    let repl_prof = load_profile_from_file(
+        &suites_root().join("profiles/replication_side_effects_completeness.json"),
+    )
+    .expect("load replication_side_effects_completeness.json");
+    assert_eq!(
+        repl_prof,
+        builtin_profile("replication_side_effects_completeness")
+            .expect("builtin replication_side_effects_completeness")
+    );
+    assert!(repl_prof.side_effects_completeness);
+    assert!(repl_prof.enable_wait_commands);
+    assert!(!repl_prof.allow_swapdb_tracking_stale_cache_bug);
+
+    let required_cmds: BTreeSet<&str> = BTreeSet::from([
+        "PUBLISH", "SPUBLISH", "SET", "DEL", "PEXPIRE", "RENAME", "COPY", "HSET", "HDEL", "HSETEX",
+        "HEXPIRE",
+    ]);
+
+    // 2. Inspect generated workloads & observers for both Standalone and Replication profiles.
+    for prof_name in [
+        "side_effects_completeness",
+        "replication_side_effects_completeness",
+    ] {
+        let prof = builtin_profile(prof_name).unwrap();
+        let is_repl = prof_name == "replication_side_effects_completeness";
+        let expected_target = if is_repl {
+            EndpointSelector::AllNodes
+        } else {
+            EndpointSelector::Node {
+                node_id: "n1".to_owned(),
+            }
+        };
+
+        let run = generate_run(&GenOptions {
+            seed: 66,
+            profile: prof,
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate M6 run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair M6");
+        assert!(run.coverage.side_effects_completeness);
+
+        let ks_ids: BTreeSet<&str> = run
+            .workload
+            .keyspaces
+            .iter()
+            .map(|k| k.id.as_str())
+            .collect();
+        assert!(ks_ids.contains("ks_str"));
+        assert!(ks_ids.contains("ks_hash"));
+
+        let mut seen_cmds: BTreeSet<String> = BTreeSet::new();
+        let mut saw_publish_seq = false;
+        let mut saw_spublish_seq = false;
+        for tpl in &run.workload.command_templates {
+            if tpl.mode == TemplateMode::Single {
+                if let Some(ArgExpr::Lit { val }) = tpl.argv.first() {
+                    seen_cmds.insert(val.to_ascii_uppercase());
+                }
+            }
+            if tpl.id == "ps_publish" {
+                assert!(tpl.pipeline_eligible);
+                assert!(matches!(
+                    tpl.argv.get(2),
+                    Some(ArgExpr::Seq { prefix }) if prefix == "ps"
+                ));
+                saw_publish_seq = true;
+            }
+            if tpl.id == "ps_spublish" {
+                assert!(tpl.pipeline_eligible);
+                assert!(matches!(
+                    tpl.argv.get(2),
+                    Some(ArgExpr::Seq { prefix }) if prefix == "sps"
+                ));
+                saw_spublish_seq = true;
+            }
+            assert_ne!(
+                tpl.id, "se_swapdb",
+                "{prof_name} must omit se_swapdb when Bug #17 guard is off"
+            );
+        }
+        assert!(saw_publish_seq && saw_spublish_seq);
+        for req in &required_cmds {
+            assert!(
+                seen_cmds.contains(*req),
+                "{prof_name} missing command {req}; seen={seen_cmds:?}"
+            );
+        }
+
+        // Verify all 4 M6 observers exist with expected modes, prefixes, and targets.
+        let mut saw_pubsub = false;
+        let mut saw_std = false;
+        let mut saw_bcast = false;
+        let mut saw_optin = false;
+        for obs in &run.workload.observer_pools {
+            match obs {
+                ObserverPoolSpec::PubSub {
+                    observer_id,
+                    target,
+                    patterns,
+                    channels,
+                    sharded_channels,
+                    ..
+                } if observer_id == "obs_pubsub_m6" => {
+                    assert_eq!(*target, expected_target);
+                    assert!(patterns.iter().any(|p| p == "ch:*"));
+                    assert_eq!(channels, &["ch:0".to_owned(), "ch:1".to_owned()]);
+                    assert_eq!(sharded_channels, &["sch:0".to_owned(), "sch:1".to_owned()]);
+                    saw_pubsub = true;
+                }
+                ObserverPoolSpec::TrackingProbe {
+                    observer_id,
+                    target,
+                    mode,
+                    arm_interval_ms,
+                    probe_keyspaces,
+                    prefixes,
+                    noloop,
+                    optin,
+                } if observer_id == "obs_trk_std" => {
+                    assert_eq!(*target, expected_target);
+                    assert_eq!(*mode, ClientTrackingMode::Standard);
+                    assert!(*arm_interval_ms > 0);
+                    assert_eq!(
+                        probe_keyspaces,
+                        &["ks_str".to_owned(), "ks_hash".to_owned()]
+                    );
+                    assert!(prefixes.is_empty());
+                    assert!(!*noloop);
+                    assert!(!*optin);
+                    saw_std = true;
+                }
+                ObserverPoolSpec::TrackingProbe {
+                    observer_id,
+                    target,
+                    mode,
+                    arm_interval_ms,
+                    probe_keyspaces,
+                    prefixes,
+                    optin,
+                    ..
+                } if observer_id == "obs_trk_bcast" => {
+                    assert_eq!(*target, expected_target);
+                    assert_eq!(*mode, ClientTrackingMode::Bcast);
+                    assert_eq!(*arm_interval_ms, 0);
+                    assert!(probe_keyspaces.is_empty());
+                    assert_eq!(prefixes, &["s:".to_owned(), "h:".to_owned()]);
+                    assert!(!*optin);
+                    saw_bcast = true;
+                }
+                ObserverPoolSpec::TrackingProbe {
+                    observer_id,
+                    target,
+                    mode,
+                    arm_interval_ms,
+                    probe_keyspaces,
+                    prefixes,
+                    optin,
+                    ..
+                } if observer_id == "obs_trk_optin" => {
+                    assert_eq!(*target, expected_target);
+                    assert_eq!(*mode, ClientTrackingMode::Standard);
+                    assert!(*arm_interval_ms > 0);
+                    assert_eq!(
+                        probe_keyspaces,
+                        &["ks_str".to_owned(), "ks_hash".to_owned()]
+                    );
+                    assert!(prefixes.is_empty());
+                    assert!(*optin);
+                    saw_optin = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_pubsub && saw_std && saw_bcast && saw_optin,
+            "{prof_name} missing M6 observer(s): pubsub={saw_pubsub} std={saw_std} bcast={saw_bcast} optin={saw_optin}"
+        );
+    }
+
+    // Verify opt-in `allow_swapdb_tracking_stale_cache_bug: true` emits `se_swapdb`.
+    let mut bug17_prof = standalone_prof.clone();
+    bug17_prof.allow_swapdb_tracking_stale_cache_bug = true;
+    let bug17_run = generate_run(&GenOptions {
+        seed: 66,
+        profile: bug17_prof,
+        io_threads_override: None,
+        duration_ms_override: None,
+    })
+    .expect("generate opt-in Bug #17 run");
+    validate_pair(&bug17_run.workload, &bug17_run.schedule).expect("validate_pair opt-in Bug #17");
+    assert!(bug17_run
+        .workload
+        .command_templates
+        .iter()
+        .any(|t| t.id == "se_swapdb"));
+
+    // 3. Untouched baseline profiles must remain free of side_effects_completeness features.
+    for base_name in ["smoke", "persistence_single"] {
+        let run = generate_run(&GenOptions {
+            seed: 19,
+            profile: builtin_profile(base_name).unwrap(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate baseline run");
+        assert!(!run.coverage.side_effects_completeness);
+        assert!(run.workload.command_templates.iter().all(|t| !matches!(
+            t.id.as_str(),
+            "ps_publish" | "ps_spublish" | "se_swapdb" | "se_hash_hsetex_px" | "se_hash_hexpire"
+        )));
+        assert!(run.workload.observer_pools.iter().all(|o| !matches!(
+            o.observer_id(),
+            "obs_pubsub_m6" | "obs_trk_std" | "obs_trk_bcast" | "obs_trk_optin"
+        )));
+    }
+
+    // 4. Sweep standalone side_effects_completeness across 250 seeds + pairwise matrix.
+    let mut saw_bcast_noloop_true = false;
+    let mut saw_bcast_noloop_false = false;
+    let mut saw_optin_noloop_true = false;
+    let mut saw_optin_noloop_false = false;
+    let mut saw_pubsub_resp2 = false;
+    let mut saw_pubsub_resp3 = false;
+    let mut saw_flushdb = false;
+    let mut saw_clock = false;
+    for seed in 1u64..=250 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: standalone_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("side_effects_completeness seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule)
+            .expect("validate_pair side_effects_completeness");
+        for obs in &run.workload.observer_pools {
+            match obs {
+                ObserverPoolSpec::PubSub {
+                    observer_id,
+                    protocol,
+                    ..
+                } if observer_id == "obs_pubsub_m6" => match protocol {
+                    RespProtocolVersion::Resp2 => saw_pubsub_resp2 = true,
+                    RespProtocolVersion::Resp3 => saw_pubsub_resp3 = true,
+                },
+                ObserverPoolSpec::TrackingProbe {
+                    observer_id,
+                    noloop,
+                    ..
+                } if observer_id == "obs_trk_bcast" => {
+                    if *noloop {
+                        saw_bcast_noloop_true = true;
+                    } else {
+                        saw_bcast_noloop_false = true;
+                    }
+                }
+                ObserverPoolSpec::TrackingProbe {
+                    observer_id,
+                    noloop,
+                    ..
+                } if observer_id == "obs_trk_optin" => {
+                    if *noloop {
+                        saw_optin_noloop_true = true;
+                    } else {
+                        saw_optin_noloop_false = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if run
+            .workload
+            .command_templates
+            .iter()
+            .any(|t| t.id == "db_flushdb")
+        {
+            saw_flushdb = true;
+        }
+        if run
+            .coverage
+            .active_fault_classes
+            .iter()
+            .any(|fc| matches!(fc, FaultClass::ClockJump | FaultClass::ClockSkew))
+        {
+            saw_clock = true;
+        }
+    }
+    assert!(saw_bcast_noloop_true && saw_bcast_noloop_false);
+    assert!(saw_optin_noloop_true && saw_optin_noloop_false);
+    assert!(saw_pubsub_resp2 && saw_pubsub_resp3);
+    assert!(saw_flushdb && saw_clock);
+
+    let report_standalone =
+        compute_pairwise_matrix(&standalone_prof, &(1..=250).collect::<Vec<_>>())
+            .expect("side_effects_completeness pairwise matrix");
+    assert_eq!(
+        report_standalone.uncovered_pairs,
+        Vec::<String>::new(),
+        "side_effects_completeness uncovered pairs: {:?}",
+        report_standalone.uncovered_pairs
+    );
+
+    // 5. Sweep replication_side_effects_completeness across 300 seeds + pairwise matrix.
+    let mut saw_2node = false;
+    let mut saw_3node_star = false;
+    let mut saw_3node_chained = false;
+    let mut saw_role_promotion = false;
+    for seed in 1u64..=300 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| {
+            panic!("replication_side_effects_completeness seed={seed} failed: {e}")
+        });
+        validate_pair(&run.workload, &run.schedule)
+            .expect("validate_pair replication_side_effects_completeness");
+        for obs in &run.workload.observer_pools {
+            if matches!(
+                obs.observer_id(),
+                "obs_pubsub_m6" | "obs_trk_std" | "obs_trk_bcast" | "obs_trk_optin"
+            ) {
+                assert_eq!(*obs.target(), EndpointSelector::AllNodes);
+            }
+        }
+        if run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::RolePromotion)
+        {
+            saw_role_promotion = true;
+        }
+        match run.schedule.topology.nodes.len() {
+            2 => saw_2node = true,
+            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 => saw_3node_star = true,
+            other => panic!("unexpected node count {other}"),
+        }
+    }
+    assert!(saw_2node && saw_3node_star && saw_3node_chained && saw_role_promotion);
+
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+        .expect("replication_side_effects_completeness pairwise matrix");
+    assert_eq!(
+        report_repl.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_side_effects_completeness uncovered pairs: {:?}",
         report_repl.uncovered_pairs
     );
 }

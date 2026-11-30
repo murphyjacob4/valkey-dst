@@ -449,6 +449,12 @@ fn eval_one(
             let idx = rng.range_u64(0, (*count - 1) as u64);
             argv.push(ByteStr::from(format!("{prefix}{idx}")));
         }
+        ArgExpr::Seq { prefix } => {
+            argv.push(ByteStr::from(format!(
+                "{prefix}:{}:{}",
+                ctx.worker_id, ctx.op_id
+            )));
+        }
         ArgExpr::OtherDb => {
             let candidates: Vec<u32> = ctx
                 .allowed_dbs
@@ -657,6 +663,22 @@ mod tests {
             assert_eq!(slot_a, Some(s1));
             assert_ne!(argv_a[4].as_str().unwrap(), "1");
         }
+
+        // ArgExpr::Seq produces deterministic, per-worker strictly monotonic payloads.
+        let seq_expr = vec![
+            ArgExpr::Lit {
+                val: "PUBLISH".into(),
+            },
+            ArgExpr::Lit { val: "ch:0".into() },
+            ArgExpr::Seq {
+                prefix: "ps".into(),
+            },
+        ];
+        let ctx2 = EvalContext { op_id: 101, ..ctx };
+        let (seq_a, _) = eval_argv(&seq_expr, &ctx, &mut rng_a, &mut BTreeMap::new()).unwrap();
+        let (seq_b, _) = eval_argv(&seq_expr, &ctx2, &mut rng_a, &mut BTreeMap::new()).unwrap();
+        assert_eq!(seq_a[2].as_str().unwrap(), "ps:3:77");
+        assert_eq!(seq_b[2].as_str().unwrap(), "ps:3:101");
 
         // TaggedAscii exact byte length (both padded and truncated).
         let val_expr = vec![

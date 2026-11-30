@@ -1027,6 +1027,9 @@ fn all_five_observers_and_preload() {
             mode: ClientTrackingMode::Standard,
             arm_interval_ms: 40,
             probe_keyspaces: vec!["ks1".into()],
+            prefixes: Vec::new(),
+            noloop: false,
+            optin: false,
         },
         ObserverPoolSpec::ScanPttlReader {
             observer_id: "scan_n1".into(),
@@ -3603,4 +3606,440 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
         }
     );
     drop(check);
+}
+
+#[test]
+fn live_valkey_tracking_arm_invalidation_and_pubsub_ack_delivery() {
+    let Some(valkey_bin) = locate_live_valkey_server() else {
+        return;
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let out_dir = tmp.path().join("out");
+    let ctl_dir = tmp.path().join("ctl");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(&ctl_dir).unwrap();
+    let trace_path = tmp.path().join("node_trace.jsonl");
+    let port = pick_ephemeral_port();
+
+    let child = Command::new(&valkey_bin)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--dir",
+            data_dir.to_str().unwrap(),
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--hz",
+            "100",
+            "--loglevel",
+            "warning",
+        ])
+        .env(ENV_NODE_ID, "n1")
+        .env(ENV_BOOT_ID, "1")
+        .env(ENV_TRACE_FILE, &trace_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live valkey-server");
+    let _guard = ChildGuard(Some(child));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let pong = try_send_raw_resp(&mut s, &["PING"]);
+            if matches!(pong, Some(RespValue::Status { ref val }) if val.as_bytes() == b"PONG") {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live valkey-server failed to start"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let wl = WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 606,
+        suite: "m6_side_effects_loopback".into(),
+        timing: WorkloadTiming {
+            start_ms: 80,
+            fault_start_ms: 150,
+            fault_stop_ms: 1200,
+            stop_time_ms: 1550,
+            drain_lead_ms: 250,
+            op_timeout_ms: 1500,
+            no_quiesce: false,
+        },
+        nodes: vec![ClientNodeEndpoint {
+            node_id: "n1".into(),
+            ip: "127.0.0.1".into(),
+            port,
+            role_hint: NodeRoleHint::Primary,
+        }],
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 2000,
+            wait_repl_connected: false,
+            wait_cluster_ok: false,
+            init_commands: Vec::new(),
+        },
+        preload: PreloadSpec {
+            enabled: false,
+            target_node: "n1".into(),
+            db: 0,
+            key_prefix: "p:".into(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 16,
+            stop_on_oom: false,
+            trigger_bgrewriteaof_min_bytes: None,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces: vec![
+            KeyspaceSpec {
+                id: "ks_str".into(),
+                prefix: "s:".into(),
+                count: 2,
+                data_type: KeyDataType::String,
+                slot_spec: KeySlotSpec::Untagged,
+                hot_key_bias_pct: 0,
+            },
+            KeyspaceSpec {
+                id: "ks_hash".into(),
+                prefix: "h:".into(),
+                count: 1,
+                data_type: KeyDataType::Hash,
+                slot_spec: KeySlotSpec::Untagged,
+                hot_key_bias_pct: 0,
+            },
+        ],
+        value_generators: BTreeMap::new(),
+        command_templates: Vec::new(),
+        worker_pools: Vec::new(),
+        observer_pools: vec![
+            ObserverPoolSpec::TrackingProbe {
+                observer_id: "obs_trk_std".into(),
+                target: EndpointSelector::Node {
+                    node_id: "n1".into(),
+                },
+                mode: ClientTrackingMode::Standard,
+                arm_interval_ms: 120,
+                probe_keyspaces: vec!["ks_str".into(), "ks_hash".into()],
+                prefixes: Vec::new(),
+                noloop: false,
+                optin: false,
+            },
+            ObserverPoolSpec::TrackingProbe {
+                observer_id: "obs_trk_optin".into(),
+                target: EndpointSelector::Node {
+                    node_id: "n1".into(),
+                },
+                mode: ClientTrackingMode::Standard,
+                arm_interval_ms: 120,
+                probe_keyspaces: vec!["ks_str".into()],
+                prefixes: Vec::new(),
+                noloop: true,
+                optin: true,
+            },
+            ObserverPoolSpec::TrackingProbe {
+                observer_id: "obs_trk_bcast".into(),
+                target: EndpointSelector::Node {
+                    node_id: "n1".into(),
+                },
+                mode: ClientTrackingMode::Bcast,
+                arm_interval_ms: 0,
+                probe_keyspaces: Vec::new(),
+                prefixes: vec!["s:".into(), "h:".into()],
+                noloop: false,
+                optin: false,
+            },
+            ObserverPoolSpec::PubSub {
+                observer_id: "obs_ps_r2".into(),
+                target: EndpointSelector::Node {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp2,
+                patterns: vec!["ch:*".into()],
+                channels: vec!["ch:0".into(), "ch:1".into()],
+                sharded_channels: vec!["sch:0".into()],
+            },
+            ObserverPoolSpec::PubSub {
+                observer_id: "obs_ps_r3".into(),
+                target: EndpointSelector::Node {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp3,
+                patterns: vec!["ch:*".into()],
+                channels: vec!["ch:0".into()],
+                sharded_channels: vec!["sch:0".into()],
+            },
+        ],
+        explicit_worker_ops: Some(vec![ExplicitWorkerScript {
+            worker_id: 0,
+            target_node: "n1".into(),
+            protocol: RespProtocolVersion::Resp2,
+            tracking: ClientTrackingMode::Off,
+            steps: vec![
+                // Wait for observers to connect, subscribe, and arm initial keys.
+                ExplicitOpStep::WaitUntilUs { t_us: 260_000 },
+                // SET, DEL, unmatched prefix key, and volatile string PEXPIRE.
+                ExplicitOpStep::Single {
+                    argv: vec!["SET".into(), "s:0".into(), "v1".into()],
+                    mutates_hint: true,
+                },
+                ExplicitOpStep::Single {
+                    argv: vec!["SET".into(), "other:0".into(), "ignored".into()],
+                    mutates_hint: true,
+                },
+                ExplicitOpStep::Single {
+                    argv: vec!["DEL".into(), "s:0".into()],
+                    mutates_hint: true,
+                },
+                ExplicitOpStep::Single {
+                    argv: vec![
+                        "SET".into(),
+                        "s:1".into(),
+                        "exp".into(),
+                        "PX".into(),
+                        "120".into(),
+                    ],
+                    mutates_hint: true,
+                },
+                // Hash field expiration (HSETEX PX 120 -> HDEL field expiry).
+                ExplicitOpStep::Single {
+                    argv: vec![
+                        "HSETEX".into(),
+                        "h:0".into(),
+                        "PX".into(),
+                        "120".into(),
+                        "FIELDS".into(),
+                        "1".into(),
+                        "f:0".into(),
+                        "hv".into(),
+                    ],
+                    mutates_hint: true,
+                },
+                // Ordered PUBLISH and SPUBLISH bursts.
+                ExplicitOpStep::Single {
+                    argv: vec!["PUBLISH".into(), "ch:0".into(), "ps:0:1".into()],
+                    mutates_hint: false,
+                },
+                ExplicitOpStep::Single {
+                    argv: vec!["PUBLISH".into(), "ch:0".into(), "ps:0:2".into()],
+                    mutates_hint: false,
+                },
+                ExplicitOpStep::Single {
+                    argv: vec!["PUBLISH".into(), "ch:1".into(), "ps:0:3".into()],
+                    mutates_hint: false,
+                },
+                ExplicitOpStep::Single {
+                    argv: vec!["SPUBLISH".into(), "sch:0".into(), "sps:0:1".into()],
+                    mutates_hint: false,
+                },
+                ExplicitOpStep::Single {
+                    argv: vec!["SPUBLISH".into(), "sch:0".into(), "sps:0:2".into()],
+                    mutates_hint: false,
+                },
+                // Wait for PX 120 expiry + re-arming, then FLUSHDB and FLUSHALL.
+                ExplicitOpStep::WaitUntilUs { t_us: 620_000 },
+                ExplicitOpStep::Single {
+                    argv: vec!["FLUSHDB".into()],
+                    mutates_hint: true,
+                },
+                ExplicitOpStep::WaitUntilUs { t_us: 820_000 },
+                ExplicitOpStep::Single {
+                    argv: vec!["FLUSHALL".into()],
+                    mutates_hint: true,
+                },
+                // Force-disconnect PubSub observer connections to exercise ObserverDisconnect.
+                ExplicitOpStep::WaitUntilUs { t_us: 960_000 },
+                ExplicitOpStep::Single {
+                    argv: vec![
+                        "CLIENT".into(),
+                        "KILL".into(),
+                        "TYPE".into(),
+                        "pubsub".into(),
+                    ],
+                    mutates_hint: false,
+                },
+            ],
+        }]),
+    };
+    dst_schema::validate_workload(&wl).expect("valid M6 loopback workload");
+    let wl_path = out_dir.join("workload.json");
+    fs::write(&wl_path, serde_json::to_string_pretty(&wl).unwrap()).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_sim_client"))
+        .args([
+            "--workload",
+            wl_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--ctl-dir",
+            ctl_dir.to_str().unwrap(),
+            "--simdisk-ctrl",
+            "none",
+        ])
+        .status()
+        .expect("run sim_client");
+    assert!(status.success(), "sim_client failed: {status}");
+
+    let ses: Vec<SideEffectRecord> = read_jsonl(&out_dir.join("side_effects.jsonl"));
+
+    // 1. Standard, OPTIN, and BCAST PREFIX TrackingArm records emitted.
+    assert!(ses.iter().any(|r| r.observer_id == "obs_trk_std"
+        && matches!(
+            &r.kind,
+            SideEffectKind::TrackingArm {
+                mode: TrackingInvalidationMode::Standard,
+                db: 0,
+                keys,
+                prefixes,
+                noloop: false,
+                optin: false,
+            } if keys.contains(&ByteStr::from("s:0"))
+                && keys.contains(&ByteStr::from("h:0"))
+                && prefixes.is_empty()
+        )));
+    assert!(ses.iter().any(|r| r.observer_id == "obs_trk_optin"
+        && matches!(
+            &r.kind,
+            SideEffectKind::TrackingArm {
+                mode: TrackingInvalidationMode::Standard,
+                keys,
+                noloop: true,
+                optin: true,
+                ..
+            } if keys.contains(&ByteStr::from("s:0"))
+        )));
+    assert!(ses.iter().any(|r| r.observer_id == "obs_trk_bcast"
+        && matches!(
+            &r.kind,
+            SideEffectKind::TrackingArm {
+                mode: TrackingInvalidationMode::Bcast,
+                prefixes,
+                noloop: false,
+                optin: false,
+                ..
+            } if prefixes == &vec![ByteStr::from("s:"), ByteStr::from("h:")]
+        )));
+
+    // 2. TrackingInvalidation received across Standard, OPTIN, and BCAST (including s:0, h:0,
+    //    and flush: true from FLUSHDB/FLUSHALL, while BCAST ignores unmatched `other:0`).
+    let bcast_keys: Vec<ByteStr> = ses
+        .iter()
+        .filter(|r| r.observer_id == "obs_trk_bcast")
+        .filter_map(|r| match &r.kind {
+            SideEffectKind::TrackingInvalidation { keys: Some(ks), .. } => Some(ks.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(bcast_keys.contains(&ByteStr::from("s:0")));
+    assert!(bcast_keys.contains(&ByteStr::from("s:1")));
+    assert!(bcast_keys.contains(&ByteStr::from("h:0")));
+    assert!(
+        !bcast_keys.contains(&ByteStr::from("other:0")),
+        "BCAST PREFIX s:/h: must not invalidate other:0: {bcast_keys:?}"
+    );
+    assert!(ses.iter().any(|r| r.observer_id == "obs_trk_optin"
+        && matches!(
+            &r.kind,
+            SideEffectKind::TrackingInvalidation {
+                keys: Some(ks), ..
+            } if ks.contains(&ByteStr::from("s:0"))
+        )));
+    let std_flushes = ses
+        .iter()
+        .filter(|r| {
+            r.observer_id == "obs_trk_std"
+                && matches!(
+                    &r.kind,
+                    SideEffectKind::TrackingInvalidation { flush: true, .. }
+                )
+        })
+        .count();
+    assert!(
+        std_flushes >= 2,
+        "expected >= 2 flush invalidations (FLUSHDB + FLUSHALL) on obs_trk_std, got {std_flushes}"
+    );
+
+    // 3. PubSubSubscribeAck emitted for both RESP2 and RESP3 across SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE.
+    for obs_id in ["obs_ps_r2", "obs_ps_r3"] {
+        assert!(ses.iter().any(|r| r.observer_id == obs_id
+            && matches!(
+                &r.kind,
+                SideEffectKind::PubSubSubscribeAck {
+                    sub_kind: PubSubSubKind::Message,
+                    target,
+                } if target == "ch:0"
+            )));
+        assert!(ses.iter().any(|r| r.observer_id == obs_id
+            && matches!(
+                &r.kind,
+                SideEffectKind::PubSubSubscribeAck {
+                    sub_kind: PubSubSubKind::Pmessage,
+                    target,
+                } if target == "ch:*"
+            )));
+        assert!(ses.iter().any(|r| r.observer_id == obs_id
+            && matches!(
+                &r.kind,
+                SideEffectKind::PubSubSubscribeAck {
+                    sub_kind: PubSubSubKind::Smessage,
+                    target,
+                } if target == "sch:0"
+            )));
+
+        // Strict FIFO delivery for PUBLISH ch:0 and SPUBLISH sch:0.
+        let ch0_msgs: Vec<String> = ses
+            .iter()
+            .filter(|r| r.observer_id == obs_id)
+            .filter_map(|r| match &r.kind {
+                SideEffectKind::PubSub {
+                    sub_kind: PubSubSubKind::Message,
+                    channel,
+                    payload,
+                    ..
+                } if channel == "ch:0" => Some(payload.to_lossy_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ch0_msgs, vec!["ps:0:1", "ps:0:2"], "obs={obs_id}");
+
+        let sch0_msgs: Vec<String> = ses
+            .iter()
+            .filter(|r| r.observer_id == obs_id)
+            .filter_map(|r| match &r.kind {
+                SideEffectKind::PubSub {
+                    sub_kind: PubSubSubKind::Smessage,
+                    channel,
+                    payload,
+                    ..
+                } if channel == "sch:0" => Some(payload.to_lossy_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sch0_msgs, vec!["sps:0:1", "sps:0:2"], "obs={obs_id}");
+    }
+
+    // 4. ObserverDisconnect emitted when CLIENT KILL TYPE pubsub drops PubSub observers.
+    assert!(ses.iter().any(|r| r.observer_id == "obs_ps_r2"
+        && matches!(&r.kind, SideEffectKind::ObserverDisconnect { .. })));
+    assert!(ses.iter().any(|r| r.observer_id == "obs_ps_r3"
+        && matches!(&r.kind, SideEffectKind::ObserverDisconnect { .. })));
 }

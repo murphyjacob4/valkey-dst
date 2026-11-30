@@ -57,6 +57,7 @@ impl Invariant for WaitDurability {
 
             let has_simdisk = nodes_with_simdisk.contains(node_id);
             let mut last_write_eu: Option<ExecutionUnitId> = None;
+            let mut last_aof_write_eu: Option<ExecutionUnitId> = None;
 
             for op in ops {
                 if let Some(eu_id) = ctx
@@ -64,6 +65,14 @@ impl Invariant for WaitDurability {
                     .or_else(|| ctx.matched_eu(op.op_id))
                 {
                     if eu_id.node_id == node_id {
+                        let is_pubsub_only = ctx
+                            .nodes
+                            .get(node_id)
+                            .and_then(|tl| tl.unit(&eu_id))
+                            .is_some_and(crate::durability::is_pubsub_only_eu);
+                        if !is_pubsub_only {
+                            last_aof_write_eu = Some(eu_id.clone());
+                        }
                         last_write_eu = Some(eu_id);
                     }
                     continue;
@@ -85,7 +94,7 @@ impl Invariant for WaitDurability {
                     if got_local <= 0 && got_replicas <= 0 {
                         continue;
                     }
-                    let Some(eu_id) = last_write_eu.as_ref() else {
+                    let Some(eu_id) = last_aof_write_eu.as_ref() else {
                         continue;
                     };
                     check_waitaof(

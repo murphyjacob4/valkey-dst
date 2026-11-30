@@ -230,6 +230,24 @@ fn parse_pubsub_frame(val: &RespValue) -> Option<SideEffectKind> {
     };
     let tag = resp_bytes(elems.first()?)?;
     let t = tag.as_bytes();
+    if t.eq_ignore_ascii_case(b"subscribe") && elems.len() >= 3 {
+        return Some(SideEffectKind::PubSubSubscribeAck {
+            sub_kind: PubSubSubKind::Message,
+            target: resp_bytes(&elems[1])?,
+        });
+    }
+    if t.eq_ignore_ascii_case(b"psubscribe") && elems.len() >= 3 {
+        return Some(SideEffectKind::PubSubSubscribeAck {
+            sub_kind: PubSubSubKind::Pmessage,
+            target: resp_bytes(&elems[1])?,
+        });
+    }
+    if t.eq_ignore_ascii_case(b"ssubscribe") && elems.len() >= 3 {
+        return Some(SideEffectKind::PubSubSubscribeAck {
+            sub_kind: PubSubSubKind::Smessage,
+            target: resp_bytes(&elems[1])?,
+        });
+    }
     let (sub_kind, pattern, ch_i, pay_i) = if t.eq_ignore_ascii_case(b"message") && elems.len() >= 3
     {
         (PubSubSubKind::Message, None, 1, 2)
@@ -899,6 +917,11 @@ struct InfoInFlight {
     fields: BTreeMap<String, String>,
 }
 
+enum PendingArmReply {
+    CachingYes,
+    ReadKeys { db: u32, keys: Vec<ByteStr> },
+}
+
 enum ObserverKind {
     Monitor {
         state: MonitorState,
@@ -913,8 +936,11 @@ enum ObserverKind {
         mode: ClientTrackingMode,
         arm_interval_us: u64,
         probe_keyspaces: Vec<String>,
+        prefixes: Vec<String>,
+        noloop: bool,
+        optin: bool,
         next_arm_us: u64,
-        pending_arm_replies: usize,
+        pending_arm_replies: VecDeque<PendingArmReply>,
     },
     ScanPttlReader {
         worker_id: u32,
@@ -1502,6 +1528,9 @@ impl Engine {
         let make_hs = |protocol, tracking, role_hint| HandshakeConfig {
             protocol,
             tracking,
+            tracking_prefixes: Vec::new(),
+            tracking_noloop: false,
+            tracking_optin: false,
             send_readonly_on_replica: wl.redirect_policy.send_readonly_on_replica
                 && role_hint == NodeRoleHint::Replica,
         };
@@ -1619,6 +1648,9 @@ impl Engine {
                         HandshakeConfig {
                             protocol: *protocol,
                             tracking: ClientTrackingMode::Off,
+                            tracking_prefixes: Vec::new(),
+                            tracking_noloop: false,
+                            tracking_optin: false,
                             send_readonly_on_replica: false,
                         },
                         ObserverKind::PubSub {
@@ -1632,19 +1664,28 @@ impl Engine {
                         mode,
                         arm_interval_ms,
                         probe_keyspaces,
+                        prefixes,
+                        noloop,
+                        optin,
                         ..
                     } => (
                         HandshakeConfig {
                             protocol: RespProtocolVersion::Resp3,
                             tracking: *mode,
+                            tracking_prefixes: prefixes.clone(),
+                            tracking_noloop: *noloop,
+                            tracking_optin: *optin,
                             send_readonly_on_replica: ro,
                         },
                         ObserverKind::TrackingProbe {
                             mode: *mode,
                             arm_interval_us: arm_interval_ms.saturating_mul(1_000),
                             probe_keyspaces: probe_keyspaces.clone(),
+                            prefixes: prefixes.clone(),
+                            noloop: *noloop,
+                            optin: *optin,
                             next_arm_us: 0,
-                            pending_arm_replies: 0,
+                            pending_arm_replies: VecDeque::new(),
                         },
                     ),
                     ObserverPoolSpec::ScanPttlReader {
@@ -1659,6 +1700,9 @@ impl Engine {
                             HandshakeConfig {
                                 protocol: RespProtocolVersion::Resp2,
                                 tracking: ClientTrackingMode::Off,
+                                tracking_prefixes: Vec::new(),
+                                tracking_noloop: false,
+                                tracking_optin: false,
                                 send_readonly_on_replica: ro,
                             },
                             ObserverKind::ScanPttlReader {
@@ -2102,6 +2146,37 @@ impl Engine {
         }
         if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             let out = self.observers[o_idx].queue.conn.read_and_decode(tick_us);
+            if out.became_ready {
+                let obs = &self.observers[o_idx];
+                if let ObserverKind::TrackingProbe {
+                    mode: ClientTrackingMode::Bcast,
+                    prefixes,
+                    noloop,
+                    ..
+                } = &obs.kind
+                {
+                    let conn_id = obs.queue.conn.conn_id.clone();
+                    let observer_id = obs.observer_id.clone();
+                    let node_id = obs.node_id.clone();
+                    let bcast_prefixes: Vec<ByteStr> =
+                        prefixes.iter().map(|p| ByteStr::from(p.as_str())).collect();
+                    let noloop_v = *noloop;
+                    self.writers.write_side_effect(
+                        tick_us,
+                        &observer_id,
+                        &node_id,
+                        &conn_id,
+                        SideEffectKind::TrackingArm {
+                            mode: TrackingInvalidationMode::Bcast,
+                            db: 0,
+                            keys: Vec::new(),
+                            prefixes: bcast_prefixes,
+                            noloop: noloop_v,
+                            optin: false,
+                        },
+                    );
+                }
+            }
             let mut info_done = None;
             let mut obs_err = out.closed_err;
             for frame in out.frames {
@@ -2169,6 +2244,8 @@ impl Engine {
             }
             ObserverKind::TrackingProbe {
                 mode,
+                noloop,
+                optin,
                 pending_arm_replies,
                 ..
             } => {
@@ -2188,8 +2265,25 @@ impl Engine {
                             keys,
                         },
                     );
-                } else {
-                    *pending_arm_replies = pending_arm_replies.saturating_sub(1);
+                } else if let Some(PendingArmReply::ReadKeys { db, keys }) =
+                    pending_arm_replies.pop_front()
+                {
+                    if !matches!(frame, RespValue::Error { .. }) && !keys.is_empty() {
+                        self.writers.write_side_effect(
+                            tick_us,
+                            &observer_id,
+                            &node_id,
+                            &conn_id,
+                            SideEffectKind::TrackingArm {
+                                mode: TrackingInvalidationMode::Standard,
+                                db,
+                                keys,
+                                prefixes: Vec::new(),
+                                noloop: *noloop,
+                                optin: *optin,
+                            },
+                        );
+                    }
                 }
             }
             ObserverKind::ScanPttlReader { state, .. } => {
@@ -2279,13 +2373,33 @@ impl Engine {
     }
 
     fn on_observer_disconnected(&mut self, o_idx: usize, disc_us: u64, reason: &str) {
+        let was_ready = self.observers[o_idx].queue.conn.is_ready();
+        let old_conn_id = self.observers[o_idx].queue.conn.conn_id.clone();
+        let observer_id = self.observers[o_idx].observer_id.clone();
+        let node_id = self.observers[o_idx].node_id.clone();
+        let emit_disconnect = was_ready
+            && !old_conn_id.is_empty()
+            && matches!(
+                self.observers[o_idx].kind,
+                ObserverKind::TrackingProbe { .. } | ObserverKind::PubSub { .. }
+            );
         self.observers[o_idx].queue.close_and_drain(
             disc_us,
             RECONNECT_BACKOFF_US,
             reason,
             &mut self.writers,
         );
-        let node_id = self.observers[o_idx].node_id.clone();
+        if emit_disconnect {
+            self.writers.write_side_effect(
+                disc_us,
+                &observer_id,
+                &node_id,
+                &old_conn_id,
+                SideEffectKind::ObserverDisconnect {
+                    reason: reason.to_owned(),
+                },
+            );
+        }
         let mut emit_unreach = None;
         match &mut self.observers[o_idx].kind {
             ObserverKind::Monitor { state } => *state = MonitorState::NeedSend,
@@ -2293,7 +2407,7 @@ impl Engine {
             ObserverKind::TrackingProbe {
                 pending_arm_replies,
                 ..
-            } => *pending_arm_replies = 0,
+            } => pending_arm_replies.clear(),
             ObserverKind::ScanPttlReader {
                 state,
                 interval_us,
@@ -3258,14 +3372,17 @@ impl Engine {
                         disc_err = conn.flush_writes(now_us).closed_err;
                     }
                     ObserverKind::TrackingProbe {
+                        mode,
                         arm_interval_us,
                         probe_keyspaces,
+                        optin,
                         next_arm_us,
                         pending_arm_replies,
                         ..
                     } if is_ready
+                        && *mode == ClientTrackingMode::Standard
                         && *arm_interval_us > 0
-                        && *pending_arm_replies == 0
+                        && pending_arm_replies.is_empty()
                         && !probe_keyspaces.is_empty()
                         && now_us >= *next_arm_us
                         && now_us < self.drain_start_us =>
@@ -3287,11 +3404,20 @@ impl Engine {
                                     vec![keys]
                                 };
                             for batch in batches {
+                                if *optin {
+                                    conn.queue_command(&[
+                                        ByteStr::from("CLIENT"),
+                                        ByteStr::from("CACHING"),
+                                        ByteStr::from("YES"),
+                                    ]);
+                                    pending_arm_replies.push_back(PendingArmReply::CachingYes);
+                                }
                                 let mut argv = Vec::with_capacity(1 + batch.len());
                                 argv.push(ByteStr::from("MGET"));
-                                argv.extend(batch);
+                                argv.extend(batch.iter().cloned());
                                 conn.queue_command(&argv);
-                                *pending_arm_replies += 1;
+                                pending_arm_replies
+                                    .push_back(PendingArmReply::ReadKeys { db: 0, keys: batch });
                             }
                             disc_err = conn.flush_writes(now_us).closed_err;
                         }
@@ -4209,6 +4335,19 @@ impl Engine {
         for w_idx in 0..self.workers.len() {
             for n_idx in 0..self.workers[w_idx].node_conns.len() {
                 self.close_worker_conn(w_idx, n_idx, end_us, "sim_end");
+            }
+        }
+        // Final non-blocking drain pass on ready TrackingProbe / PubSub observers so any
+        // buffered invalidation or PubSub frames delivered before shutdown are recorded before
+        // closing sockets.
+        for o_idx in 0..self.observers.len() {
+            if self.observers[o_idx].queue.conn.is_ready()
+                && matches!(
+                    self.observers[o_idx].kind,
+                    ObserverKind::TrackingProbe { .. } | ObserverKind::PubSub { .. }
+                )
+            {
+                self.handle_observer_io(o_idx, libc::POLLIN, end_us);
             }
         }
         // Flush ScanPttlReader ops honestly; close all other observers silently (suppressing

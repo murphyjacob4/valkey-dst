@@ -15,7 +15,7 @@
 //!   against executed `ExecutionUnit`s and non-`Failed` client operations.
 
 use crate::durability::{
-    is_aof_wait_rewrite_eu, is_readonly_pfcount_eu, ExecutionUnit, NodeTimeline,
+    is_aof_wait_rewrite_eu, is_pubsub_only_eu, is_readonly_pfcount_eu, ExecutionUnit, NodeTimeline,
 };
 use crate::kv_model::bitmap::{bitfield_is_plausible_unknown_noop, bitfield_is_pure_read};
 use crate::kv_model::hash::{
@@ -294,7 +294,11 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                         out,
                     );
                 }
-                SideEffectKind::TrackingInvalidation { .. } | SideEffectKind::PubSub { .. } => {}
+                SideEffectKind::TrackingInvalidation { .. }
+                | SideEffectKind::PubSub { .. }
+                | SideEffectKind::TrackingArm { .. }
+                | SideEffectKind::PubSubSubscribeAck { .. }
+                | SideEffectKind::ObserverDisconnect { .. } => {}
             }
         }
     }
@@ -1232,6 +1236,11 @@ fn check_monitor_eu_survived(
     eu: &ExecutionUnit,
     out: &mut ViolationSink,
 ) {
+    // `PUBLISH` / `SPUBLISH` propagate strictly with `PROPAGATE_REPL` (never `PROPAGATE_AOF`,
+    // `src/pubsub.c:680,774`), so they are never persisted in AOF or RDB snapshots.
+    if is_pubsub_only_eu(eu) {
+        return;
+    }
     // For a blocking command whose `MONITOR` frame was flushed on the initial block tick strictly
     // before the command woke up and mutated (`se.recv_us < eu.t_us`), `MONITOR` never witnessed
     // `eu` pass through a post-mutation `beforeSleep() -> flushAppendOnlyFile()` `fdatasync`.
@@ -1789,7 +1798,7 @@ fn is_non_mutating_extended_reply(cmd_upper: &str, reply: &RespValue) -> bool {
     match cmd_upper {
         "SETBIT" => matches!(reply.as_int(), Some(0 | 1)),
         "BITFIELD" => matches!(reply, RespValue::Array { .. }),
-        "PFCOUNT" => reply.as_int().is_some(),
+        "PFCOUNT" | "PUBLISH" | "SPUBLISH" => reply.as_int().is_some(),
         _ => false,
     }
 }
@@ -2036,6 +2045,10 @@ fn is_plausible_unknown_noop_write(
         }
     }
 
+    if cmd_upper == "PUBLISH" || cmd_upper == "SPUBLISH" {
+        return true;
+    }
+
     for st in candidate_states {
         if is_hash_array_noop_cmd
             && hash_is_plausible_unknown_noop(st, op.db, cmd_upper, &op.args, wall_range)
@@ -2153,7 +2166,31 @@ fn is_tracking_probe_arming_mget(
     cmd_upper: &str,
     argv: &[ByteStr],
 ) -> bool {
-    if cmd_upper != "MGET" || db != 0 || argv.len() < 2 {
+    if !matches!(cmd_upper, "MGET" | "GET" | "HGET" | "EXISTS") || argv.len() < 2 {
+        return false;
+    }
+    // Check explicit `TrackingArm` side-effect records first (covers any DB / read command used
+    // to arm `Standard`/`OPTIN` tracking probes).
+    let arm_keys = if cmd_upper == "HGET" {
+        &argv[1..2]
+    } else {
+        &argv[1..]
+    };
+    let matches_recorded_arm = ctx.side_effects.iter().any(|se| {
+        se.node_id == node_id
+            && matches!(
+                &se.kind,
+                SideEffectKind::TrackingArm {
+                    db: arm_db,
+                    keys,
+                    ..
+                } if *arm_db == db && arm_keys.iter().all(|k| keys.contains(k))
+            )
+    });
+    if matches_recorded_arm {
+        return true;
+    }
+    if cmd_upper != "MGET" || db != 0 {
         return false;
     }
     let node_role = ctx

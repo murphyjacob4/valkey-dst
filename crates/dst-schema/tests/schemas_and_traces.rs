@@ -541,6 +541,12 @@ fn side_effects_samples_supervisor_director_and_lean_events_roundtrip() {
         r#"{"seq":2,"recv_us":5014000,"observer_id":"psub_n1","node_id":"n1","conn_id":"obs2","kind":"keyspace_notify","db":0,"channel":"__keyspace@0__:k:0","key":"k:0","event":"set"}"#,
         r#"{"seq":3,"recv_us":5014000,"observer_id":"psub_n1","node_id":"n1","conn_id":"obs2","kind":"pubsub","sub_kind":"pmessage","pattern":"ch:*","channel":"ch:1","payload":{"hex":"ff00"}}"#,
         r#"{"seq":4,"recv_us":5014000,"observer_id":"inline_w0","node_id":"n1","conn_id":"c1","kind":"tracking_invalidation","mode":"standard","flush":false,"keys":["k:0"]}"#,
+        r#"{"seq":5,"recv_us":5015000,"observer_id":"obs_trk_std","node_id":"n1","conn_id":"obs3","kind":"tracking_arm","mode":"standard","db":0,"keys":["s:0","s:1"],"prefixes":[],"noloop":false,"optin":true}"#,
+        r#"{"seq":6,"recv_us":5015100,"observer_id":"obs_trk_bcast","node_id":"n1","conn_id":"obs4","kind":"tracking_arm","mode":"bcast","db":0,"keys":[],"prefixes":["s:","h:"],"noloop":true,"optin":false}"#,
+        r#"{"seq":7,"recv_us":5015200,"observer_id":"psub_n1","node_id":"n1","conn_id":"obs2","kind":"pubsub_subscribe_ack","sub_kind":"message","target":"ch:0"}"#,
+        r#"{"seq":8,"recv_us":5015300,"observer_id":"psub_n1","node_id":"n1","conn_id":"obs2","kind":"pubsub_subscribe_ack","sub_kind":"pmessage","target":"ch:*"}"#,
+        r#"{"seq":9,"recv_us":5015400,"observer_id":"psub_n1","node_id":"n1","conn_id":"obs2","kind":"pubsub_subscribe_ack","sub_kind":"smessage","target":"sch:0"}"#,
+        r#"{"seq":10,"recv_us":5020000,"observer_id":"obs_trk_std","node_id":"n1","conn_id":"obs3","kind":"observer_disconnect","reason":"eof"}"#,
     ];
     for line in side_effects {
         let se: SideEffectRecord = serde_json::from_str(line).unwrap();

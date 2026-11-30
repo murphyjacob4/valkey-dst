@@ -342,6 +342,7 @@ struct TopoChoice {
     scripting_functions: bool,
     blocking_and_pause: bool,
     extended_types: bool,
+    side_effects_completeness: bool,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
 
@@ -746,6 +747,7 @@ fn build_topology_choice(
         scripting_functions: opts.profile.scripting_functions,
         blocking_and_pause: opts.profile.blocking_and_pause,
         extended_types: opts.profile.extended_types,
+        side_effects_completeness: opts.profile.side_effects_completeness,
         valkey_config: cfg,
     })
 }
@@ -2798,22 +2800,32 @@ fn build_workload_spec(
     // 1. Swarm-select active data types, always including String (dedicated hash-expiry
     //    profiles focus tightly on String + Hash for high field-TTL op density; dedicated
     //    scripting/functions profiles focus on String + Hash + List; dedicated blocking/pause
-    //    profiles focus on String + List + ZSet + Stream; general encoding_churn profiles
-    //    always include all four collection types).
+    //    profiles focus on String + List + ZSet + Stream; dedicated side-effects profiles focus
+    //    on String + Hash + optional List/Set for high tracking/PubSub density; general
+    //    encoding_churn profiles always include all four collection types).
     let is_dedicated_hash_expiry = topo.hash_field_expiry
         && !topo.activedefrag
         && !topo.scripting_functions
         && !topo.blocking_and_pause
-        && !topo.extended_types;
+        && !topo.extended_types
+        && !topo.side_effects_completeness;
     let is_dedicated_scripting = topo.scripting_functions
         && !topo.hash_field_expiry
         && !topo.activedefrag
         && !topo.blocking_and_pause
-        && !topo.extended_types;
+        && !topo.extended_types
+        && !topo.side_effects_completeness;
     let is_dedicated_blocking_and_pause = topo.blocking_and_pause
         && !topo.hash_field_expiry
         && !topo.scripting_functions
         && !topo.activedefrag
+        && !topo.extended_types
+        && !topo.side_effects_completeness;
+    let is_dedicated_side_effects = topo.side_effects_completeness
+        && !topo.hash_field_expiry
+        && !topo.scripting_functions
+        && !topo.activedefrag
+        && !topo.blocking_and_pause
         && !topo.extended_types;
     let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
     if is_dedicated_hash_expiry {
@@ -2822,6 +2834,12 @@ fn build_workload_spec(
         active_types.extend([KeyDataType::Hash, KeyDataType::List]);
     } else if is_dedicated_blocking_and_pause {
         active_types.extend([KeyDataType::List, KeyDataType::ZSet, KeyDataType::Stream]);
+    } else if is_dedicated_side_effects {
+        active_types.push(KeyDataType::Hash);
+        let mut extra_types = vec![KeyDataType::List, KeyDataType::Set];
+        rng_shuffle(rng, &mut extra_types);
+        let extra_cnt = rng_range_u64(rng, 0, 2) as usize;
+        active_types.extend(extra_types.into_iter().take(extra_cnt));
     } else if topo.encoding_churn {
         active_types.extend([
             KeyDataType::List,
@@ -2884,6 +2902,9 @@ fn build_workload_spec(
                     active_types.push(ty);
                 }
             }
+        }
+        if topo.side_effects_completeness && !active_types.contains(&KeyDataType::Hash) {
+            active_types.push(KeyDataType::Hash);
         }
     }
 
@@ -3085,6 +3106,7 @@ fn build_workload_spec(
         || topo.hash_field_expiry
         || topo.scripting_functions
         || topo.extended_types
+        || topo.side_effects_completeness
     {
         // <= 12 bytes stays below hash/zset-max-listpack-value (16) so collections grow inside
         // listpack (and HASH_LISTPACK_EX) before crossing entry-count or big-value thresholds.
@@ -3541,6 +3563,33 @@ fn build_workload_spec(
             ValueGenSpec::EnumSet {
                 values: vec!["3".to_owned(), "6".to_owned()],
             },
+        );
+    }
+    if topo.side_effects_completeness {
+        // M6: PubSub / Sharded PubSub channels and short TTLs for tracking invalidation
+        // completeness across explicit mutations, key expiry, and hash-field expiry.
+        value_generators.insert(
+            "v_ps_channel".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["ch:0".to_owned(), "ch:1".to_owned(), "ch:2".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_sps_channel".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["sch:0".to_owned(), "sch:1".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_se_px_ms".to_owned(),
+            ValueGenSpec::IntRange {
+                min: 300,
+                max: 1500,
+            },
+        );
+        value_generators.insert(
+            "v_se_sec".to_owned(),
+            ValueGenSpec::IntRange { min: 1, max: 3 },
         );
     }
 
@@ -4981,11 +5030,13 @@ fn build_workload_spec(
 
     let preload_allowed =
         !topo.eviction_mode.starts_with("allkeys-") && topo.eviction_mode != "noeviction";
-    if !is_cluster && topo.encoding_churn && !preload_allowed {
-        // Low-weight FLUSHDB exercises `lazyfree-lazy-user-flush` without clearing preload keys.
+    if !is_cluster && (topo.encoding_churn || topo.side_effects_completeness) && !preload_allowed {
+        // Low-weight FLUSHDB exercises `lazyfree-lazy-user-flush` and tracking flush invalidations
+        // (`invalidate` nil) without clearing preload keys.
+        let flush_weight = if topo.side_effects_completeness { 3 } else { 1 };
         add_tpl(
             single_tpl("db_flushdb", true, false, vec![lit("FLUSHDB")]),
-            1,
+            flush_weight,
             0,
         );
     }
@@ -6902,6 +6953,117 @@ fn build_workload_spec(
         }
     }
 
+    if topo.side_effects_completeness {
+        // M6: Monotonic PubSub / Sharded PubSub traffic (`ArgExpr::Seq`) plus high-density
+        // short-TTL key expiry and hash-field expiry mutations exercising `TrackingCompleteness`
+        // and `PubSubCompleteness` across primary and replicas.
+        add_tpl(
+            single_tpl(
+                "ps_publish",
+                false,
+                true,
+                vec![
+                    lit("PUBLISH"),
+                    val_expr("v_ps_channel"),
+                    ArgExpr::Seq {
+                        prefix: "ps".to_owned(),
+                    },
+                ],
+            ),
+            14,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "ps_spublish",
+                false,
+                true,
+                vec![
+                    lit("SPUBLISH"),
+                    val_expr("v_sps_channel"),
+                    ArgExpr::Seq {
+                        prefix: "sps".to_owned(),
+                    },
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "se_str_set_px",
+                true,
+                true,
+                vec![
+                    lit("SET"),
+                    key_expr("ks_str"),
+                    val_expr("v_tiny"),
+                    lit("PX"),
+                    val_expr("v_se_px_ms"),
+                ],
+            ),
+            10,
+            0,
+        );
+        if !topo.hash_field_expiry {
+            let hf = || ArgExpr::Field {
+                prefix: "f".to_owned(),
+                count: 8,
+            };
+            add_tpl(
+                single_tpl(
+                    "se_hash_hsetex_px",
+                    true,
+                    true,
+                    vec![
+                        lit("HSETEX"),
+                        key_expr("ks_hash"),
+                        lit("PX"),
+                        val_expr("v_se_px_ms"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                        val_expr("v_tiny"),
+                    ],
+                ),
+                10,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "se_hash_hexpire",
+                    true,
+                    true,
+                    vec![
+                        lit("HEXPIRE"),
+                        key_expr("ks_hash"),
+                        val_expr("v_se_sec"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                    ],
+                ),
+                8,
+                0,
+            );
+        }
+        // Opt-in guard for Stock Valkey 9.2.0 Bug #17 (`src/db.c:1828-1871`, `dbSwapDatabases()`
+        // omits `trackingInvalidateKeysOnFlush()`). Clean sweeps omit `SWAPDB`; setting
+        // `allow_swapdb_tracking_stale_cache_bug: true` enables `SWAPDB 0 1` to reproduce Bug #17.
+        if !is_cluster && opts.profile.allow_swapdb_tracking_stale_cache_bug {
+            add_tpl(
+                single_tpl(
+                    "se_swapdb",
+                    true,
+                    false,
+                    vec![lit("SWAPDB"), lit("0"), lit("1")],
+                ),
+                3,
+                0,
+            );
+        }
+    }
+
     // Append any profile-declared extra command templates.
     let mut existing_ids: BTreeSet<String> = templates.iter().map(|t| t.id.clone()).collect();
     for extra in &opts.profile.extra_command_templates {
@@ -7181,37 +7343,95 @@ fn build_workload_spec(
             },
         });
     }
-    if rng_pct(rng, 65) {
-        observer_pools.push(ObserverPoolSpec::PubSub {
-            observer_id: "obs_pubsub".to_owned(),
-            target: EndpointSelector::Node {
-                node_id: NODE_ID.to_owned(),
-            },
-            protocol: if rng_pct(rng, 50) {
-                RespProtocolVersion::Resp3
-            } else {
-                RespProtocolVersion::Resp2
-            },
-            patterns: vec!["__keyspace@*__:*".to_owned()],
-            channels: Vec::new(),
-            sharded_channels: Vec::new(),
-        });
-    }
-    if rng_pct(rng, 55) {
-        let mode = if rng_pct(rng, 55) {
-            ClientTrackingMode::Standard
+    if topo.side_effects_completeness {
+        let obs_target = if is_repl {
+            EndpointSelector::AllNodes
         } else {
-            ClientTrackingMode::Bcast
-        };
-        observer_pools.push(ObserverPoolSpec::TrackingProbe {
-            observer_id: "obs_tracking".to_owned(),
-            target: EndpointSelector::Node {
+            EndpointSelector::Node {
                 node_id: NODE_ID.to_owned(),
-            },
-            mode,
-            arm_interval_ms: 400,
-            probe_keyspaces: vec!["ks_str".to_owned()],
+            }
+        };
+        let bcast_noloop = rng_pct(rng, 50);
+        let optin_noloop = rng_pct(rng, 50);
+        let pubsub_proto = if rng_pct(rng, 50) {
+            RespProtocolVersion::Resp3
+        } else {
+            RespProtocolVersion::Resp2
+        };
+        observer_pools.push(ObserverPoolSpec::PubSub {
+            observer_id: "obs_pubsub_m6".to_owned(),
+            target: obs_target.clone(),
+            protocol: pubsub_proto,
+            patterns: vec!["__keyspace@*__:*".to_owned(), "ch:*".to_owned()],
+            channels: vec!["ch:0".to_owned(), "ch:1".to_owned()],
+            sharded_channels: vec!["sch:0".to_owned(), "sch:1".to_owned()],
         });
+        observer_pools.push(ObserverPoolSpec::TrackingProbe {
+            observer_id: "obs_trk_std".to_owned(),
+            target: obs_target.clone(),
+            mode: ClientTrackingMode::Standard,
+            arm_interval_ms: 250,
+            probe_keyspaces: vec!["ks_str".to_owned(), "ks_hash".to_owned()],
+            prefixes: Vec::new(),
+            noloop: false,
+            optin: false,
+        });
+        observer_pools.push(ObserverPoolSpec::TrackingProbe {
+            observer_id: "obs_trk_bcast".to_owned(),
+            target: obs_target.clone(),
+            mode: ClientTrackingMode::Bcast,
+            arm_interval_ms: 0,
+            probe_keyspaces: Vec::new(),
+            prefixes: vec!["s:".to_owned(), "h:".to_owned()],
+            noloop: bcast_noloop,
+            optin: false,
+        });
+        observer_pools.push(ObserverPoolSpec::TrackingProbe {
+            observer_id: "obs_trk_optin".to_owned(),
+            target: obs_target,
+            mode: ClientTrackingMode::Standard,
+            arm_interval_ms: 300,
+            probe_keyspaces: vec!["ks_str".to_owned(), "ks_hash".to_owned()],
+            prefixes: Vec::new(),
+            noloop: optin_noloop,
+            optin: true,
+        });
+    } else {
+        if rng_pct(rng, 65) {
+            observer_pools.push(ObserverPoolSpec::PubSub {
+                observer_id: "obs_pubsub".to_owned(),
+                target: EndpointSelector::Node {
+                    node_id: NODE_ID.to_owned(),
+                },
+                protocol: if rng_pct(rng, 50) {
+                    RespProtocolVersion::Resp3
+                } else {
+                    RespProtocolVersion::Resp2
+                },
+                patterns: vec!["__keyspace@*__:*".to_owned()],
+                channels: Vec::new(),
+                sharded_channels: Vec::new(),
+            });
+        }
+        if rng_pct(rng, 55) {
+            let mode = if rng_pct(rng, 55) {
+                ClientTrackingMode::Standard
+            } else {
+                ClientTrackingMode::Bcast
+            };
+            observer_pools.push(ObserverPoolSpec::TrackingProbe {
+                observer_id: "obs_tracking".to_owned(),
+                target: EndpointSelector::Node {
+                    node_id: NODE_ID.to_owned(),
+                },
+                mode,
+                arm_interval_ms: 400,
+                probe_keyspaces: vec!["ks_str".to_owned()],
+                prefixes: Vec::new(),
+                noloop: false,
+                optin: false,
+            });
+        }
     }
     if rng_pct(rng, 55) {
         observer_pools.push(ObserverPoolSpec::ScanPttlReader {
@@ -7670,6 +7890,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         scripting_functions: topo.scripting_functions,
         blocking_and_pause: topo.blocking_and_pause,
         extended_types: topo.extended_types,
+        side_effects_completeness: topo.side_effects_completeness,
     };
 
     Ok(GeneratedRun {
