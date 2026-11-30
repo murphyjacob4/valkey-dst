@@ -120,6 +120,8 @@ fn base_workload() -> WorkloadSpec {
             op_timeout_ms: None,
             auth: None,
             use_tls: false,
+            dynamic_multi: None,
+            dynamic_eval: None,
             weights: vec![TemplateWeight {
                 template_id: "set_k".into(),
                 weight: 10,
@@ -1352,6 +1354,180 @@ fn m8_tls_and_socket_io_fault_validation() {
         duration_ms: 500,
     };
     assert_schedule_err(&s_bad_sw, ValidationErrorKind::InvalidFaultAction);
+}
+
+#[test]
+fn l1_dynamic_multi_and_dynamic_eval_validation_and_backward_compat_serde() {
+    let mut w = base_workload();
+    let s = base_schedule();
+
+    // Backward-compat: omitting dynamic_multi/dynamic_eval serializes without those keys
+    // and deserializes cleanly to None.
+    let raw = serde_json::to_string(&w).unwrap();
+    assert!(!raw.contains("\"dynamic_multi\""));
+    assert!(!raw.contains("\"dynamic_eval\""));
+    let parsed: WorkloadSpec = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed.worker_pools[0].dynamic_multi, None);
+    assert_eq!(parsed.worker_pools[0].dynamic_eval, None);
+    validate_pair(&parsed, &s).unwrap();
+
+    // allow_blocking_cmds defaults to false when omitted from JSON.
+    let mut val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    val["worker_pools"][0]["dynamic_multi"] = serde_json::json!({
+        "prob_pct": 25,
+        "min_cmds": 2,
+        "max_cmds": 5,
+        "watch_prob_pct": 30
+    });
+    val["worker_pools"][0]["dynamic_eval"] = serde_json::json!({
+        "prob_pct": 25,
+        "min_cmds": 1,
+        "max_cmds": 4,
+        "pcall_prob_pct": 60,
+        "ro_prob_pct": 25
+    });
+    let from_json: WorkloadSpec = serde_json::from_value(val).unwrap();
+    assert_eq!(
+        from_json.worker_pools[0].dynamic_multi,
+        Some(DynamicMultiSpec {
+            prob_pct: 25,
+            min_cmds: 2,
+            max_cmds: 5,
+            watch_prob_pct: 30,
+            allow_blocking_cmds: false,
+        })
+    );
+    assert_eq!(
+        from_json.worker_pools[0].dynamic_eval,
+        Some(DynamicEvalSpec {
+            prob_pct: 25,
+            min_cmds: 1,
+            max_cmds: 4,
+            pcall_prob_pct: 60,
+            ro_prob_pct: 25,
+            allow_blocking_cmds: false,
+        })
+    );
+    validate_pair(&from_json, &s).unwrap();
+
+    // Full explicit values roundtrip cleanly (including boundary values 0/100 and 1..=16).
+    w.worker_pools[0].dynamic_multi = Some(DynamicMultiSpec {
+        prob_pct: 100,
+        min_cmds: 1,
+        max_cmds: 16,
+        watch_prob_pct: 100,
+        allow_blocking_cmds: true,
+    });
+    w.worker_pools[0].dynamic_eval = Some(DynamicEvalSpec {
+        prob_pct: 0,
+        min_cmds: 16,
+        max_cmds: 16,
+        pcall_prob_pct: 100,
+        ro_prob_pct: 100,
+        allow_blocking_cmds: true,
+    });
+    validate_pair(&w, &s).unwrap();
+    let rt: WorkloadSpec = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+    assert_eq!(rt, w);
+
+    // Invalid DynamicMultiSpec bounds rejected.
+    for bad_dm in [
+        DynamicMultiSpec {
+            prob_pct: 101,
+            min_cmds: 1,
+            max_cmds: 4,
+            watch_prob_pct: 10,
+            allow_blocking_cmds: false,
+        },
+        DynamicMultiSpec {
+            prob_pct: 25,
+            min_cmds: 0,
+            max_cmds: 4,
+            watch_prob_pct: 10,
+            allow_blocking_cmds: false,
+        },
+        DynamicMultiSpec {
+            prob_pct: 25,
+            min_cmds: 5,
+            max_cmds: 4,
+            watch_prob_pct: 10,
+            allow_blocking_cmds: false,
+        },
+        DynamicMultiSpec {
+            prob_pct: 25,
+            min_cmds: 1,
+            max_cmds: 17,
+            watch_prob_pct: 10,
+            allow_blocking_cmds: false,
+        },
+        DynamicMultiSpec {
+            prob_pct: 25,
+            min_cmds: 1,
+            max_cmds: 4,
+            watch_prob_pct: 101,
+            allow_blocking_cmds: false,
+        },
+    ] {
+        let mut bad = base_workload();
+        bad.worker_pools[0].dynamic_multi = Some(bad_dm);
+        assert_workload_err(&bad, ValidationErrorKind::InvalidWorkerPoolConfig);
+    }
+
+    // Invalid DynamicEvalSpec bounds rejected.
+    for bad_de in [
+        DynamicEvalSpec {
+            prob_pct: 101,
+            min_cmds: 1,
+            max_cmds: 4,
+            pcall_prob_pct: 50,
+            ro_prob_pct: 20,
+            allow_blocking_cmds: false,
+        },
+        DynamicEvalSpec {
+            prob_pct: 25,
+            min_cmds: 0,
+            max_cmds: 4,
+            pcall_prob_pct: 50,
+            ro_prob_pct: 20,
+            allow_blocking_cmds: false,
+        },
+        DynamicEvalSpec {
+            prob_pct: 25,
+            min_cmds: 6,
+            max_cmds: 4,
+            pcall_prob_pct: 50,
+            ro_prob_pct: 20,
+            allow_blocking_cmds: false,
+        },
+        DynamicEvalSpec {
+            prob_pct: 25,
+            min_cmds: 1,
+            max_cmds: 17,
+            pcall_prob_pct: 50,
+            ro_prob_pct: 20,
+            allow_blocking_cmds: false,
+        },
+        DynamicEvalSpec {
+            prob_pct: 25,
+            min_cmds: 1,
+            max_cmds: 4,
+            pcall_prob_pct: 101,
+            ro_prob_pct: 20,
+            allow_blocking_cmds: false,
+        },
+        DynamicEvalSpec {
+            prob_pct: 25,
+            min_cmds: 1,
+            max_cmds: 4,
+            pcall_prob_pct: 50,
+            ro_prob_pct: 101,
+            allow_blocking_cmds: false,
+        },
+    ] {
+        let mut bad = base_workload();
+        bad.worker_pools[0].dynamic_eval = Some(bad_de);
+        assert_workload_err(&bad, ValidationErrorKind::InvalidWorkerPoolConfig);
+    }
 }
 
 proptest! {

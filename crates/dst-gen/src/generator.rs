@@ -23,15 +23,15 @@ use dst_schema::{
     validate_pair, AbruptDisconnectSpec, ArgExpr, AtomTrigger, AtomWindow, BootstrapSpec,
     ChainPoint, ClientDirectiveSpec, ClientNodeEndpoint, ClientTlsSpec, ClientTrackingMode,
     ClockTarget, CommandTemplate, CrashPolicy, DisconnectMechanism, DiskEventPhase, DiskOpKind,
-    EndpointSelector, ErrorDirtyBehavior, FaultAction, FaultAtom, FaultNodeRef, FaultSchedule,
-    InitCmdSpec, InitialRole, InjectedErrno, KeyDataType, KeySlotSpec, KeyspaceSpec,
-    LifecycleTransition, LinkDirection, NodeRoleHint, ObserverPoolSpec, PartitionDropMode,
-    PartitionEndpoint, PartitionLinkRule, PipelineSpec, PortFilter, PreExecErrorRules,
-    PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy,
-    ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec, SocketIoFaultMode,
-    SometimesAssertion, TemplateMode, TemplateWeight, TlsFaultKind, TlsFaultPoolSpec, TopologyMode,
-    TopologySpec, ValueGenSpec, WorkerAuthSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec,
-    WorkloadTiming, DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
+    DynamicEvalSpec, DynamicMultiSpec, EndpointSelector, ErrorDirtyBehavior, FaultAction,
+    FaultAtom, FaultNodeRef, FaultSchedule, InitCmdSpec, InitialRole, InjectedErrno, KeyDataType,
+    KeySlotSpec, KeyspaceSpec, LifecycleTransition, LinkDirection, NodeRoleHint, ObserverPoolSpec,
+    PartitionDropMode, PartitionEndpoint, PartitionLinkRule, PipelineSpec, PortFilter,
+    PreExecErrorRules, PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RangeU64, RedirectMode,
+    RedirectPolicy, ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec,
+    SocketIoFaultMode, SometimesAssertion, TemplateMode, TemplateWeight, TlsFaultKind,
+    TlsFaultPoolSpec, TopologyMode, TopologySpec, ValueGenSpec, WorkerAuthSpec, WorkerPoolSpec,
+    WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
 };
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -347,6 +347,7 @@ struct TopoChoice {
     side_effects_completeness: bool,
     acl_durability: bool,
     tls_state_machine: bool,
+    dynamic_tx_lua: bool,
     tls_port: Option<u16>,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
@@ -805,6 +806,7 @@ fn build_topology_choice(
         side_effects_completeness: opts.profile.side_effects_completeness,
         acl_durability: opts.profile.acl_durability,
         tls_state_machine: opts.profile.tls_state_machine,
+        dynamic_tx_lua: opts.profile.dynamic_tx_lua,
         tls_port: eff_tls_port,
         valkey_config: cfg,
     })
@@ -3029,35 +3031,40 @@ fn build_workload_spec(
         && !topo.blocking_and_pause
         && !topo.extended_types
         && !topo.side_effects_completeness
-        && !topo.acl_durability;
+        && !topo.acl_durability
+        && !topo.dynamic_tx_lua;
     let is_dedicated_scripting = topo.scripting_functions
         && !topo.hash_field_expiry
         && !topo.activedefrag
         && !topo.blocking_and_pause
         && !topo.extended_types
         && !topo.side_effects_completeness
-        && !topo.acl_durability;
+        && !topo.acl_durability
+        && !topo.dynamic_tx_lua;
     let is_dedicated_blocking_and_pause = topo.blocking_and_pause
         && !topo.hash_field_expiry
         && !topo.scripting_functions
         && !topo.activedefrag
         && !topo.extended_types
         && !topo.side_effects_completeness
-        && !topo.acl_durability;
+        && !topo.acl_durability
+        && !topo.dynamic_tx_lua;
     let is_dedicated_side_effects = topo.side_effects_completeness
         && !topo.hash_field_expiry
         && !topo.scripting_functions
         && !topo.activedefrag
         && !topo.blocking_and_pause
         && !topo.extended_types
-        && !topo.acl_durability;
+        && !topo.acl_durability
+        && !topo.dynamic_tx_lua;
     let is_dedicated_acl = topo.acl_durability
         && !topo.hash_field_expiry
         && !topo.scripting_functions
         && !topo.activedefrag
         && !topo.blocking_and_pause
         && !topo.extended_types
-        && !topo.side_effects_completeness;
+        && !topo.side_effects_completeness
+        && !topo.dynamic_tx_lua;
     let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
     if is_dedicated_hash_expiry {
         active_types.push(KeyDataType::Hash);
@@ -3082,10 +3089,13 @@ fn build_workload_spec(
         rng_shuffle(rng, &mut extra_types);
         let extra_cnt = rng_range_u64(rng, 0, 2) as usize;
         active_types.extend(extra_types.into_iter().take(extra_cnt));
-        if (topo.blocking_and_pause || topo.extended_types)
+        if (topo.blocking_and_pause || topo.extended_types || topo.dynamic_tx_lua)
             && !active_types.contains(&KeyDataType::Stream)
         {
             active_types.push(KeyDataType::Stream);
+        }
+        if topo.dynamic_tx_lua && !active_types.contains(&KeyDataType::IntCounter) {
+            active_types.push(KeyDataType::IntCounter);
         }
     } else {
         let mut optional_types = vec![
@@ -3143,6 +3153,20 @@ fn build_workload_spec(
             }
             if !active_types.contains(&KeyDataType::List) {
                 active_types.push(KeyDataType::List);
+            }
+        }
+        if topo.dynamic_tx_lua {
+            for ty in [
+                KeyDataType::IntCounter,
+                KeyDataType::List,
+                KeyDataType::Hash,
+                KeyDataType::Set,
+                KeyDataType::ZSet,
+                KeyDataType::Stream,
+            ] {
+                if !active_types.contains(&ty) {
+                    active_types.push(ty);
+                }
             }
         }
     }
@@ -3839,6 +3863,19 @@ fn build_workload_spec(
         value_generators.insert(
             "v_se_sec".to_owned(),
             ValueGenSpec::IntRange { min: 1, max: 3 },
+        );
+    } else if topo.dynamic_tx_lua {
+        value_generators.insert(
+            "v_ps_channel".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["ch:0".to_owned(), "ch:1".to_owned(), "ch:2".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_sps_channel".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["sch:0".to_owned(), "sch:1".to_owned()],
+            },
         );
     }
 
@@ -7628,6 +7665,63 @@ fn build_workload_spec(
         });
     }
 
+    if topo.dynamic_tx_lua {
+        if !topo.side_effects_completeness {
+            templates.push(single_tpl(
+                "ps_publish",
+                false,
+                true,
+                vec![
+                    lit("PUBLISH"),
+                    val_expr("v_ps_channel"),
+                    ArgExpr::Seq {
+                        prefix: "ps".to_owned(),
+                    },
+                ],
+            ));
+            templates.push(single_tpl(
+                "ps_spublish",
+                false,
+                true,
+                vec![
+                    lit("SPUBLISH"),
+                    val_expr("v_sps_channel"),
+                    ArgExpr::Seq {
+                        prefix: "sps".to_owned(),
+                    },
+                ],
+            ));
+            writer_weights.push(TemplateWeight {
+                template_id: "ps_publish".to_owned(),
+                weight: 8,
+            });
+            writer_weights.push(TemplateWeight {
+                template_id: "ps_spublish".to_owned(),
+                weight: 6,
+            });
+        }
+        if topo.blocking_and_pause {
+            // Include a modest weight of blocking templates in writer_weights so dynamic
+            // MULTI/EXEC and dynamic EVAL (with `allow_blocking_cmds: true`) compose blocking
+            // commands directly alongside writes/reads (exercising Valkey's `deny_blocking`).
+            for blk_id in [
+                "blk_blpop_1",
+                "blk_brpop_1",
+                "blk_blmove",
+                "blk_bzpopmin_1",
+                "blk_bzpopmax_1",
+                "blk_bzmpop_1",
+                "blk_xread",
+                "blk_xreadgroup",
+            ] {
+                writer_weights.push(TemplateWeight {
+                    template_id: blk_id.to_owned(),
+                    weight: 2,
+                });
+            }
+        }
+    }
+
     // Append any profile-declared extra command templates.
     let mut existing_ids: BTreeSet<String> = templates.iter().map(|t| t.id.clone()).collect();
     for extra in &opts.profile.extra_command_templates {
@@ -7773,6 +7867,8 @@ fn build_workload_spec(
                 op_timeout_ms: None,
                 auth: admin_auth,
                 use_tls: pool_use_tls,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: acl_admin_weights,
             },
             WorkerPoolSpec {
@@ -7795,6 +7891,8 @@ fn build_workload_spec(
                     password: "rwpass".to_owned(),
                 }),
                 use_tls: pool_use_tls,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: writer_weights,
             },
             WorkerPoolSpec {
@@ -7825,6 +7923,8 @@ fn build_workload_spec(
                     password: "ropass".to_owned(),
                 }),
                 use_tls: pool_use_tls,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: acl_ro_weights,
             },
             WorkerPoolSpec {
@@ -7855,10 +7955,47 @@ fn build_workload_spec(
                     password: "keypass".to_owned(),
                 }),
                 use_tls: pool_use_tls,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: acl_key_weights,
             },
         ]
     } else {
+        let dyn_writer_multi = topo.dynamic_tx_lua.then_some(DynamicMultiSpec {
+            prob_pct: 25,
+            min_cmds: 2,
+            max_cmds: 5,
+            watch_prob_pct: 30,
+            allow_blocking_cmds: true,
+        });
+        let dyn_writer_eval = topo.dynamic_tx_lua.then_some(DynamicEvalSpec {
+            prob_pct: 25,
+            min_cmds: 1,
+            max_cmds: 4,
+            pcall_prob_pct: 60,
+            ro_prob_pct: 25,
+            allow_blocking_cmds: true,
+        });
+        let dyn_reader_multi = topo.dynamic_tx_lua.then_some(DynamicMultiSpec {
+            prob_pct: 20,
+            min_cmds: 2,
+            max_cmds: 4,
+            watch_prob_pct: 25,
+            allow_blocking_cmds: false,
+        });
+        let dyn_reader_eval = topo.dynamic_tx_lua.then_some(DynamicEvalSpec {
+            prob_pct: 30,
+            min_cmds: 2,
+            max_cmds: 4,
+            pcall_prob_pct: 100,
+            ro_prob_pct: 100,
+            allow_blocking_cmds: false,
+        });
+        let writer_op_timeout = if topo.dynamic_tx_lua && topo.blocking_and_pause {
+            Some(4000)
+        } else {
+            None
+        };
         vec![
             WorkerPoolSpec {
                 pool_id: WRITER_POOL_ID.to_owned(),
@@ -7882,9 +8019,11 @@ fn build_workload_spec(
                 },
                 pipeline: writer_pipeline,
                 abrupt_disconnect: writer_disconnect,
-                op_timeout_ms: None,
+                op_timeout_ms: writer_op_timeout,
                 auth: None,
                 use_tls: pool_use_tls,
+                dynamic_multi: dyn_writer_multi,
+                dynamic_eval: dyn_writer_eval,
                 weights: writer_weights.clone(),
             },
             WorkerPoolSpec {
@@ -7921,9 +8060,11 @@ fn build_workload_spec(
                     mechanism: DisconnectMechanism::CloseFin,
                     delay_after_send_us: RangeU64 { min: 0, max: 1500 },
                 },
-                op_timeout_ms: None,
+                op_timeout_ms: writer_op_timeout,
                 auth: None,
                 use_tls: pool_use_tls,
+                dynamic_multi: dyn_writer_multi,
+                dynamic_eval: dyn_writer_eval,
                 weights: writer_weights,
             },
             WorkerPoolSpec {
@@ -7955,6 +8096,8 @@ fn build_workload_spec(
                 op_timeout_ms: None,
                 auth: None,
                 use_tls: pool_use_tls,
+                dynamic_multi: dyn_reader_multi,
+                dynamic_eval: dyn_reader_eval,
                 weights: reader_weights.clone(),
             },
         ]
@@ -7993,6 +8136,8 @@ fn build_workload_spec(
             op_timeout_ms: Some(4000),
             auth: None,
             use_tls: pool_use_tls,
+            dynamic_multi: None,
+            dynamic_eval: None,
             weights: blocker_weights,
         });
     }
@@ -8032,6 +8177,15 @@ fn build_workload_spec(
             op_timeout_ms: None,
             auth: repl_reader_auth,
             use_tls: pool_use_tls,
+            dynamic_multi: None,
+            dynamic_eval: topo.dynamic_tx_lua.then_some(DynamicEvalSpec {
+                prob_pct: 35,
+                min_cmds: 2,
+                max_cmds: 4,
+                pcall_prob_pct: 100,
+                ro_prob_pct: 100,
+                allow_blocking_cmds: false,
+            }),
             weights: reader_weights,
         });
     }
@@ -8176,6 +8330,22 @@ fn build_workload_spec(
             dbs: pool_dbs,
             interval_ms: 500,
             count_hint: 16,
+        });
+    }
+    if topo.dynamic_tx_lua && !topo.side_effects_completeness {
+        observer_pools.push(ObserverPoolSpec::PubSub {
+            observer_id: "obs_pubsub_l1".to_owned(),
+            target: if is_repl {
+                EndpointSelector::AllNodes
+            } else {
+                EndpointSelector::Node {
+                    node_id: NODE_ID.to_owned(),
+                }
+            },
+            protocol: RespProtocolVersion::Resp3,
+            patterns: vec!["ch:*".to_owned()],
+            channels: vec!["ch:0".to_owned(), "ch:1".to_owned()],
+            sharded_channels: vec!["sch:0".to_owned(), "sch:1".to_owned()],
         });
     }
 
@@ -8752,6 +8922,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         side_effects_completeness: topo.side_effects_completeness,
         acl_durability: topo.acl_durability,
         tls_state_machine: topo.tls_state_machine,
+        dynamic_tx_lua: topo.dynamic_tx_lua,
     };
 
     Ok(GeneratedRun {

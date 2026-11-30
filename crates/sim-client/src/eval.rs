@@ -6,12 +6,16 @@
 
 //! Deterministic per-worker `xorshift64*` PRNG and generic [`ArgExpr`] evaluator.
 
-use crate::crc16::{compute_cmd_slot, key_hash_slot, HashTagTable};
+use crate::crc16::{
+    classify_cmd_slot, compute_cmd_slot, extract_cmd_key_indices, key_hash_slot, CmdSlotKind,
+    HashTagTable,
+};
 use dst_schema::{
-    ArgExpr, ByteStr, CommandTemplate, KeySlotSpec, KeyspaceSpec, PreloadHashTagMode, PreloadSpec,
-    TemplateMode, ValueGenSpec, WorkloadSpec,
+    ArgExpr, ByteStr, CommandTemplate, DynamicEvalSpec, DynamicMultiSpec, KeySlotSpec,
+    KeyspaceSpec, PreloadHashTagMode, PreloadSpec, TemplateMode, ValueGenSpec, WorkloadSpec,
 };
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 const ALNUM: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const WORKER_SEED_DOMAIN: u64 = 0x000D_57C1_1E47;
@@ -128,6 +132,25 @@ pub struct EvaluatedDumpRestore {
     pub restore_slot: Option<u16>,
 }
 
+/// Execution mode for dynamically composed `--dst_dyn:` Lua scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicEvalMode {
+    /// `EVAL` with `--dst_dyn:pcall` (`server.pcall` per command; errors returned inline).
+    Pcall,
+    /// `EVAL` with `--dst_dyn:call` (`server.call` per command; aborts mid-script on first error).
+    Call,
+    /// `EVAL_RO` with `--dst_dyn:ro` (`server.pcall` per read-only command; safe on replicas).
+    Ro,
+}
+
+/// Result of dynamically composing an ad-hoc `EVAL` or `EVAL_RO` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluatedDynamicEval {
+    pub mode: DynamicEvalMode,
+    pub argv: Vec<ByteStr>,
+    pub slot: Option<u16>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotTracker {
     Empty,
@@ -220,6 +243,418 @@ pub fn eval_dump_restore(
         restore_argv,
         restore_slot,
     })
+}
+
+fn pick_weighted_idx(weights: &[(usize, u32)], rng: &mut WorkerRng) -> Option<usize> {
+    let total: u64 = weights.iter().map(|&(_, w)| w as u64).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut r = rng.next_u64() % total;
+    for &(idx, w) in weights {
+        if r < w as u64 {
+            return Some(idx);
+        }
+        r -= w as u64;
+    }
+    weights.last().map(|&(idx, _)| idx)
+}
+
+fn template_cmd_upper(tpl: &CommandTemplate) -> Option<String> {
+    if tpl.mode != TemplateMode::Single {
+        return None;
+    }
+    let ArgExpr::Lit { val } = tpl.argv.first()? else {
+        return None;
+    };
+    if val.is_empty()
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(val.to_ascii_uppercase())
+}
+
+fn is_disallowed_tx_or_script_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "MULTI"
+            | "EXEC"
+            | "DISCARD"
+            | "WATCH"
+            | "UNWATCH"
+            | "SELECT"
+            | "AUTH"
+            | "HELLO"
+            | "CLIENT"
+            | "WAIT"
+            | "WAITAOF"
+            | "SAVE"
+            | "BGSAVE"
+            | "BGREWRITEAOF"
+            | "SHUTDOWN"
+            | "FAILOVER"
+            | "REPLICAOF"
+            | "SLAVEOF"
+            | "SCRIPT"
+            | "FUNCTION"
+            | "EVAL"
+            | "EVALSHA"
+            | "EVAL_RO"
+            | "EVALSHA_RO"
+            | "FCALL"
+            | "FCALL_RO"
+            | "ACL"
+            | "CONFIG"
+            | "SWAPDB"
+            | "FLUSHDB"
+            | "FLUSHALL"
+            | "SUBSCRIBE"
+            | "PSUBSCRIBE"
+            | "SSUBSCRIBE"
+            | "UNSUBSCRIBE"
+            | "PUNSUBSCRIBE"
+            | "SUNSUBSCRIBE"
+            | "MONITOR"
+            | "INFO"
+            | "DUMP"
+            | "RESTORE"
+            | "RESET"
+            | "QUIT"
+            | "DEBUG"
+            | "CLUSTER"
+            | "MODULE"
+            | "LATENCY"
+            | "SYNC"
+            | "PSYNC"
+            | "REPLCONF"
+            | "ROLE"
+    )
+}
+
+fn is_blocking_template(cmd: &str, argv: &[ArgExpr]) -> bool {
+    if matches!(
+        cmd,
+        "BLPOP" | "BRPOP" | "BLMOVE" | "BRPOPLPUSH" | "BLMPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP"
+    ) {
+        return true;
+    }
+    matches!(cmd, "XREAD" | "XREADGROUP")
+        && argv
+            .iter()
+            .any(|e| matches!(e, ArgExpr::Lit { val } if val.eq_ignore_ascii_case("BLOCK")))
+}
+
+fn expr_contains_other_db(expr: &ArgExpr) -> bool {
+    match expr {
+        ArgExpr::OtherDb => true,
+        ArgExpr::PairList { first, second, .. } => {
+            expr_contains_other_db(first) || expr_contains_other_db(second)
+        }
+        _ => false,
+    }
+}
+
+fn is_cross_db_template(cmd: &str, argv: &[ArgExpr]) -> bool {
+    if cmd == "MOVE" || argv.iter().any(expr_contains_other_db) {
+        return true;
+    }
+    cmd == "COPY"
+        && argv
+            .iter()
+            .any(|e| matches!(e, ArgExpr::Lit { val } if val.eq_ignore_ascii_case("DB")))
+}
+
+fn is_nondeterministic_read_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "HRANDFIELD" | "SRANDMEMBER" | "ZRANDMEMBER" | "RANDOMKEY"
+    )
+}
+
+/// Commands rejected inside Valkey `EVAL_RO` (`CMD_WRITE | CMD_MAY_REPLICATE` in
+/// `src/module.c`) even if a template sets `mutates_state_hint = false`.
+fn is_eval_ro_disallowed_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "PFCOUNT" | "HGETEX" | "GETEX" | "SORT" | "BITFIELD" | "PUBLISH" | "SPUBLISH"
+    )
+}
+
+/// Returns `true` if `tpl` is eligible as an inner command of a dynamic `MULTI/EXEC` batch.
+pub fn is_dynamic_multi_eligible(tpl: &CommandTemplate, allow_blocking_cmds: bool) -> bool {
+    let Some(cmd) = template_cmd_upper(tpl) else {
+        return false;
+    };
+    if is_disallowed_tx_or_script_cmd(&cmd) {
+        return false;
+    }
+    allow_blocking_cmds || !is_blocking_template(&cmd, &tpl.argv)
+}
+
+/// Returns `true` if `tpl` is eligible as an inner command of a dynamic `EVAL` / `EVAL_RO` batch.
+pub fn is_dynamic_eval_eligible(
+    tpl: &CommandTemplate,
+    ro_only: bool,
+    allow_blocking_cmds: bool,
+) -> bool {
+    let Some(cmd) = template_cmd_upper(tpl) else {
+        return false;
+    };
+    if is_disallowed_tx_or_script_cmd(&cmd)
+        || is_cross_db_template(&cmd, &tpl.argv)
+        || is_nondeterministic_read_cmd(&cmd)
+    {
+        return false;
+    }
+    if !allow_blocking_cmds && is_blocking_template(&cmd, &tpl.argv) {
+        return false;
+    }
+    if ro_only && (tpl.mutates_state_hint || is_eval_ro_disallowed_cmd(&cmd)) {
+        return false;
+    }
+    true
+}
+
+/// Builds the wire `EVAL` / `EVAL_RO` `argv` and canonical `--dst_dyn:{pcall|call|ro}`
+/// Lua script from `commands`, passing every key argument in `KEYS[1..=K]` and every
+/// non-key argument in `ARGV[1..=A]`.
+pub fn build_dynamic_eval_argv(
+    mode: DynamicEvalMode,
+    commands: &[Vec<ByteStr>],
+) -> Result<(Vec<ByteStr>, Option<u16>), String> {
+    if commands.is_empty() {
+        return Err("dynamic eval requires at least one inner command".into());
+    }
+    let (header, call_fn, wire_cmd) = match mode {
+        DynamicEvalMode::Pcall => ("--dst_dyn:pcall", "server.pcall", "EVAL"),
+        DynamicEvalMode::Call => ("--dst_dyn:call", "server.call", "EVAL"),
+        DynamicEvalMode::Ro => ("--dst_dyn:ro", "server.pcall", "EVAL_RO"),
+    };
+
+    let mut script = String::new();
+    let _ = writeln!(script, "{header}");
+    let _ = writeln!(script, "local out = {{}}");
+    let mut keys: Vec<ByteStr> = Vec::new();
+    let mut args: Vec<ByteStr> = Vec::new();
+
+    for (i, cmd_argv) in commands.iter().enumerate() {
+        let cmd_raw = cmd_argv
+            .first()
+            .ok_or_else(|| "dynamic eval sub-command has empty argv".to_owned())?;
+        let cmd_str = cmd_raw
+            .as_str()
+            .ok_or_else(|| "dynamic eval sub-command name must be valid UTF-8".to_owned())?;
+        if cmd_str.is_empty()
+            || !cmd_str
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!("invalid dynamic eval command name `{cmd_str}`"));
+        }
+        let cmd_upper = cmd_str.to_ascii_uppercase();
+        let key_indices = extract_cmd_key_indices(cmd_argv);
+        let mut ki = 0usize;
+
+        let _ = write!(script, "out[{}] = {call_fn}('{cmd_upper}'", i + 1);
+        for (arg_idx, arg_val) in cmd_argv.iter().enumerate().skip(1) {
+            if ki < key_indices.len() && key_indices[ki] == arg_idx {
+                ki += 1;
+                keys.push(arg_val.clone());
+                let _ = write!(script, ", KEYS[{}]", keys.len());
+            } else {
+                args.push(arg_val.clone());
+                let _ = write!(script, ", ARGV[{}]", args.len());
+            }
+        }
+        script.push_str(")\n");
+    }
+    script.push_str("return out");
+
+    let mut out_argv = Vec::with_capacity(3 + keys.len() + args.len());
+    out_argv.push(ByteStr::from(wire_cmd));
+    out_argv.push(ByteStr::from(script));
+    out_argv.push(ByteStr::from(keys.len().to_string()));
+    out_argv.extend(keys);
+    out_argv.extend(args);
+    let slot = compute_cmd_slot(&out_argv);
+    Ok((out_argv, slot))
+}
+
+/// Dynamically composes `N` in `[spec.min_cmds..=spec.max_cmds]` weighted eligible
+/// `Single` templates into an ad-hoc `MULTI/EXEC` batch (with optional single-key `WATCH`).
+///
+/// When `enforce_single_slot` is `true` (Cluster mode), rejects cross-slot candidates and
+/// enforces that all selected sub-commands (and the watched key) share one hash slot.
+pub fn eval_dynamic_multi(
+    spec: &DynamicMultiSpec,
+    eligible_weights: &[(usize, u32)],
+    enforce_single_slot: bool,
+    ctx: &EvalContext<'_>,
+    rng: &mut WorkerRng,
+) -> Result<Option<EvaluatedMultiExec>, String> {
+    if eligible_weights.is_empty() || spec.min_cmds == 0 {
+        return Ok(None);
+    }
+    let min_n = spec.min_cmds as usize;
+    let max_n = spec.max_cmds.max(spec.min_cmds) as usize;
+    let target_n = rng.range_u64(min_n as u64, max_n as u64) as usize;
+    let max_attempts = if enforce_single_slot {
+        target_n.saturating_mul(24).max(32)
+    } else {
+        target_n
+    };
+
+    let mut sub_commands: Vec<(Vec<ByteStr>, Option<u16>)> = Vec::with_capacity(target_n);
+    let mut cluster_slot: Option<u16> = None;
+
+    for _ in 0..max_attempts {
+        if sub_commands.len() >= target_n {
+            break;
+        }
+        let Some(t_idx) = pick_weighted_idx(eligible_weights, rng) else {
+            break;
+        };
+        let sub_ctx = EvalContext {
+            sub_idx: sub_commands.len() as u32,
+            ..*ctx
+        };
+        let (argv, slot) = eval_argv(
+            &ctx.workload.command_templates[t_idx].argv,
+            &sub_ctx,
+            rng,
+            &mut BTreeMap::new(),
+        )?;
+        if enforce_single_slot {
+            match classify_cmd_slot(&argv) {
+                CmdSlotKind::CrossSlot => continue,
+                CmdSlotKind::Keyless => {}
+                CmdSlotKind::SingleSlot(s) => match cluster_slot {
+                    None => cluster_slot = Some(s),
+                    Some(prev) if prev == s => {}
+                    Some(_) => continue,
+                },
+            }
+        }
+        sub_commands.push((argv, slot));
+    }
+
+    if sub_commands.len() < min_n {
+        return Ok(None);
+    }
+
+    let mut watch_keys = Vec::new();
+    if spec.watch_prob_pct > 0 && rng.range_u64(0, 99) < spec.watch_prob_pct as u64 {
+        let mut candidates: Vec<ByteStr> = Vec::new();
+        for (argv, _) in &sub_commands {
+            if argv
+                .first()
+                .is_some_and(|c| c.as_bytes().eq_ignore_ascii_case(b"SPUBLISH"))
+            {
+                continue;
+            }
+            for idx in extract_cmd_key_indices(argv) {
+                let k = &argv[idx];
+                if !candidates.contains(k) {
+                    candidates.push(k.clone());
+                }
+            }
+        }
+        if !candidates.is_empty() {
+            let pick = (rng.next_u64() as usize) % candidates.len();
+            watch_keys.push(candidates.swap_remove(pick));
+        }
+    }
+
+    Ok(Some(EvaluatedMultiExec {
+        watch_keys,
+        sub_commands,
+    }))
+}
+
+/// Dynamically composes `N` in `[spec.min_cmds..=spec.max_cmds]` weighted eligible
+/// `Single` templates into an ad-hoc `--dst_dyn:{pcall|call|ro}` `EVAL` / `EVAL_RO` command.
+///
+/// When `enforce_single_slot` is `true` (Cluster mode), enforces that all keys across all
+/// selected sub-commands hash to one slot.
+pub fn eval_dynamic_eval(
+    spec: &DynamicEvalSpec,
+    rw_weights: &[(usize, u32)],
+    ro_weights: &[(usize, u32)],
+    enforce_single_slot: bool,
+    ctx: &EvalContext<'_>,
+    rng: &mut WorkerRng,
+) -> Result<Option<EvaluatedDynamicEval>, String> {
+    if spec.min_cmds == 0 {
+        return Ok(None);
+    }
+    let want_ro = spec.ro_prob_pct > 0 && rng.range_u64(0, 99) < spec.ro_prob_pct as u64;
+    let (mode, weights) = if want_ro && !ro_weights.is_empty() {
+        (DynamicEvalMode::Ro, ro_weights)
+    } else if !rw_weights.is_empty() {
+        let m = if spec.pcall_prob_pct > 0 && rng.range_u64(0, 99) < spec.pcall_prob_pct as u64 {
+            DynamicEvalMode::Pcall
+        } else {
+            DynamicEvalMode::Call
+        };
+        (m, rw_weights)
+    } else if !ro_weights.is_empty() {
+        (DynamicEvalMode::Ro, ro_weights)
+    } else {
+        return Ok(None);
+    };
+
+    let min_n = spec.min_cmds as usize;
+    let max_n = spec.max_cmds.max(spec.min_cmds) as usize;
+    let target_n = rng.range_u64(min_n as u64, max_n as u64) as usize;
+    let max_attempts = if enforce_single_slot {
+        target_n.saturating_mul(24).max(32)
+    } else {
+        target_n
+    };
+
+    let mut commands: Vec<Vec<ByteStr>> = Vec::with_capacity(target_n);
+    let mut cluster_slot: Option<u16> = None;
+
+    for _ in 0..max_attempts {
+        if commands.len() >= target_n {
+            break;
+        }
+        let Some(t_idx) = pick_weighted_idx(weights, rng) else {
+            break;
+        };
+        let sub_ctx = EvalContext {
+            sub_idx: commands.len() as u32,
+            ..*ctx
+        };
+        let (argv, _) = eval_argv(
+            &ctx.workload.command_templates[t_idx].argv,
+            &sub_ctx,
+            rng,
+            &mut BTreeMap::new(),
+        )?;
+        if enforce_single_slot {
+            match classify_cmd_slot(&argv) {
+                CmdSlotKind::CrossSlot => continue,
+                CmdSlotKind::Keyless => {}
+                CmdSlotKind::SingleSlot(s) => match cluster_slot {
+                    None => cluster_slot = Some(s),
+                    Some(prev) if prev == s => {}
+                    Some(_) => continue,
+                },
+            }
+        }
+        commands.push(argv);
+    }
+
+    if commands.len() < min_n {
+        return Ok(None);
+    }
+
+    let (argv, slot) = build_dynamic_eval_argv(mode, &commands)?;
+    Ok(Some(EvaluatedDynamicEval { mode, argv, slot }))
 }
 
 /// Formats preload key `idx` according to `PreloadSpec::hash_tag_mode`.
@@ -788,5 +1223,296 @@ mod tests {
         );
         assert_ne!(evaluated.watch_keys[0], sub_argv[1]);
         assert!(sub_argv[2].as_str().unwrap().starts_with("v:77:3:0:"));
+    }
+
+    fn mk_single_tpl(id: &str, mutates: bool, lits: &[&str]) -> CommandTemplate {
+        CommandTemplate {
+            id: id.into(),
+            mode: TemplateMode::Single,
+            mutates_state_hint: mutates,
+            pipeline_eligible: true,
+            argv: lits
+                .iter()
+                .map(|&s| ArgExpr::Lit { val: s.into() })
+                .collect(),
+            watch_keys: vec![],
+            sub_commands: vec![],
+        }
+    }
+
+    #[test]
+    fn dynamic_multi_and_eval_eligibility_filters_accurately() {
+        // Basic write and read commands are eligible everywhere (reads also in RO).
+        let set_tpl = mk_single_tpl("set", true, &["SET", "k:0", "v"]);
+        let get_tpl = mk_single_tpl("get", false, &["GET", "k:0"]);
+        let sort_ro = mk_single_tpl("sort_ro", false, &["SORT_RO", "k:0", "ASC"]);
+        let bf_ro = mk_single_tpl("bf_ro", false, &["BITFIELD_RO", "k:0", "GET", "u8", "0"]);
+        assert!(is_dynamic_multi_eligible(&set_tpl, false));
+        assert!(is_dynamic_eval_eligible(&set_tpl, false, false));
+        assert!(!is_dynamic_eval_eligible(&set_tpl, true, false));
+        assert!(is_dynamic_eval_eligible(&get_tpl, true, false));
+        assert!(is_dynamic_eval_eligible(&sort_ro, true, false));
+        assert!(is_dynamic_eval_eligible(&bf_ro, true, false));
+
+        // Disallowed tx/admin/script/dump-restore commands rejected everywhere.
+        for bad in [
+            "MULTI",
+            "EXEC",
+            "WATCH",
+            "SELECT",
+            "AUTH",
+            "CLIENT",
+            "WAIT",
+            "WAITAOF",
+            "BGSAVE",
+            "BGREWRITEAOF",
+            "SCRIPT",
+            "FUNCTION",
+            "EVAL",
+            "EVAL_RO",
+            "FCALL",
+            "ACL",
+            "CONFIG",
+            "SWAPDB",
+            "FLUSHDB",
+            "SUBSCRIBE",
+            "MONITOR",
+            "INFO",
+            "DUMP",
+            "RESTORE",
+        ] {
+            let tpl = mk_single_tpl("bad", true, &[bad]);
+            assert!(
+                !is_dynamic_multi_eligible(&tpl, true),
+                "{bad} must be excluded from dynamic_multi"
+            );
+            assert!(
+                !is_dynamic_eval_eligible(&tpl, false, true),
+                "{bad} must be excluded from dynamic_eval"
+            );
+        }
+
+        // Blocking commands gated strictly by allow_blocking_cmds.
+        let blpop = mk_single_tpl("blpop", true, &["BLPOP", "l:0", "0.5"]);
+        let xread_blk = mk_single_tpl(
+            "xread_blk",
+            false,
+            &["XREAD", "BLOCK", "300", "STREAMS", "x:0", "$"],
+        );
+        let xreadgroup_noblk = mk_single_tpl(
+            "xrg",
+            true,
+            &["XREADGROUP", "GROUP", "g1", "c1", "STREAMS", "x:0", ">"],
+        );
+        assert!(!is_dynamic_multi_eligible(&blpop, false));
+        assert!(is_dynamic_multi_eligible(&blpop, true));
+        assert!(!is_dynamic_eval_eligible(&blpop, false, false));
+        assert!(is_dynamic_eval_eligible(&blpop, false, true));
+        assert!(!is_dynamic_multi_eligible(&xread_blk, false));
+        assert!(is_dynamic_multi_eligible(&xread_blk, true));
+        assert!(!is_dynamic_eval_eligible(&xread_blk, true, false));
+        assert!(is_dynamic_eval_eligible(&xread_blk, true, true));
+        assert!(is_dynamic_multi_eligible(&xreadgroup_noblk, false));
+        assert!(is_dynamic_eval_eligible(&xreadgroup_noblk, false, false));
+
+        // Cross-DB COPY / MOVE excluded from dynamic_eval, same-DB COPY allowed.
+        let copy_same = mk_single_tpl("copy_same", true, &["COPY", "k:0", "k:1", "REPLACE"]);
+        let mut copy_other = mk_single_tpl("copy_other", true, &["COPY", "k:0", "k:1", "DB"]);
+        copy_other.argv.push(ArgExpr::OtherDb);
+        let move_tpl = mk_single_tpl("move", true, &["MOVE", "k:0", "1"]);
+        assert!(is_dynamic_eval_eligible(&copy_same, false, false));
+        assert!(is_dynamic_multi_eligible(&copy_other, false));
+        assert!(!is_dynamic_eval_eligible(&copy_other, false, false));
+        assert!(!is_dynamic_eval_eligible(&move_tpl, false, false));
+
+        // Non-deterministic random reads excluded from dynamic_eval.
+        for rnd in ["HRANDFIELD", "SRANDMEMBER", "ZRANDMEMBER", "RANDOMKEY"] {
+            let tpl = mk_single_tpl("rnd", false, &[rnd, "k:0"]);
+            assert!(!is_dynamic_eval_eligible(&tpl, false, false));
+            assert!(!is_dynamic_eval_eligible(&tpl, true, false));
+        }
+
+        // Commands rejected by Valkey EVAL_RO (CMD_WRITE | CMD_MAY_REPLICATE) excluded from ro_only
+        // even when mutates_state_hint == false, yet allowed in write EVAL.
+        for ro_bad in [
+            "PFCOUNT", "HGETEX", "SORT", "BITFIELD", "PUBLISH", "SPUBLISH",
+        ] {
+            let tpl = mk_single_tpl("ro_bad", false, &[ro_bad, "k:0"]);
+            assert!(
+                is_dynamic_eval_eligible(&tpl, false, false),
+                "{ro_bad} should be allowed in write EVAL"
+            );
+            assert!(
+                !is_dynamic_eval_eligible(&tpl, true, false),
+                "{ro_bad} must be excluded from EVAL_RO"
+            );
+        }
+    }
+
+    #[test]
+    fn build_dynamic_eval_argv_formats_exact_canonical_scripts_and_binary_safe_keys() {
+        let bin_val = ByteStr::from(vec![0x00, 0xff, b'\'', b'\n', b'x']);
+        let cmds = vec![
+            vec![ByteStr::from("set"), ByteStr::from("k:1"), bin_val.clone()],
+            vec![
+                ByteStr::from("HSETEX"),
+                ByteStr::from("h:2"),
+                ByteStr::from("EX"),
+                ByteStr::from("10"),
+                ByteStr::from("FIELDS"),
+                ByteStr::from("1"),
+                ByteStr::from("f0"),
+                ByteStr::from("v0"),
+            ],
+            vec![ByteStr::from("PING")],
+        ];
+
+        let (pcall_argv, _) = build_dynamic_eval_argv(DynamicEvalMode::Pcall, &cmds).unwrap();
+        assert_eq!(pcall_argv[0].as_str().unwrap(), "EVAL");
+        assert_eq!(
+            pcall_argv[1].as_str().unwrap(),
+            "--dst_dyn:pcall\n\
+             local out = {}\n\
+             out[1] = server.pcall('SET', KEYS[1], ARGV[1])\n\
+             out[2] = server.pcall('HSETEX', KEYS[2], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7])\n\
+             out[3] = server.pcall('PING')\n\
+             return out"
+        );
+        assert_eq!(pcall_argv[2].as_str().unwrap(), "2");
+        assert_eq!(pcall_argv[3].as_str().unwrap(), "k:1");
+        assert_eq!(pcall_argv[4].as_str().unwrap(), "h:2");
+        assert_eq!(pcall_argv[5], bin_val);
+        assert_eq!(pcall_argv[6].as_str().unwrap(), "EX");
+        assert_eq!(pcall_argv[11].as_str().unwrap(), "v0");
+
+        let (call_argv, _) = build_dynamic_eval_argv(DynamicEvalMode::Call, &cmds[..1]).unwrap();
+        assert_eq!(call_argv[0].as_str().unwrap(), "EVAL");
+        assert_eq!(
+            call_argv[1].as_str().unwrap(),
+            "--dst_dyn:call\n\
+             local out = {}\n\
+             out[1] = server.call('SET', KEYS[1], ARGV[1])\n\
+             return out"
+        );
+
+        let ro_cmds = vec![
+            vec![ByteStr::from("GET"), ByteStr::from("k:1")],
+            vec![
+                ByteStr::from("GEODIST"),
+                ByteStr::from("g:2"),
+                ByteStr::from("m0"),
+                ByteStr::from("m1"),
+                ByteStr::from("km"),
+            ],
+        ];
+        let (ro_argv, _) = build_dynamic_eval_argv(DynamicEvalMode::Ro, &ro_cmds).unwrap();
+        assert_eq!(ro_argv[0].as_str().unwrap(), "EVAL_RO");
+        assert_eq!(
+            ro_argv[1].as_str().unwrap(),
+            "--dst_dyn:ro\n\
+             local out = {}\n\
+             out[1] = server.pcall('GET', KEYS[1])\n\
+             out[2] = server.pcall('GEODIST', KEYS[2], ARGV[1], ARGV[2], ARGV[3])\n\
+             return out"
+        );
+        assert_eq!(ro_argv[2].as_str().unwrap(), "2");
+        assert_eq!(ro_argv[3].as_str().unwrap(), "k:1");
+        assert_eq!(ro_argv[4].as_str().unwrap(), "g:2");
+        assert_eq!(ro_argv[5].as_str().unwrap(), "m0");
+    }
+
+    #[test]
+    fn eval_dynamic_multi_and_eval_enforce_single_slot_in_cluster_mode() {
+        let mut wl = sample_workload();
+        wl.command_templates = vec![
+            CommandTemplate {
+                id: "set_tagged".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: true,
+                pipeline_eligible: true,
+                argv: vec![
+                    ArgExpr::Lit { val: "SET".into() },
+                    ArgExpr::Key {
+                        keyspace: "str_tagged".into(),
+                        bind: None,
+                        same_slot_as: None,
+                        distinct_from: None,
+                    },
+                    ArgExpr::Val {
+                        gen: "tagged".into(),
+                    },
+                ],
+                watch_keys: vec![],
+                sub_commands: vec![],
+            },
+            CommandTemplate {
+                id: "get_tagged".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: true,
+                argv: vec![
+                    ArgExpr::Lit { val: "GET".into() },
+                    ArgExpr::Key {
+                        keyspace: "str_tagged".into(),
+                        bind: None,
+                        same_slot_as: None,
+                        distinct_from: None,
+                    },
+                ],
+                watch_keys: vec![],
+                sub_commands: vec![],
+            },
+        ];
+        let hot = BTreeMap::new();
+        let dbs = [0u32];
+        let ctx = EvalContext {
+            workload: &wl,
+            worker_id: 1,
+            op_id: 42,
+            sub_idx: 0,
+            cur_db: 0,
+            allowed_dbs: &dbs,
+            hot_keys: &hot,
+            hash_tags: HashTagTable::global(),
+        };
+        let mut rng = WorkerRng::new(777, 1);
+
+        let dm = DynamicMultiSpec {
+            prob_pct: 100,
+            min_cmds: 3,
+            max_cmds: 4,
+            watch_prob_pct: 100,
+            allow_blocking_cmds: false,
+        };
+        let weights = vec![(0, 10), (1, 10)];
+        for _ in 0..20 {
+            let ev = eval_dynamic_multi(&dm, &weights, true, &ctx, &mut rng)
+                .unwrap()
+                .expect("must assemble single-slot dynamic multi");
+            assert!((3..=4).contains(&ev.sub_commands.len()));
+            assert_eq!(ev.watch_keys.len(), 1);
+            let slot = key_hash_slot(ev.watch_keys[0].as_bytes());
+            for (sub, sub_slot) in &ev.sub_commands {
+                assert_eq!(*sub_slot, Some(slot));
+                assert_eq!(compute_cmd_slot(sub), Some(slot));
+            }
+        }
+
+        let de = DynamicEvalSpec {
+            prob_pct: 100,
+            min_cmds: 2,
+            max_cmds: 4,
+            pcall_prob_pct: 50,
+            ro_prob_pct: 25,
+            allow_blocking_cmds: false,
+        };
+        let ro_weights = vec![(1, 10)];
+        for _ in 0..20 {
+            let ev = eval_dynamic_eval(&de, &weights, &ro_weights, true, &ctx, &mut rng)
+                .unwrap()
+                .expect("must assemble single-slot dynamic eval");
+            assert!(ev.slot.is_some());
+            assert_eq!(compute_cmd_slot(&ev.argv), ev.slot);
+        }
     }
 }

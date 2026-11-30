@@ -8,18 +8,18 @@ use dst_schema::{
     AbruptDisconnectSpec, ArgExpr, AtomTrigger, AtomWindow, BootstrapSpec, ByteStr, ChainPoint,
     ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome, ClientTlsSpec, ClientTrackingMode,
     CommandTemplate, CrashPolicy, DirectorEventKind, DirectorTraceRecord, DisconnectMechanism,
-    DiskEventPhase, DiskOpKind, EndpointSelector, ErrorDirtyBehavior, ExplicitOpStep,
-    ExplicitWorkerScript, FaultAction, FaultAtom, FaultNodeRef, FaultSchedule, InitCmdSpec,
-    InitialRole, InjectedErrno, KeyDataType, KeySlotSpec, KeyspaceSpec, LifecycleEvent,
-    LinkDirection, MutateCause, NodeRoleHint, NodeSampleRecord, NodeTracePayload, NodeTraceRecord,
-    ObserverPoolSpec, PartitionDropMode, PartitionEndpoint, PartitionLinkRule, PipelineSpec,
-    PortFilter, PreExecErrorRules, PreloadHashTagMode, PreloadSpec, PubSubSubKind, QuiesceEnvelope,
-    RangeU64, RedirectMode, RedirectPolicy, ReleaseOrder, RespProtocolVersion, RespValue,
-    ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SimDiskEventRecord,
-    SimDiskOp, SimDiskPhase, TemplateMode, TemplateWeight, TlsFaultKind, TlsFaultPoolSpec,
-    TopologyMode, TopologySpec, TrackingInvalidationMode, ValueGenSpec, WorkerAuthSpec,
-    WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, ENV_BOOT_ID, ENV_NODE_ID,
-    ENV_TRACE_FILE, SCHEMA_VERSION_V1,
+    DiskEventPhase, DiskOpKind, DynamicEvalSpec, DynamicMultiSpec, EndpointSelector,
+    ErrorDirtyBehavior, ExplicitOpStep, ExplicitWorkerScript, FaultAction, FaultAtom, FaultNodeRef,
+    FaultSchedule, InitCmdSpec, InitialRole, InjectedErrno, KeyDataType, KeySlotSpec, KeyspaceSpec,
+    LifecycleEvent, LinkDirection, MutateCause, NodeRoleHint, NodeSampleRecord, NodeTracePayload,
+    NodeTraceRecord, ObserverPoolSpec, PartitionDropMode, PartitionEndpoint, PartitionLinkRule,
+    PipelineSpec, PortFilter, PreExecErrorRules, PreloadHashTagMode, PreloadSpec, PubSubSubKind,
+    QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy, ReleaseOrder, RespProtocolVersion,
+    RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec,
+    SimDiskEventRecord, SimDiskOp, SimDiskPhase, TemplateMode, TemplateWeight, TlsFaultKind,
+    TlsFaultPoolSpec, TopologyMode, TopologySpec, TrackingInvalidationMode, ValueGenSpec,
+    WorkerAuthSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, ENV_BOOT_ID,
+    ENV_NODE_ID, ENV_TRACE_FILE, SCHEMA_VERSION_V1,
 };
 use serde::de::DeserializeOwned;
 use sim_client::crc16::key_hash_slot;
@@ -1293,6 +1293,8 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
         op_timeout_ms: None,
         auth: None,
         use_tls: false,
+        dynamic_multi: None,
+        dynamic_eval: None,
         weights: vec![TemplateWeight {
             template_id: "set".into(),
             weight: 1,
@@ -1938,6 +1940,8 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                 op_timeout_ms: None,
                 auth: None,
                 use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set".into(),
@@ -1976,6 +1980,8 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                 op_timeout_ms: None,
                 auth: None,
                 use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 100,
@@ -2416,6 +2422,8 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
                 op_timeout_ms: Some(60),
                 auth: None,
                 use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 10,
@@ -2448,6 +2456,8 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
                 op_timeout_ms: Some(1500),
                 auth: None,
                 use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 10,
@@ -3133,6 +3143,8 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
             op_timeout_ms: Some(4000),
             auth: None,
             use_tls: false,
+            dynamic_multi: None,
+            dynamic_eval: None,
             weights: vec![TemplateWeight {
                 template_id: "blpop_disc".into(),
                 weight: 10,
@@ -3412,6 +3424,8 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
             op_timeout_ms: Some(1500),
             auth: None,
             use_tls: false,
+            dynamic_multi: None,
+            dynamic_eval: None,
             weights: vec![TemplateWeight {
                 template_id: tpl_id,
                 weight: 10,
@@ -4529,6 +4543,8 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                     password: "rwpass".into(),
                 }),
                 use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set_s".into(),
@@ -4590,6 +4606,8 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                     password: "ropass".into(),
                 }),
                 use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "get_s".into(),
@@ -4647,6 +4665,8 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                     password: "keypass".into(),
                 }),
                 use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set_s".into(),
@@ -5128,6 +5148,8 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
                 op_timeout_ms: None,
                 auth: None,
                 use_tls: true,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set_large".into(),
@@ -5170,6 +5192,8 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
                 op_timeout_ms: None,
                 auth: None,
                 use_tls: true,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "eval_set".into(),
@@ -5387,5 +5411,1010 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
     assert!(
         matches!(pong, Some(RespValue::Status { ref val }) if val.as_bytes() == b"PONG"),
         "expected PONG from server after TLS torture, got {pong:?}"
+    );
+}
+
+/// Phase L1 live `valkey-server` loopback test exercising dynamic `MULTI/EXEC` (with `WATCH`)
+/// and dynamic `EVAL` (`--dst_dyn:pcall`, `--dst_dyn:call`, `--dst_dyn:ro`) across all command
+/// families (String, Hash + Hash Field Expiry, List, Set, ZSet, Stream, Bitmap/Bitfield, Geo,
+/// HLL, `SORT`/`SORT_RO`/`COPY`, `PUBLISH`/`SPUBLISH`, and blocking commands under `deny_blocking`),
+/// verifying zero syntax/disallowed errors and exact `(conn_id, wire_seq)` trace matching.
+#[test]
+fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
+    let Some(valkey_bin) = locate_live_valkey_server() else {
+        return;
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let out_dir = tmp.path().join("out");
+    let ctl_dir = tmp.path().join("ctl");
+    fs::create_dir_all(&data_dir).unwrap();
+    let trace_path = tmp.path().join("node_trace.jsonl");
+    let tcp_port = pick_ephemeral_port();
+
+    let child = Command::new(&valkey_bin)
+        .args([
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &tcp_port.to_string(),
+            "--protected-mode",
+            "no",
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--dir",
+            data_dir.to_str().unwrap(),
+            "--hz",
+            "100",
+            "--loglevel",
+            "warning",
+        ])
+        .env(ENV_NODE_ID, "n1")
+        .env(ENV_BOOT_ID, "1")
+        .env(ENV_TRACE_FILE, &trace_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live valkey-server");
+    let _guard = ChildGuard(Some(child));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", tcp_port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            if matches!(
+                try_send_raw_resp(&mut s, &["PING"]),
+                Some(RespValue::Status { ref val }) if val.as_bytes() == b"PONG"
+            ) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live valkey-server failed to start"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let lit = |s: &str| ArgExpr::Lit { val: s.into() };
+    let key = |ks: &str| ArgExpr::Key {
+        keyspace: ks.into(),
+        bind: None,
+        same_slot_as: None,
+        distinct_from: None,
+    };
+    let key_bind = |ks: &str, b: &str| ArgExpr::Key {
+        keyspace: ks.into(),
+        bind: Some(b.into()),
+        same_slot_as: None,
+        distinct_from: None,
+    };
+    let key_dist = |ks: &str, d: &str| ArgExpr::Key {
+        keyspace: ks.into(),
+        bind: None,
+        same_slot_as: None,
+        distinct_from: Some(d.into()),
+    };
+    let val = |g: &str| ArgExpr::Val { gen: g.into() };
+    let single = |id: &str, mutates: bool, argv: Vec<ArgExpr>| CommandTemplate {
+        id: id.into(),
+        mode: TemplateMode::Single,
+        mutates_state_hint: mutates,
+        pipeline_eligible: true,
+        argv,
+        watch_keys: Vec::new(),
+        sub_commands: Vec::new(),
+    };
+
+    let mut value_generators = BTreeMap::new();
+    value_generators.insert(
+        "v_str".into(),
+        ValueGenSpec::TaggedAscii {
+            min_bytes: 12,
+            max_bytes: 24,
+        },
+    );
+    value_generators.insert(
+        "v_member".into(),
+        ValueGenSpec::EnumSet {
+            values: vec!["m0".into(), "m1".into(), "m2".into(), "m3".into()],
+        },
+    );
+    value_generators.insert(
+        "v_num".into(),
+        ValueGenSpec::EnumSet {
+            values: vec!["1".into(), "2".into(), "5".into(), "10".into()],
+        },
+    );
+    value_generators.insert(
+        "v_geo_lon".into(),
+        ValueGenSpec::EnumSet {
+            values: vec!["-122.4194".into(), "-122.2711".into()],
+        },
+    );
+    value_generators.insert(
+        "v_geo_lat".into(),
+        ValueGenSpec::EnumSet {
+            values: vec!["37.7749".into(), "37.8044".into()],
+        },
+    );
+    value_generators.insert(
+        "v_bit".into(),
+        ValueGenSpec::EnumSet {
+            values: vec!["0".into(), "1".into()],
+        },
+    );
+    value_generators.insert(
+        "v_bit_off".into(),
+        ValueGenSpec::IntRange { min: 0, max: 31 },
+    );
+
+    let keyspaces = vec![
+        KeyspaceSpec {
+            id: "ks_str".into(),
+            data_type: KeyDataType::String,
+            prefix: "s:".into(),
+            count: 3,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_hash".into(),
+            data_type: KeyDataType::Hash,
+            prefix: "h:".into(),
+            count: 3,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_list".into(),
+            data_type: KeyDataType::List,
+            prefix: "l:".into(),
+            count: 3,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_set".into(),
+            data_type: KeyDataType::Set,
+            prefix: "set:".into(),
+            count: 3,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_zset".into(),
+            data_type: KeyDataType::ZSet,
+            prefix: "z:".into(),
+            count: 3,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_stream".into(),
+            data_type: KeyDataType::Stream,
+            prefix: "x:".into(),
+            count: 2,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_bm".into(),
+            data_type: KeyDataType::String,
+            prefix: "bm:".into(),
+            count: 2,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_geo".into(),
+            data_type: KeyDataType::ZSet,
+            prefix: "g:".into(),
+            count: 2,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_hll".into(),
+            data_type: KeyDataType::String,
+            prefix: "hll:".into(),
+            count: 2,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+        KeyspaceSpec {
+            id: "ks_num".into(),
+            data_type: KeyDataType::List,
+            prefix: "num:".into(),
+            count: 2,
+            hot_key_bias_pct: 30,
+            slot_spec: KeySlotSpec::Untagged,
+        },
+    ];
+
+    let templates = vec![
+        // Strings
+        single("s_set", true, vec![lit("SET"), key("ks_str"), val("v_str")]),
+        single("s_get", false, vec![lit("GET"), key("ks_str")]),
+        single(
+            "s_mget",
+            false,
+            vec![
+                lit("MGET"),
+                ArgExpr::KeyList {
+                    keyspace: "ks_str".into(),
+                    min_count: 2,
+                    max_count: 3,
+                    same_slot: false,
+                },
+            ],
+        ),
+        // Hash + Hash Field Expiry
+        single(
+            "h_hsetex",
+            true,
+            vec![
+                lit("HSETEX"),
+                key("ks_hash"),
+                lit("EX"),
+                lit("10"),
+                lit("FIELDS"),
+                lit("1"),
+                ArgExpr::Field {
+                    prefix: "f".into(),
+                    count: 4,
+                },
+                val("v_str"),
+            ],
+        ),
+        single(
+            "h_hgetex_ro",
+            false,
+            vec![
+                lit("HGETEX"),
+                key("ks_hash"),
+                lit("FIELDS"),
+                lit("1"),
+                ArgExpr::Field {
+                    prefix: "f".into(),
+                    count: 4,
+                },
+            ],
+        ),
+        single("h_hgetall", false, vec![lit("HGETALL"), key("ks_hash")]),
+        single(
+            "h_httl",
+            false,
+            vec![
+                lit("HTTL"),
+                key("ks_hash"),
+                lit("FIELDS"),
+                lit("1"),
+                ArgExpr::Field {
+                    prefix: "f".into(),
+                    count: 4,
+                },
+            ],
+        ),
+        // List
+        single(
+            "l_rpush",
+            true,
+            vec![lit("RPUSH"), key("ks_list"), val("v_member")],
+        ),
+        single(
+            "l_lrange",
+            false,
+            vec![lit("LRANGE"), key("ks_list"), lit("0"), lit("4")],
+        ),
+        // Set
+        single(
+            "set_sadd",
+            true,
+            vec![lit("SADD"), key("ks_set"), val("v_member")],
+        ),
+        single("set_smembers", false, vec![lit("SMEMBERS"), key("ks_set")]),
+        // ZSet
+        single(
+            "z_zadd",
+            true,
+            vec![lit("ZADD"), key("ks_zset"), val("v_num"), val("v_member")],
+        ),
+        single(
+            "z_zscore",
+            false,
+            vec![lit("ZSCORE"), key("ks_zset"), val("v_member")],
+        ),
+        // Stream
+        single(
+            "x_xadd",
+            true,
+            vec![
+                lit("XADD"),
+                key("ks_stream"),
+                lit("*"),
+                lit("f"),
+                val("v_str"),
+            ],
+        ),
+        single(
+            "x_xgroup",
+            true,
+            vec![
+                lit("XGROUP"),
+                lit("CREATE"),
+                key("ks_stream"),
+                lit("g1"),
+                lit("0"),
+                lit("MKSTREAM"),
+            ],
+        ),
+        single("x_xlen", false, vec![lit("XLEN"), key("ks_stream")]),
+        // Bitmap / Bitfield
+        single(
+            "bm_setbit",
+            true,
+            vec![lit("SETBIT"), key("ks_bm"), val("v_bit_off"), val("v_bit")],
+        ),
+        single(
+            "bm_bitfield",
+            true,
+            vec![
+                lit("BITFIELD"),
+                key("ks_bm"),
+                lit("OVERFLOW"),
+                lit("SAT"),
+                lit("INCRBY"),
+                lit("u8"),
+                lit("#0"),
+                lit("1"),
+            ],
+        ),
+        single(
+            "bm_bitfield_ro",
+            false,
+            vec![
+                lit("BITFIELD_RO"),
+                key("ks_bm"),
+                lit("GET"),
+                lit("u8"),
+                lit("#0"),
+            ],
+        ),
+        // Geo
+        single(
+            "g_geoadd",
+            true,
+            vec![
+                lit("GEOADD"),
+                key("ks_geo"),
+                val("v_geo_lon"),
+                val("v_geo_lat"),
+                val("v_member"),
+            ],
+        ),
+        single(
+            "g_geodist",
+            false,
+            vec![
+                lit("GEODIST"),
+                key("ks_geo"),
+                lit("m0"),
+                lit("m1"),
+                lit("km"),
+            ],
+        ),
+        single(
+            "g_geosearchstore",
+            true,
+            vec![
+                lit("GEOSEARCHSTORE"),
+                key_bind("ks_geo", "dst"),
+                key_dist("ks_geo", "dst"),
+                lit("FROMLONLAT"),
+                lit("-122.4194"),
+                lit("37.7749"),
+                lit("BYRADIUS"),
+                lit("50"),
+                lit("km"),
+            ],
+        ),
+        // HLL
+        single(
+            "hll_pfadd",
+            true,
+            vec![lit("PFADD"), key("ks_hll"), val("v_member")],
+        ),
+        single("hll_pfcount", false, vec![lit("PFCOUNT"), key("ks_hll")]),
+        single(
+            "hll_pfmerge",
+            true,
+            vec![
+                lit("PFMERGE"),
+                key_bind("ks_hll", "dst"),
+                key_dist("ks_hll", "dst"),
+            ],
+        ),
+        // SORT / SORT_RO / COPY (same-DB and cross-DB)
+        single(
+            "num_rpush",
+            true,
+            vec![lit("RPUSH"), key("ks_num"), val("v_num")],
+        ),
+        single(
+            "sort_store",
+            true,
+            vec![
+                lit("SORT"),
+                key_bind("ks_num", "src"),
+                lit("ASC"),
+                lit("STORE"),
+                key_dist("ks_num", "src"),
+            ],
+        ),
+        single(
+            "sort_ro",
+            false,
+            vec![lit("SORT_RO"), key("ks_num"), lit("ASC")],
+        ),
+        single(
+            "copy_same",
+            true,
+            vec![
+                lit("COPY"),
+                key_bind("ks_str", "src"),
+                key_dist("ks_str", "src"),
+                lit("REPLACE"),
+            ],
+        ),
+        single(
+            "copy_other_db",
+            true,
+            vec![
+                lit("COPY"),
+                key_bind("ks_str", "src"),
+                key_dist("ks_str", "src"),
+                lit("DB"),
+                ArgExpr::OtherDb,
+                lit("REPLACE"),
+            ],
+        ),
+        // PubSub
+        single(
+            "ps_pub",
+            false,
+            vec![
+                lit("PUBLISH"),
+                lit("ch:l1"),
+                ArgExpr::Seq {
+                    prefix: "pub".into(),
+                },
+            ],
+        ),
+        single(
+            "ps_spub",
+            false,
+            vec![
+                lit("SPUBLISH"),
+                lit("sch:l1"),
+                ArgExpr::Seq {
+                    prefix: "spub".into(),
+                },
+            ],
+        ),
+        // Blocking commands (non-blocking via deny_blocking inside MULTI and EVAL)
+        single(
+            "blk_blpop",
+            true,
+            vec![lit("BLPOP"), key("ks_list"), lit("0.5")],
+        ),
+        single(
+            "blk_bzpopmin",
+            true,
+            vec![lit("BZPOPMIN"), key("ks_zset"), lit("0.5")],
+        ),
+        single(
+            "blk_bzmpop",
+            true,
+            vec![
+                lit("BZMPOP"),
+                lit("0.5"),
+                lit("1"),
+                key("ks_zset"),
+                lit("MIN"),
+                lit("COUNT"),
+                lit("2"),
+            ],
+        ),
+        single(
+            "blk_xread",
+            false,
+            vec![
+                lit("XREAD"),
+                lit("COUNT"),
+                lit("2"),
+                lit("BLOCK"),
+                lit("300"),
+                lit("STREAMS"),
+                key("ks_stream"),
+                lit("0-0"),
+            ],
+        ),
+        single(
+            "blk_xreadgroup",
+            true,
+            vec![
+                lit("XREADGROUP"),
+                lit("GROUP"),
+                lit("g1"),
+                lit("c1"),
+                lit("COUNT"),
+                lit("2"),
+                lit("BLOCK"),
+                lit("300"),
+                lit("STREAMS"),
+                key("ks_stream"),
+                lit(">"),
+            ],
+        ),
+        // Disallowed templates to verify exclusion inside dynamic MULTI and EVAL
+        single("admin_wait", false, vec![lit("WAIT"), lit("0"), lit("10")]),
+        single("admin_flushdb", true, vec![lit("FLUSHDB")]),
+    ];
+
+    let all_weights: Vec<TemplateWeight> = templates
+        .iter()
+        .map(|t| TemplateWeight {
+            template_id: t.id.clone(),
+            weight: 10,
+        })
+        .collect();
+
+    let wl = WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 1101,
+        suite: "l1_dynamic_loopback".into(),
+        timing: WorkloadTiming {
+            start_ms: 100,
+            fault_start_ms: 300,
+            fault_stop_ms: 1500,
+            stop_time_ms: 2100,
+            drain_lead_ms: 300,
+            op_timeout_ms: 1500,
+            no_quiesce: false,
+        },
+        nodes: vec![ClientNodeEndpoint {
+            node_id: "n1".into(),
+            ip: "127.0.0.1".into(),
+            port: tcp_port,
+            tls_port: None,
+            role_hint: NodeRoleHint::Primary,
+        }],
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 2000,
+            wait_repl_connected: false,
+            wait_cluster_ok: false,
+            init_commands: Vec::new(),
+        },
+        preload: PreloadSpec {
+            enabled: false,
+            target_node: "n1".into(),
+            db: 0,
+            key_prefix: "p:".into(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 32,
+            trigger_bgrewriteaof_min_bytes: None,
+            stop_on_oom: false,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces,
+        value_generators,
+        command_templates: templates,
+        worker_pools: vec![
+            WorkerPoolSpec {
+                pool_id: "pool_dyn_multi".into(),
+                count: 2,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp3,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0, 1],
+                db_switch_prob_pct: 10,
+                pacing_us: RangeU64 {
+                    min: 5_000,
+                    max: 10_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                use_tls: false,
+                dynamic_multi: Some(DynamicMultiSpec {
+                    prob_pct: 100,
+                    min_cmds: 2,
+                    max_cmds: 5,
+                    watch_prob_pct: 50,
+                    allow_blocking_cmds: true,
+                }),
+                dynamic_eval: None,
+                weights: all_weights.clone(),
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_dyn_eval_rw".into(),
+                count: 2,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0, 1],
+                db_switch_prob_pct: 10,
+                pacing_us: RangeU64 {
+                    min: 5_000,
+                    max: 10_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: Some(DynamicEvalSpec {
+                    prob_pct: 100,
+                    min_cmds: 2,
+                    max_cmds: 4,
+                    pcall_prob_pct: 65,
+                    ro_prob_pct: 0,
+                    allow_blocking_cmds: true,
+                }),
+                weights: all_weights.clone(),
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_dyn_eval_ro".into(),
+                count: 1,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp3,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0, 1],
+                db_switch_prob_pct: 10,
+                pacing_us: RangeU64 {
+                    min: 5_000,
+                    max: 10_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: Some(DynamicEvalSpec {
+                    prob_pct: 100,
+                    min_cmds: 2,
+                    max_cmds: 4,
+                    pcall_prob_pct: 100,
+                    ro_prob_pct: 100,
+                    allow_blocking_cmds: true,
+                }),
+                weights: all_weights,
+            },
+        ],
+        observer_pools: Vec::new(),
+        tls: None,
+        tls_fault_pools: Vec::new(),
+        explicit_worker_ops: None,
+    };
+    dst_schema::validate_workload(&wl).expect("L1 loopback workload must validate");
+
+    let wl_path = tmp.path().join("workload.json");
+    fs::write(&wl_path, serde_json::to_vec_pretty(&wl).unwrap()).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_sim_client"))
+        .args([
+            "--workload",
+            wl_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--ctl-dir",
+            ctl_dir.to_str().unwrap(),
+            "--simdisk-ctrl",
+            "none",
+            "--origin-ns",
+            "now",
+        ])
+        .status()
+        .expect("run sim_client");
+    assert!(status.success(), "sim_client L1 loopback failed: {status}");
+
+    let ops: Vec<ClientHistoryRecord> = read_jsonl(&out_dir.join("client_history.jsonl"));
+    assert!(!ops.is_empty(), "expected non-empty client_history.jsonl");
+
+    let mut multi_ok = 0usize;
+    let mut multi_blocking_cmds = 0usize;
+    let mut eval_pcall_ok = 0usize;
+    let mut eval_call_count = 0usize;
+    let mut eval_ro_ok = 0usize;
+    let mut eval_blocking_cmds = 0usize;
+    let mut seen_multi_cmds: BTreeSet<String> = BTreeSet::new();
+    let mut seen_eval_cmds: BTreeSet<String> = BTreeSet::new();
+
+    let check_no_syntax_or_disallowed_err = |ctx: &str, msg: &str| {
+        let lower = msg.to_ascii_lowercase();
+        for forbidden in [
+            "syntax error",
+            "wrong number of arguments",
+            "wrong number of args",
+            "unknown command",
+            "not allowed from script",
+            "not allowed from read-only scripts",
+            "not allowed inside a transaction",
+            "error compiling script",
+            "non local key",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "{ctx} tripped unexpected syntax/disallowed error `{forbidden}`: {msg}"
+            );
+        }
+    };
+
+    for op in &ops {
+        let cmd_str = op.cmd.to_lossy_string();
+        if cmd_str == "MULTI" {
+            let subs = op.sub_ops.as_ref().expect("MULTI must carry sub_ops");
+            assert!(
+                (2..=5).contains(&subs.len()),
+                "dynamic MULTI sub_ops count {} out of 2..=5",
+                subs.len()
+            );
+            for sub in subs {
+                let scmd = sub.cmd.to_lossy_string().to_ascii_uppercase();
+                assert!(
+                    scmd != "WAIT" && scmd != "FLUSHDB",
+                    "excluded command `{scmd}` leaked into dynamic MULTI"
+                );
+                if matches!(
+                    scmd.as_str(),
+                    "BLPOP" | "BZPOPMIN" | "BZMPOP" | "XREAD" | "XREADGROUP"
+                ) {
+                    multi_blocking_cmds += 1;
+                }
+                seen_multi_cmds.insert(scmd);
+                assert!(
+                    matches!(sub.queue_reply, Some(RespValue::Status { ref val }) if val.as_bytes() == b"QUEUED"),
+                    "dynamic MULTI sub-command {:?} failed to queue: {:?}",
+                    sub.cmd,
+                    sub.queue_reply
+                );
+            }
+            if op.outcome == ClientOutcome::Ok {
+                multi_ok += 1;
+                if let Some(RespValue::Array { elements }) = &op.reply {
+                    assert_eq!(elements.len(), subs.len());
+                    for el in elements {
+                        if let RespValue::Error { val, .. } = el {
+                            check_no_syntax_or_disallowed_err(
+                                "MULTI reply",
+                                &val.to_lossy_string(),
+                            );
+                        }
+                    }
+                } else {
+                    panic!("expected Array reply on Ok MULTI, got {:?}", op.reply);
+                }
+            }
+        } else if cmd_str == "EVAL" || cmd_str == "EVAL_RO" {
+            let script = op.args[0].to_lossy_string();
+            let lines: Vec<&str> = script.lines().collect();
+            let header = lines[0];
+            let call_lines: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|l| l.starts_with("out["))
+                .collect();
+            assert!(
+                (2..=4).contains(&call_lines.len()),
+                "dynamic {cmd_str} inner count {} out of 2..=4",
+                call_lines.len()
+            );
+            for cl in &call_lines {
+                if let Some(rest) = cl.split("('").nth(1) {
+                    if let Some(icmd) = rest.split('\'').next() {
+                        assert!(
+                            icmd != "WAIT" && icmd != "FLUSHDB",
+                            "excluded command `{icmd}` leaked into dynamic {cmd_str}"
+                        );
+                        if header == "--dst_dyn:ro" {
+                            assert!(
+                                !matches!(
+                                    icmd,
+                                    "PFCOUNT"
+                                        | "HGETEX"
+                                        | "SORT"
+                                        | "BITFIELD"
+                                        | "PUBLISH"
+                                        | "SPUBLISH"
+                                ),
+                                "RO-disallowed command `{icmd}` leaked into --dst_dyn:ro"
+                            );
+                        }
+                        if matches!(
+                            icmd,
+                            "BLPOP" | "BZPOPMIN" | "BZMPOP" | "XREAD" | "XREADGROUP"
+                        ) {
+                            eval_blocking_cmds += 1;
+                        }
+                        seen_eval_cmds.insert(icmd.to_owned());
+                    }
+                }
+            }
+            // Cross-DB COPY must never appear inside dynamic EVAL.
+            assert!(
+                !(script.contains("'COPY'")
+                    && op
+                        .args
+                        .iter()
+                        .skip(2)
+                        .any(|a| a.as_bytes().eq_ignore_ascii_case(b"DB"))),
+                "cross-DB COPY leaked into dynamic {cmd_str}: {op:?}"
+            );
+
+            match header {
+                "--dst_dyn:pcall" => {
+                    assert_eq!(cmd_str, "EVAL");
+                    assert_eq!(
+                        op.outcome,
+                        ClientOutcome::Ok,
+                        "dynamic pcall EVAL failed unexpectedly: {op:?}"
+                    );
+                    let Some(RespValue::Array { elements }) = &op.reply else {
+                        panic!("expected Array reply on pcall EVAL, got {:?}", op.reply);
+                    };
+                    assert_eq!(elements.len(), call_lines.len());
+                    for el in elements {
+                        if let RespValue::Error { val, .. } = el {
+                            check_no_syntax_or_disallowed_err(
+                                "EVAL pcall elem",
+                                &val.to_lossy_string(),
+                            );
+                        }
+                    }
+                    eval_pcall_ok += 1;
+                }
+                "--dst_dyn:call" => {
+                    assert_eq!(cmd_str, "EVAL");
+                    eval_call_count += 1;
+                    match &op.reply {
+                        Some(RespValue::Array { elements }) => {
+                            assert_eq!(elements.len(), call_lines.len());
+                        }
+                        Some(RespValue::Error { val, .. }) => {
+                            check_no_syntax_or_disallowed_err(
+                                "EVAL call err",
+                                &val.to_lossy_string(),
+                            );
+                        }
+                        other => panic!("unexpected EVAL call reply: {other:?}"),
+                    }
+                }
+                "--dst_dyn:ro" => {
+                    assert_eq!(cmd_str, "EVAL_RO");
+                    assert_eq!(
+                        op.outcome,
+                        ClientOutcome::Ok,
+                        "dynamic EVAL_RO failed unexpectedly: {op:?}"
+                    );
+                    let Some(RespValue::Array { elements }) = &op.reply else {
+                        panic!("expected Array reply on EVAL_RO, got {:?}", op.reply);
+                    };
+                    assert_eq!(elements.len(), call_lines.len());
+                    for el in elements {
+                        if let RespValue::Error { val, .. } = el {
+                            check_no_syntax_or_disallowed_err(
+                                "EVAL_RO elem",
+                                &val.to_lossy_string(),
+                            );
+                        }
+                    }
+                    eval_ro_ok += 1;
+                }
+                other => panic!("unexpected dynamic script header `{other}`"),
+            }
+        }
+    }
+
+    assert!(
+        multi_ok >= 20,
+        "expected >= 20 Ok dynamic MULTI ops, got {multi_ok}"
+    );
+    assert!(
+        eval_pcall_ok >= 15,
+        "expected >= 15 Ok dynamic EVAL pcall ops, got {eval_pcall_ok}"
+    );
+    assert!(
+        eval_call_count >= 5,
+        "expected >= 5 dynamic EVAL call ops, got {eval_call_count}"
+    );
+    assert!(
+        eval_ro_ok >= 15,
+        "expected >= 15 Ok dynamic EVAL_RO ops, got {eval_ro_ok}"
+    );
+    assert!(
+        multi_blocking_cmds > 0 && eval_blocking_cmds > 0,
+        "expected blocking commands inside both dynamic MULTI ({multi_blocking_cmds}) and dynamic EVAL ({eval_blocking_cmds})"
+    );
+    assert!(
+        seen_multi_cmds.len() >= 15 && seen_eval_cmds.len() >= 15,
+        "expected wide command diversity across dynamic MULTI ({}) and EVAL ({})",
+        seen_multi_cmds.len(),
+        seen_eval_cmds.len()
+    );
+
+    // Exact (conn_id, wire_seq) trace alignment between Valkey node_trace.jsonl and client_history.jsonl.
+    let traces: Vec<NodeTraceRecord> = read_jsonl(&trace_path);
+    let mut op_by_conn_seq: BTreeMap<(&str, u64), &ClientHistoryRecord> = BTreeMap::new();
+    for op in &ops {
+        if let Some(ws) = op.wire_seq {
+            op_by_conn_seq.insert((op.conn_id.as_str(), ws), op);
+        }
+    }
+    let mut matched_mutates = 0usize;
+    for rec in &traces {
+        if let NodeTracePayload::Mutate(m) = &rec.payload {
+            if m.cause != MutateCause::Client {
+                continue;
+            }
+            if let (Some(cid), Some(ws)) = (m.conn_id.as_deref(), m.wire_seq) {
+                if cid.starts_with('c') {
+                    let op = op_by_conn_seq.get(&(cid, ws)).unwrap_or_else(|| {
+                        panic!(
+                            "dynamic MULTI/EVAL mutate ({cid}, {ws}) missing from client_history (wire_seq drift!)"
+                        )
+                    });
+                    assert_ne!(op.outcome, ClientOutcome::Failed);
+                    matched_mutates += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        matched_mutates >= 40,
+        "expected >= 40 wire_seq-aligned mutations from dynamic MULTI/EVAL, got {matched_mutates}"
     );
 }

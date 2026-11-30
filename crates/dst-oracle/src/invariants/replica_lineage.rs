@@ -557,11 +557,22 @@ fn is_redundant_empty_hash_del(hdel: &MutateSubOp, del: &MutateSubOp) -> bool {
         && hdel.argv[1] == del.argv[1]
 }
 
+fn is_single_key_pfcount(sub: &MutateSubOp) -> bool {
+    sub.argv.len() == 2 && sub.argv[0].as_bytes().eq_ignore_ascii_case(b"PFCOUNT")
+}
+
 fn replicated_eu_payload_matches(repl_recs: &[MutateSubOp], prim_recs: &[MutateSubOp]) -> bool {
     let mut ri = 0;
     let mut pi = 0;
     while ri < repl_recs.len() && pi < prim_recs.len() {
         if !replicated_subop_matches(&repl_recs[ri], &prim_recs[pi]) {
+            // A replica whose HLL cached cardinality (`HLL_VALID_CACHE`) was already warmed by an
+            // earlier local `PFCOUNT` read skips `server.dirty++` (`src/hyperloglog.c:1775`) and
+            // omits the primary's cache-warming single-key `PFCOUNT <key>` sub-op.
+            if is_single_key_pfcount(&prim_recs[pi]) {
+                pi += 1;
+                continue;
+            }
             return false;
         }
         ri += 1;
@@ -580,6 +591,9 @@ fn replicated_eu_payload_matches(repl_recs: &[MutateSubOp], prim_recs: &[MutateS
         } else {
             pi += 1;
         }
+    }
+    while pi < prim_recs.len() && is_single_key_pfcount(&prim_recs[pi]) {
+        pi += 1;
     }
     ri == repl_recs.len() && pi == prim_recs.len()
 }
@@ -739,5 +753,57 @@ fn parse_parent(replid2: &str, second_replid_offset: i64) -> Option<(String, i64
         None
     } else {
         Some((replid2.to_owned(), second_replid_offset - 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dst_schema::ByteStr;
+
+    fn mk_sub(cause: MutateCause, argv: &[&str]) -> MutateSubOp {
+        MutateSubOp {
+            seq: 1,
+            tx_index: 0,
+            cause,
+            db: 0,
+            slot: 0,
+            argv: argv.iter().map(|s| ByteStr::from(*s)).collect(),
+            aof: None,
+            repl: None,
+            migration_job: None,
+        }
+    }
+
+    #[test]
+    fn replicated_eu_payload_matches_allows_omitted_single_key_pfcount_on_warm_replica() {
+        let pfcount = mk_sub(MutateCause::Client, &["PFCOUNT", "hll:0"]);
+        let hdel = mk_sub(MutateCause::Client, &["HDEL", "h:2", "f6", "f4"]);
+        let set_op = mk_sub(MutateCause::Client, &["SET", "k:1", "v1"]);
+
+        // Warm replica omits primary's single-key cache-warming PFCOUNT (leading or trailing).
+        assert!(replicated_eu_payload_matches(
+            std::slice::from_ref(&hdel),
+            &[pfcount.clone(), hdel.clone()]
+        ));
+        assert!(replicated_eu_payload_matches(
+            std::slice::from_ref(&hdel),
+            &[hdel.clone(), pfcount.clone()]
+        ));
+        // Negative controls: replica may NOT omit a real mutation, nor invent a PFCOUNT,
+        // nor omit a multi-key PFCOUNT (arity 3).
+        assert!(!replicated_eu_payload_matches(
+            std::slice::from_ref(&hdel),
+            &[set_op, hdel.clone()]
+        ));
+        assert!(!replicated_eu_payload_matches(
+            &[pfcount.clone(), hdel.clone()],
+            std::slice::from_ref(&hdel)
+        ));
+        let multi_pfcount = mk_sub(MutateCause::Client, &["PFCOUNT", "hll:0", "hll:1"]);
+        assert!(!replicated_eu_payload_matches(
+            std::slice::from_ref(&hdel),
+            &[multi_pfcount, hdel.clone()]
+        ));
     }
 }

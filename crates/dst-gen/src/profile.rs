@@ -195,11 +195,13 @@ pub fn load_profile_from_file(path: &Path) -> Result<FeatureWorkloadProfile, Str
 /// Returns one of the built-in profiles (`"smoke"`, `"aof_crash"`, `"rdb_crash"`,
 /// `"hybrid_crash"`, `"persistence_single"`, `"engine_stress"`, `"hash_expiry"`,
 /// `"scripting_functions"`, `"blocking_and_pause"`, `"extended_types"`,
-/// `"side_effects_completeness"`, `"acl_durability"`, `"replication_async"`,
-/// `"replication_waitaof"`, `"replication_engine_stress"`, `"replication_hash_expiry"`,
+/// `"side_effects_completeness"`, `"acl_durability"`, `"tls_state_machine"`,
+/// `"dynamic_tx_lua"`, `"replication_async"`, `"replication_waitaof"`,
+/// `"replication_engine_stress"`, `"replication_hash_expiry"`,
 /// `"replication_scripting_functions"`, `"replication_blocking_and_pause"`,
 /// `"replication_extended_types"`, `"replication_side_effects_completeness"`,
-/// `"replication_acl_durability"`, or `"cluster"`).
+/// `"replication_acl_durability"`, `"replication_tls_state_machine"`,
+/// `"replication_dynamic_tx_lua"`, or `"cluster"`).
 pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
     match name {
         "smoke" => Ok(FeatureWorkloadProfile {
@@ -249,6 +251,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "aof_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "aof_crash".to_owned(),
@@ -302,6 +305,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "rdb_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "rdb_crash".to_owned(),
@@ -351,6 +355,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "hybrid_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "hybrid_crash".to_owned(),
@@ -389,6 +394,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "persistence_single" => Ok(FeatureWorkloadProfile {
             profile_id: "persistence_single".to_owned(),
@@ -424,6 +430,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "engine_stress" => Ok(FeatureWorkloadProfile {
             profile_id: "engine_stress".to_owned(),
@@ -459,6 +466,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "hash_expiry" => Ok(FeatureWorkloadProfile {
             profile_id: "hash_expiry".to_owned(),
@@ -494,6 +502,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "scripting_functions" => Ok(FeatureWorkloadProfile {
             profile_id: "scripting_functions".to_owned(),
@@ -529,6 +538,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "blocking_and_pause" => Ok(FeatureWorkloadProfile {
             profile_id: "blocking_and_pause".to_owned(),
@@ -564,6 +574,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "extended_types" => Ok(FeatureWorkloadProfile {
             profile_id: "extended_types".to_owned(),
@@ -599,6 +610,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "side_effects_completeness" => Ok(FeatureWorkloadProfile {
             profile_id: "side_effects_completeness".to_owned(),
@@ -634,6 +646,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: true,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "acl_durability" => Ok(FeatureWorkloadProfile {
             profile_id: "acl_durability".to_owned(),
@@ -669,6 +682,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: true,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "replication_async" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_async".to_owned(),
@@ -709,6 +723,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "replication_waitaof" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_waitaof".to_owned(),
@@ -748,6 +763,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "replication_engine_stress" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_engine_stress".to_owned(),
@@ -788,6 +804,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "replication_hash_expiry" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_hash_expiry".to_owned(),
@@ -828,6 +845,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "replication_scripting_functions" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_scripting_functions".to_owned(),
@@ -868,6 +886,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "replication_blocking_and_pause" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_blocking_and_pause".to_owned(),
@@ -908,6 +927,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "replication_extended_types" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_extended_types".to_owned(),
@@ -948,6 +968,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "replication_side_effects_completeness" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_side_effects_completeness".to_owned(),
@@ -988,6 +1009,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: true,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "replication_acl_durability" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_acl_durability".to_owned(),
@@ -1028,6 +1050,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: true,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         "tls_state_machine" => Ok(FeatureWorkloadProfile {
             profile_id: "tls_state_machine".to_owned(),
@@ -1067,6 +1090,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: true,
+            dynamic_tx_lua: false,
         }),
         "replication_tls_state_machine" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_tls_state_machine".to_owned(),
@@ -1111,6 +1135,84 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: true,
+            dynamic_tx_lua: false,
+        }),
+        "dynamic_tx_lua" => Ok(FeatureWorkloadProfile {
+            profile_id: "dynamic_tx_lua".to_owned(),
+            description: "Single-node dynamic MULTI/EXEC (with WATCH) and dynamic EVAL/EVAL_RO (--dst_dyn:{pcall|call|ro}) composition sweep across all 100+ commands (base 6 data types, hash field expiry, extended types Bitmaps/Bitfields/Geo/HLL/SORT/COPY, blocking commands under deny_blocking, scripting/functions, PUBLISH/SPUBLISH), encoding churn, BGSAVE/BGREWRITEAOF, crashes, disk faults, and ClockJump/ClockSkew.".to_owned(),
+            topology_mode: TopologyMode::Standalone,
+            node_count_choices: Vec::new(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: ALL_PERSISTENCE_MODES.to_vec(),
+            fault_classes: ALL_FAULT_CLASSES.to_vec(),
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+            allow_bitfield_overflow_fail_unpropagated_bug: false,
+            allow_swapdb_tracking_stale_cache_bug: false,
+            encoding_churn: true,
+            enable_activedefrag: false,
+            hash_field_expiry: true,
+            scripting_functions: true,
+            blocking_and_pause: true,
+            extended_types: true,
+            side_effects_completeness: false,
+            acl_durability: false,
+            tls_state_machine: false,
+            dynamic_tx_lua: true,
+        }),
+        "replication_dynamic_tx_lua" => Ok(FeatureWorkloadProfile {
+            profile_id: "replication_dynamic_tx_lua".to_owned(),
+            description: "Multi-node (2- and 3-node, including chained P -> R1 -> R2) dynamic MULTI/EXEC and dynamic EVAL/EVAL_RO replication sweep across all 100+ command families with replica EVAL_RO dynamic batches, WAIT/WAITAOF, FAILOVER TO, FULLRESYNC, partitions, crashes, disk faults, and ClockJump/ClockSkew.".to_owned(),
+            topology_mode: TopologyMode::Replication,
+            node_count_choices: DEFAULT_REPLICATION_NODE_COUNTS.to_vec(),
+            enable_wait_commands: true,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::RdbOnly,
+                PersistenceMode::HybridAofRdb,
+            ],
+            fault_classes: REPLICATION_FAULT_CLASSES.to_vec(),
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+            allow_bitfield_overflow_fail_unpropagated_bug: false,
+            allow_swapdb_tracking_stale_cache_bug: false,
+            encoding_churn: true,
+            enable_activedefrag: false,
+            hash_field_expiry: true,
+            scripting_functions: true,
+            blocking_and_pause: true,
+            extended_types: true,
+            side_effects_completeness: false,
+            acl_durability: false,
+            tls_state_machine: false,
+            dynamic_tx_lua: true,
         }),
         "cluster" => Ok(FeatureWorkloadProfile {
             profile_id: "cluster".to_owned(),
@@ -1150,9 +1252,10 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             side_effects_completeness: false,
             acl_durability: false,
             tls_state_machine: false,
+            dynamic_tx_lua: false,
         }),
         _ => Err(format!(
-            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, engine_stress, hash_expiry, scripting_functions, blocking_and_pause, extended_types, side_effects_completeness, acl_durability, tls_state_machine, replication_async, replication_waitaof, replication_engine_stress, replication_hash_expiry, replication_scripting_functions, replication_blocking_and_pause, replication_extended_types, replication_side_effects_completeness, replication_acl_durability, replication_tls_state_machine, cluster"
+            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, engine_stress, hash_expiry, scripting_functions, blocking_and_pause, extended_types, side_effects_completeness, acl_durability, tls_state_machine, dynamic_tx_lua, replication_async, replication_waitaof, replication_engine_stress, replication_hash_expiry, replication_scripting_functions, replication_blocking_and_pause, replication_extended_types, replication_side_effects_completeness, replication_acl_durability, replication_tls_state_machine, replication_dynamic_tx_lua, cluster"
         )),
     }
 }

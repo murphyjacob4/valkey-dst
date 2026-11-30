@@ -46,6 +46,7 @@ fn identical_seed_produces_byte_identical_json() {
         "side_effects_completeness",
         "acl_durability",
         "tls_state_machine",
+        "dynamic_tx_lua",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -56,6 +57,7 @@ fn identical_seed_produces_byte_identical_json() {
         "replication_side_effects_completeness",
         "replication_acl_durability",
         "replication_tls_state_machine",
+        "replication_dynamic_tx_lua",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -452,6 +454,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "side_effects_completeness",
         "acl_durability",
         "tls_state_machine",
+        "dynamic_tx_lua",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -462,6 +465,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "replication_side_effects_completeness",
         "replication_acl_durability",
         "replication_tls_state_machine",
+        "replication_dynamic_tx_lua",
     ] {
         assert!(
             loaded_profiles.contains(required),
@@ -4659,5 +4663,209 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
         assert!(run.workload.tls_fault_pools.is_empty());
         assert!(run.workload.nodes.iter().all(|n| n.tls_port.is_none()));
         assert!(run.workload.worker_pools.iter().all(|p| !p.use_tls));
+    }
+}
+
+#[test]
+fn l1_dynamic_tx_lua_profiles_and_pairwise_matrix() {
+    let root = suites_root();
+    let standalone_prof = load_profile_from_file(&root.join("profiles/dynamic_tx_lua.json"))
+        .expect("load dynamic_tx_lua.json");
+    let repl_prof = load_profile_from_file(&root.join("profiles/replication_dynamic_tx_lua.json"))
+        .expect("load replication_dynamic_tx_lua.json");
+
+    assert_eq!(
+        standalone_prof,
+        builtin_profile("dynamic_tx_lua").expect("builtin dynamic_tx_lua")
+    );
+    assert_eq!(
+        repl_prof,
+        builtin_profile("replication_dynamic_tx_lua").expect("builtin replication_dynamic_tx_lua")
+    );
+    assert!(standalone_prof.dynamic_tx_lua);
+    assert!(repl_prof.dynamic_tx_lua);
+
+    // 1. Standalone dynamic_tx_lua across 64 seeds: all command families, dynamic_multi +
+    //    dynamic_eval specs on primary pools, PubSub observer, and zero validation failures.
+    let required_cmds = [
+        "SET",
+        "INCR",
+        "LPUSH",
+        "HSET",
+        "HSETEX",
+        "SADD",
+        "ZADD",
+        "XADD",
+        "SETBIT",
+        "BITFIELD",
+        "GEOADD",
+        "GEOSEARCHSTORE",
+        "PFADD",
+        "PFCOUNT",
+        "SORT",
+        "SORT_RO",
+        "COPY",
+        "PUBLISH",
+        "SPUBLISH",
+        "BLPOP",
+        "BZPOPMIN",
+        "BZMPOP",
+        "XREAD",
+        "XREADGROUP",
+        "EVAL",
+        "FCALL",
+    ];
+    for seed in 1u64..=64 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: standalone_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("dynamic_tx_lua seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair dynamic_tx_lua");
+        assert!(run.coverage.dynamic_tx_lua);
+        assert!(run.coverage.encoding_churn);
+        assert!(run.coverage.hash_field_expiry);
+        assert!(run.coverage.scripting_functions);
+        assert!(run.coverage.blocking_and_pause);
+        assert!(run.coverage.extended_types);
+
+        let cmds: BTreeSet<String> = run
+            .workload
+            .command_templates
+            .iter()
+            .filter_map(|t| match t.argv.first() {
+                Some(ArgExpr::Lit { val }) => Some(val.to_ascii_uppercase()),
+                _ => None,
+            })
+            .collect();
+        for req in required_cmds {
+            assert!(
+                cmds.contains(req),
+                "dynamic_tx_lua seed={seed} missing required command `{req}`"
+            );
+        }
+
+        let writers = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_writers_r2")
+            .expect("pool_writers_r2");
+        let dm = writers
+            .dynamic_multi
+            .expect("pool_writers_r2 must configure dynamic_multi");
+        assert!(dm.prob_pct > 0 && dm.allow_blocking_cmds);
+        let de = writers
+            .dynamic_eval
+            .expect("pool_writers_r2 must configure dynamic_eval");
+        assert!(de.prob_pct > 0 && de.allow_blocking_cmds && de.ro_prob_pct > 0);
+        assert!(
+            writers
+                .weights
+                .iter()
+                .any(|w| w.template_id == "ps_publish")
+                && writers
+                    .weights
+                    .iter()
+                    .any(|w| w.template_id == "blk_blpop_1"),
+            "pool_writers_r2 must include PUBLISH and blocking templates for dynamic composition"
+        );
+
+        let mixed = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_mixed_r3")
+            .expect("pool_mixed_r3");
+        assert!(mixed.dynamic_multi.is_some() && mixed.dynamic_eval.is_some());
+
+        assert!(
+            run.workload
+                .observer_pools
+                .iter()
+                .any(|o| matches!(o, ObserverPoolSpec::PubSub { observer_id, .. } if observer_id == "obs_pubsub_l1")),
+            "expected obs_pubsub_l1 observer on dynamic_tx_lua"
+        );
+    }
+
+    let report_standalone =
+        compute_pairwise_matrix(&standalone_prof, &(1..=250).collect::<Vec<_>>())
+            .expect("dynamic_tx_lua pairwise matrix");
+    assert_eq!(
+        report_standalone.uncovered_pairs,
+        Vec::<String>::new(),
+        "dynamic_tx_lua uncovered pairs: {:?}",
+        report_standalone.uncovered_pairs
+    );
+
+    // 2. Replication dynamic_tx_lua across 64 seeds: 2- and 3-node + chained repl, WAIT/WAITAOF,
+    //    replica EVAL_RO dynamic batches (`ro_prob_pct == 100`), and 100% pairwise matrix.
+    let mut saw_2node = false;
+    let mut saw_3node_chained = false;
+    for seed in 1u64..=64 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_dynamic_tx_lua seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule)
+            .expect("validate_pair replication_dynamic_tx_lua");
+        assert!(run.coverage.dynamic_tx_lua);
+        if run.schedule.topology.nodes.len() == 2 {
+            saw_2node = true;
+        }
+        if run.coverage.chained_replication {
+            saw_3node_chained = true;
+        }
+        let repl_readers = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_replica_readers")
+            .expect("pool_replica_readers");
+        assert_eq!(repl_readers.dynamic_multi, None);
+        let repl_de = repl_readers
+            .dynamic_eval
+            .expect("pool_replica_readers must enable dynamic EVAL_RO");
+        assert!(repl_de.prob_pct > 0);
+        assert_eq!(repl_de.ro_prob_pct, 100);
+        assert!(!repl_de.allow_blocking_cmds);
+    }
+    assert!(saw_2node && saw_3node_chained);
+
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=400).collect::<Vec<_>>())
+        .expect("replication_dynamic_tx_lua pairwise matrix");
+    assert_eq!(
+        report_repl.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_dynamic_tx_lua uncovered pairs: {:?}",
+        report_repl.uncovered_pairs
+    );
+
+    // 3. Existing baseline profiles stay free of dynamic_multi / dynamic_eval.
+    for baseline in [
+        "smoke",
+        "persistence_single",
+        "extended_types",
+        "replication_async",
+        "replication_extended_types",
+    ] {
+        let run = generate_run(&GenOptions {
+            seed: 42,
+            profile: builtin_profile(baseline).unwrap(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        assert!(!run.coverage.dynamic_tx_lua);
+        assert!(run
+            .workload
+            .worker_pools
+            .iter()
+            .all(|p| p.dynamic_multi.is_none() && p.dynamic_eval.is_none()));
     }
 }

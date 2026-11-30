@@ -25,7 +25,7 @@ use crate::clock::ClockModel;
 use crate::invariants::cluster_safety::boot_id_at;
 use crate::kv_model::bitmap::bitfield_is_pure_read;
 use crate::kv_model::hash::hgetex_is_pure_read;
-use crate::kv_model::script::{identify_catalog_script, CatalogScript};
+use crate::kv_model::script::{identify_catalog_script, is_dynamic_script, CatalogScript};
 use crate::kv_model::sort::sort_is_pure_read;
 use crate::kv_model::{parse_blocking_timeout_secs, parse_valkey_i64};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
@@ -492,10 +492,13 @@ fn is_checked_pause_all_read_op(
     if matches!(cmd_upper, "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO") {
         return true;
     }
-    if matches!(cmd_upper, "EVAL" | "EVALSHA" | "FCALL")
-        && identify_catalog_script(cmd_upper, &op.args).is_some_and(CatalogScript::is_read_only)
-    {
-        return true;
+    if matches!(cmd_upper, "EVAL" | "EVALSHA" | "FCALL") {
+        if identify_catalog_script(cmd_upper, &op.args).is_some_and(CatalogScript::is_read_only) {
+            return true;
+        }
+        if is_dynamic_script(cmd_upper, &op.args) {
+            return ctx.matched_eu_for_attempt(op.op_id, op.attempt).is_none();
+        }
     }
     matches!(
         cmd_upper,

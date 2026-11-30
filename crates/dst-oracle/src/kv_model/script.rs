@@ -870,3 +870,220 @@ pub fn check_mutating_script_reply(
         }
     }
 }
+
+/// Execution mode of a canonical `--dst_dyn:{pcall|call|ro}` dynamic Lua script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicScriptMode {
+    /// `EVAL` with `server.pcall(...)` per command (per-element errors returned inside `out`).
+    Pcall,
+    /// `EVAL` with `server.call(...)` per command (aborts mid-script on first error).
+    Call,
+    /// `EVAL_RO` with `server.pcall(...)` per read-only command.
+    Ro,
+}
+
+/// One resolved sub-command extracted from a `--dst_dyn:` Lua script with `KEYS[]`/`ARGV[]`
+/// already substituted from the outer `EVAL` / `EVAL_RO` arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicSubCmd {
+    pub cmd: ByteStr,
+    pub args: Vec<ByteStr>,
+}
+
+/// Parsed representation of a canonical `--dst_dyn:{pcall|call|ro}` Lua script invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicScriptPlan {
+    pub mode: DynamicScriptMode,
+    pub commands: Vec<DynamicSubCmd>,
+}
+
+/// Fast check for whether `(cmd_upper, args)` is a `--dst_dyn:` dynamic Lua script.
+pub fn is_dynamic_script(cmd_upper: &str, args: &[ByteStr]) -> bool {
+    matches!(cmd_upper, "EVAL" | "EVAL_RO")
+        && args
+            .first()
+            .and_then(ByteStr::as_str)
+            .is_some_and(|s| s.starts_with("--dst_dyn:"))
+}
+
+/// Parses a canonical `--dst_dyn:{pcall|call|ro}` Lua script into its resolved [`DynamicScriptPlan`].
+///
+/// Expected canonical format:
+/// ```lua
+/// --dst_dyn:pcall
+/// local out = {}
+/// out[1] = server.pcall('SET', KEYS[1], ARGV[1])
+/// out[2] = server.pcall('PING')
+/// return out
+/// ```
+pub fn parse_dynamic_script(cmd_upper: &str, args: &[ByteStr]) -> Option<DynamicScriptPlan> {
+    if !matches!(cmd_upper, "EVAL" | "EVAL_RO") {
+        return None;
+    }
+    let script = args.first()?.as_str()?;
+    let mut lines = script.split('\n');
+    let header = lines.next()?;
+    let mode = match header {
+        "--dst_dyn:pcall" => DynamicScriptMode::Pcall,
+        "--dst_dyn:call" => DynamicScriptMode::Call,
+        "--dst_dyn:ro" => DynamicScriptMode::Ro,
+        _ => return None,
+    };
+    let (keys, script_argv) = split_script_keys_and_argv(args)?;
+
+    if lines.next()? != "local out = {}" {
+        return None;
+    }
+
+    let expected_call_prefix = match mode {
+        DynamicScriptMode::Call => "server.call(",
+        DynamicScriptMode::Pcall | DynamicScriptMode::Ro => "server.pcall(",
+    };
+
+    let mut commands = Vec::new();
+    let mut saw_return = false;
+    for line in lines {
+        if saw_return {
+            if line.is_empty() {
+                continue;
+            }
+            return None;
+        }
+        if line == "return out" {
+            saw_return = true;
+            continue;
+        }
+        let expected_lhs = format!("out[{}] = {expected_call_prefix}", commands.len() + 1);
+        let rest = line.strip_prefix(&expected_lhs)?;
+        let inner = rest.strip_suffix(')')?;
+        let mut parts = inner.split(',');
+        let raw_cmd = parts.next()?.trim();
+        let cmd_str = raw_cmd.strip_prefix('\'')?.strip_suffix('\'')?;
+        if cmd_str.is_empty() || !cmd_str.is_ascii() {
+            return None;
+        }
+        let mut sub_args = Vec::new();
+        for tok in parts {
+            let tok = tok.trim();
+            if let Some(idx_s) = tok.strip_prefix("KEYS[").and_then(|s| s.strip_suffix(']')) {
+                let idx = idx_s.parse::<usize>().ok()?;
+                if idx == 0 || idx > keys.len() {
+                    return None;
+                }
+                sub_args.push(keys[idx - 1].clone());
+            } else if let Some(idx_s) = tok.strip_prefix("ARGV[").and_then(|s| s.strip_suffix(']'))
+            {
+                let idx = idx_s.parse::<usize>().ok()?;
+                if idx == 0 || idx > script_argv.len() {
+                    return None;
+                }
+                sub_args.push(script_argv[idx - 1].clone());
+            } else {
+                return None;
+            }
+        }
+        commands.push(DynamicSubCmd {
+            cmd: ByteStr::from(cmd_str),
+            args: sub_args,
+        });
+    }
+
+    if !saw_return || commands.is_empty() {
+        return None;
+    }
+    Some(DynamicScriptPlan { mode, commands })
+}
+
+/// Extracts the 0-based sub-command index from a Valkey Lua error message of the form
+/// `"... script: on @user_script:<line>."` for a canonical `--dst_dyn:` script (where line 1 is
+/// `--dst_dyn:...`, line 2 is `local out = {}`, and line `3 + k` is `out[k + 1] = ...`).
+pub fn parse_lua_error_sub_idx(err_msg: &str) -> Option<usize> {
+    let marker = "@user_script:";
+    let pos = err_msg.rfind(marker)?;
+    let tail = &err_msg[pos + marker.len()..];
+    let digits_len = tail.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let line = tail[..digits_len].parse::<usize>().ok()?;
+    line.checked_sub(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bs(items: &[&str]) -> Vec<ByteStr> {
+        items.iter().map(|&s| ByteStr::from(s)).collect()
+    }
+
+    #[test]
+    fn parse_dynamic_script_all_modes_and_binary_substitution() {
+        let pcall_src = "--dst_dyn:pcall\nlocal out = {}\nout[1] = server.pcall('SET', KEYS[1], ARGV[1])\nout[2] = server.pcall('PING')\nout[3] = server.pcall('HSETEX', KEYS[2], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], ARGV[7])\nreturn out";
+        let bin_val = ByteStr::new(vec![0x00, 0xff, 0x0a, b'\'', b',']);
+        let args = vec![
+            ByteStr::from(pcall_src),
+            ByteStr::from("2"),
+            ByteStr::from("k1"),
+            ByteStr::from("h1"),
+            bin_val.clone(),
+            ByteStr::from("PX"),
+            ByteStr::from("5000"),
+            ByteStr::from("FIELDS"),
+            ByteStr::from("1"),
+            ByteStr::from("f0"),
+            ByteStr::from("v0"),
+        ];
+        assert!(is_dynamic_script("EVAL", &args));
+        let plan = parse_dynamic_script("EVAL", &args).expect("parse pcall");
+        assert_eq!(plan.mode, DynamicScriptMode::Pcall);
+        assert_eq!(plan.commands.len(), 3);
+        assert_eq!(plan.commands[0].cmd, ByteStr::from("SET"));
+        assert_eq!(plan.commands[0].args, vec![ByteStr::from("k1"), bin_val]);
+        assert_eq!(plan.commands[1].cmd, ByteStr::from("PING"));
+        assert!(plan.commands[1].args.is_empty());
+        assert_eq!(plan.commands[2].cmd, ByteStr::from("HSETEX"));
+        assert_eq!(plan.commands[2].args.len(), 7);
+
+        // Call mode with 0 keys (PUBLISH).
+        let call_src = "--dst_dyn:call\nlocal out = {}\nout[1] = server.call('PUBLISH', ARGV[1], ARGV[2])\nreturn out";
+        let call_args = bs(&[call_src, "0", "ch:1", "hello"]);
+        let call_plan = parse_dynamic_script("EVAL", &call_args).expect("parse call");
+        assert_eq!(call_plan.mode, DynamicScriptMode::Call);
+        assert_eq!(call_plan.commands.len(), 1);
+        assert_eq!(call_plan.commands[0].cmd, ByteStr::from("PUBLISH"));
+        assert_eq!(call_plan.commands[0].args, bs(&["ch:1", "hello"]));
+
+        // RO mode.
+        let ro_src = "--dst_dyn:ro\nlocal out = {}\nout[1] = server.pcall('GET', KEYS[1])\nout[2] = server.pcall('GEODIST', KEYS[2], ARGV[1], ARGV[2], ARGV[3])\nreturn out";
+        let ro_args = bs(&[ro_src, "2", "s1", "g1", "m1", "m2", "km"]);
+        let ro_plan = parse_dynamic_script("EVAL_RO", &ro_args).expect("parse ro");
+        assert_eq!(ro_plan.mode, DynamicScriptMode::Ro);
+        assert_eq!(ro_plan.commands.len(), 2);
+
+        // Reject malformed scripts (mismatched server.call vs pcall, out-of-range KEYS, missing return).
+        let bad_fn =
+            "--dst_dyn:call\nlocal out = {}\nout[1] = server.pcall('GET', KEYS[1])\nreturn out";
+        assert!(parse_dynamic_script("EVAL", &bs(&[bad_fn, "1", "k"])).is_none());
+        let bad_key_idx =
+            "--dst_dyn:pcall\nlocal out = {}\nout[1] = server.pcall('GET', KEYS[2])\nreturn out";
+        assert!(parse_dynamic_script("EVAL", &bs(&[bad_key_idx, "1", "k"])).is_none());
+        let bad_seq = "--dst_dyn:pcall\nlocal out = {}\nout[2] = server.pcall('PING')\nreturn out";
+        assert!(parse_dynamic_script("EVAL", &bs(&[bad_seq, "0"])).is_none());
+    }
+
+    #[test]
+    fn parse_lua_error_sub_idx_extracts_command_index() {
+        assert_eq!(
+            parse_lua_error_sub_idx(
+                "Operation against a key holding the wrong kind of value script: on @user_script:3."
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            parse_lua_error_sub_idx("value is not an integer script: on @user_script:5."),
+            Some(2)
+        );
+        assert_eq!(parse_lua_error_sub_idx("plain error without line"), None);
+    }
+}

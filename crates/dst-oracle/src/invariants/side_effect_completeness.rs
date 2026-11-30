@@ -16,6 +16,7 @@
 //!    deliveries, and strict per-publisher / execution-order FIFO delivery.
 
 use crate::durability::{BootRecord, ExecutionUnit, NodeTimeline};
+use crate::kv_model::script::parse_dynamic_script;
 use crate::kv_model::{glob_match, parse_valkey_i64, KvState, KvValue};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
@@ -1349,6 +1350,81 @@ fn collect_publishes(ctx: &CheckContext<'_>) -> Vec<PublishEvent> {
                     confirmed,
                 });
             }
+        } else if let Some(plan) = parse_dynamic_script(&cmd_upper, &op.args) {
+            let comp_us = op.complete_us.unwrap_or(op.invoke_us);
+            let boot_id = matched_eu
+                .map(|eu| eu.id.boot_id)
+                .or_else(|| tl.and_then(|t| active_boot_at(t, op.invoke_us).map(|b| b.boot_id)));
+            if op.outcome == ClientOutcome::Ok {
+                let Some(RespValue::Array { elements }) = &op.reply else {
+                    continue;
+                };
+                if elements.len() != plan.commands.len() {
+                    continue;
+                }
+                if let Some(ref eid) = matched_eu_id {
+                    covered_eus.insert(eid.clone());
+                }
+                for (sub_idx, (sc, sub_reply)) in
+                    plan.commands.iter().zip(elements.iter()).enumerate()
+                {
+                    let sc_upper = sc.cmd.to_lossy_string().to_ascii_uppercase();
+                    if (sc_upper != "PUBLISH" && sc_upper != "SPUBLISH") || sc.args.len() != 2 {
+                        continue;
+                    }
+                    let reply_count = match sub_reply {
+                        RespValue::Int { val } => Some(*val),
+                        RespValue::Error { .. } => continue,
+                        _ => None,
+                    };
+                    let confirmed = reply_count.is_some();
+                    events.push(PublishEvent {
+                        node_id: op.target_node.clone(),
+                        boot_id,
+                        is_sharded: sc_upper == "SPUBLISH",
+                        channel: sc.args[0].as_bytes().to_vec(),
+                        payload: sc.args[1].as_bytes().to_vec(),
+                        invoke_us: op.invoke_us,
+                        complete_us: comp_us,
+                        eu_order: matched_eu.map(|eu| (eu.first_seq, sub_idx)),
+                        pub_conn_wire: op.wire_seq.map(|w| (op.conn_id.clone(), w, sub_idx)),
+                        op_id: Some(op.op_id),
+                        eu_id: matched_eu_id.clone(),
+                        reply_count,
+                        is_replicated: false,
+                        confirmed,
+                    });
+                }
+            } else if matched_eu.is_none() {
+                // `Unknown` dynamic script without a matched EU (e.g. Cluster mode where PUBLISH
+                // does not emit an EU, or aborted/disconnected before recording): emit unconfirmed
+                // candidate publish events so legitimate deliveries are not flagged as phantom.
+                for (sub_idx, sc) in plan.commands.iter().enumerate() {
+                    let sc_upper = sc.cmd.to_lossy_string().to_ascii_uppercase();
+                    if (sc_upper != "PUBLISH" && sc_upper != "SPUBLISH") || sc.args.len() != 2 {
+                        continue;
+                    }
+                    events.push(PublishEvent {
+                        node_id: op.target_node.clone(),
+                        boot_id,
+                        is_sharded: sc_upper == "SPUBLISH",
+                        channel: sc.args[0].as_bytes().to_vec(),
+                        payload: sc.args[1].as_bytes().to_vec(),
+                        invoke_us: op.invoke_us,
+                        complete_us: comp_us,
+                        eu_order: None,
+                        pub_conn_wire: op.wire_seq.map(|w| (op.conn_id.clone(), w, sub_idx)),
+                        op_id: Some(op.op_id),
+                        eu_id: None,
+                        reply_count: None,
+                        is_replicated: false,
+                        confirmed: false,
+                    });
+                }
+            }
+            // Note: `Unknown` dynamic script WITH a matched EU intentionally leaves `matched_eu_id`
+            // out of `covered_eus` so the EU-record scan below emits confirmed events exclusively
+            // for the `PUBLISH`/`SPUBLISH` commands that actually committed before the abort.
         }
     }
 

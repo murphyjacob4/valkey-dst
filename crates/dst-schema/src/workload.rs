@@ -392,6 +392,12 @@ pub struct WorkerPoolSpec {
     /// When `true`, workers connect to the target node's `tls_port` using `WorkloadSpec::tls`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub use_tls: bool,
+    /// Optional dynamic `MULTI/EXEC` composition over eligible weighted `Single` templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_multi: Option<DynamicMultiSpec>,
+    /// Optional dynamic `EVAL` / `EVAL_RO` composition over eligible weighted `Single` templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_eval: Option<DynamicEvalSpec>,
     pub weights: Vec<TemplateWeight>,
 }
 
@@ -431,6 +437,33 @@ pub struct PipelineSpec {
     pub prob_pct: u8,
     pub min_depth: u8,
     pub max_depth: u8,
+}
+
+/// Configuration for dynamically composing arbitrary weighted `Single` commands into
+/// ad-hoc `MULTI/EXEC` (optionally `WATCH`-prefixed) transactions at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicMultiSpec {
+    pub prob_pct: u8,
+    pub min_cmds: u8,
+    pub max_cmds: u8,
+    pub watch_prob_pct: u8,
+    #[serde(default)]
+    pub allow_blocking_cmds: bool,
+}
+
+/// Configuration for dynamically composing arbitrary weighted `Single` commands into
+/// ad-hoc `EVAL` (`server.pcall` / `server.call`) or `EVAL_RO` Lua scripts at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DynamicEvalSpec {
+    pub prob_pct: u8,
+    pub min_cmds: u8,
+    pub max_cmds: u8,
+    pub pcall_prob_pct: u8,
+    pub ro_prob_pct: u8,
+    #[serde(default)]
+    pub allow_blocking_cmds: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

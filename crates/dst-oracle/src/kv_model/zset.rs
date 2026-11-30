@@ -946,7 +946,9 @@ pub fn check_read_reply(
                             RespValue::Array { elements }
                                 if elements.len() == 2
                                     && elements[0].as_int() == Some(r as i64)
-                                    && resp_as_ordered_f64(&elements[1]) == Some(exp_s) =>
+                                    && resp_as_ordered_f64(&elements[1]).is_some_and(|got| {
+                                        floats_approx_eq(got.get(), exp_s.get())
+                                    }) =>
                             {
                                 ReplyMatch::Match
                             }
@@ -1180,7 +1182,9 @@ pub fn check_write_reply(
         let Some((exp_score, exp_member)) = expected else {
             return ReplyMatch::Mismatch(format!("{cmd_upper}: prev zset was empty"));
         };
-        if got_member.as_bytes() != exp_member.as_slice() || got_score != *exp_score {
+        if got_member.as_bytes() != exp_member.as_slice()
+            || !floats_approx_eq(got_score.get(), exp_score.get())
+        {
             return ReplyMatch::Mismatch(format!(
                 "{cmd_upper}: got ({got_member:?}, {}), expected ({:?}, {})",
                 got_score.get(),

@@ -12,7 +12,9 @@ use crate::conn::{
 use crate::crc16::{compute_cmd_slot, key_hash_slot, HashTagTable};
 use crate::director::{DirectorEnv, SimDirector};
 use crate::eval::{
-    eval_argv, eval_dump_restore, eval_multi_exec, format_preload_key, EvalContext, WorkerRng,
+    eval_argv, eval_dump_restore, eval_dynamic_eval, eval_dynamic_multi, eval_multi_exec,
+    format_preload_key, is_dynamic_eval_eligible, is_dynamic_multi_eligible, EvalContext,
+    WorkerRng,
 };
 use crate::monitor::parse_monitor_line;
 use crate::tls::{
@@ -4049,84 +4051,200 @@ impl Engine {
             self.workers[w_idx].desired_db = desired_db;
             self.submit_pipeline(w_idx, n_idx, &batch, now_us, abrupt_delay);
         } else {
-            let weights: Vec<(usize, u32)> = pool
-                .weights
-                .iter()
-                .filter_map(|tw| Some((*self.template_by_id.get(&tw.template_id)?, tw.weight)))
-                .filter(|&(_, w)| w > 0)
-                .collect();
-            let Some(t_idx) = pick_weighted(&weights, &mut rng) else {
-                return Ok(());
-            };
-            let tpl = &self.wl.command_templates[t_idx];
-            let ctx = EvalContext {
-                workload: &self.wl,
-                worker_id,
-                op_id: self.next_op_id,
-                sub_idx: 0,
-                cur_db: desired_db,
-                allowed_dbs,
-                hot_keys: &self.hot_keys,
-                hash_tags,
-            };
-            let submitted = match tpl.mode {
-                TemplateMode::Single => {
-                    let (argv, slot) = eval_argv(&tpl.argv, &ctx, &mut rng, &mut BTreeMap::new())?;
-                    let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, &mut rng) else {
-                        return Ok(());
-                    };
-                    self.workers[w_idx].desired_db = desired_db;
-                    self.submit_single(w_idx, n_idx, slot, &argv, now_us, abrupt_delay)
-                }
-                TemplateMode::MultiExec => {
-                    let ev = eval_multi_exec(tpl, &ctx, &mut rng)?;
-                    let slot = uniform_multi_slot(&ev.watch_keys, &ev.sub_commands);
-                    let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, &mut rng) else {
-                        return Ok(());
-                    };
-                    self.workers[w_idx].desired_db = desired_db;
-                    self.submit_multi(
-                        w_idx,
-                        n_idx,
-                        slot,
-                        &ev.watch_keys,
-                        &ev.sub_commands,
-                        now_us,
-                        abrupt_delay,
-                    )
-                }
-                TemplateMode::DumpRestore => {
-                    let ev = eval_dump_restore(tpl, &ctx, &mut rng)?;
-                    let Some(n_idx) =
-                        self.pick_target_node(w_idx, pool_idx, ev.dump_slot, &mut rng)
-                    else {
-                        return Ok(());
-                    };
-                    self.workers[w_idx].desired_db = desired_db;
-                    if let Some(dump_op_id) = self.submit_single_with_op_id(
-                        w_idx,
-                        n_idx,
-                        ev.dump_slot,
-                        &ev.dump_argv,
-                        now_us,
-                        None,
-                    ) {
-                        self.workers[w_idx].pending_dump_restore = Some(PendingDumpRestore {
-                            dump_op_id,
-                            target_node_idx: n_idx,
-                            db: desired_db,
-                            restore_argv: ev.restore_argv,
-                            restore_slot: ev.restore_slot,
-                            abrupt_delay,
-                        });
-                        true
-                    } else {
-                        false
+            let mut dynamic_submitted = false;
+            let dyn_multi = pool.dynamic_multi;
+            let dyn_eval = pool.dynamic_eval;
+            let dm_prob = dyn_multi.map_or(0, |d| d.prob_pct);
+            let de_prob = dyn_eval.map_or(0, |d| d.prob_pct);
+            if dm_prob > 0 || de_prob > 0 {
+                let roll = rng.range_u64(0, 99);
+                let is_cluster_target =
+                    matches!(pool.target, WorkerTargetPolicy::ClusterSlotMap { .. });
+                let ctx = EvalContext {
+                    workload: &self.wl,
+                    worker_id,
+                    op_id: self.next_op_id,
+                    sub_idx: 0,
+                    cur_db: desired_db,
+                    allowed_dbs,
+                    hot_keys: &self.hot_keys,
+                    hash_tags,
+                };
+                if dm_prob > 0 && roll < dm_prob as u64 {
+                    if let Some(dm) = dyn_multi {
+                        let dm_weights: Vec<(usize, u32)> = pool
+                            .weights
+                            .iter()
+                            .filter_map(|tw| {
+                                let &t_idx = self.template_by_id.get(&tw.template_id)?;
+                                let tpl = &self.wl.command_templates[t_idx];
+                                (tw.weight > 0
+                                    && is_dynamic_multi_eligible(tpl, dm.allow_blocking_cmds))
+                                .then_some((t_idx, tw.weight))
+                            })
+                            .collect();
+                        if let Some(ev) =
+                            eval_dynamic_multi(&dm, &dm_weights, is_cluster_target, &ctx, &mut rng)?
+                        {
+                            let slot = uniform_multi_slot(&ev.watch_keys, &ev.sub_commands);
+                            let Some(n_idx) =
+                                self.pick_target_node(w_idx, pool_idx, slot, &mut rng)
+                            else {
+                                return Ok(());
+                            };
+                            self.workers[w_idx].desired_db = desired_db;
+                            if !self.submit_multi(
+                                w_idx,
+                                n_idx,
+                                slot,
+                                &ev.watch_keys,
+                                &ev.sub_commands,
+                                now_us,
+                                abrupt_delay,
+                            ) {
+                                return Ok(());
+                            }
+                            dynamic_submitted = true;
+                        }
+                    }
+                } else if de_prob > 0 && roll < dm_prob.saturating_add(de_prob) as u64 {
+                    if let Some(de) = dyn_eval {
+                        let rw_weights: Vec<(usize, u32)> = pool
+                            .weights
+                            .iter()
+                            .filter_map(|tw| {
+                                let &t_idx = self.template_by_id.get(&tw.template_id)?;
+                                let tpl = &self.wl.command_templates[t_idx];
+                                (tw.weight > 0
+                                    && is_dynamic_eval_eligible(tpl, false, de.allow_blocking_cmds))
+                                .then_some((t_idx, tw.weight))
+                            })
+                            .collect();
+                        let ro_weights: Vec<(usize, u32)> = pool
+                            .weights
+                            .iter()
+                            .filter_map(|tw| {
+                                let &t_idx = self.template_by_id.get(&tw.template_id)?;
+                                let tpl = &self.wl.command_templates[t_idx];
+                                (tw.weight > 0
+                                    && is_dynamic_eval_eligible(tpl, true, de.allow_blocking_cmds))
+                                .then_some((t_idx, tw.weight))
+                            })
+                            .collect();
+                        if let Some(ev) = eval_dynamic_eval(
+                            &de,
+                            &rw_weights,
+                            &ro_weights,
+                            is_cluster_target,
+                            &ctx,
+                            &mut rng,
+                        )? {
+                            let Some(n_idx) =
+                                self.pick_target_node(w_idx, pool_idx, ev.slot, &mut rng)
+                            else {
+                                return Ok(());
+                            };
+                            self.workers[w_idx].desired_db = desired_db;
+                            if !self.submit_single(
+                                w_idx,
+                                n_idx,
+                                ev.slot,
+                                &ev.argv,
+                                now_us,
+                                abrupt_delay,
+                            ) {
+                                return Ok(());
+                            }
+                            dynamic_submitted = true;
+                        }
                     }
                 }
-            };
-            if !submitted {
-                return Ok(());
+            }
+            if !dynamic_submitted {
+                let pool = &self.wl.worker_pools[pool_idx];
+                let allowed_dbs: &[u32] = if pool.dbs.is_empty() { &[0] } else { &pool.dbs };
+                let weights: Vec<(usize, u32)> = pool
+                    .weights
+                    .iter()
+                    .filter_map(|tw| Some((*self.template_by_id.get(&tw.template_id)?, tw.weight)))
+                    .filter(|&(_, w)| w > 0)
+                    .collect();
+                let Some(t_idx) = pick_weighted(&weights, &mut rng) else {
+                    return Ok(());
+                };
+                let tpl = &self.wl.command_templates[t_idx];
+                let ctx = EvalContext {
+                    workload: &self.wl,
+                    worker_id,
+                    op_id: self.next_op_id,
+                    sub_idx: 0,
+                    cur_db: desired_db,
+                    allowed_dbs,
+                    hot_keys: &self.hot_keys,
+                    hash_tags,
+                };
+                let submitted = match tpl.mode {
+                    TemplateMode::Single => {
+                        let (argv, slot) =
+                            eval_argv(&tpl.argv, &ctx, &mut rng, &mut BTreeMap::new())?;
+                        let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, &mut rng)
+                        else {
+                            return Ok(());
+                        };
+                        self.workers[w_idx].desired_db = desired_db;
+                        self.submit_single(w_idx, n_idx, slot, &argv, now_us, abrupt_delay)
+                    }
+                    TemplateMode::MultiExec => {
+                        let ev = eval_multi_exec(tpl, &ctx, &mut rng)?;
+                        let slot = uniform_multi_slot(&ev.watch_keys, &ev.sub_commands);
+                        let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, &mut rng)
+                        else {
+                            return Ok(());
+                        };
+                        self.workers[w_idx].desired_db = desired_db;
+                        self.submit_multi(
+                            w_idx,
+                            n_idx,
+                            slot,
+                            &ev.watch_keys,
+                            &ev.sub_commands,
+                            now_us,
+                            abrupt_delay,
+                        )
+                    }
+                    TemplateMode::DumpRestore => {
+                        let ev = eval_dump_restore(tpl, &ctx, &mut rng)?;
+                        let Some(n_idx) =
+                            self.pick_target_node(w_idx, pool_idx, ev.dump_slot, &mut rng)
+                        else {
+                            return Ok(());
+                        };
+                        self.workers[w_idx].desired_db = desired_db;
+                        if let Some(dump_op_id) = self.submit_single_with_op_id(
+                            w_idx,
+                            n_idx,
+                            ev.dump_slot,
+                            &ev.dump_argv,
+                            now_us,
+                            None,
+                        ) {
+                            self.workers[w_idx].pending_dump_restore = Some(PendingDumpRestore {
+                                dump_op_id,
+                                target_node_idx: n_idx,
+                                db: desired_db,
+                                restore_argv: ev.restore_argv,
+                                restore_slot: ev.restore_slot,
+                                abrupt_delay,
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if !submitted {
+                    return Ok(());
+                }
             }
         }
 

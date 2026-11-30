@@ -24,6 +24,7 @@ struct SetOptions {
     keep_ttl: bool,
     expire_at_ms: Option<i64>,
     has_expiry_opt: bool,
+    has_abs_expiry: bool,
 }
 
 fn parse_set_options(args: &[ByteStr], wall_ms: i64) -> Result<SetOptions, ModelError> {
@@ -72,8 +73,10 @@ fn parse_set_options(args: &[ByteStr], wall_ms: i64) -> Result<SetOptions, Model
             } else if tok.eq_ignore_ascii_case("PX") {
                 wall_ms.saturating_add(v)
             } else if tok.eq_ignore_ascii_case("EXAT") {
+                opts.has_abs_expiry = true;
                 v.saturating_mul(1_000)
             } else {
+                opts.has_abs_expiry = true;
                 v
             };
             opts.expire_at_ms = Some(exp_ms);
@@ -797,6 +800,16 @@ pub fn is_valid_noop(
             }
             if opts.xx {
                 return is_plausibly_expired(entry, wall_range_ms) && reply.is_nil();
+            }
+            if opts.has_abs_expiry
+                && opts.expire_at_ms.is_some_and(|exp| exp <= wall_range_ms.1)
+                && is_plausibly_expired(entry, wall_range_ms)
+            {
+                return if opts.get {
+                    reply.is_nil()
+                } else {
+                    resp_is_ok(reply)
+                };
             }
             false
         }

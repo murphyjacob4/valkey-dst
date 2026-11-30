@@ -1289,7 +1289,7 @@ fn wrongtype_target_keys<'a>(
 }
 
 /// Validates semantic RESP error replies (`WRONGTYPE`, `ERR`, `BUSYGROUP`, `NOGROUP`) per Finding #12.
-fn check_semantic_error(
+pub(crate) fn check_semantic_error(
     state: &KvState,
     db: DbId,
     cmd_upper: &str,

@@ -140,20 +140,37 @@ fn parse_usize_arg(arg: &ByteStr) -> Option<usize> {
     arg.as_str()?.parse::<usize>().ok()
 }
 
-/// Extracts the single Valkey Cluster hash slot for standard commands.
+/// Classification of a command's Valkey Cluster hash-slot footprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdSlotKind {
+    /// Command touches zero keys (e.g., `PING`, `PUBLISH`, `FLUSHDB`, `WAIT`).
+    Keyless,
+    /// Command touches one or more keys that all hash to the same slot.
+    SingleSlot(u16),
+    /// Command touches keys spanning two or more distinct hash slots.
+    CrossSlot,
+}
+
+/// Returns the sorted argument indices (`>= 1`, into `argv`) that represent Valkey keys
+/// (or sharded Pub/Sub slot channels for `SPUBLISH`), matching Valkey's `COMMAND` key
+/// specifications.
 ///
-/// Returns `None` for keyless commands (`PING`, `FLUSHDB`, `WAIT`, `SCAN`, `MULTI`,
-/// `EXEC`, etc.) or multi-key commands whose keys span multiple slots.
-pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
-    let cmd_raw = argv.first()?.as_bytes();
+/// Returns an empty `Vec` for keyless commands (`PING`, `PUBLISH`, `FLUSHDB`, `WAIT`,
+/// `SCAN`, `MULTI`, `EXEC`, etc.) or malformed/unrecognized commands.
+pub fn extract_cmd_key_indices(argv: &[ByteStr]) -> Vec<usize> {
+    let Some(cmd_raw) = argv.first().map(ByteStr::as_bytes) else {
+        return Vec::new();
+    };
     if cmd_raw.is_empty() || cmd_raw.len() > 32 {
-        return None;
+        return Vec::new();
     }
     let mut upper = [0u8; 32];
     for (dst, &b) in upper.iter_mut().zip(cmd_raw.iter()) {
         *dst = b.to_ascii_uppercase();
     }
-    let cmd = std::str::from_utf8(&upper[..cmd_raw.len()]).ok()?;
+    let Ok(cmd) = std::str::from_utf8(&upper[..cmd_raw.len()]) else {
+        return Vec::new();
+    };
 
     match cmd {
         // Single-key commands with key at argv[1].
@@ -175,95 +192,165 @@ pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
         | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZRANDMEMBER" | "ZSCAN"
         | "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK" | "XPENDING"
         | "XCLAIM" | "XAUTOCLAIM" | "PFADD" | "GEOADD" | "GEODIST" | "GEOHASH" | "GEOPOS"
-        | "GEOSEARCH" | "SPUBLISH" => argv.get(1).map(|k| key_hash_slot(k.as_bytes())),
+        | "GEOSEARCH" | "SPUBLISH" => {
+            if argv.len() >= 2 {
+                vec![1]
+            } else {
+                Vec::new()
+            }
+        }
+
+        // Subcommand-addressed single-key commands with key at argv[2].
+        "XGROUP" => {
+            if argv.len() >= 3 {
+                let sub = argv[1].as_bytes();
+                if sub.eq_ignore_ascii_case(b"CREATE")
+                    || sub.eq_ignore_ascii_case(b"CREATECONSUMER")
+                    || sub.eq_ignore_ascii_case(b"DELCONSUMER")
+                    || sub.eq_ignore_ascii_case(b"DESTROY")
+                    || sub.eq_ignore_ascii_case(b"SETID")
+                {
+                    return vec![2];
+                }
+            }
+            Vec::new()
+        }
+        "XINFO" => {
+            if argv.len() >= 3 {
+                let sub = argv[1].as_bytes();
+                if sub.eq_ignore_ascii_case(b"STREAM")
+                    || sub.eq_ignore_ascii_case(b"GROUPS")
+                    || sub.eq_ignore_ascii_case(b"CONSUMERS")
+                {
+                    return vec![2];
+                }
+            }
+            Vec::new()
+        }
+        "OBJECT" => {
+            if argv.len() >= 3 {
+                let sub = argv[1].as_bytes();
+                if sub.eq_ignore_ascii_case(b"ENCODING")
+                    || sub.eq_ignore_ascii_case(b"REFCOUNT")
+                    || sub.eq_ignore_ascii_case(b"IDLETIME")
+                    || sub.eq_ignore_ascii_case(b"FREQ")
+                {
+                    return vec![2];
+                }
+            }
+            Vec::new()
+        }
+        "MEMORY" => {
+            if argv.len() >= 3 && argv[1].as_bytes().eq_ignore_ascii_case(b"USAGE") {
+                vec![2]
+            } else {
+                Vec::new()
+            }
+        }
 
         // Two-key commands at argv[1] and argv[2].
         "COPY" | "RENAME" | "RENAMENX" | "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "BRPOPLPUSH"
         | "SMOVE" | "ZRANGESTORE" | "GEOSEARCHSTORE" | "LCS" => {
-            if argv.len() < 3 {
-                return None;
+            if argv.len() >= 3 {
+                vec![1, 2]
+            } else {
+                Vec::new()
             }
-            uniform_slot([argv[1].as_bytes(), argv[2].as_bytes()])
         }
 
         // All trailing arguments argv[1..] are keys.
         "DEL" | "UNLINK" | "EXISTS" | "MGET" | "TOUCH" | "WATCH" | "PFCOUNT" | "PFMERGE"
         | "SDIFF" | "SINTER" | "SUNION" | "SDIFFSTORE" | "SINTERSTORE" | "SUNIONSTORE" => {
-            if argv.len() < 2 {
-                return None;
+            if argv.len() >= 2 {
+                (1..argv.len()).collect()
+            } else {
+                Vec::new()
             }
-            uniform_slot(argv[1..].iter().map(ByteStr::as_bytes))
         }
 
         // Interleaved <key> <val> pairs starting at argv[1].
         "MSET" | "MSETNX" => {
-            if argv.len() < 3 {
-                return None;
+            if argv.len() >= 3 {
+                (1..argv.len()).step_by(2).collect()
+            } else {
+                Vec::new()
             }
-            uniform_slot(argv[1..].iter().step_by(2).map(ByteStr::as_bytes))
         }
 
         // MSETEX <numkeys> <k1> <v1> ...
         "MSETEX" => {
-            let numkeys = parse_usize_arg(argv.get(1)?)?;
+            let Some(numkeys) = argv.get(1).and_then(parse_usize_arg) else {
+                return Vec::new();
+            };
             if numkeys == 0 || argv.len() < 2 + numkeys.saturating_mul(2) {
-                return None;
+                return Vec::new();
             }
-            uniform_slot((0..numkeys).map(|i| argv[2 + i * 2].as_bytes()))
+            (0..numkeys).map(|i| 2 + i * 2).collect()
         }
 
         // Script commands: <cmd> <script/sha/fn> <numkeys> <key1>...
         "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" => {
-            let numkeys = parse_usize_arg(argv.get(2)?)?;
+            let Some(numkeys) = argv.get(2).and_then(parse_usize_arg) else {
+                return Vec::new();
+            };
             if numkeys == 0 || argv.len() < 3 + numkeys {
-                return None;
+                return Vec::new();
             }
-            uniform_slot(argv[3..3 + numkeys].iter().map(ByteStr::as_bytes))
+            (3..3 + numkeys).collect()
         }
 
         // <cmd> <numkeys> <key1>...
         "ZUNION" | "ZINTER" | "ZDIFF" | "SINTERCARD" | "LMPOP" | "ZMPOP" => {
-            let numkeys = parse_usize_arg(argv.get(1)?)?;
+            let Some(numkeys) = argv.get(1).and_then(parse_usize_arg) else {
+                return Vec::new();
+            };
             if numkeys == 0 || argv.len() < 2 + numkeys {
-                return None;
+                return Vec::new();
             }
-            uniform_slot(argv[2..2 + numkeys].iter().map(ByteStr::as_bytes))
+            (2..2 + numkeys).collect()
         }
 
         // <cmd> <timeout> <numkeys> <key1>...
         "BLMPOP" | "BZMPOP" => {
-            let numkeys = parse_usize_arg(argv.get(2)?)?;
+            let Some(numkeys) = argv.get(2).and_then(parse_usize_arg) else {
+                return Vec::new();
+            };
             if numkeys == 0 || argv.len() < 3 + numkeys {
-                return None;
+                return Vec::new();
             }
-            uniform_slot(argv[3..3 + numkeys].iter().map(ByteStr::as_bytes))
+            (3..3 + numkeys).collect()
         }
 
         // <cmd> <dest> <numkeys> <key1>...
         "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE" => {
-            let numkeys = parse_usize_arg(argv.get(2)?)?;
+            let Some(numkeys) = argv.get(2).and_then(parse_usize_arg) else {
+                return Vec::new();
+            };
             if argv.len() < 3 + numkeys {
-                return None;
+                return Vec::new();
             }
-            let dest = std::iter::once(argv[1].as_bytes());
-            let srcs = argv[3..3 + numkeys].iter().map(ByteStr::as_bytes);
-            uniform_slot(dest.chain(srcs))
+            let mut out = Vec::with_capacity(1 + numkeys);
+            out.push(1);
+            out.extend(3..3 + numkeys);
+            out
         }
 
         // Blocking pop: <cmd> <key1> [<key2>...] <timeout>
         "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" => {
-            if argv.len() < 3 {
-                return None;
+            if argv.len() >= 3 {
+                (1..argv.len() - 1).collect()
+            } else {
+                Vec::new()
             }
-            uniform_slot(argv[1..argv.len() - 1].iter().map(ByteStr::as_bytes))
         }
 
         // BITOP <op> <destkey> <srckey>...
         "BITOP" => {
-            if argv.len() < 3 {
-                return None;
+            if argv.len() >= 3 {
+                (2..argv.len()).collect()
+            } else {
+                Vec::new()
             }
-            uniform_slot(argv[2..].iter().map(ByteStr::as_bytes))
         }
 
         // Stream read: XREAD [COUNT n] [BLOCK ms] STREAMS k1 ... id1 ...
@@ -275,12 +362,10 @@ pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
                 if tok.eq_ignore_ascii_case(b"STREAMS") {
                     let rem = argv.len().saturating_sub(idx + 1);
                     if rem < 2 || !rem.is_multiple_of(2) {
-                        return None;
+                        return Vec::new();
                     }
                     let nkeys = rem / 2;
-                    return uniform_slot(
-                        argv[idx + 1..idx + 1 + nkeys].iter().map(ByteStr::as_bytes),
-                    );
+                    return (idx + 1..idx + 1 + nkeys).collect();
                 } else if tok.eq_ignore_ascii_case(b"GROUP") {
                     idx += 3;
                 } else if tok.eq_ignore_ascii_case(b"COUNT") || tok.eq_ignore_ascii_case(b"BLOCK") {
@@ -289,13 +374,15 @@ pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
                     idx += 1;
                 }
             }
-            None
+            Vec::new()
         }
 
         // SORT key [BY pat] [LIMIT off cnt] [GET pat]... [ASC|DESC] [ALPHA] [STORE dst]
         "SORT" => {
-            let src = argv.get(1)?.as_bytes();
-            let mut store_dst: Option<&[u8]> = None;
+            if argv.len() < 2 {
+                return Vec::new();
+            }
+            let mut store_dst_idx: Option<usize> = None;
             let mut idx = 2usize;
             while idx < argv.len() {
                 let tok = argv[idx].as_bytes();
@@ -304,20 +391,45 @@ pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
                 } else if tok.eq_ignore_ascii_case(b"LIMIT") {
                     idx += 3;
                 } else if tok.eq_ignore_ascii_case(b"STORE") {
-                    store_dst = argv.get(idx + 1).map(ByteStr::as_bytes);
+                    if idx + 1 < argv.len() {
+                        store_dst_idx = Some(idx + 1);
+                    }
                     idx += 2;
                 } else {
                     idx += 1;
                 }
             }
-            match store_dst {
-                Some(dst) => uniform_slot([src, dst]),
-                None => Some(key_hash_slot(src)),
+            match store_dst_idx {
+                Some(dst_idx) => vec![1, dst_idx],
+                None => vec![1],
             }
         }
 
         // Keyless or unrecognized commands.
-        _ => None,
+        _ => Vec::new(),
+    }
+}
+
+/// Classifies `argv` as keyless, single-slot, or cross-slot using [`extract_cmd_key_indices`].
+pub fn classify_cmd_slot(argv: &[ByteStr]) -> CmdSlotKind {
+    let key_indices = extract_cmd_key_indices(argv);
+    if key_indices.is_empty() {
+        return CmdSlotKind::Keyless;
+    }
+    match uniform_slot(key_indices.into_iter().map(|i| argv[i].as_bytes())) {
+        Some(s) => CmdSlotKind::SingleSlot(s),
+        None => CmdSlotKind::CrossSlot,
+    }
+}
+
+/// Extracts the single Valkey Cluster hash slot for standard commands.
+///
+/// Returns `None` for keyless commands (`PING`, `FLUSHDB`, `WAIT`, `SCAN`, `MULTI`,
+/// `EXEC`, etc.) or multi-key commands whose keys span multiple slots.
+pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
+    match classify_cmd_slot(argv) {
+        CmdSlotKind::SingleSlot(s) => Some(s),
+        CmdSlotKind::Keyless | CmdSlotKind::CrossSlot => None,
     }
 }
 
@@ -691,5 +803,95 @@ mod tests {
                 "expected None for cross-slot {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn extract_cmd_key_indices_and_classify_cmd_slot_cover_all_shapes() {
+        let table = HashTagTable::global();
+        let t1 = table.tag_for_slot(777);
+        let t2 = table.tag_for_slot(778);
+        let k1 = format!("{{{t1}}}:a");
+        let k2 = format!("{{{t1}}}:b");
+        let k3 = format!("{{{t1}}}:c");
+        let other = format!("{{{t2}}}:z");
+
+        assert_eq!(extract_cmd_key_indices(&bs(&["SET", &k1, "v"])), vec![1]);
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&["XGROUP", "CREATE", &k1, "g1", "0", "MKSTREAM"])),
+            vec![2]
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&["MSET", &k1, "v1", &k2, "v2"])),
+            vec![1, 3]
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&["BITOP", "XOR", &k1, &k2, &k3])),
+            vec![2, 3, 4]
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&[
+                "SORT", &k1, "ALPHA", "LIMIT", "0", "4", "STORE", &k2
+            ])),
+            vec![1, 7]
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&["SORT", &k1, "DESC", "LIMIT", "0", "4"])),
+            vec![1]
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&["BLPOP", &k1, &k2, "0.5"])),
+            vec![1, 2]
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&["BZMPOP", "0.5", "2", &k1, &k2, "MIN", "COUNT", "2"])),
+            vec![3, 4]
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&["ZUNIONSTORE", &k1, "2", &k2, &k3])),
+            vec![1, 3, 4]
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&[
+                "XREADGROUP",
+                "GROUP",
+                "g1",
+                "c1",
+                "COUNT",
+                "2",
+                "BLOCK",
+                "300",
+                "STREAMS",
+                &k1,
+                &k2,
+                ">",
+                ">"
+            ])),
+            vec![9, 10]
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&["PUBLISH", "ch:0", "msg"])),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            extract_cmd_key_indices(&bs(&["SPUBLISH", &k1, "msg"])),
+            vec![1]
+        );
+
+        assert_eq!(
+            classify_cmd_slot(&bs(&["PUBLISH", "ch:0", "msg"])),
+            CmdSlotKind::Keyless
+        );
+        assert_eq!(
+            classify_cmd_slot(&bs(&["MGET", &k1, &k2])),
+            CmdSlotKind::SingleSlot(777)
+        );
+        assert_eq!(
+            classify_cmd_slot(&bs(&["MGET", &k1, &other])),
+            CmdSlotKind::CrossSlot
+        );
+        assert_eq!(
+            classify_cmd_slot(&bs(&["XGROUP", "CREATE", &k1, "g1", "0", "MKSTREAM"])),
+            CmdSlotKind::SingleSlot(777)
+        );
     }
 }

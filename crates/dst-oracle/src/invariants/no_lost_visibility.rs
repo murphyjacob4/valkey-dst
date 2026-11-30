@@ -22,8 +22,16 @@ use crate::kv_model::hash::{
     hgetex_has_persist, hgetex_is_pure_read, hsetex_has_expiry,
     is_plausible_unknown_noop as hash_is_plausible_unknown_noop,
 };
+use crate::kv_model::script::{parse_dynamic_script, DynamicScriptPlan};
 use crate::kv_model::sort::sort_is_pure_read;
-use crate::kv_model::{is_valid_noop_write_reply, DbId, ExecutionUnitId, KvState};
+use crate::kv_model::{
+    extract_op_keys, is_valid_noop_write_reply, parse_valkey_i64, DbId, ExecutionUnitId, KeyAccess,
+    KvState,
+};
+use crate::linearizability::{
+    extract_geoadd_members, extract_hash_fields, extract_zadd_members, hsetex_ttl_mode,
+    is_definitely_noop_write_reply,
+};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
     ByteStr, ClientHistoryRecord, ClientOutcome, EndpointSelector, MutateCause, ObserverPoolSpec,
@@ -48,8 +56,11 @@ struct ActiveLuaMonitorCtx {
     outer_op_id: u64,
     outer_outcome: ClientOutcome,
     outer_is_catalog: bool,
+    outer_dynamic_plan: Option<DynamicScriptPlan>,
+    outer_reply: Option<RespValue>,
     outer_eu_id: Option<ExecutionUnitId>,
     used_sub_indices: BTreeSet<usize>,
+    used_plan_indices: BTreeSet<usize>,
 }
 
 /// Bookkeeping / administrative commands logged by `MONITOR` that do not touch keyspace state.
@@ -226,6 +237,46 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
         // Active outer `EVAL*`/`FCALL*` context for immediately following `[db lua]` MONITOR frames.
         let mut active_lua_ctx: Option<ActiveLuaMonitorCtx> = None;
 
+        // Precompute `next_mon_same_client[rec_idx]` and `has_following_exec[rec_idx]` in a
+        // single O(M) reverse pass so large MONITOR streams never incur O(M^2) lookahead scans.
+        let mut next_mon_by_idx: Vec<Option<&[ByteStr]>> = vec![None; records.len()];
+        let mut has_following_exec = vec![false; records.len()];
+        let mut rev_next_by_client: BTreeMap<&str, &[ByteStr]> = BTreeMap::new();
+        let mut rev_exec_by_client: BTreeMap<&str, (Option<u32>, bool)> = BTreeMap::new();
+        for (i, se) in records.iter().enumerate().rev() {
+            match &se.kind {
+                SideEffectKind::ObserverDisconnect { .. } => {
+                    rev_exec_by_client.clear();
+                }
+                SideEffectKind::Monitor {
+                    client_addr, argv, ..
+                } if !client_addr.is_empty() => {
+                    next_mon_by_idx[i] = rev_next_by_client.get(client_addr.as_str()).copied();
+                    rev_next_by_client.insert(client_addr.as_str(), argv.as_slice());
+
+                    let boot_id =
+                        timeline.and_then(|tl| active_boot_at(tl, se.recv_us).map(|(b, _)| b));
+                    if let Some(&(next_boot, saw_exec)) =
+                        rev_exec_by_client.get(client_addr.as_str())
+                    {
+                        if next_boot == boot_id {
+                            has_following_exec[i] = saw_exec;
+                        }
+                    }
+                    if let Some(first) = argv.first() {
+                        if first.as_bytes().eq_ignore_ascii_case(b"EXEC") {
+                            rev_exec_by_client.insert(client_addr.as_str(), (boot_id, true));
+                        } else if first.as_bytes().eq_ignore_ascii_case(b"DISCARD")
+                            || first.as_bytes().eq_ignore_ascii_case(b"MULTI")
+                        {
+                            rev_exec_by_client.insert(client_addr.as_str(), (boot_id, false));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         for (rec_idx, se) in records.iter().enumerate() {
             match &se.kind {
                 SideEffectKind::Monitor {
@@ -234,19 +285,8 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                     argv,
                     ..
                 } => {
-                    let next_mon_same_client =
-                        records[rec_idx + 1..]
-                            .iter()
-                            .find_map(|next_se| match &next_se.kind {
-                                SideEffectKind::Monitor {
-                                    client_addr: next_addr,
-                                    argv: next_argv,
-                                    ..
-                                } if !client_addr.is_empty() && next_addr == client_addr => {
-                                    Some(next_argv.as_slice())
-                                }
-                                _ => None,
-                            });
+                    let next_mon_same_client = next_mon_by_idx[rec_idx];
+                    let same_client_has_following_exec = has_following_exec[rec_idx];
                     check_monitor_frame(
                         ctx,
                         node_id,
@@ -256,6 +296,7 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                         client_addr,
                         argv,
                         next_mon_same_client,
+                        same_client_has_following_exec,
                         timeline,
                         node_ops,
                         &matched_client_eus,
@@ -314,6 +355,7 @@ fn check_monitor_frame(
     client_addr: &str,
     argv: &[ByteStr],
     next_mon_same_client: Option<&[ByteStr]>,
+    same_client_has_following_exec: bool,
     timeline: Option<&NodeTimeline>,
     node_ops: &[(usize, &ClientHistoryRecord)],
     matched_client_eus: &BTreeSet<&ExecutionUnitId>,
@@ -575,32 +617,22 @@ fn check_monitor_frame(
             return;
         }
 
-        // `Unknown` aborted `EXEC` (e.g. client sent `[WATCH k;] MULTI; ...; EXEC` and closed the
-        // connection before reading `Nil` or `-EXECABORT`): in Valkey (`src/multi.c:194-225`), an
-        // executed `EXEC` synchronously feeds every queued sub-command to `MONITOR` immediately
-        // after `EXEC` on the same `client_addr`, whereas an aborted `EXEC` (dirty `WATCH` or
-        // pre-exec/queueing error like `-MISCONF`, `-OOM`, `-NOREPLICAS`, `-READONLY`) feeds
-        // `EXEC` with zero sub-commands.
-        if op.outcome == ClientOutcome::Unknown
-            && sub_slot.is_none()
-            && cmd_upper == "EXEC"
-            && op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI")
+        // `Unknown` `MULTI` queued sub-ops & `EXEC` (e.g. client sent `[WATCH k;] MULTI; ...; EXEC`
+        // and abruptly disconnected before reading the reply): Valkey feeds every queued sub-op to
+        // `MONITOR` at queue time (before `EXEC` runs or aborts). Excuse queued sub-ops when `EXEC`
+        // never arrived on the server, or when `EXEC` had a valid abort cause (active `WATCH`,
+        // queue error, `maxmemory`, disk errors, `min-replicas-to-write`, or replica role), OR
+        // when every sub-op in the transaction is plausibly non-mutating in the `[invoke, recv]`
+        // state window.
+        if op.outcome == ClientOutcome::Unknown && op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI")
         {
-            let first_sub_ran = next_mon_same_client.is_some_and(|next_argv| {
-                op.sub_ops
-                    .as_deref()
-                    .unwrap_or(&[])
-                    .iter()
-                    .any(|sub| argv_matches_cmd_args(next_argv, &sub.cmd, &sub.args))
-            });
             let had_queue_error = op
                 .sub_ops
                 .as_deref()
                 .unwrap_or(&[])
                 .iter()
                 .any(|sub| matches!(sub.queue_reply, Some(RespValue::Error { .. })));
-            let had_exec_abort_cause = watched_for_exec.is_some()
-                || had_queue_error
+            let had_env_abort_cause = had_queue_error
                 || timeline.is_some_and(|tl| {
                     tl.maxmemory > 0
                         || tl.disk_errors.iter().any(|(bid, t_us, _, _)| {
@@ -609,9 +641,35 @@ fn check_monitor_frame(
                 })
                 || node_has_min_replicas_to_write(ctx, node_id)
                 || node_was_replica_in_boot(ctx, timeline, node_id, active_boot_id);
-            if !first_sub_ran && had_exec_abort_cause {
-                used_op_slots.insert((op_idx, sub_slot));
-                return;
+            let all_subs_noop =
+                timeline.is_some_and(|tl| multi_all_subs_plausibly_noop(ctx, tl, op, se.recv_us));
+
+            if sub_slot.is_some() {
+                let has_active_watch = !client_addr.is_empty()
+                    && monitor_watches
+                        .get(client_addr)
+                        .is_some_and(|(bid, _, _)| *bid == active_boot_id);
+                if !same_client_has_following_exec
+                    || has_active_watch
+                    || had_env_abort_cause
+                    || all_subs_noop
+                {
+                    used_op_slots.insert((op_idx, sub_slot));
+                    return;
+                }
+            } else if cmd_upper == "EXEC" {
+                let first_sub_ran = next_mon_same_client.is_some_and(|next_argv| {
+                    op.sub_ops
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|sub| argv_matches_cmd_args(next_argv, &sub.cmd, &sub.args))
+                });
+                let had_exec_abort_cause = watched_for_exec.is_some() || had_env_abort_cause;
+                if (!first_sub_ran && had_exec_abort_cause) || all_subs_noop {
+                    used_op_slots.insert((op_idx, sub_slot));
+                    return;
+                }
             }
         }
 
@@ -848,8 +906,11 @@ fn maybe_arm_lua_ctx(
             outer_outcome: op.outcome,
             outer_is_catalog: crate::kv_model::script::identify_catalog_script(cmd_upper, &op.args)
                 .is_some(),
+            outer_dynamic_plan: parse_dynamic_script(cmd_upper, &op.args),
+            outer_reply: op.reply.clone(),
             outer_eu_id: eu_id,
             used_sub_indices: BTreeSet::new(),
+            used_plan_indices: BTreeSet::new(),
         });
     }
 }
@@ -898,14 +959,49 @@ fn check_lua_monitor_frame(
         return;
     }
 
+    // For `Ok` dynamic `--dst_dyn:` scripts, resolve the next matching plan slot in order first:
+    // if that slot returned an inline error or guaranteed no-op (e.g. `SET k v NX -> Nil`), do
+    // not let it consume a later mutating sub-command's EU record on the same key/value.
+    let mut matched_dynamic_plan_idx: Option<usize> = None;
+    if let Some(ref plan) = lua_ctx.outer_dynamic_plan {
+        let mon_args = &argv[1..];
+        let matches_plan_entry = |sub: &crate::kv_model::script::DynamicSubCmd| -> bool {
+            sub.cmd
+                .as_bytes()
+                .eq_ignore_ascii_case(cmd_upper.as_bytes())
+                && sub.args.as_slice() == mon_args
+        };
+        if lua_ctx.outer_outcome == ClientOutcome::Ok {
+            if let Some(RespValue::Array { elements }) = &lua_ctx.outer_reply {
+                if let Some((p_idx, _)) = plan.commands.iter().enumerate().find(|(idx, sub)| {
+                    !lua_ctx.used_plan_indices.contains(idx) && matches_plan_entry(sub)
+                }) {
+                    matched_dynamic_plan_idx = Some(p_idx);
+                    if let Some(r) = elements.get(p_idx) {
+                        let definitely_no_eu = matches!(r, RespValue::Error { .. })
+                            || is_definitely_noop_write_reply(cmd_upper, mon_args, r);
+                        if definitely_no_eu {
+                            lua_ctx.used_plan_indices.insert(p_idx);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if let (Some(tl), Some(ref eu_id)) = (timeline, &lua_ctx.outer_eu_id) {
         if let Some(eu) = tl.unit(eu_id) {
             if let Some((sub_idx, _)) = eu.records.iter().enumerate().find(|(idx, sub)| {
                 !lua_ctx.used_sub_indices.contains(idx)
+                    && sub.cause != MutateCause::Internal
                     && sub.db == db
                     && (argv_eq(&sub.argv, argv) || lua_rewritten_argv_matches(argv, &sub.argv))
             }) {
                 lua_ctx.used_sub_indices.insert(sub_idx);
+                if let Some(p_idx) = matched_dynamic_plan_idx {
+                    lua_ctx.used_plan_indices.insert(p_idx);
+                }
                 check_monitor_eu_survived(
                     node_id,
                     observer_id,
@@ -919,6 +1015,76 @@ fn check_lua_monitor_frame(
                 return;
             }
         }
+    }
+
+    // Dynamic `--dst_dyn:` Lua scripts: corroborate any unmatched [lua] frame strictly against
+    // the script's declared sub-commands so uncommitted writes or phantom [lua] commands fail.
+    if let Some(ref plan) = lua_ctx.outer_dynamic_plan {
+        let mon_args = &argv[1..];
+        let matches_plan_entry = |sub: &crate::kv_model::script::DynamicSubCmd| -> bool {
+            sub.cmd
+                .as_bytes()
+                .eq_ignore_ascii_case(cmd_upper.as_bytes())
+                && sub.args.as_slice() == mon_args
+        };
+        if lua_ctx.outer_outcome == ClientOutcome::Ok {
+            if let (Some(p_idx), Some(RespValue::Array { elements })) =
+                (matched_dynamic_plan_idx, &lua_ctx.outer_reply)
+            {
+                if elements
+                    .get(p_idx)
+                    .is_some_and(|r| is_valid_non_mutating_sub_reply(cmd_upper, mon_args, r))
+                {
+                    lua_ctx.used_plan_indices.insert(p_idx);
+                    return;
+                }
+            }
+            out.emit(Violation {
+                invariant: "NoLostVisibility",
+                category: InvariantCategory::Safety,
+                message: format!(
+                    "MONITOR observer `{observer_id}` seq={} observed uncommitted/phantom [lua] command `{cmd_upper}` inside Ok dynamic script op_id={}",
+                    se.seq, lua_ctx.outer_op_id
+                ),
+                node_id: Some(node_id.to_owned()),
+                op_id: Some(lua_ctx.outer_op_id),
+                eu_id: lua_ctx.outer_eu_id.clone(),
+                evidence: serde_json::json!({
+                    "seq": se.seq,
+                    "observer_id": observer_id,
+                    "recv_us": se.recv_us,
+                    "db": db,
+                    "argv": argv,
+                    "outer_op_id": lua_ctx.outer_op_id,
+                }),
+            });
+            return;
+        }
+        // `Unknown` dynamic script (e.g. aborted `server.call` or disconnect): still reject
+        // phantom [lua] commands that do not even appear in the script plan.
+        if plan.commands.iter().any(matches_plan_entry) {
+            return;
+        }
+        out.emit(Violation {
+            invariant: "NoLostVisibility",
+            category: InvariantCategory::Safety,
+            message: format!(
+                "MONITOR observer `{observer_id}` seq={} observed phantom [lua] command `{cmd_upper}` not in dynamic script op_id={}",
+                se.seq, lua_ctx.outer_op_id
+            ),
+            node_id: Some(node_id.to_owned()),
+            op_id: Some(lua_ctx.outer_op_id),
+            eu_id: lua_ctx.outer_eu_id.clone(),
+            evidence: serde_json::json!({
+                "seq": se.seq,
+                "observer_id": observer_id,
+                "recv_us": se.recv_us,
+                "db": db,
+                "argv": argv,
+                "outer_op_id": lua_ctx.outer_op_id,
+            }),
+        });
+        return;
     }
 
     if lua_ctx.outer_outcome == ClientOutcome::Unknown
@@ -948,38 +1114,212 @@ fn check_lua_monitor_frame(
     });
 }
 
-/// Matches relative-TTL commands logged by `[lua]` MONITOR against their propagated absolute-TTL
-/// argv in `ExecutionUnit.records` (e.g. `SET k v EX 5` -> `SET k v PXAT ...`, `EXPIRE` -> `PEXPIREAT`).
+/// Matches commands logged by `[lua]` MONITOR against their propagated/rewritten argv in
+/// `ExecutionUnit.records` across all Valkey 9.2 command families (TTL rewrites, hash field
+/// expiry rewrites, `INCRBYFLOAT` -> `SET`, `GEOADD` -> `ZADD`, `SPOP` -> `SREM`/`DEL`,
+/// blocking pop rewrites, `XADD`/`XTRIM`/`XCLAIM`/`XAUTOCLAIM`/`XREADGROUP`, etc.).
 fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool {
-    let (Some(m_cmd), Some(e_cmd)) = (
+    let (Some(m_cmd_raw), Some(e_cmd_raw)) = (
         mon_argv.first().and_then(ByteStr::as_str),
         eu_argv.first().and_then(ByteStr::as_str),
     ) else {
         return false;
     };
+    let m_cmd = m_cmd_raw.to_ascii_uppercase();
+    let e_cmd = e_cmd_raw.to_ascii_uppercase();
+
+    if matches!(
+        m_cmd.as_str(),
+        "BLPOP" | "BRPOP" | "LMPOP" | "BLMPOP" | "BZPOPMIN" | "BZPOPMAX" | "ZMPOP" | "BZMPOP"
+    ) {
+        let cmd_ok = match m_cmd.as_str() {
+            "BLPOP" => e_cmd == "LPOP",
+            "BRPOP" => e_cmd == "RPOP",
+            "LMPOP" | "BLMPOP" => matches!(e_cmd.as_str(), "LPOP" | "RPOP"),
+            "BZPOPMIN" => e_cmd == "ZPOPMIN",
+            "BZPOPMAX" => e_cmd == "ZPOPMAX",
+            "ZMPOP" | "BZMPOP" => matches!(e_cmd.as_str(), "ZPOPMIN" | "ZPOPMAX"),
+            _ => false,
+        };
+        if !cmd_ok {
+            return false;
+        }
+        let Some(ekey) = eu_argv.get(1).map(ByteStr::as_bytes) else {
+            return false;
+        };
+        return match extract_op_keys(m_cmd.as_bytes(), &mon_argv[1..]) {
+            KeyAccess::WriteKeys(ks) => ks.iter().any(|k| k.as_slice() == ekey),
+            _ => false,
+        };
+    }
+
+    if m_cmd == "XREADGROUP" {
+        return match e_cmd.as_str() {
+            "XCLAIM" => eu_argv
+                .get(1)
+                .is_some_and(|k| xreadgroup_args_touch_key(&mon_argv[1..], k.as_bytes())),
+            "XGROUP" => eu_argv
+                .get(2)
+                .is_some_and(|k| xreadgroup_args_touch_key(&mon_argv[1..], k.as_bytes())),
+            "XREADGROUP" => true,
+            _ => false,
+        };
+    }
+
+    if m_cmd == "MSETEX" {
+        return match e_cmd.as_str() {
+            "MSETEX" => mon_argv.get(1) == eu_argv.get(1) && mon_argv.get(2) == eu_argv.get(2),
+            "MSET" | "DEL" | "UNLINK" => {
+                mon_argv.get(2).is_some() && mon_argv.get(2) == eu_argv.get(1)
+            }
+            _ => false,
+        };
+    }
+
+    if m_cmd == "XCLAIM" && e_cmd == "XGROUP" {
+        return eu_argv
+            .get(1)
+            .and_then(ByteStr::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("SETID"))
+            && mon_argv.get(1) == eu_argv.get(2)
+            && mon_argv.get(2) == eu_argv.get(3);
+    }
+
     let same_key = mon_argv.get(1).is_some() && mon_argv.get(1) == eu_argv.get(1);
     if !same_key {
         return false;
     }
-    if (m_cmd.eq_ignore_ascii_case("EXPIRE")
-        || m_cmd.eq_ignore_ascii_case("PEXPIRE")
-        || m_cmd.eq_ignore_ascii_case("EXPIREAT"))
-        && e_cmd.eq_ignore_ascii_case("PEXPIREAT")
-    {
-        return true;
+
+    match m_cmd.as_str() {
+        "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => {
+            matches!(e_cmd.as_str(), "PEXPIREAT" | "DEL" | "UNLINK")
+        }
+        "SET" => match e_cmd.as_str() {
+            "SET" => mon_argv.get(2) == eu_argv.get(2),
+            "DEL" | "UNLINK" => true,
+            _ => false,
+        },
+        "SETEX" | "PSETEX" => match e_cmd.as_str() {
+            "SET" => mon_argv.get(3) == eu_argv.get(2),
+            "DEL" | "UNLINK" => true,
+            _ => false,
+        },
+        "GETSET" => match e_cmd.as_str() {
+            "SET" => mon_argv.get(2) == eu_argv.get(2),
+            _ => false,
+        },
+        "GETDEL" => matches!(e_cmd.as_str(), "DEL" | "UNLINK"),
+        "GETEX" => matches!(e_cmd.as_str(), "PEXPIREAT" | "PERSIST" | "DEL" | "UNLINK"),
+        "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" => {
+            matches!(
+                e_cmd.as_str(),
+                "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" | "SET"
+            )
+        }
+        "HMSET" | "HSETNX" => {
+            if !matches!(e_cmd.as_str(), "HMSET" | "HSETNX" | "HSET") {
+                return false;
+            }
+            let mf = extract_hash_fields(&m_cmd, &mon_argv[1..]);
+            let ef = extract_hash_fields(&e_cmd, &eu_argv[1..]);
+            !ef.is_empty() && ef.is_subset(&mf)
+        }
+        "HSETEX" => {
+            if !matches!(e_cmd.as_str(), "HSETEX" | "HSET" | "HDEL") {
+                return false;
+            }
+            let mf = extract_hash_fields("HSETEX", &mon_argv[1..]);
+            let ef = extract_hash_fields(&e_cmd, &eu_argv[1..]);
+            if ef.is_empty() || !ef.is_subset(&mf) {
+                return false;
+            }
+            if e_cmd == "HSETEX"
+                && hsetex_ttl_mode(&mon_argv[1..]) != hsetex_ttl_mode(&eu_argv[1..])
+            {
+                return false;
+            }
+            true
+        }
+        "HGETEX" => {
+            if !matches!(
+                e_cmd.as_str(),
+                "HGETEX" | "HDEL" | "HPEXPIREAT" | "HPERSIST"
+            ) {
+                return false;
+            }
+            let mf = extract_hash_fields("HGETEX", &mon_argv[1..]);
+            let ef = extract_hash_fields(&e_cmd, &eu_argv[1..]);
+            !ef.is_empty() && ef.is_subset(&mf)
+        }
+        "HGETDEL" => {
+            if !matches!(e_cmd.as_str(), "HGETDEL" | "HDEL") {
+                return false;
+            }
+            let mf = extract_hash_fields("HGETDEL", &mon_argv[1..]);
+            let ef = extract_hash_fields(&e_cmd, &eu_argv[1..]);
+            !ef.is_empty() && ef.is_subset(&mf)
+        }
+        "HDEL" => {
+            if e_cmd != "HDEL" {
+                return false;
+            }
+            let mf = extract_hash_fields("HDEL", &mon_argv[1..]);
+            let ef = extract_hash_fields("HDEL", &eu_argv[1..]);
+            !ef.is_empty() && ef.is_subset(&mf)
+        }
+        "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" => {
+            if !matches!(e_cmd.as_str(), "HPEXPIREAT" | "HDEL") {
+                return false;
+            }
+            let mf = extract_hash_fields(&m_cmd, &mon_argv[1..]);
+            let ef = extract_hash_fields(&e_cmd, &eu_argv[1..]);
+            !ef.is_empty() && ef.is_subset(&mf)
+        }
+        "HPERSIST" => {
+            if e_cmd != "HPERSIST" {
+                return false;
+            }
+            let mf = extract_hash_fields("HPERSIST", &mon_argv[1..]);
+            let ef = extract_hash_fields("HPERSIST", &eu_argv[1..]);
+            !ef.is_empty() && ef.is_subset(&mf)
+        }
+        "HINCRBY" | "HINCRBYFLOAT" => {
+            if !matches!(
+                e_cmd.as_str(),
+                "HINCRBY" | "HINCRBYFLOAT" | "HSET" | "HSETEX"
+            ) {
+                return false;
+            }
+            let mf = extract_hash_fields(&m_cmd, &mon_argv[1..]);
+            let ef = extract_hash_fields(&e_cmd, &eu_argv[1..]);
+            !ef.is_empty() && ef.is_subset(&mf)
+        }
+        "BLMOVE" => e_cmd == "LMOVE" && mon_argv.get(2) == eu_argv.get(2),
+        "BRPOPLPUSH" => e_cmd == "RPOPLPUSH" && mon_argv.get(2) == eu_argv.get(2),
+        "GEOADD" => {
+            if !matches!(e_cmd.as_str(), "ZADD" | "GEOADD") {
+                return false;
+            }
+            let mm = extract_geoadd_members(&mon_argv[1..]);
+            let em = if e_cmd == "ZADD" {
+                extract_zadd_members(&eu_argv[1..])
+            } else {
+                extract_geoadd_members(&eu_argv[1..])
+            };
+            !em.is_empty() && em.is_subset(&mm)
+        }
+        "RESTORE" => matches!(e_cmd.as_str(), "RESTORE" | "DEL" | "UNLINK"),
+        "SPOP" => matches!(e_cmd.as_str(), "SREM" | "DEL" | "UNLINK"),
+        "XADD" => e_cmd == "XADD",
+        "XTRIM" => e_cmd == "XTRIM",
+        "XCLAIM" | "XAUTOCLAIM" => {
+            e_cmd == "XCLAIM"
+                && mon_argv.get(2) == eu_argv.get(2)
+                && mon_argv.get(3) == eu_argv.get(3)
+        }
+        "PFADD" => e_cmd == "PFADD",
+        _ => false,
     }
-    if (m_cmd.eq_ignore_ascii_case("HEXPIRE")
-        || m_cmd.eq_ignore_ascii_case("HPEXPIRE")
-        || m_cmd.eq_ignore_ascii_case("HEXPIREAT"))
-        && e_cmd.eq_ignore_ascii_case("HPEXPIREAT")
-    {
-        return true;
-    }
-    (m_cmd.eq_ignore_ascii_case("SET")
-        || m_cmd.eq_ignore_ascii_case("SETEX")
-        || m_cmd.eq_ignore_ascii_case("PSETEX"))
-        && e_cmd.eq_ignore_ascii_case("SET")
-        && mon_argv.get(2) == eu_argv.get(2)
 }
 
 fn active_boot_at(timeline: &NodeTimeline, t_us: u64) -> Option<(u32, u64)> {
@@ -1544,6 +1884,13 @@ fn xreadgroup_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> bool {
             });
         }
     }
+    let op_cmd_upper = op.cmd.to_lossy_string().to_ascii_uppercase();
+    if let Some(plan) = parse_dynamic_script(&op_cmd_upper, &op.args) {
+        return plan.commands.iter().any(|sub| {
+            sub.cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP")
+                && xreadgroup_args_touch_key(&sub.args, key)
+        });
+    }
     false
 }
 
@@ -1561,6 +1908,13 @@ fn ltrim_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> bool {
                     && sub.args.first().is_some_and(|k| k.as_bytes() == key)
             });
         }
+    }
+    let op_cmd_upper = op.cmd.to_lossy_string().to_ascii_uppercase();
+    if let Some(plan) = parse_dynamic_script(&op_cmd_upper, &op.args) {
+        return plan.commands.iter().any(|sub| {
+            sub.cmd.as_bytes().eq_ignore_ascii_case(b"LTRIM")
+                && sub.args.first().is_some_and(|k| k.as_bytes() == key)
+        });
     }
     false
 }
@@ -1580,6 +1934,14 @@ fn hsetex_with_expiry_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> bool 
                     && hsetex_has_expiry(&sub.args)
             });
         }
+    }
+    let op_cmd_upper = op.cmd.to_lossy_string().to_ascii_uppercase();
+    if let Some(plan) = parse_dynamic_script(&op_cmd_upper, &op.args) {
+        return plan.commands.iter().any(|sub| {
+            sub.cmd.as_bytes().eq_ignore_ascii_case(b"HSETEX")
+                && sub.args.first().is_some_and(|k| k.as_bytes() == key)
+                && hsetex_has_expiry(&sub.args)
+        });
     }
     false
 }
@@ -1866,6 +2228,48 @@ fn is_non_mutating_hash_expiry_reply(cmd_upper: &str, args: &[ByteStr], reply: &
     }
 }
 
+fn is_valid_non_mutating_sub_reply(sub_cmd: &str, sub_args: &[ByteStr], r: &RespValue) -> bool {
+    if is_pure_read_command(sub_cmd, sub_args)
+        || IGNORED_MONITOR_CMDS.binary_search(&sub_cmd).is_ok()
+        || matches!(
+            r,
+            RespValue::Int { val: 0 } | RespValue::Nil | RespValue::Error { .. }
+        )
+        || matches!(r, RespValue::Array { elements } if elements.is_empty())
+        || is_ok_status_noop_cmd(sub_cmd, r)
+        || is_non_mutating_hash_expiry_reply(sub_cmd, sub_args, r)
+        || is_non_mutating_extended_reply(sub_cmd, r)
+    {
+        return true;
+    }
+    match sub_cmd {
+        "LINSERT" => r.as_int() == Some(-1),
+        "SET" => {
+            let mut has_nx = false;
+            let mut has_get = false;
+            let mut has_abs_ttl = false;
+            for a in sub_args.get(2..).unwrap_or(&[]) {
+                if let Some(s) = a.as_str() {
+                    if s.eq_ignore_ascii_case("NX") {
+                        has_nx = true;
+                    } else if s.eq_ignore_ascii_case("GET") {
+                        has_get = true;
+                    } else if s.eq_ignore_ascii_case("EXAT") || s.eq_ignore_ascii_case("PXAT") {
+                        has_abs_ttl = true;
+                    }
+                }
+            }
+            (has_nx && has_get && r.as_bulk().is_some())
+                || (has_abs_ttl
+                    && matches!(r, RespValue::Status { val } if val.as_bytes().eq_ignore_ascii_case(b"OK")))
+        }
+        "RENAME" => sub_args.len() == 2 && sub_args[0] == sub_args[1],
+        "GETEX" => r.as_bulk().is_some(),
+        "SETRANGE" => sub_args.get(2).is_some_and(ByteStr::is_empty) && r.as_int().is_some(),
+        _ => false,
+    }
+}
+
 fn is_valid_non_mutating_ok_op(
     op: &ClientHistoryRecord,
     cmd_upper: &str,
@@ -1890,14 +2294,9 @@ fn is_valid_non_mutating_ok_op(
                     .and_then(|subs| subs.get(sub_idx))
                     .map(|s| s.args.as_slice())
                     .unwrap_or(&[]);
-                return elements.get(sub_idx).is_some_and(|r| {
-                    matches!(
-                        r,
-                        RespValue::Int { val: 0 } | RespValue::Nil | RespValue::Error { .. }
-                    ) || is_ok_status_noop_cmd(cmd_upper, r)
-                        || is_non_mutating_hash_expiry_reply(cmd_upper, sub_args, r)
-                        || is_non_mutating_extended_reply(cmd_upper, r)
-                });
+                return elements
+                    .get(sub_idx)
+                    .is_some_and(|r| is_valid_non_mutating_sub_reply(cmd_upper, sub_args, r));
             }
             if cmd_upper == "EXEC" {
                 let Some(subs) = &op.sub_ops else {
@@ -1905,30 +2304,74 @@ fn is_valid_non_mutating_ok_op(
                 };
                 return subs.iter().zip(elements.iter()).all(|(sub, r)| {
                     let sub_cmd = sub.cmd.to_lossy_string().to_ascii_uppercase();
-                    is_pure_read_command(&sub_cmd, &sub.args)
-                        || IGNORED_MONITOR_CMDS
-                            .binary_search(&sub_cmd.as_str())
-                            .is_ok()
-                        || matches!(
-                            r,
-                            RespValue::Int { val: 0 } | RespValue::Nil | RespValue::Error { .. }
-                        )
-                        || is_ok_status_noop_cmd(&sub_cmd, r)
-                        || is_non_mutating_hash_expiry_reply(&sub_cmd, &sub.args, r)
-                        || is_non_mutating_extended_reply(&sub_cmd, r)
+                    is_valid_non_mutating_sub_reply(&sub_cmd, &sub.args, r)
                 });
             }
         }
         return false;
     }
 
-    matches!(
-        reply,
-        RespValue::Int { val: 0 } | RespValue::Nil | RespValue::Error { .. }
-    ) || matches!(reply, RespValue::Array { elements } if elements.is_empty())
-        || is_ok_status_noop_cmd(cmd_upper, reply)
-        || is_non_mutating_hash_expiry_reply(cmd_upper, &op.args, reply)
-        || is_non_mutating_extended_reply(cmd_upper, reply)
+    // Read-only / all-noop dynamic `--dst_dyn:` Lua script.
+    let op_cmd_upper = op.cmd.to_lossy_string().to_ascii_uppercase();
+    if let Some(plan) = parse_dynamic_script(&op_cmd_upper, &op.args) {
+        if let RespValue::Array { elements } = reply {
+            if elements.len() == plan.commands.len() {
+                return plan.commands.iter().zip(elements.iter()).all(|(sub, r)| {
+                    let sub_cmd = sub.cmd.to_lossy_string().to_ascii_uppercase();
+                    is_valid_non_mutating_sub_reply(&sub_cmd, &sub.args, r)
+                });
+            }
+        }
+        return false;
+    }
+
+    is_valid_non_mutating_sub_reply(cmd_upper, &op.args, reply)
+}
+
+fn multi_all_subs_plausibly_noop(
+    ctx: &CheckContext<'_>,
+    timeline: &NodeTimeline,
+    op: &ClientHistoryRecord,
+    recv_us: u64,
+) -> bool {
+    let Some(subs) = op.sub_ops.as_deref() else {
+        return false;
+    };
+    let mut cur_db = op.db;
+    for sub in subs {
+        let sub_cmd = sub.cmd.to_lossy_string().to_ascii_uppercase();
+        if sub_cmd == "SELECT" {
+            if let Some(d) = sub
+                .args
+                .first()
+                .and_then(|a| parse_valkey_i64(a.as_bytes()))
+                .and_then(|v| u32::try_from(v).ok())
+            {
+                cur_db = d;
+            }
+            continue;
+        }
+        if IGNORED_MONITOR_CMDS
+            .binary_search(&sub_cmd.as_str())
+            .is_ok()
+            || is_pure_read_command(&sub_cmd, &sub.args)
+        {
+            continue;
+        }
+        if !is_plausible_unknown_noop_cmd(
+            ctx,
+            timeline,
+            cur_db,
+            sub.cmd.as_bytes(),
+            &sub_cmd,
+            &sub.args,
+            op.invoke_us,
+            recv_us,
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_plausible_unknown_noop_write(
@@ -1938,10 +2381,36 @@ fn is_plausible_unknown_noop_write(
     cmd_upper: &str,
     recv_us: u64,
 ) -> bool {
-    // Conditionally-noop single writes and state-justified semantic rejections (`-WRONGTYPE`,
-    // `-ERR`, e.g. `HSET`/`HINCRBY` on a key holding a `String`, or `INCR`/`HINCRBY` on a
-    // non-integer value) can legitimately feed `MONITOR` and execute with 0 mutations when the
-    // client abruptly disconnects before reading the reply (`outcome == Unknown`).
+    is_plausible_unknown_noop_cmd(
+        ctx,
+        timeline,
+        op.db,
+        op.cmd.as_bytes(),
+        cmd_upper,
+        &op.args,
+        op.invoke_us,
+        recv_us,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_plausible_unknown_noop_cmd(
+    ctx: &CheckContext<'_>,
+    timeline: &NodeTimeline,
+    db: DbId,
+    cmd_bytes: &[u8],
+    cmd_upper: &str,
+    args: &[ByteStr],
+    invoke_us: u64,
+    recv_us: u64,
+) -> bool {
+    // Conditionally-noop writes and state-justified semantic rejections (`-WRONGTYPE`, `-ERR`,
+    // e.g. `HSET`/`HINCRBY` on a key holding a `String`, or `INCR`/`HINCRBY` on a non-integer
+    // value) can legitimately feed `MONITOR` and execute with 0 mutations when the client
+    // abruptly disconnects before reading the reply (`outcome == Unknown`).
+    if cmd_upper == "SETRANGE" && args.get(2).is_some_and(ByteStr::is_empty) {
+        return true;
+    }
     let is_hash_array_noop_cmd = matches!(
         cmd_upper,
         "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HGETDEL" | "HGETEX"
@@ -1951,12 +2420,13 @@ fn is_plausible_unknown_noop_write(
     } else {
         match cmd_upper {
             "DEL" | "UNLINK" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST"
-            | "SETNX" | "MSETNX" | "COPY" | "MOVE" | "LPUSHX" | "RPUSHX" | "LREM" | "HSETNX"
-            | "HDEL" | "SADD" | "SREM" | "SMOVE" | "ZADD" | "ZREM" | "ZREMRANGEBYRANK"
-            | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XDEL" | "XTRIM" | "XACK" | "BITOP"
-            | "GEOADD" | "GEOSEARCHSTORE" | "PFADD" | "SORT" => {
+            | "SETNX" | "MSETNX" | "MSETEX" | "COPY" | "MOVE" | "LPUSHX" | "RPUSHX" | "LREM"
+            | "HSETNX" | "HDEL" | "SADD" | "SREM" | "SMOVE" | "ZADD" | "ZREM"
+            | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XDEL" | "XTRIM"
+            | "XACK" | "BITOP" | "GEOADD" | "GEOSEARCHSTORE" | "PFADD" | "SORT" => {
                 vec![RespValue::Int { val: 0 }]
             }
+            "LINSERT" => vec![RespValue::Int { val: 0 }, RespValue::Int { val: -1 }],
             "SETBIT" => vec![RespValue::Int { val: 0 }, RespValue::Int { val: 1 }],
             "RESTORE" => vec![
                 RespValue::Status {
@@ -1973,7 +2443,7 @@ fn is_plausible_unknown_noop_write(
             }],
             "HSETEX" => {
                 let mut v = vec![RespValue::Int { val: 0 }];
-                if hsetex_has_expiry(&op.args) {
+                if hsetex_has_expiry(args) {
                     v.push(RespValue::Int { val: 1 });
                 }
                 v
@@ -1982,8 +2452,23 @@ fn is_plausible_unknown_noop_write(
                 val: ByteStr::from("OK"),
             }],
             "RENAMENX" => vec![RespValue::Int { val: 0 }],
-            "SET" | "GETDEL" | "GETEX" | "LPOP" | "RPOP" | "BLPOP" | "BRPOP" | "LMOVE"
-            | "BLMOVE" | "RPOPLPUSH" | "SPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" => {
+            "SET" => {
+                let mut v = vec![RespValue::Nil];
+                if args.get(2..).is_some_and(|rest| {
+                    rest.iter().any(|a| {
+                        a.as_bytes().eq_ignore_ascii_case(b"EXAT")
+                            || a.as_bytes().eq_ignore_ascii_case(b"PXAT")
+                    })
+                }) {
+                    v.push(RespValue::Status {
+                        val: ByteStr::from("OK"),
+                    });
+                }
+                v
+            }
+            "GETDEL" | "GETEX" | "LPOP" | "RPOP" | "BLPOP" | "BRPOP" | "LMOVE" | "BLMOVE"
+            | "RPOPLPUSH" | "BRPOPLPUSH" | "SPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP"
+            | "ZMPOP" | "LMPOP" | "XADD" => {
                 vec![RespValue::Nil]
             }
             "LTRIM" | "FLUSHDB" | "FLUSHALL" | "SWAPDB" => {
@@ -1999,10 +2484,18 @@ fn is_plausible_unknown_noop_write(
                 },
             ],
             "XGROUP" => vec![
+                RespValue::Int { val: 0 },
                 RespValue::Error {
                     code: "BUSYGROUP".to_owned(),
                     val: ByteStr::from("BUSYGROUP"),
                 },
+                RespValue::Error {
+                    code: "NOGROUP".to_owned(),
+                    val: ByteStr::from("NOGROUP"),
+                },
+            ],
+            "XCLAIM" => vec![
+                RespValue::Array { elements: vec![] },
                 RespValue::Error {
                     code: "NOGROUP".to_owned(),
                     val: ByteStr::from("NOGROUP"),
@@ -2023,23 +2516,23 @@ fn is_plausible_unknown_noop_write(
 
     let wall_range = ctx
         .clock
-        .wall_clock_range_ms(&timeline.node_id, op.invoke_us, recv_us);
+        .wall_clock_range_ms(&timeline.node_id, invoke_us, recv_us);
 
-    // Check ONLY states genuinely overlapping `[op.invoke_us, recv_us]` (never borrowing
+    // Check ONLY states genuinely overlapping `[invoke_us, recv_us]` (never borrowing
     // stale pre-DEL states from earlier in history — R4 Blocker 2b).
     let active_boot = active_boot_at(timeline, recv_us).map(|(bid, _)| bid);
-    let boot_at_invoke = active_boot_at(timeline, op.invoke_us)
+    let boot_at_invoke = active_boot_at(timeline, invoke_us)
         .map(|(bid, _)| bid)
         .or(active_boot);
 
     let mut candidate_states: Vec<&KvState> = Vec::new();
-    // 1. State live right at `op.invoke_us`: the last EU strictly before `op.invoke_us` in the
+    // 1. State live right at `invoke_us`: the last EU strictly before `invoke_us` in the
     //    same boot incarnation, or that boot's `start_state` (or state `0` if `boots` is empty).
     if let Some(prior_eu) = timeline
         .units
         .iter()
         .rev()
-        .find(|eu| eu.t_us < op.invoke_us && boot_at_invoke.is_none_or(|b| eu.id.boot_id == b))
+        .find(|eu| eu.t_us < invoke_us && boot_at_invoke.is_none_or(|b| eu.id.boot_id == b))
     {
         if let Some(st) = timeline.states.get(prior_eu.timeline_idx) {
             candidate_states.push(st);
@@ -2052,16 +2545,16 @@ fn is_plausible_unknown_noop_write(
         candidate_states.push(st);
     }
 
-    // 2. Any boot that started inside `(op.invoke_us, recv_us]`.
+    // 2. Any boot that started inside `(invoke_us, recv_us]`.
     for b in &timeline.boots {
-        if b.t_us > op.invoke_us && b.t_us <= recv_us {
+        if b.t_us > invoke_us && b.t_us <= recv_us {
             candidate_states.push(&b.start_state);
         }
     }
 
-    // 3. Post-states of EUs executing within `[op.invoke_us, recv_us]` in the active boot.
+    // 3. Post-states of EUs executing within `[invoke_us, recv_us]` in the active boot.
     for eu in &timeline.units {
-        if eu.t_us >= op.invoke_us
+        if eu.t_us >= invoke_us
             && eu.t_us <= recv_us
             && active_boot.is_none_or(|b| eu.id.boot_id == b)
         {
@@ -2077,24 +2570,15 @@ fn is_plausible_unknown_noop_write(
 
     for st in candidate_states {
         if is_hash_array_noop_cmd
-            && hash_is_plausible_unknown_noop(st, op.db, cmd_upper, &op.args, wall_range)
+            && hash_is_plausible_unknown_noop(st, db, cmd_upper, args, wall_range)
         {
             return true;
         }
-        if cmd_upper == "BITFIELD"
-            && bitfield_is_plausible_unknown_noop(st, op.db, &op.args, wall_range)
-        {
+        if cmd_upper == "BITFIELD" && bitfield_is_plausible_unknown_noop(st, db, args, wall_range) {
             return true;
         }
         for cand_reply in &candidate_replies {
-            if is_valid_noop_write_reply(
-                st,
-                op.db,
-                op.cmd.as_bytes(),
-                &op.args,
-                cand_reply,
-                wall_range,
-            ) {
+            if is_valid_noop_write_reply(st, db, cmd_bytes, args, cand_reply, wall_range) {
                 return true;
             }
         }

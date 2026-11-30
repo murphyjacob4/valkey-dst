@@ -240,6 +240,13 @@ pub struct FeatureWorkloadProfile {
     /// `eagain`, `econnreset`, `epipe`), and exercises hot `CONFIG SET tls-cert-file` rotation.
     #[serde(default)]
     pub tls_state_machine: bool,
+    /// Enables Phase L1 dynamic `MULTI/EXEC` (with optional `WATCH`) and dynamic `EVAL`/`EVAL_RO`
+    /// (`--dst_dyn:{pcall|call|ro}`) composition across all command families, attaching dynamic
+    /// transaction/script specs to primary pools, `EVAL_RO` dynamic batches to replica readers,
+    /// `PUBLISH`/`SPUBLISH` templates with a Pub/Sub observer, and non-blocking `deny_blocking`
+    /// composition of blocking commands inside transactions and Lua scripts.
+    #[serde(default)]
+    pub dynamic_tx_lua: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -307,6 +314,13 @@ pub struct SwarmCoverageDims {
     /// `eagain`, `econnreset`, `epipe`), and exercises hot `CONFIG SET tls-cert-file` rotation.
     #[serde(default)]
     pub tls_state_machine: bool,
+    /// Enables Phase L1 dynamic `MULTI/EXEC` (with optional `WATCH`) and dynamic `EVAL`/`EVAL_RO`
+    /// (`--dst_dyn:{pcall|call|ro}`) composition across all command families, attaching dynamic
+    /// transaction/script specs to primary pools, `EVAL_RO` dynamic batches to replica readers,
+    /// `PUBLISH`/`SPUBLISH` templates with a Pub/Sub observer, and non-blocking `deny_blocking`
+    /// composition of blocking commands inside transactions and Lua scripts.
+    #[serde(default)]
+    pub dynamic_tx_lua: bool,
 }
 
 /// Options controlling [`generate_run`].

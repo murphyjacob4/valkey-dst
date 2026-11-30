@@ -502,15 +502,18 @@ fn resolve_xadd_id(
     }
 }
 
-struct ParsedXRead<'a> {
-    group_consumer: Option<(&'a [u8], &'a [u8])>,
-    count: Option<usize>,
-    block_ms: Option<u64>,
-    noack: bool,
-    streams: Vec<(&'a [u8], &'a [u8])>,
+pub(crate) struct ParsedXRead<'a> {
+    pub(crate) group_consumer: Option<(&'a [u8], &'a [u8])>,
+    pub(crate) count: Option<usize>,
+    pub(crate) block_ms: Option<u64>,
+    pub(crate) noack: bool,
+    pub(crate) streams: Vec<(&'a [u8], &'a [u8])>,
 }
 
-fn parse_xread<'a>(cmd_upper: &str, args: &'a [ByteStr]) -> Result<ParsedXRead<'a>, ModelError> {
+pub(crate) fn parse_xread<'a>(
+    cmd_upper: &str,
+    args: &'a [ByteStr],
+) -> Result<ParsedXRead<'a>, ModelError> {
     let mut i = 0;
     let mut group_consumer = None;
     let mut count = None;
@@ -1329,7 +1332,7 @@ fn check_stream_entry_list(
     ReplyMatch::Match
 }
 
-fn extract_xread_reply_streams(reply: &RespValue) -> Option<Vec<(&[u8], &[RespValue])>> {
+pub(crate) fn extract_xread_reply_streams(reply: &RespValue) -> Option<Vec<(&[u8], &[RespValue])>> {
     match reply {
         RespValue::Array { elements } => {
             let mut out = Vec::with_capacity(elements.len());

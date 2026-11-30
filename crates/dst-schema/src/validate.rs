@@ -751,6 +751,39 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                 );
             }
         }
+        if let Some(dm) = &pool.dynamic_multi {
+            if dm.prob_pct > 100
+                || dm.min_cmds < 1
+                || dm.min_cmds > dm.max_cmds
+                || dm.max_cmds > 16
+                || dm.watch_prob_pct > 100
+            {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    format!(
+                        "worker_pool `{}` has invalid dynamic_multi spec",
+                        pool.pool_id
+                    ),
+                );
+            }
+        }
+        if let Some(de) = &pool.dynamic_eval {
+            if de.prob_pct > 100
+                || de.min_cmds < 1
+                || de.min_cmds > de.max_cmds
+                || de.max_cmds > 16
+                || de.pcall_prob_pct > 100
+                || de.ro_prob_pct > 100
+            {
+                return err(
+                    ValidationErrorKind::InvalidWorkerPoolConfig,
+                    format!(
+                        "worker_pool `{}` has invalid dynamic_eval spec",
+                        pool.pool_id
+                    ),
+                );
+            }
+        }
         if pool.weights.is_empty() {
             return err(
                 ValidationErrorKind::InvalidWorkerPoolConfig,

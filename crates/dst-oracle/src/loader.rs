@@ -1043,6 +1043,8 @@ mod tests {
                 },
                 op_timeout_ms: None,
                 use_tls: false,
+                dynamic_multi: None,
+                dynamic_eval: None,
                 weights: vec![TemplateWeight {
                     template_id: "set_k".into(),
                     weight: 1,
