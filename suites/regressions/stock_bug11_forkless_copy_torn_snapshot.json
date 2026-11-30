@@ -49,11 +49,11 @@
       "target_node": "n1",
       "db": 0,
       "key_prefix": "p:",
-      "key_count": 200,
+      "key_count": 220,
       "hash_tag_mode": {
         "mode": "none"
       },
-      "value_bytes": 128,
+      "value_bytes": 4096,
       "stop_on_oom": false
     },
     "redirect_policy": {
@@ -110,7 +110,24 @@
         "steps": [
           {
             "step": "wait_until_us",
-            "t_us": 2722000
+            "t_us": 1500000
+          },
+          {
+            "step": "select_db",
+            "db": 0
+          },
+          {
+            "step": "pipeline",
+            "commands": [
+              ["SETRANGE", "pad:0", "4200000", "x"],
+              ["SETRANGE", "pad:1", "4200000", "x"],
+              ["SETRANGE", "pad:2", "4200000", "x"]
+            ],
+            "mutates_hints": [true, true, true]
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 2800000
           },
           {
             "step": "select_db",

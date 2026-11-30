@@ -184,6 +184,13 @@ pub struct FeatureWorkloadProfile {
     /// keyspaces active.
     #[serde(default)]
     pub scripting_functions: bool,
+    /// Enables blocking commands (`BLPOP`, `BRPOP`, `BLMOVE`, `BZPOPMIN`, `BZPOPMAX`,
+    /// `BZMPOP`, `XREAD BLOCK`, `XREADGROUP BLOCK`), a dedicated `pool_blockers` consumer pool
+    /// with per-pool `op_timeout_ms` and mid-block abrupt disconnects, and `CLIENT PAUSE
+    /// WRITE|ALL` / `CLIENT UNPAUSE` director atoms, always keeping `List`, `ZSet`, and
+    /// `Stream` keyspaces active.
+    #[serde(default)]
+    pub blocking_and_pause: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -229,6 +236,8 @@ pub struct SwarmCoverageDims {
     pub hash_field_expiry: bool,
     #[serde(default)]
     pub scripting_functions: bool,
+    #[serde(default)]
+    pub blocking_and_pause: bool,
 }
 
 /// Options controlling [`generate_run`].

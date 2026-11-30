@@ -194,9 +194,9 @@ pub fn load_profile_from_file(path: &Path) -> Result<FeatureWorkloadProfile, Str
 
 /// Returns one of the built-in profiles (`"smoke"`, `"aof_crash"`, `"rdb_crash"`,
 /// `"hybrid_crash"`, `"persistence_single"`, `"engine_stress"`, `"hash_expiry"`,
-/// `"scripting_functions"`, `"replication_async"`, `"replication_waitaof"`,
-/// `"replication_engine_stress"`, `"replication_hash_expiry"`,
-/// `"replication_scripting_functions"`, or `"cluster"`).
+/// `"scripting_functions"`, `"blocking_and_pause"`, `"replication_async"`,
+/// `"replication_waitaof"`, `"replication_engine_stress"`, `"replication_hash_expiry"`,
+/// `"replication_scripting_functions"`, `"replication_blocking_and_pause"`, or `"cluster"`).
 pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
     match name {
         "smoke" => Ok(FeatureWorkloadProfile {
@@ -239,6 +239,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "aof_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "aof_crash".to_owned(),
@@ -285,6 +286,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "rdb_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "rdb_crash".to_owned(),
@@ -327,6 +329,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "hybrid_crash" => Ok(FeatureWorkloadProfile {
             profile_id: "hybrid_crash".to_owned(),
@@ -358,6 +361,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "persistence_single" => Ok(FeatureWorkloadProfile {
             profile_id: "persistence_single".to_owned(),
@@ -386,6 +390,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "engine_stress" => Ok(FeatureWorkloadProfile {
             profile_id: "engine_stress".to_owned(),
@@ -414,6 +419,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: true,
             hash_field_expiry: true,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "hash_expiry" => Ok(FeatureWorkloadProfile {
             profile_id: "hash_expiry".to_owned(),
@@ -442,6 +448,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: true,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "scripting_functions" => Ok(FeatureWorkloadProfile {
             profile_id: "scripting_functions".to_owned(),
@@ -470,6 +477,36 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: true,
+            blocking_and_pause: false,
+        }),
+        "blocking_and_pause" => Ok(FeatureWorkloadProfile {
+            profile_id: "blocking_and_pause".to_owned(),
+            description: "Single-node blocking commands (BLPOP/BRPOP/BLMOVE/BZPOPMIN/BZPOPMAX/BZMPOP/XREAD BLOCK/XREADGROUP BLOCK) and CLIENT PAUSE WRITE|ALL / CLIENT UNPAUSE sweep exercising FIFO wakeups, Nil timeouts under ClockJump/ClockSkew, abrupt disconnects while blocked, BGSAVE/BGREWRITEAOF, and crash/disk faults.".to_owned(),
+            topology_mode: TopologyMode::Standalone,
+            node_count_choices: Vec::new(),
+            enable_wait_commands: false,
+            plugins: Vec::new(),
+            persistence_modes: ALL_PERSISTENCE_MODES.to_vec(),
+            fault_classes: ALL_FAULT_CLASSES.to_vec(),
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+            encoding_churn: false,
+            enable_activedefrag: false,
+            hash_field_expiry: false,
+            scripting_functions: false,
+            blocking_and_pause: true,
         }),
         "replication_async" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_async".to_owned(),
@@ -503,6 +540,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "replication_waitaof" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_waitaof".to_owned(),
@@ -535,6 +573,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "replication_engine_stress" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_engine_stress".to_owned(),
@@ -568,6 +607,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: true,
             hash_field_expiry: true,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "replication_hash_expiry" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_hash_expiry".to_owned(),
@@ -601,6 +641,7 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: true,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         "replication_scripting_functions" => Ok(FeatureWorkloadProfile {
             profile_id: "replication_scripting_functions".to_owned(),
@@ -634,6 +675,41 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: true,
+            blocking_and_pause: false,
+        }),
+        "replication_blocking_and_pause" => Ok(FeatureWorkloadProfile {
+            profile_id: "replication_blocking_and_pause".to_owned(),
+            description: "Multi-node (2- and 3-node, including chained P -> R1 -> R2) blocking commands and CLIENT PAUSE replication sweep verifying role-switch -UNBLOCKED, FAILOVER TO under blocking consumers and CLIENT PAUSE WRITE|ALL, WAIT/WAITAOF, FULLRESYNC, partitions, and multi-DB replica convergence.".to_owned(),
+            topology_mode: TopologyMode::Replication,
+            node_count_choices: DEFAULT_REPLICATION_NODE_COUNTS.to_vec(),
+            enable_wait_commands: true,
+            plugins: Vec::new(),
+            persistence_modes: vec![
+                PersistenceMode::AofAlways,
+                PersistenceMode::AofEverysec,
+                PersistenceMode::RdbOnly,
+                PersistenceMode::HybridAofRdb,
+            ],
+            fault_classes: REPLICATION_FAULT_CLASSES.to_vec(),
+            io_threads_choices: DEFAULT_IO_THREADS.to_vec(),
+            server_conf_overrides: BTreeMap::new(),
+            extra_info_sections: Vec::new(),
+            extra_command_templates: Vec::new(),
+            extra_director_actions: Vec::new(),
+            allow_fsync_dir_eio_during_bgrewrite: false,
+            allow_io_threads_fsync_always_bug: false,
+            allow_manifest_stat_eio_bug: false,
+            allow_aof_off_rewrite_stale_incr_bug: false,
+            allow_resp_aof_stream_pel_loss_bug: false,
+            allow_everysec_fsync_discard_dirty_bug: false,
+            allow_everysec_bgrewrite_torn_incr_bug: false,
+            allow_everysec_fsync_misconf_deadlock_bug: false,
+            allow_forkless_socket_close_assert_bug: false,
+            encoding_churn: false,
+            enable_activedefrag: false,
+            hash_field_expiry: false,
+            scripting_functions: false,
+            blocking_and_pause: true,
         }),
         "cluster" => Ok(FeatureWorkloadProfile {
             profile_id: "cluster".to_owned(),
@@ -666,9 +742,10 @@ pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
             enable_activedefrag: false,
             hash_field_expiry: false,
             scripting_functions: false,
+            blocking_and_pause: false,
         }),
         _ => Err(format!(
-            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, engine_stress, hash_expiry, scripting_functions, replication_async, replication_waitaof, replication_engine_stress, replication_hash_expiry, replication_scripting_functions, cluster"
+            "unknown builtin profile `{name}`; expected one of: smoke, aof_crash, rdb_crash, hybrid_crash, persistence_single, engine_stress, hash_expiry, scripting_functions, blocking_and_pause, replication_async, replication_waitaof, replication_engine_stress, replication_hash_expiry, replication_scripting_functions, replication_blocking_and_pause, cluster"
         )),
     }
 }

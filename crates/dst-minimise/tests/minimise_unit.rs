@@ -145,6 +145,7 @@ fn make_worker_pool(pool_id: &str, count: u32) -> WorkerPoolSpec {
             mechanism: DisconnectMechanism::CloseFin,
             delay_after_send_us: RangeU64 { min: 0, max: 0 },
         },
+        op_timeout_ms: None,
         weights: vec![TemplateWeight {
             template_id: "set_kv".to_owned(),
             weight: 10,

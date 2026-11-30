@@ -7,6 +7,7 @@
 //! Built-in stock Valkey invariants (Series 1, Series 2, & Series 3 Cluster).
 
 pub mod acked_durable;
+pub mod client_pause;
 pub mod cluster;
 pub mod cluster_safety;
 pub mod history_integrity;
@@ -22,9 +23,9 @@ pub mod wait_durability;
 
 use crate::plugin::Invariant;
 
-/// Returns all 21 built-in invariants in deterministic order (including all 9 Cluster invariants
-/// gated automatically on `TopologyMode::Cluster` and 2 Replication convergence/monotonicity
-/// invariants gated automatically on `TopologyMode::Replication`).
+/// Returns all 22 built-in invariants in deterministic order (including `ClientPauseSafety`,
+/// all 9 Cluster invariants gated automatically on `TopologyMode::Cluster`, and 2 Replication
+/// convergence/monotonicity invariants gated automatically on `TopologyMode::Replication`).
 pub fn stock_invariants() -> Vec<Box<dyn Invariant>> {
     vec![
         Box::new(history_integrity::HistoryIntegrity),
@@ -34,6 +35,7 @@ pub fn stock_invariants() -> Vec<Box<dyn Invariant>> {
         Box::new(no_lost_visibility::NoLostVisibility),
         Box::new(linearizable::Linearizable),
         Box::new(multi_atomic::MultiAtomic),
+        Box::new(client_pause::ClientPauseSafety),
         Box::new(replica_lineage::ReplicaLineage),
         Box::new(wait_durability::WaitDurability),
         Box::new(replication_safety::ReplicationReadMonotonicity),

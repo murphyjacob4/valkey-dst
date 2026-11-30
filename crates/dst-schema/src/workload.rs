@@ -317,6 +317,9 @@ pub struct WorkerPoolSpec {
     pub pacing_us: RangeU64,
     pub pipeline: PipelineSpec,
     pub abrupt_disconnect: AbruptDisconnectSpec,
+    /// Optional per-pool operation timeout in milliseconds overriding `timing.op_timeout_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_timeout_ms: Option<u64>,
     pub weights: Vec<TemplateWeight>,
 }
 

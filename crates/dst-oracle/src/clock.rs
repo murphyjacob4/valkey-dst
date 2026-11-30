@@ -308,6 +308,55 @@ impl NodeClockModel {
         let max_ms = wall_us_to_ms(max_us);
         (min_ms.saturating_sub(1), max_ms.saturating_add(1))
     }
+
+    /// Returns the maximum forward virtual wall-clock advance (in milliseconds, plus `2 ms`
+    /// truncation slack) observable across any ordered pair `invoke_us <= t1 <= t2 <= complete_us`.
+    ///
+    /// Unlike `wall_clock_range_ms().1 - wall_clock_range_ms().0`, this respects chronological
+    /// order across backward `ClockStep`/`ClockSet` jumps so a backward jump never inflates
+    /// elapsed wall time.
+    pub fn max_wall_advance_ms(&self, invoke_us: u64, complete_us: u64) -> i64 {
+        if complete_us < invoke_us {
+            return 0;
+        }
+
+        let first_idx = self
+            .segments
+            .partition_point(|seg| seg.start_us <= invoke_us)
+            .saturating_sub(1);
+
+        let mut min_seen = i128::MAX;
+        let mut best_adv: i128 = 0;
+        let mut observe = |w: i128| {
+            if min_seen != i128::MAX {
+                best_adv = best_adv.max(w - min_seen);
+            }
+            min_seen = min_seen.min(w);
+        };
+
+        // If `invoke_us` lands exactly on a jump breakpoint, the pre-jump wall time at
+        // `invoke_us` is also observable before the jump takes effect.
+        if first_idx > 0 && self.segments[first_idx].start_us == invoke_us {
+            observe(self.segments[first_idx - 1].wall_us_at(invoke_us));
+        }
+
+        for seg in &self.segments[first_idx..] {
+            if seg.start_us > complete_us {
+                break;
+            }
+            let a = invoke_us.max(seg.start_us);
+            let b = complete_us.min(seg.end_us);
+            if a <= b {
+                observe(seg.wall_us_at(a));
+                if b > a {
+                    observe(seg.wall_us_at(b));
+                }
+            }
+        }
+
+        let adv_ms = ((best_adv.max(0) + 999) / 1_000).min(i64::MAX as i128) as i64;
+        adv_ms.saturating_add(2)
+    }
 }
 
 /// Multi-node clock model mapping `node_id -> NodeClockModel`.
@@ -380,6 +429,22 @@ impl ClockModel {
                     .saturating_add((hi_us / 1_000) as i64)
                     .saturating_add(1);
                 (lo_ms, hi_ms)
+            }
+        }
+    }
+
+    /// Returns the maximum forward virtual wall-clock advance (in milliseconds, plus `2 ms`
+    /// truncation slack) observable across any ordered pair `invoke_us <= t1 <= t2 <= complete_us`.
+    pub fn max_wall_advance_ms(&self, node_id: &str, invoke_us: u64, complete_us: u64) -> i64 {
+        match self.nodes.get(node_id) {
+            Some(m) => m.max_wall_advance_ms(invoke_us, complete_us),
+            None => {
+                if complete_us < invoke_us {
+                    return 0;
+                }
+                let dt_us = complete_us - invoke_us;
+                let dt_ms = (dt_us as u128).div_ceil(1_000).min(i64::MAX as u128) as i64;
+                dt_ms.saturating_add(2)
             }
         }
     }
@@ -579,5 +644,24 @@ mod tests {
             &[(1_000_000, 1_500_000), (4_000_000, 4_200_000)]
         );
         assert_eq!(model.pause_intervals("other"), &[]);
+    }
+
+    #[test]
+    fn max_wall_advance_respects_forward_and_backward_jumps() {
+        let mut fwd = mk_event(1_010_000, "n1", SimFaultsEventKind::ClockStep);
+        fwd.clock = Some(ClockTarget::Realtime);
+        fwd.delta_us = Some(5_000_000); // +5000 ms
+
+        let mut bwd = mk_event(2_010_000, "n1", SimFaultsEventKind::ClockStep);
+        bwd.clock = Some(ClockTarget::Realtime);
+        bwd.delta_us = Some(-5_000_000); // -5000 ms
+
+        let model = ClockModel::from_traces(&[fwd, bwd], &BTreeMap::new());
+        // Normal 50ms interval: 50ms + 2ms slack = 52ms.
+        assert_eq!(model.max_wall_advance_ms("n1", 100_000, 150_000), 52);
+        // Interval spanning +5000ms forward jump: 20ms + 5000ms + 2ms = 5022ms.
+        assert_eq!(model.max_wall_advance_ms("n1", 1_000_000, 1_020_000), 5_022);
+        // Interval spanning -5000ms backward jump: only 10ms forward in each half -> 12ms.
+        assert_eq!(model.max_wall_advance_ms("n1", 2_000_000, 2_020_000), 12);
     }
 }

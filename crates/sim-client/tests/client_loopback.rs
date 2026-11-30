@@ -10,14 +10,15 @@ use dst_schema::{
     CrashPolicy, DirectorEventKind, DirectorTraceRecord, DisconnectMechanism, DiskEventPhase,
     DiskOpKind, EndpointSelector, ErrorDirtyBehavior, ExplicitOpStep, ExplicitWorkerScript,
     FaultAction, FaultAtom, FaultNodeRef, FaultSchedule, InitCmdSpec, InitialRole, InjectedErrno,
-    KeyDataType, KeySlotSpec, KeyspaceSpec, LinkDirection, NodeRoleHint, NodeSampleRecord,
-    ObserverPoolSpec, PartitionDropMode, PartitionEndpoint, PartitionLinkRule, PipelineSpec,
-    PortFilter, PreExecErrorRules, PreloadHashTagMode, PreloadSpec, PubSubSubKind, QuiesceEnvelope,
-    RangeU64, RedirectMode, RedirectPolicy, ReleaseOrder, RespProtocolVersion, RespValue,
-    ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SimDiskEventRecord,
-    SimDiskOp, SimDiskPhase, TemplateMode, TemplateWeight, TopologyMode, TopologySpec,
-    TrackingInvalidationMode, ValueGenSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec,
-    WorkloadTiming, SCHEMA_VERSION_V1,
+    KeyDataType, KeySlotSpec, KeyspaceSpec, LinkDirection, MutateCause, NodeRoleHint,
+    NodeSampleRecord, NodeTracePayload, NodeTraceRecord, ObserverPoolSpec, PartitionDropMode,
+    PartitionEndpoint, PartitionLinkRule, PipelineSpec, PortFilter, PreExecErrorRules,
+    PreloadHashTagMode, PreloadSpec, PubSubSubKind, QuiesceEnvelope, RangeU64, RedirectMode,
+    RedirectPolicy, ReleaseOrder, RespProtocolVersion, RespValue, ServerNodeSpec, SideEffectKind,
+    SideEffectRecord, SimDiskEndpointSpec, SimDiskEventRecord, SimDiskOp, SimDiskPhase,
+    TemplateMode, TemplateWeight, TopologyMode, TopologySpec, TrackingInvalidationMode,
+    ValueGenSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, ENV_BOOT_ID,
+    ENV_NODE_ID, ENV_TRACE_FILE, SCHEMA_VERSION_V1,
 };
 use serde::de::DeserializeOwned;
 use sim_client::crc16::key_hash_slot;
@@ -31,8 +32,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1276,6 +1277,7 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
             mechanism: DisconnectMechanism::CloseFin,
             delay_after_send_us: RangeU64 { min: 0, max: 0 },
         },
+        op_timeout_ms: None,
         weights: vec![TemplateWeight {
             template_id: "set".into(),
             weight: 1,
@@ -1916,6 +1918,7 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                     mechanism: DisconnectMechanism::CloseFin,
                     delay_after_send_us: RangeU64 { min: 0, max: 0 },
                 },
+                op_timeout_ms: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set".into(),
@@ -1951,6 +1954,7 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                     mechanism: DisconnectMechanism::CloseFin,
                     delay_after_send_us: RangeU64 { min: 0, max: 0 },
                 },
+                op_timeout_ms: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 100,
@@ -2182,5 +2186,945 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
     assert!(
         n2_ctl.contains("HEAL ") && n2_ctl.contains(&expected_dst),
         "n2 ctl missing HEAL:\n{n2_ctl}"
+    );
+}
+
+fn locate_live_valkey_server() -> Option<PathBuf> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bin_dir = std::env::var_os("VALKEY_BIN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let sibling = manifest_dir.join("../../../valkey/src");
+            if sibling.join("valkey-server").is_file() {
+                sibling
+            } else {
+                manifest_dir.join("../../../../src")
+            }
+        });
+    let bin = bin_dir.join("valkey-server");
+    if bin.is_file() {
+        return Some(bin);
+    }
+    let require = std::env::var("VALKEY_DST_REQUIRE_LIVE_BINS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    assert!(
+        !require,
+        "VALKEY_DST_REQUIRE_LIVE_BINS=1 set, but `{}` is missing",
+        bin.display()
+    );
+    None
+}
+
+struct ChildGuard(Option<Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn pick_ephemeral_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local_addr").port()
+}
+
+fn send_raw_resp(stream: &mut TcpStream, args: &[&str]) -> RespValue {
+    let mut wire = Vec::new();
+    let argv: Vec<ByteStr> = args.iter().map(|&s| ByteStr::from(s)).collect();
+    sim_client::resp::encode_command_bytes(&argv, &mut wire);
+    stream.write_all(&wire).expect("write raw RESP");
+    stream.flush().expect("flush raw RESP");
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        if let Some((val, _)) = RespDecoder::try_decode(&buf).expect("decode RESP") {
+            return val;
+        }
+        let n = stream.read(&mut tmp).expect("read raw RESP");
+        assert!(n > 0, "unexpected EOF reading RESP");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+#[test]
+fn per_pool_op_timeout_ms_overrides_global_timeout() {
+    let srv = MockRespServer::start(|_ctx, argv| {
+        let cmd = argv[0].as_bytes();
+        if cmd.eq_ignore_ascii_case(b"CLIENT") {
+            return MockAction::Reply(RespValue::Status {
+                val: ByteStr::from("OK"),
+            });
+        }
+        if cmd.eq_ignore_ascii_case(b"PING") {
+            return MockAction::Reply(RespValue::Status {
+                val: ByteStr::from("PONG"),
+            });
+        }
+        if cmd.eq_ignore_ascii_case(b"GET") {
+            thread::sleep(Duration::from_millis(160));
+            return MockAction::Reply(RespValue::Bulk {
+                val: ByteStr::from("slow_ok"),
+            });
+        }
+        MockAction::Reply(RespValue::Status {
+            val: ByteStr::from("OK"),
+        })
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let wl = WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 44,
+        suite: "per_pool_timeout".into(),
+        timing: WorkloadTiming {
+            start_ms: 20,
+            fault_start_ms: 100,
+            fault_stop_ms: 550,
+            stop_time_ms: 700,
+            drain_lead_ms: 100,
+            op_timeout_ms: 500,
+            no_quiesce: true,
+        },
+        nodes: vec![ClientNodeEndpoint {
+            node_id: "n1".into(),
+            ip: "127.0.0.1".into(),
+            port: srv.addr.port(),
+            role_hint: NodeRoleHint::Primary,
+        }],
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 1500,
+            wait_repl_connected: false,
+            wait_cluster_ok: false,
+            init_commands: Vec::new(),
+        },
+        preload: PreloadSpec {
+            enabled: false,
+            target_node: "n1".into(),
+            db: 0,
+            key_prefix: "p:".into(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 32,
+            trigger_bgrewriteaof_min_bytes: None,
+            stop_on_oom: true,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces: vec![KeyspaceSpec {
+            id: "ks".into(),
+            data_type: KeyDataType::String,
+            prefix: "k:".into(),
+            count: 2,
+            hot_key_bias_pct: 0,
+            slot_spec: KeySlotSpec::Untagged,
+        }],
+        value_generators: BTreeMap::new(),
+        command_templates: vec![CommandTemplate {
+            id: "get".into(),
+            mode: TemplateMode::Single,
+            mutates_state_hint: false,
+            pipeline_eligible: false,
+            argv: vec![
+                ArgExpr::Lit { val: "GET".into() },
+                ArgExpr::Key {
+                    keyspace: "ks".into(),
+                    bind: None,
+                    same_slot_as: None,
+                    distinct_from: None,
+                },
+            ],
+            watch_keys: Vec::new(),
+            sub_commands: Vec::new(),
+        }],
+        worker_pools: vec![
+            WorkerPoolSpec {
+                pool_id: "short_timeout".into(),
+                count: 1,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 20_000,
+                    max: 20_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: Some(60),
+                weights: vec![TemplateWeight {
+                    template_id: "get".into(),
+                    weight: 10,
+                }],
+            },
+            WorkerPoolSpec {
+                pool_id: "long_timeout".into(),
+                count: 1,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 20_000,
+                    max: 20_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: Some(1500),
+                weights: vec![TemplateWeight {
+                    template_id: "get".into(),
+                    weight: 10,
+                }],
+            },
+        ],
+        observer_pools: Vec::new(),
+        explicit_worker_ops: None,
+    };
+
+    let wl_path = tmp.path().join("workload.json");
+    let ctl_dir = tmp.path().join("ctl");
+    fs::write(&wl_path, serde_json::to_string_pretty(&wl).unwrap()).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_sim_client"))
+        .args([
+            "--workload",
+            wl_path.to_str().unwrap(),
+            "--out-dir",
+            tmp.path().to_str().unwrap(),
+            "--ctl-dir",
+            ctl_dir.to_str().unwrap(),
+            "--simdisk-ctrl",
+            "none",
+        ])
+        .status()
+        .expect("run sim_client");
+    assert!(status.success(), "sim_client failed: {status}");
+
+    let history: Vec<ClientHistoryRecord> = read_jsonl(&tmp.path().join("client_history.jsonl"));
+    // Worker 0 = short_timeout (60ms < 160ms server delay -> op_timeout).
+    let w0_timeouts = history
+        .iter()
+        .filter(|r| {
+            r.worker_id == 0
+                && r.outcome == ClientOutcome::Unknown
+                && r.error.as_deref() == Some("op_timeout")
+        })
+        .count();
+    // Worker 1 = long_timeout (1500ms > 160ms server delay -> Ok).
+    let w1_oks = history
+        .iter()
+        .filter(|r| {
+            r.worker_id == 1
+                && r.outcome == ClientOutcome::Ok
+                && r.reply
+                    == Some(RespValue::Bulk {
+                        val: ByteStr::from("slow_ok"),
+                    })
+        })
+        .count();
+    assert!(
+        w0_timeouts >= 1,
+        "short_timeout pool should have hit op_timeout: {history:?}"
+    );
+    assert!(
+        w1_oks >= 1,
+        "long_timeout pool should have succeeded without timing out: {history:?}"
+    );
+}
+
+#[test]
+fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire_seq() {
+    let Some(valkey_bin) = locate_live_valkey_server() else {
+        return;
+    };
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("create data_dir");
+    let trace_path = tmp.path().join("node_trace.jsonl");
+    let port = pick_ephemeral_port();
+
+    let child = Command::new(&valkey_bin)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--dir",
+            data_dir.to_str().unwrap(),
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--loglevel",
+            "warning",
+        ])
+        .env(ENV_NODE_ID, "n1")
+        .env(ENV_BOOT_ID, "1")
+        .env(ENV_TRACE_FILE, &trace_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live valkey-server");
+    let _guard = ChildGuard(Some(child));
+
+    // Wait for live valkey-server to accept PING.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let pong = send_raw_resp(&mut s, &["PING"]);
+            if matches!(pong, RespValue::Status { ref val } if val.as_bytes() == b"PONG") {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "valkey-server did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Pass 1: blocking wakeups (BLPOP, BZPOPMIN, BZMPOP, XREADGROUP BLOCK), timeouts (Nil),
+    // and CLIENT PAUSE WRITE (+ UNPAUSE) & CLIENT PAUSE ALL (natural expiry).
+    let pass1_dir = tmp.path().join("pass1");
+    let pass1_ctl = tmp.path().join("ctl1");
+    fs::create_dir_all(&pass1_dir).unwrap();
+    let wl1 = WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 101,
+        suite: "m4_blocking_pause_loopback".into(),
+        timing: WorkloadTiming {
+            start_ms: 50,
+            fault_start_ms: 500,
+            fault_stop_ms: 1700,
+            stop_time_ms: 2100,
+            drain_lead_ms: 150,
+            op_timeout_ms: 2500,
+            no_quiesce: false,
+        },
+        nodes: vec![ClientNodeEndpoint {
+            node_id: "n1".into(),
+            ip: "127.0.0.1".into(),
+            port,
+            role_hint: NodeRoleHint::Primary,
+        }],
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 2000,
+            wait_repl_connected: false,
+            wait_cluster_ok: false,
+            init_commands: vec![InitCmdSpec {
+                target: EndpointSelector::Node {
+                    node_id: "n1".into(),
+                },
+                argv: vec![
+                    "XGROUP".into(),
+                    "CREATE".into(),
+                    "st:wake".into(),
+                    "g1".into(),
+                    "0".into(),
+                    "MKSTREAM".into(),
+                ],
+                reapply_on_run_id_change: false,
+            }],
+        },
+        preload: PreloadSpec {
+            enabled: false,
+            target_node: "n1".into(),
+            db: 0,
+            key_prefix: "p:".into(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 32,
+            trigger_bgrewriteaof_min_bytes: None,
+            stop_on_oom: true,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces: Vec::new(),
+        value_generators: BTreeMap::new(),
+        command_templates: Vec::new(),
+        worker_pools: Vec::new(),
+        observer_pools: Vec::new(),
+        explicit_worker_ops: Some(vec![
+            // Worker 0: blocking consumer woken by Worker 1 across all 4 families, then paused SETs.
+            ExplicitWorkerScript {
+                worker_id: 0,
+                target_node: "n1".into(),
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                steps: vec![
+                    ExplicitOpStep::WaitUntilUs { t_us: 80_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec!["BLPOP".into(), "l:wake".into(), "1".into()],
+                        mutates_hint: true,
+                    },
+                    ExplicitOpStep::Single {
+                        argv: vec!["BZPOPMIN".into(), "z:wake".into(), "1".into()],
+                        mutates_hint: true,
+                    },
+                    ExplicitOpStep::Single {
+                        argv: vec![
+                            "BZMPOP".into(),
+                            "1".into(),
+                            "1".into(),
+                            "z:mpop".into(),
+                            "MIN".into(),
+                            "COUNT".into(),
+                            "1".into(),
+                        ],
+                        mutates_hint: true,
+                    },
+                    ExplicitOpStep::Single {
+                        argv: vec![
+                            "XREADGROUP".into(),
+                            "GROUP".into(),
+                            "g1".into(),
+                            "c1".into(),
+                            "COUNT".into(),
+                            "1".into(),
+                            "BLOCK".into(),
+                            "1000".into(),
+                            "STREAMS".into(),
+                            "st:wake".into(),
+                            ">".into(),
+                        ],
+                        mutates_hint: true,
+                    },
+                    // Issued inside CLIENT PAUSE WRITE window (fired at 600ms, UNPAUSE at +200ms).
+                    ExplicitOpStep::WaitUntilUs { t_us: 680_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec!["SET".into(), "k:pause_w".into(), "v_write".into()],
+                        mutates_hint: true,
+                    },
+                    // Issued inside CLIENT PAUSE ALL window (fired at 1050ms, 250ms natural expiry).
+                    ExplicitOpStep::WaitUntilUs { t_us: 1_120_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec!["SET".into(), "k:pause_a".into(), "v_all".into()],
+                        mutates_hint: true,
+                    },
+                ],
+            },
+            // Worker 1: producer waking Worker 0 + read during CLIENT PAUSE WRITE & ALL.
+            ExplicitWorkerScript {
+                worker_id: 1,
+                target_node: "n1".into(),
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                steps: vec![
+                    ExplicitOpStep::WaitUntilUs { t_us: 140_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec!["RPUSH".into(), "l:wake".into(), "item1".into()],
+                        mutates_hint: true,
+                    },
+                    ExplicitOpStep::WaitUntilUs { t_us: 220_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec!["ZADD".into(), "z:wake".into(), "1.5".into(), "m1".into()],
+                        mutates_hint: true,
+                    },
+                    ExplicitOpStep::WaitUntilUs { t_us: 300_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec!["ZADD".into(), "z:mpop".into(), "2.5".into(), "m2".into()],
+                        mutates_hint: true,
+                    },
+                    ExplicitOpStep::WaitUntilUs { t_us: 380_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec![
+                            "XADD".into(),
+                            "st:wake".into(),
+                            "*".into(),
+                            "f".into(),
+                            "v1".into(),
+                        ],
+                        mutates_hint: true,
+                    },
+                    // Read during CLIENT PAUSE WRITE (must NOT block!).
+                    ExplicitOpStep::WaitUntilUs { t_us: 680_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec!["GET".into(), "k:pause_w".into()],
+                        mutates_hint: false,
+                    },
+                    // Read during CLIENT PAUSE ALL (must wait until pause expires!).
+                    ExplicitOpStep::WaitUntilUs { t_us: 1_120_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec!["GET".into(), "k:pause_w".into()],
+                        mutates_hint: false,
+                    },
+                ],
+            },
+            // Worker 2: blocking timeout (Nil) checks + Lua EVAL attribution regression check.
+            ExplicitWorkerScript {
+                worker_id: 2,
+                target_node: "n1".into(),
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                steps: vec![
+                    ExplicitOpStep::WaitUntilUs { t_us: 80_000 },
+                    ExplicitOpStep::Single {
+                        argv: vec!["BLPOP".into(), "l:empty".into(), "0.12".into()],
+                        mutates_hint: true,
+                    },
+                    ExplicitOpStep::Single {
+                        argv: vec![
+                            "XREAD".into(),
+                            "BLOCK".into(),
+                            "120".into(),
+                            "STREAMS".into(),
+                            "st:empty".into(),
+                            "$".into(),
+                        ],
+                        mutates_hint: false,
+                    },
+                    ExplicitOpStep::Single {
+                        argv: vec![
+                            "EVAL".into(),
+                            "return redis.call('SET', KEYS[1], ARGV[1])".into(),
+                            "1".into(),
+                            "k:lua_attr".into(),
+                            "ok".into(),
+                        ],
+                        mutates_hint: true,
+                    },
+                ],
+            },
+        ]),
+    };
+
+    let sched1 = FaultSchedule {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 101,
+        scenario: "m4_blocking_pause_loopback".into(),
+        topology: TopologySpec {
+            mode: TopologyMode::Standalone,
+            switch_latency_us: 1000,
+            simdisk: SimDiskEndpointSpec {
+                ip: "127.0.0.1".into(),
+                data_port: 19001,
+                ctrl_port: 19002,
+            },
+            client_ip: "127.0.0.1".into(),
+            nodes: vec![ServerNodeSpec {
+                node_id: "n1".into(),
+                ip: "127.0.0.1".into(),
+                port,
+                cluster_bus_port: None,
+                bandwidth_mbps: 1000,
+                initial_role: InitialRole::Primary,
+                initial_primary_node: None,
+                initial_slots: None,
+                simdisk_enabled: false,
+                auto_restart_ms: Some(500),
+                valkey_config: BTreeMap::new(),
+            }],
+        },
+        quiesce: QuiesceEnvelope {
+            fault_start_ms: 500,
+            fault_stop_ms: 1700,
+            settle_ms: 150,
+            quiesce_lead_ms: 100,
+            liveness_bound_ms: 200,
+            liveness_sustain_ms: 100,
+            stop_time_ms: 2100,
+            no_quiesce: false,
+        },
+        expected_violations: Vec::new(),
+        sometimes_assertions: Vec::new(),
+        atoms: vec![
+            FaultAtom {
+                id: 1,
+                rng_seed: 11,
+                trigger: AtomTrigger::Time { at_ms: 600 },
+                window: AtomWindow {
+                    after_ms: 500,
+                    until_ms: 1500,
+                    delay_ms: 0,
+                },
+                action: FaultAction::ValkeyAdmin {
+                    target: FaultNodeRef::Node {
+                        node_id: "n1".into(),
+                    },
+                    settle_sensitive: false,
+                    bind_to_current_run_id: false,
+                    pipeline: vec![vec![
+                        "CLIENT".into(),
+                        "PAUSE".into(),
+                        "600".into(),
+                        "WRITE".into(),
+                    ]],
+                    undo_after_ms: Some(200),
+                    quiesce_undo: Some(vec![vec!["CLIENT".into(), "UNPAUSE".into()]]),
+                },
+            },
+            FaultAtom {
+                id: 2,
+                rng_seed: 22,
+                trigger: AtomTrigger::Time { at_ms: 1050 },
+                window: AtomWindow {
+                    after_ms: 500,
+                    until_ms: 1500,
+                    delay_ms: 0,
+                },
+                action: FaultAction::ValkeyAdmin {
+                    target: FaultNodeRef::Node {
+                        node_id: "n1".into(),
+                    },
+                    settle_sensitive: false,
+                    bind_to_current_run_id: false,
+                    pipeline: vec![vec![
+                        "CLIENT".into(),
+                        "PAUSE".into(),
+                        "250".into(),
+                        "ALL".into(),
+                    ]],
+                    undo_after_ms: None,
+                    quiesce_undo: Some(vec![vec!["CLIENT".into(), "UNPAUSE".into()]]),
+                },
+            },
+        ],
+    };
+
+    let wl1_path = pass1_dir.join("workload.json");
+    let sc1_path = pass1_dir.join("fault_schedule.json");
+    fs::write(&wl1_path, serde_json::to_string_pretty(&wl1).unwrap()).unwrap();
+    fs::write(&sc1_path, serde_json::to_string_pretty(&sched1).unwrap()).unwrap();
+
+    let status1 = Command::new(env!("CARGO_BIN_EXE_sim_client"))
+        .args([
+            "--workload",
+            wl1_path.to_str().unwrap(),
+            "--schedule",
+            sc1_path.to_str().unwrap(),
+            "--out-dir",
+            pass1_dir.to_str().unwrap(),
+            "--ctl-dir",
+            pass1_ctl.to_str().unwrap(),
+            "--simdisk-ctrl",
+            "none",
+        ])
+        .status()
+        .expect("run sim_client pass1");
+    assert!(status1.success(), "sim_client pass1 failed: {status1}");
+
+    let hist1: Vec<ClientHistoryRecord> = read_jsonl(&pass1_dir.join("client_history.jsonl"));
+    let dir1: Vec<DirectorTraceRecord> = read_jsonl(&pass1_dir.join("director_trace.jsonl"));
+    let node_trace: Vec<NodeTraceRecord> = read_jsonl(&trace_path);
+
+    // Index all client mutations in node_trace.jsonl by (conn_id, wire_seq).
+    let mut traced_by_key: BTreeMap<(String, u64), Vec<Vec<ByteStr>>> = BTreeMap::new();
+    for rec in &node_trace {
+        if let NodeTracePayload::Mutate(m) = &rec.payload {
+            if m.cause == MutateCause::Client {
+                if let (Some(cid), Some(wseq)) = (&m.conn_id, m.wire_seq) {
+                    traced_by_key
+                        .entry((cid.clone(), wseq))
+                        .or_default()
+                        .push(m.argv.clone());
+                }
+            }
+        }
+    }
+
+    // Verify all 4 blocking wakeups succeeded AND matched exact (conn_id, wire_seq) in node_trace!
+    let w0_ops: Vec<&ClientHistoryRecord> = hist1.iter().filter(|r| r.worker_id == 0).collect();
+    assert_eq!(w0_ops.len(), 6, "expected 6 worker-0 ops: {w0_ops:?}");
+    for op in &w0_ops {
+        assert_eq!(op.outcome, ClientOutcome::Ok, "op failed: {op:?}");
+        let wseq = op.wire_seq.expect("wire_seq");
+        let matched = traced_by_key
+            .get(&(op.conn_id.clone(), wseq))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing node_trace match for {} ({}, wire_seq={wseq}); traced keys={:?}",
+                    op.cmd.to_lossy_string(),
+                    op.conn_id,
+                    traced_by_key.keys().collect::<Vec<_>>()
+                )
+            });
+        assert!(!matched.is_empty());
+    }
+    // Check specific replies for BLPOP, BZPOPMIN, BZMPOP, XREADGROUP BLOCK.
+    assert_eq!(
+        w0_ops[0].reply,
+        Some(RespValue::Array {
+            elements: vec![
+                RespValue::Bulk {
+                    val: ByteStr::from("l:wake")
+                },
+                RespValue::Bulk {
+                    val: ByteStr::from("item1")
+                },
+            ]
+        })
+    );
+    assert_eq!(
+        w0_ops[1].reply,
+        Some(RespValue::Array {
+            elements: vec![
+                RespValue::Bulk {
+                    val: ByteStr::from("z:wake")
+                },
+                RespValue::Bulk {
+                    val: ByteStr::from("m1")
+                },
+                RespValue::Bulk {
+                    val: ByteStr::from("1.5")
+                },
+            ]
+        })
+    );
+    assert!(matches!(
+        &w0_ops[2].reply,
+        Some(RespValue::Array { elements }) if elements.len() == 2
+    ));
+    assert!(matches!(
+        &w0_ops[3].reply,
+        Some(RespValue::Array { elements }) if elements.len() == 1
+    ));
+
+    // Verify timeouts (Worker 2 ops 0..2) returned Nil with zero traced mutations and elapsed >= 90ms,
+    // and op 2 (Lua EVAL calling SET) preserved outer client (conn_id, wire_seq) attribution.
+    let w2_ops: Vec<&ClientHistoryRecord> = hist1.iter().filter(|r| r.worker_id == 2).collect();
+    assert_eq!(w2_ops.len(), 3, "expected 3 worker-2 ops: {w2_ops:?}");
+    for op in &w2_ops[..2] {
+        assert_eq!(op.outcome, ClientOutcome::Ok);
+        assert_eq!(op.reply, Some(RespValue::Nil));
+        let elapsed_us = op.complete_us.unwrap().saturating_sub(op.invoke_us);
+        assert!(
+            elapsed_us >= 90_000,
+            "{} returned Nil prematurely after {elapsed_us}us",
+            op.cmd.to_lossy_string()
+        );
+        let key = (op.conn_id.clone(), op.wire_seq.unwrap());
+        assert!(
+            !traced_by_key.contains_key(&key),
+            "timed-out blocking op must not emit node_trace mutations: {key:?}"
+        );
+    }
+    let lua_op = w2_ops[2];
+    assert_eq!(lua_op.outcome, ClientOutcome::Ok);
+    let lua_key = (lua_op.conn_id.clone(), lua_op.wire_seq.unwrap());
+    let lua_traced = traced_by_key
+        .get(&lua_key)
+        .unwrap_or_else(|| panic!("missing node_trace match for Lua EVAL {lua_key:?}"));
+    assert!(
+        lua_traced.iter().any(|argv| {
+            argv.first()
+                .is_some_and(|c| c.to_lossy_string().eq_ignore_ascii_case("SET"))
+        }),
+        "expected Lua EVAL SET mutation attributed to {lua_key:?}, got {lua_traced:?}"
+    );
+
+    // Verify director fired both CLIENT PAUSE atoms + UNPAUSE, and paused writes/reads respected them.
+    let fired_atoms: BTreeSet<u32> = dir1
+        .iter()
+        .filter(|r| r.event == DirectorEventKind::AtomFired)
+        .filter_map(|r| r.atom_id)
+        .collect();
+    assert!(fired_atoms.contains(&1) && fired_atoms.contains(&2));
+    assert!(
+        dir1.iter()
+            .any(|r| r.event == DirectorEventKind::AtomEnded && r.atom_id == Some(1)),
+        "expected AtomEnded (CLIENT UNPAUSE) for atom 1: {dir1:?}"
+    );
+    let w1_gets: Vec<&ClientHistoryRecord> = hist1
+        .iter()
+        .filter(|r| r.worker_id == 1 && r.cmd == "GET")
+        .collect();
+    assert_eq!(w1_gets.len(), 2);
+    // GET during CLIENT PAUSE WRITE completes before SET k:pause_w (which waited for UNPAUSE).
+    assert!(
+        w1_gets[0].complete_us.unwrap() < w0_ops[4].complete_us.unwrap(),
+        "GET during CLIENT PAUSE WRITE should complete before paused SET"
+    );
+    // GET during CLIENT PAUSE ALL completes only after pause expires (>= 1250ms).
+    assert!(
+        w1_gets[1].complete_us.unwrap() >= 1_250_000,
+        "GET during CLIENT PAUSE ALL completed too early: {:?}",
+        w1_gets[1]
+    );
+
+    // Pass 2: abrupt disconnect while blocked on BLPOP (verifying pool_blockers op_timeout_ms +
+    // dead-blocked-client cleanup so subsequent RPUSH is NOT popped into closed socket).
+    let pass2_dir = tmp.path().join("pass2");
+    let pass2_ctl = tmp.path().join("ctl2");
+    fs::create_dir_all(&pass2_dir).unwrap();
+    let wl2 = WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 202,
+        suite: "m4_abrupt_disconnect_blocked".into(),
+        timing: WorkloadTiming {
+            start_ms: 20,
+            fault_start_ms: 100,
+            fault_stop_ms: 350,
+            stop_time_ms: 450,
+            drain_lead_ms: 50,
+            op_timeout_ms: 1000,
+            no_quiesce: true,
+        },
+        nodes: vec![ClientNodeEndpoint {
+            node_id: "n1".into(),
+            ip: "127.0.0.1".into(),
+            port,
+            role_hint: NodeRoleHint::Primary,
+        }],
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 1500,
+            wait_repl_connected: false,
+            wait_cluster_ok: false,
+            init_commands: Vec::new(),
+        },
+        preload: PreloadSpec {
+            enabled: false,
+            target_node: "n1".into(),
+            db: 0,
+            key_prefix: "p:".into(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 32,
+            trigger_bgrewriteaof_min_bytes: None,
+            stop_on_oom: true,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces: vec![KeyspaceSpec {
+            id: "ks_disc".into(),
+            data_type: KeyDataType::List,
+            prefix: "ldisc:".into(),
+            count: 1,
+            hot_key_bias_pct: 0,
+            slot_spec: KeySlotSpec::Untagged,
+        }],
+        value_generators: BTreeMap::new(),
+        command_templates: vec![CommandTemplate {
+            id: "blpop_disc".into(),
+            mode: TemplateMode::Single,
+            mutates_state_hint: true,
+            pipeline_eligible: false,
+            argv: vec![
+                ArgExpr::Lit {
+                    val: "BLPOP".into(),
+                },
+                ArgExpr::Key {
+                    keyspace: "ks_disc".into(),
+                    bind: None,
+                    same_slot_as: None,
+                    distinct_from: None,
+                },
+                ArgExpr::Lit { val: "2".into() },
+            ],
+            watch_keys: Vec::new(),
+            sub_commands: Vec::new(),
+        }],
+        worker_pools: vec![WorkerPoolSpec {
+            pool_id: "pool_blockers".into(),
+            count: 1,
+            target: WorkerTargetPolicy::FixedNode {
+                node_id: "n1".into(),
+            },
+            protocol: RespProtocolVersion::Resp2,
+            tracking: ClientTrackingMode::Off,
+            dbs: vec![0],
+            db_switch_prob_pct: 0,
+            pacing_us: RangeU64 {
+                min: 20_000,
+                max: 20_000,
+            },
+            pipeline: PipelineSpec {
+                prob_pct: 0,
+                min_depth: 2,
+                max_depth: 2,
+            },
+            abrupt_disconnect: AbruptDisconnectSpec {
+                prob_pct: 100,
+                mechanism: DisconnectMechanism::CloseFin,
+                delay_after_send_us: RangeU64 {
+                    min: 30_000,
+                    max: 50_000,
+                },
+            },
+            op_timeout_ms: Some(4000),
+            weights: vec![TemplateWeight {
+                template_id: "blpop_disc".into(),
+                weight: 10,
+            }],
+        }],
+        observer_pools: Vec::new(),
+        explicit_worker_ops: None,
+    };
+    let wl2_path = pass2_dir.join("workload.json");
+    fs::write(&wl2_path, serde_json::to_string_pretty(&wl2).unwrap()).unwrap();
+    let status2 = Command::new(env!("CARGO_BIN_EXE_sim_client"))
+        .args([
+            "--workload",
+            wl2_path.to_str().unwrap(),
+            "--out-dir",
+            pass2_dir.to_str().unwrap(),
+            "--ctl-dir",
+            pass2_ctl.to_str().unwrap(),
+            "--simdisk-ctrl",
+            "none",
+        ])
+        .status()
+        .expect("run sim_client pass2");
+    assert!(status2.success(), "sim_client pass2 failed: {status2}");
+
+    let hist2: Vec<ClientHistoryRecord> = read_jsonl(&pass2_dir.join("client_history.jsonl"));
+    let abrupt_cnt = hist2
+        .iter()
+        .filter(|r| {
+            r.cmd == "BLPOP"
+                && r.outcome == ClientOutcome::Unknown
+                && r.error.as_deref() == Some("abrupt_disconnect_fin")
+        })
+        .count();
+    assert!(
+        abrupt_cnt >= 1,
+        "expected >= 1 abrupt_disconnect_fin while blocked: {hist2:?}"
+    );
+
+    // Push to ldisc:0 after the abrupt disconnect and verify Valkey did NOT pop into dead client!
+    let mut check_conn = TcpStream::connect(("127.0.0.1", port)).expect("connect check");
+    let _ = check_conn.set_read_timeout(Some(Duration::from_secs(1)));
+    assert_eq!(
+        send_raw_resp(&mut check_conn, &["RPUSH", "ldisc:0", "survivor"]),
+        RespValue::Int { val: 1 }
+    );
+    assert_eq!(
+        send_raw_resp(&mut check_conn, &["LLEN", "ldisc:0"]),
+        RespValue::Int { val: 1 }
     );
 }

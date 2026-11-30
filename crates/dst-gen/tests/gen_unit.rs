@@ -41,11 +41,13 @@ fn identical_seed_produces_byte_identical_json() {
         "engine_stress",
         "hash_expiry",
         "scripting_functions",
+        "blocking_and_pause",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
         "replication_hash_expiry",
         "replication_scripting_functions",
+        "replication_blocking_and_pause",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -437,11 +439,13 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "engine_stress",
         "hash_expiry",
         "scripting_functions",
+        "blocking_and_pause",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
         "replication_hash_expiry",
         "replication_scripting_functions",
+        "replication_blocking_and_pause",
     ] {
         assert!(
             loaded_profiles.contains(required),
@@ -3023,6 +3027,381 @@ fn m3_scripting_functions_and_replication_profiles_catalog_and_matrix() {
         report_repl.uncovered_pairs,
         Vec::<String>::new(),
         "replication_scripting_functions uncovered pairs: {:?}",
+        report_repl.uncovered_pairs
+    );
+}
+
+#[test]
+fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
+    use dst_schema::{EndpointSelector, FaultNodeRef, InitialRole};
+
+    // 1. Profile JSON parity with builtin_profile().
+    let standalone_prof =
+        load_profile_from_file(&suites_root().join("profiles/blocking_and_pause.json"))
+            .expect("load blocking_and_pause.json");
+    assert_eq!(
+        standalone_prof,
+        builtin_profile("blocking_and_pause").unwrap()
+    );
+    assert!(standalone_prof.blocking_and_pause);
+
+    let repl_prof =
+        load_profile_from_file(&suites_root().join("profiles/replication_blocking_and_pause.json"))
+            .expect("load replication_blocking_and_pause.json");
+    assert_eq!(
+        repl_prof,
+        builtin_profile("replication_blocking_and_pause").unwrap()
+    );
+    assert!(repl_prof.blocking_and_pause);
+    assert!(repl_prof.enable_wait_commands);
+
+    let all_8_blocking_cmds: BTreeSet<&str> = [
+        "BLPOP",
+        "BRPOP",
+        "BLMOVE",
+        "BZPOPMIN",
+        "BZPOPMAX",
+        "BZMPOP",
+        "XREAD",
+        "XREADGROUP",
+    ]
+    .into_iter()
+    .collect();
+
+    // 2. Structural checks across standalone and replication profiles.
+    for prof_name in ["blocking_and_pause", "replication_blocking_and_pause"] {
+        let prof = builtin_profile(prof_name).unwrap();
+        let is_repl = prof_name == "replication_blocking_and_pause";
+        let run = generate_run(&GenOptions {
+            seed: 42,
+            profile: prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+        assert!(run.coverage.blocking_and_pause);
+
+        // Keyspaces: String, List, ZSet, Stream must all be active.
+        for ks_id in ["ks_str", "ks_list", "ks_zset", "ks_stream"] {
+            assert!(
+                run.workload.keyspaces.iter().any(|k| k.id == ks_id),
+                "{prof_name} missing keyspace `{ks_id}`"
+            );
+        }
+        let stream_ks = run
+            .workload
+            .keyspaces
+            .iter()
+            .find(|k| k.id == "ks_stream")
+            .unwrap();
+
+        // Bootstrap init_commands: XGROUP CREATE st:{i} g1 0 MKSTREAM for all stream keys BEFORE SAVE.
+        let init = &run.workload.bootstrap.init_commands;
+        let save_pos = init
+            .iter()
+            .position(|ic| ic.argv == ["SAVE"] && !ic.reapply_on_run_id_change)
+            .expect("bootstrap SAVE");
+        for idx in 0..stream_ks.count {
+            let expected = [
+                "XGROUP".to_owned(),
+                "CREATE".to_owned(),
+                format!("st:{idx}"),
+                "g1".to_owned(),
+                "0".to_owned(),
+                "MKSTREAM".to_owned(),
+            ];
+            let pos = init
+                .iter()
+                .position(|ic| {
+                    ic.argv == expected
+                        && ic.target
+                            == EndpointSelector::Node {
+                                node_id: "n1".to_owned(),
+                            }
+                        && !ic.reapply_on_run_id_change
+                })
+                .unwrap_or_else(|| {
+                    panic!("{prof_name} missing bootstrap XGROUP CREATE for st:{idx}")
+                });
+            assert!(pos < save_pos);
+        }
+        if is_repl {
+            let wait_pos = init
+                .iter()
+                .position(|ic| ic.argv.first().is_some_and(|s| s == "WAIT"))
+                .expect("replication bootstrap WAIT");
+            assert!(wait_pos < save_pos);
+        }
+
+        // Templates: all 8 blocking commands present, all pipeline_eligible == false, valid BZMPOP.
+        let mut seen_blocking: BTreeSet<String> = BTreeSet::new();
+        let mut tpl_cmd_by_id: BTreeMap<String, String> = BTreeMap::new();
+        for tpl in &run.workload.command_templates {
+            let Some(ArgExpr::Lit { val: cmd }) = tpl.argv.first() else {
+                continue;
+            };
+            tpl_cmd_by_id.insert(tpl.id.clone(), cmd.clone());
+            if !all_8_blocking_cmds.contains(cmd.as_str()) {
+                continue;
+            }
+            let is_blocking_tpl = cmd != "XREADGROUP"
+                || tpl
+                    .argv
+                    .iter()
+                    .any(|a| matches!(a, ArgExpr::Lit { val } if val == "BLOCK"));
+            if !is_blocking_tpl {
+                continue;
+            }
+            seen_blocking.insert(cmd.clone());
+            assert!(
+                !tpl.pipeline_eligible,
+                "{prof_name} blocking template `{}` must have pipeline_eligible=false",
+                tpl.id
+            );
+            if cmd == "BZMPOP" {
+                let numkeys: usize = match tpl.argv.get(2) {
+                    Some(ArgExpr::Lit { val }) => val.parse().expect("BZMPOP numkeys"),
+                    other => panic!("unexpected BZMPOP numkeys: {other:?}"),
+                };
+                assert_eq!(tpl.argv.len(), 3 + numkeys + 3);
+                assert!(matches!(
+                    tpl.argv.get(3 + numkeys + 1),
+                    Some(ArgExpr::Lit { val }) if val == "COUNT"
+                ));
+            }
+        }
+        let seen_refs: BTreeSet<&str> = seen_blocking.iter().map(String::as_str).collect();
+        assert_eq!(
+            seen_refs, all_8_blocking_cmds,
+            "{prof_name} must emit all 8 blocking commands"
+        );
+
+        // Dedicated `pool_blockers` pool checks + reader-pool isolation.
+        let blockers = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_blockers")
+            .expect("pool_blockers must exist");
+        assert!((2..=4).contains(&blockers.count));
+        assert_eq!(blockers.pipeline.prob_pct, 0);
+        assert_eq!(blockers.op_timeout_ms, Some(4000));
+        assert!(blockers.abrupt_disconnect.prob_pct >= 10);
+        assert_eq!(blockers.abrupt_disconnect.delay_after_send_us.min, 20_000);
+        assert_eq!(blockers.abrupt_disconnect.delay_after_send_us.max, 150_000);
+        let blocker_cmds: BTreeSet<&str> = blockers
+            .weights
+            .iter()
+            .filter_map(|tw| tpl_cmd_by_id.get(&tw.template_id).map(String::as_str))
+            .collect();
+        assert_eq!(blocker_cmds, all_8_blocking_cmds);
+
+        for pool in &run.workload.worker_pools {
+            if pool.pool_id == "pool_readers" || pool.pool_id == "pool_replica_readers" {
+                for tw in &pool.weights {
+                    if let Some(cmd) = tpl_cmd_by_id.get(&tw.template_id) {
+                        assert!(
+                            !all_8_blocking_cmds.contains(cmd.as_str()),
+                            "{prof_name} reader pool `{}` must not issue blocking command {cmd}",
+                            pool.pool_id
+                        );
+                    }
+                }
+            }
+        }
+
+        // Tight duration_ms_override must still generate a schema-valid schedule.
+        let tight = generate_run(&GenOptions {
+            seed: 42,
+            profile: prof,
+            io_threads_override: None,
+            duration_ms_override: Some(6000),
+        })
+        .expect("tight 6000ms duration_ms_override");
+        validate_pair(&tight.workload, &tight.schedule).expect("validate tight 6000ms pair");
+    }
+
+    // 3. Untouched baseline profiles must remain free of blocking_and_pause features.
+    for untouched in ["smoke", "persistence_single"] {
+        let run = generate_run(&GenOptions {
+            seed: 7,
+            profile: builtin_profile(untouched).unwrap(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        assert!(!run.coverage.blocking_and_pause);
+        assert!(!run
+            .workload
+            .worker_pools
+            .iter()
+            .any(|p| p.pool_id == "pool_blockers"));
+        for tpl in &run.workload.command_templates {
+            if let Some(ArgExpr::Lit { val }) = tpl.argv.first() {
+                let is_blocking_tpl = all_8_blocking_cmds.contains(val.as_str())
+                    && (val != "XREADGROUP"
+                        || tpl
+                            .argv
+                            .iter()
+                            .any(|a| matches!(a, ArgExpr::Lit { val: a } if a == "BLOCK")));
+                assert!(
+                    !is_blocking_tpl,
+                    "{untouched} should not emit blocking template `{}` ({val})",
+                    tpl.id
+                );
+            }
+        }
+    }
+
+    // 4. Sweep standalone blocking_and_pause across 250 seeds + pairwise matrix.
+    let mut saw_pause_write = false;
+    let mut saw_pause_all = false;
+    let mut saw_explicit_unpause = false;
+    let mut saw_natural_expiry = false;
+    let mut saw_two_pauses = false;
+    let mut saw_clock_jump = false;
+    let mut saw_clock_skew = false;
+    for seed in 1u64..=250 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: standalone_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("blocking_and_pause seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair blocking_and_pause");
+
+        let mut pause_windows: Vec<(u64, u64)> = Vec::new();
+        for atom in &run.schedule.atoms {
+            if let FaultAction::ValkeyAdmin {
+                pipeline,
+                undo_after_ms,
+                quiesce_undo,
+                ..
+            } = &atom.action
+            {
+                if pipeline
+                    .first()
+                    .is_some_and(|c| c.len() == 4 && c[0] == "CLIENT" && c[1] == "PAUSE")
+                {
+                    let pause_ms: u64 = pipeline[0][2].parse().expect("pause ms");
+                    assert!((300..=800).contains(&pause_ms));
+                    assert_eq!(
+                        quiesce_undo.as_deref(),
+                        Some(&[vec!["CLIENT".to_owned(), "UNPAUSE".to_owned()]][..])
+                    );
+                    assert!(
+                        atom.window.until_ms + pause_ms < run.schedule.quiesce.fault_stop_ms,
+                        "CLIENT PAUSE must end strictly before fault_stop_ms (seed={seed})"
+                    );
+                    if pipeline[0][3] == "WRITE" {
+                        saw_pause_write = true;
+                    } else if pipeline[0][3] == "ALL" {
+                        saw_pause_all = true;
+                    } else {
+                        panic!("unexpected CLIENT PAUSE mode {}", pipeline[0][3]);
+                    }
+                    if undo_after_ms.is_some() {
+                        saw_explicit_unpause = true;
+                    } else {
+                        saw_natural_expiry = true;
+                    }
+                    pause_windows.push((atom.window.after_ms, atom.window.until_ms + pause_ms));
+                }
+            }
+        }
+        assert!(
+            !pause_windows.is_empty(),
+            "blocking_and_pause seed={seed} missing CLIENT PAUSE atom"
+        );
+        if pause_windows.len() >= 2 {
+            saw_two_pauses = true;
+            assert!(
+                pause_windows[0].1 < pause_windows[1].0,
+                "overlapping CLIENT PAUSE windows on seed={seed}: {pause_windows:?}"
+            );
+        }
+        if run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::ClockJump)
+        {
+            saw_clock_jump = true;
+        }
+        if run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::ClockSkew)
+        {
+            saw_clock_skew = true;
+        }
+    }
+    assert!(saw_pause_write && saw_pause_all);
+    assert!(saw_explicit_unpause && saw_natural_expiry && saw_two_pauses);
+    assert!(saw_clock_jump && saw_clock_skew);
+
+    let report_standalone =
+        compute_pairwise_matrix(&standalone_prof, &(1..=250).collect::<Vec<_>>())
+            .expect("blocking_and_pause pairwise matrix");
+    assert_eq!(
+        report_standalone.uncovered_pairs,
+        Vec::<String>::new(),
+        "blocking_and_pause uncovered pairs: {:?}",
+        report_standalone.uncovered_pairs
+    );
+
+    // 5. Sweep replication_blocking_and_pause across 300 seeds + pairwise matrix.
+    let mut saw_2node = false;
+    let mut saw_3node_star = false;
+    let mut saw_3node_chained = false;
+    let mut saw_role_promotion = false;
+    for seed in 1u64..=300 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_blocking_and_pause seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule)
+            .expect("validate_pair replication_blocking_and_pause");
+        assert!(run.schedule.atoms.iter().any(|a| {
+            matches!(
+                &a.action,
+                FaultAction::ValkeyAdmin {
+                    target: FaultNodeRef::CurrentRole {
+                        role: InitialRole::Primary
+                    },
+                    pipeline,
+                    ..
+                } if pipeline
+                    .first()
+                    .is_some_and(|c| c.len() == 4 && c[0] == "CLIENT" && c[1] == "PAUSE")
+            )
+        }));
+        if run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::RolePromotion)
+        {
+            saw_role_promotion = true;
+        }
+        match run.schedule.topology.nodes.len() {
+            2 => saw_2node = true,
+            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 => saw_3node_star = true,
+            other => panic!("unexpected node count {other}"),
+        }
+    }
+    assert!(saw_2node && saw_3node_star && saw_3node_chained && saw_role_promotion);
+
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+        .expect("replication_blocking_and_pause pairwise matrix");
+    assert_eq!(
+        report_repl.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_blocking_and_pause uncovered pairs: {:?}",
         report_repl.uncovered_pairs
     );
 }

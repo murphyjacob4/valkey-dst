@@ -636,6 +636,17 @@ fn check_monitor_frame(
             maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, failed_op, None);
             return;
         }
+        if is_blocking_monitor_cmd(&cmd_upper, &argv[1..])
+            && sub_slot.is_none()
+            && is_blocking_post_monitor_error(failed_op)
+        {
+            // Valkey feeds `MONITOR` on the initial blocking invocation (`server.c:4386`) before
+            // `blockForKeys()`. If the node subsequently demotes, redirects, or rejects on wakeup
+            // (`-UNBLOCKED`, `-REDIRECT`, `-MOVED`, `-OOM`, `-NOREPLICAS`, `-READONLY`, etc.),
+            // `sim-client` records `ClientOutcome::Failed` with zero mutation EU.
+            used_op_slots.insert((op_idx, sub_slot));
+            return;
+        }
         used_op_slots.insert((op_idx, sub_slot));
         out.emit(Violation {
             invariant: "NoLostVisibility",
@@ -721,6 +732,59 @@ fn is_script_monitor_cmd(cmd_upper: &str) -> bool {
         cmd_upper,
         "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
     )
+}
+
+fn is_blocking_monitor_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
+    match cmd_upper {
+        "BLPOP" | "BRPOP" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" => true,
+        "XREAD" | "XREADGROUP" => {
+            for arg in args {
+                if let Some(tok) = arg.as_str() {
+                    if tok.eq_ignore_ascii_case("STREAMS") {
+                        return false;
+                    }
+                    if tok.eq_ignore_ascii_case("BLOCK") {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_blocking_post_monitor_error(op: &ClientHistoryRecord) -> bool {
+    let code_ok = |c: &str| {
+        matches!(
+            c,
+            "UNBLOCKED"
+                | "REDIRECT"
+                | "MOVED"
+                | "ASK"
+                | "TRYAGAIN"
+                | "CLUSTERDOWN"
+                | "READONLY"
+                | "MISCONF"
+                | "NOREPLICAS"
+                | "OOM"
+                | "MASTERDOWN"
+                | "LOADING"
+        )
+    };
+    if let Some(RespValue::Error { code, .. }) = &op.reply {
+        if code_ok(&code.to_ascii_uppercase()) {
+            return true;
+        }
+    }
+    if let Some(err) = &op.error {
+        if let Some(rest) = err.strip_prefix("preexec:") {
+            if code_ok(&rest.to_ascii_uppercase()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_script_preexec_monitor_error(op: &ClientHistoryRecord) -> bool {
@@ -931,42 +995,70 @@ fn find_matching_executed_client_op<'a>(
     let active_boot = timeline
         .and_then(|tl| active_boot_at(tl, recv_us))
         .map(|(bid, _)| bid);
-    for &(op_idx, op) in node_ops {
+    const MAX_MONITOR_PRE_MUTATE_LEAD_US: u64 = 5_000;
+    let is_blocking = is_blocking_monitor_cmd(cmd_upper, &argv[1..]);
+
+    // Helper returning the eligible `ExecutionUnitId` for `op`, enforcing boot and time bounds.
+    let eligible_eu = |op: &ClientHistoryRecord| -> Option<ExecutionUnitId> {
         if op.outcome == ClientOutcome::Failed || op.invoke_us > recv_us || op.db != db {
-            continue;
+            return None;
         }
-        let Some(eu_id) = ctx
+        let eu_id = ctx
             .matched_eu_for_attempt(op.op_id, op.attempt)
-            .or_else(|| ctx.matched_eu(op.op_id))
-        else {
-            continue;
-        };
+            .or_else(|| ctx.matched_eu(op.op_id))?;
         if active_boot.is_some_and(|b| eu_id.boot_id != b) {
-            continue;
+            return None;
         }
         // Valkey feeds MONITOR (`src/server.c:call()`) *before* executing `c->cmd->proc(c)`,
         // while `DST_TRACE_MUTATE()` runs *after* inside `propagateNow()`. Under Shadow's
-        // simulated syscall latency, the MONITOR frame can arrive at `obs_monitor` slightly
-        // before `eu.t_us`, strictly within `[op.invoke_us, op.complete_us]`.
-        const MAX_MONITOR_PRE_MUTATE_LEAD_US: u64 = 5_000;
+        // simulated syscall latency, a normal MONITOR frame can arrive slightly before `eu.t_us`
+        // (<= 5ms). For blocking commands (`BLPOP`, `BZPOP*`, `BZMPOP`, `BLMOVE`, `XREAD* BLOCK`),
+        // Valkey feeds MONITOR ONCE on initial block (`!reprocessing_command`, `server.c:4386`)
+        // and does NOT re-feed MONITOR on wakeup (`unblockClientOnKey`), so `eu.t_us` legitimately
+        // occurs up to the block duration later, strictly within `[op.invoke_us, op.complete_us]`.
         if timeline.and_then(|tl| tl.unit(&eu_id)).is_some_and(|eu| {
-            eu.t_us > recv_us.saturating_add(MAX_MONITOR_PRE_MUTATE_LEAD_US)
+            (!is_blocking && eu.t_us > recv_us.saturating_add(MAX_MONITOR_PRE_MUTATE_LEAD_US))
+                || eu.t_us < op.invoke_us
                 || op.complete_us.is_some_and(|c| eu.t_us > c)
         }) {
-            continue;
+            return None;
         }
+        Some(eu_id)
+    };
+
+    // Pass 1: Prefer an exact `(cmd, args)` client op match across all `node_ops` before trying
+    // rewritten propagated-EU fallbacks, so an earlier op cannot steal a later op's MONITOR frame.
+    for &(op_idx, op) in node_ops {
+        let Some(eu_id) = eligible_eu(op) else {
+            continue;
+        };
         if let Some(sub_slot) = match_client_op_slot(op, argv, cmd_upper, op_idx, used_op_slots) {
             return Some((op_idx, sub_slot, op, eu_id));
         }
-        // Also allow matching a single command against its rewritten propagated argv (e.g. PEXPIRE -> PEXPIREAT).
-        if !op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI")
-            && !used_op_slots.contains(&(op_idx, None))
-            && timeline.and_then(|tl| tl.unit(&eu_id)).is_some_and(|eu| {
-                eu.records
-                    .iter()
-                    .any(|r| r.db == db && argv_eq(&r.argv, argv))
-            })
+    }
+
+    // Pass 2: Allow matching a non-blocking single command against its rewritten propagated argv
+    // (e.g. `PEXPIRE` -> `PEXPIREAT`). Blocking commands are excluded because Valkey always feeds
+    // `c->original_argv` (the blocking command itself, `src/server.c:4387`) to `MONITOR`, never
+    // the wakeup-rewritten `LPOP`/`RPOP`/`LMOVE`/`ZPOPMIN`/`ZPOPMAX` EU argv.
+    for &(op_idx, op) in node_ops {
+        if op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI")
+            || used_op_slots.contains(&(op_idx, None))
         {
+            continue;
+        }
+        let op_cmd_upper = op.cmd.to_lossy_string().to_ascii_uppercase();
+        if is_blocking_monitor_cmd(&op_cmd_upper, &op.args) {
+            continue;
+        }
+        let Some(eu_id) = eligible_eu(op) else {
+            continue;
+        };
+        if timeline.and_then(|tl| tl.unit(&eu_id)).is_some_and(|eu| {
+            eu.records
+                .iter()
+                .any(|r| r.db == db && argv_eq(&r.argv, argv))
+        }) {
             return Some((op_idx, None, op, eu_id));
         }
     }
@@ -1133,9 +1225,22 @@ fn check_monitor_eu_survived(
     eu: &ExecutionUnit,
     out: &mut ViolationSink,
 ) {
-    let must_survive =
-        (eu.appendonly_on && eu.appendfsync_mode == "always" && !is_aof_wait_rewrite_eu(eu))
-            || eu.durable_us.is_some_and(|d| d <= se.recv_us);
+    // For a blocking command whose `MONITOR` frame was flushed on the initial block tick strictly
+    // before the command woke up and mutated (`se.recv_us < eu.t_us`), `MONITOR` never witnessed
+    // `eu` pass through a post-mutation `beforeSleep() -> flushAppendOnlyFile()` `fdatasync`.
+    // Only require crash survival if `eu` had already become durable by `se.recv_us` (while
+    // immediate non-blocked executions with `se.recv_us >= eu.t_us` retain full `appendfsync always`
+    // enforcement, and `AckedDurable` continues to check every `Ok` client reply).
+    let is_pre_wakeup_blocking_monitor = se.recv_us < eu.t_us
+        && argv
+            .first()
+            .map(|c| c.to_lossy_string().to_ascii_uppercase())
+            .is_some_and(|cmd_upper| is_blocking_monitor_cmd(&cmd_upper, &argv[1..]));
+    let must_survive = (!is_pre_wakeup_blocking_monitor
+        && eu.appendonly_on
+        && eu.appendfsync_mode == "always"
+        && !is_aof_wait_rewrite_eu(eu))
+        || eu.durable_us.is_some_and(|d| d <= se.recv_us);
     if !must_survive {
         return;
     }
@@ -1803,7 +1908,8 @@ fn is_plausible_unknown_noop_write(
                 val: ByteStr::from("OK"),
             }],
             "RENAMENX" => vec![RespValue::Int { val: 0 }],
-            "SET" | "GETDEL" | "GETEX" | "LPOP" | "RPOP" | "LMOVE" | "RPOPLPUSH" | "SPOP" => {
+            "SET" | "GETDEL" | "GETEX" | "LPOP" | "RPOP" | "BLPOP" | "BRPOP" | "LMOVE"
+            | "BLMOVE" | "RPOPLPUSH" | "SPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" => {
                 vec![RespValue::Nil]
             }
             "LTRIM" | "FLUSHDB" | "FLUSHALL" | "SWAPDB" => {

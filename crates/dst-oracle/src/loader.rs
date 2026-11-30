@@ -1038,6 +1038,7 @@ mod tests {
                     mechanism: DisconnectMechanism::CloseFin,
                     delay_after_send_us: RangeU64 { min: 0, max: 0 },
                 },
+                op_timeout_ms: None,
                 weights: vec![TemplateWeight {
                     template_id: "set_k".into(),
                     weight: 1,

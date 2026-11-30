@@ -115,6 +115,7 @@ fn base_workload() -> WorkloadSpec {
                 mechanism: DisconnectMechanism::CloseFin,
                 delay_after_send_us: RangeU64 { min: 0, max: 0 },
             },
+            op_timeout_ms: None,
             weights: vec![TemplateWeight {
                 template_id: "set_k".into(),
                 weight: 10,
@@ -971,6 +972,25 @@ fn rejects_invalid_valkey_admin_and_client_directives() {
         },
     };
     assert_schedule_err(&s, ValidationErrorKind::InvalidFaultAction);
+}
+
+#[test]
+fn worker_pool_op_timeout_ms_validation_and_serde() {
+    let mut w = base_workload();
+    w.worker_pools[0].op_timeout_ms = Some(4000);
+    validate_workload(&w).expect("positive op_timeout_ms must validate");
+    let json = serde_json::to_string(&w).expect("serialize");
+    assert!(json.contains("\"op_timeout_ms\":4000"));
+    let roundtrip: WorkloadSpec = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(roundtrip, w);
+
+    w.worker_pools[0].op_timeout_ms = None;
+    let json_none =
+        serde_json::to_string(&w.worker_pools[0]).expect("serialize pool without op_timeout_ms");
+    assert!(!json_none.contains("op_timeout_ms"));
+
+    w.worker_pools[0].op_timeout_ms = Some(0);
+    assert_workload_err(&w, ValidationErrorKind::InvalidWorkerPoolConfig);
 }
 
 proptest! {

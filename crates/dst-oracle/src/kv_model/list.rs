@@ -5,11 +5,13 @@
 #![forbid(unsafe_code)]
 
 //! List command family model (`LPUSH`/`RPUSH`, `LPUSHX`/`RPUSHX`, `LPOP`/`RPOP`,
-//! `LMOVE`/`RPOPLPUSH`, `LLEN`, `LRANGE`, `LINDEX`, `LSET`, `LREM`, `LTRIM`, `LINSERT`).
+//! `BLPOP`/`BRPOP`, `LMOVE`/`BLMOVE`/`RPOPLPUSH`, `LLEN`, `LRANGE`, `LINDEX`, `LSET`, `LREM`,
+//! `LTRIM`, `LINSERT`).
 
 use super::expiry::{is_plausibly_alive, is_plausibly_expired};
 use super::{
-    parse_valkey_i64, resp_is_ok, DbId, KvEntry, KvState, KvValue, ModelError, ReplyMatch,
+    parse_blocking_timeout_secs, parse_valkey_i64, resp_is_ok, DbId, KvEntry, KvState, KvValue,
+    ModelError, ReplyMatch,
 };
 use dst_schema::{ByteStr, RespValue};
 use std::collections::VecDeque;
@@ -637,18 +639,104 @@ pub fn check_write_reply(
                 }
             }
         }
-        "LMOVE" | "RPOPLPUSH" => {
+        "BLPOP" | "BRPOP" => {
             if args.len() < 2 {
-                return ReplyMatch::Mismatch(format!("{cmd_upper}: missing args"));
+                return ReplyMatch::Mismatch(format!("{cmd_upper}: invalid arity"));
+            }
+            let keys = &args[..args.len() - 1];
+            let end = if cmd_upper == "BLPOP" {
+                ListEnd::Left
+            } else {
+                ListEnd::Right
+            };
+            let RespValue::Array { elements } = reply else {
+                return ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: expected 2-element Array, got {reply:?}"
+                ));
+            };
+            if elements.len() != 2 {
+                return ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: expected 2-element Array, got len {}",
+                    elements.len()
+                ));
+            }
+            let (Some(got_key), Some(got_val)) = (elements[0].as_bulk(), elements[1].as_bulk())
+            else {
+                return ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: expected [Bulk(key), Bulk(val)], got {reply:?}"
+                ));
+            };
+            let Some(key_pos) = keys.iter().position(|k| k.as_bytes() == got_key.as_bytes()) else {
+                return ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: popped key {:?} is not in argument list",
+                    got_key
+                ));
+            };
+            // Valkey checks keys strictly left-to-right and pops the first non-empty list.
+            for earlier in &keys[..key_pos] {
+                if !is_plausibly_expired(prev_state.get(db, earlier.as_bytes()), wall_range_ms) {
+                    return ReplyMatch::Mismatch(format!(
+                        "{cmd_upper}: popped key {:?}, but earlier key {:?} was definitely alive",
+                        got_key, earlier
+                    ));
+                }
+            }
+            let Some(KvEntry {
+                value: KvValue::List(prev_list),
+                ..
+            }) = prev_state.get(db, got_key.as_bytes())
+            else {
+                return ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: mutated pop without prev list for {:?}",
+                    got_key
+                ));
+            };
+            let expected = match end {
+                ListEnd::Left => prev_list.front(),
+                ListEnd::Right => prev_list.back(),
+            };
+            if expected.map(Vec::as_slice) != Some(got_val.as_bytes()) {
+                return ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: got {got_val:?}, expected {:?}",
+                    expected.map(|v| ByteStr::new(v.clone()))
+                ));
+            }
+            let next_len = match next_state.get(db, got_key.as_bytes()) {
+                Some(KvEntry {
+                    value: KvValue::List(l),
+                    ..
+                }) => l.len(),
+                None => 0,
+                Some(other) => {
+                    return ReplyMatch::Mismatch(format!(
+                        "{cmd_upper}: next state non-list {}",
+                        other.value.type_name()
+                    ));
+                }
+            };
+            if next_len + 1 != prev_list.len() {
+                return ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: next len {next_len} != prev len {} - 1",
+                    prev_list.len()
+                ));
+            }
+            ReplyMatch::Match
+        }
+        "LMOVE" | "BLMOVE" | "RPOPLPUSH" => {
+            if (cmd_upper == "BLMOVE" && args.len() != 5) || args.len() < 2 {
+                return ReplyMatch::Mismatch(format!("{cmd_upper}: invalid arity"));
             }
             let src_end = if cmd_upper == "RPOPLPUSH" {
                 ListEnd::Right
             } else {
                 match args.get(2).and_then(parse_list_end) {
                     Some(e) => e,
-                    None => return ReplyMatch::Mismatch("LMOVE: invalid src end".into()),
+                    None => return ReplyMatch::Mismatch(format!("{cmd_upper}: invalid src end")),
                 }
             };
+            if cmd_upper != "RPOPLPUSH" && args.get(3).and_then(parse_list_end).is_none() {
+                return ReplyMatch::Mismatch(format!("{cmd_upper}: invalid dst end"));
+            }
             let Some(KvEntry {
                 value: KvValue::List(prev_src),
                 ..
@@ -733,7 +821,18 @@ pub fn is_valid_noop(
             }
             false
         }
-        "LMOVE" | "RPOPLPUSH" => reply.is_nil() && is_plausibly_expired(entry, wall_range_ms),
+        "BLPOP" | "BRPOP" => {
+            args.len() >= 2
+                && reply.is_nil()
+                && args[..args.len() - 1]
+                    .iter()
+                    .all(|k| is_plausibly_expired(state.get(db, k.as_bytes()), wall_range_ms))
+        }
+        "LMOVE" | "BLMOVE" | "RPOPLPUSH" => {
+            reply.is_nil()
+                && (cmd_upper != "BLMOVE" || args.len() == 5)
+                && is_plausibly_expired(entry, wall_range_ms)
+        }
         "LREM" => {
             if reply.as_int() != Some(0) {
                 return false;
@@ -832,6 +931,15 @@ pub fn is_valid_err(
             args.len() != 3
                 || parse_valkey_i64(args[1].as_bytes()).is_none()
                 || parse_valkey_i64(args[2].as_bytes()).is_none()
+        }
+        "BLPOP" | "BRPOP" => {
+            args.len() < 2 || args.last().and_then(parse_blocking_timeout_secs).is_none()
+        }
+        "BLMOVE" => {
+            args.len() != 5
+                || parse_list_end(&args[2]).is_none()
+                || parse_list_end(&args[3]).is_none()
+                || parse_blocking_timeout_secs(&args[4]).is_none()
         }
         "LINDEX" => args.len() != 2 || parse_valkey_i64(args[1].as_bytes()).is_none(),
         _ => false,

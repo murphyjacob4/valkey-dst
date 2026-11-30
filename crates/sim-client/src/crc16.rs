@@ -266,6 +266,32 @@ pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
             uniform_slot(argv[2..].iter().map(ByteStr::as_bytes))
         }
 
+        // Stream read: XREAD [COUNT n] [BLOCK ms] STREAMS k1 ... id1 ...
+        //              XREADGROUP GROUP g c [COUNT n] [BLOCK ms] [NOACK] STREAMS k1 ... id1 ...
+        "XREAD" | "XREADGROUP" => {
+            let mut idx = 1usize;
+            while idx < argv.len() {
+                let tok = argv[idx].as_bytes();
+                if tok.eq_ignore_ascii_case(b"STREAMS") {
+                    let rem = argv.len().saturating_sub(idx + 1);
+                    if rem < 2 || !rem.is_multiple_of(2) {
+                        return None;
+                    }
+                    let nkeys = rem / 2;
+                    return uniform_slot(
+                        argv[idx + 1..idx + 1 + nkeys].iter().map(ByteStr::as_bytes),
+                    );
+                } else if tok.eq_ignore_ascii_case(b"GROUP") {
+                    idx += 3;
+                } else if tok.eq_ignore_ascii_case(b"COUNT") || tok.eq_ignore_ascii_case(b"BLOCK") {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            None
+        }
+
         // Keyless or unrecognized commands.
         _ => None,
     }
@@ -459,6 +485,92 @@ mod tests {
             vec!["SCRIPT", "FLUSH"],
             vec!["SCRIPT", "FLUSH", "SYNC"],
             vec!["SCRIPT", "EXISTS", sha],
+        ] {
+            assert_eq!(
+                compute_cmd_slot(&bs(&argv)),
+                None,
+                "expected None for {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_cmd_slot_covers_all_8_blocking_commands_and_client_pause() {
+        let tag = HashTagTable::global().tag_for_slot(512);
+        let k1 = format!("{{{tag}}}:l:0");
+        let k2 = format!("{{{tag}}}:l:1");
+        let other = format!("{{{}}}:l:2", HashTagTable::global().tag_for_slot(513));
+
+        for argv in [
+            vec!["BLPOP", &k1, "0.5"],
+            vec!["BLPOP", &k1, &k2, "1"],
+            vec!["BRPOP", &k1, &k2, "0.3"],
+            vec!["BLMOVE", &k1, &k2, "LEFT", "RIGHT", "0.5"],
+            vec!["BZPOPMIN", &k1, "0.5"],
+            vec!["BZPOPMIN", &k1, &k2, "1"],
+            vec!["BZPOPMAX", &k1, &k2, "0.5"],
+            vec!["BZMPOP", "0.5", "1", &k1, "MIN", "COUNT", "2"],
+            vec!["BZMPOP", "0.5", "2", &k1, &k2, "MAX"],
+            vec!["XREAD", "COUNT", "2", "BLOCK", "500", "STREAMS", &k1, "$"],
+            vec!["XREAD", "BLOCK", "300", "STREAMS", &k1, &k2, "0-0", "$"],
+            vec![
+                "XREADGROUP",
+                "GROUP",
+                "g1",
+                "c1",
+                "COUNT",
+                "2",
+                "BLOCK",
+                "500",
+                "STREAMS",
+                &k1,
+                ">",
+            ],
+            vec![
+                "XREADGROUP",
+                "GROUP",
+                "STREAMS",
+                "c1",
+                "NOACK",
+                "BLOCK",
+                "300",
+                "STREAMS",
+                &k1,
+                &k2,
+                ">",
+                ">",
+            ],
+        ] {
+            assert_eq!(
+                compute_cmd_slot(&bs(&argv)),
+                Some(512),
+                "expected slot 512 for {argv:?}"
+            );
+        }
+
+        for argv in [
+            vec!["BLPOP", &k1, &other, "0.5"],
+            vec!["BLMOVE", &k1, &other, "LEFT", "RIGHT", "0.5"],
+            vec!["BZPOPMIN", &k1, &other, "0.5"],
+            vec!["BZMPOP", "0.5", "2", &k1, &other, "MIN"],
+            vec!["XREAD", "BLOCK", "500", "STREAMS", &k1, &other, "$", "$"],
+            vec!["XREAD", "BLOCK", "500", "STREAMS", &k1],
+            vec![
+                "XREADGROUP",
+                "GROUP",
+                "g1",
+                "c1",
+                "BLOCK",
+                "500",
+                "STREAMS",
+                &k1,
+                &other,
+                ">",
+                ">",
+            ],
+            vec!["CLIENT", "PAUSE", "500", "WRITE"],
+            vec!["CLIENT", "PAUSE", "500", "ALL"],
+            vec!["CLIENT", "UNPAUSE"],
         ] {
             assert_eq!(
                 compute_cmd_slot(&bs(&argv)),

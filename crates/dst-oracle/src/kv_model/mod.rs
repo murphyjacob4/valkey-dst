@@ -505,6 +505,16 @@ pub(crate) fn resp_as_ordered_f64(v: &RespValue) -> Option<OrderedF64> {
     }
 }
 
+/// Parses a Valkey `UNIT_SECONDS` blocking timeout (`getTimeoutFromObjectOrReply`, `src/timeout.c:163`),
+/// accepting finite non-negative floating-point seconds whose millisecond conversion fits in `i64`.
+pub(crate) fn parse_blocking_timeout_secs(arg: &ByteStr) -> Option<f64> {
+    let v = OrderedF64::parse_valkey(arg.as_bytes())?.get();
+    if !v.is_finite() || v < 0.0 || v * 1000.0 > (i64::MAX as f64) {
+        return None;
+    }
+    Some(v)
+}
+
 pub(crate) fn resp_is_ok(v: &RespValue) -> bool {
     matches!(v, RespValue::Status { val } if val.as_bytes().eq_ignore_ascii_case(b"OK"))
 }
@@ -947,7 +957,7 @@ pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
         },
 
         // Two-key writes (args[0], args[1]).
-        "RENAME" | "RENAMENX" | "LMOVE" | "RPOPLPUSH" | "SMOVE" => {
+        "RENAME" | "RENAMENX" | "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "SMOVE" => {
             if args.len() >= 2 {
                 KeyAccess::WriteKeys(vec![
                     args[0].as_bytes().to_vec(),
@@ -955,6 +965,29 @@ pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
                 ])
             } else {
                 KeyAccess::Keyless
+            }
+        }
+
+        // Blocking multi-key pops (`key [key ...] timeout`).
+        "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" => {
+            if args.len() >= 2 {
+                KeyAccess::WriteKeys(
+                    args[..args.len() - 1]
+                        .iter()
+                        .map(|k| k.as_bytes().to_vec())
+                        .collect(),
+                )
+            } else {
+                KeyAccess::Keyless
+            }
+        }
+
+        "BZMPOP" => {
+            let keys = zset::extract_bzmpop_keys(args);
+            if keys.is_empty() {
+                KeyAccess::Keyless
+            } else {
+                KeyAccess::WriteKeys(keys.into_iter().map(ToOwned::to_owned).collect())
             }
         }
 
@@ -1106,7 +1139,20 @@ fn wrongtype_target_keys<'a>(
         | "LINDEX" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "LPOS" => {
             args.first().map(|k| ("list", vec![k.as_bytes()]))
         }
-        "LMOVE" | "RPOPLPUSH" => {
+        "BLPOP" | "BRPOP" => {
+            if args.len() >= 2 {
+                Some((
+                    "list",
+                    args[..args.len() - 1]
+                        .iter()
+                        .map(ByteStr::as_bytes)
+                        .collect(),
+                ))
+            } else {
+                None
+            }
+        }
+        "LMOVE" | "BLMOVE" | "RPOPLPUSH" => {
             let mut ks = Vec::new();
             if let Some(a) = args.first() {
                 ks.push(a.as_bytes());
@@ -1159,6 +1205,27 @@ fn wrongtype_target_keys<'a>(
         | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" => {
             args.first().map(|k| ("zset", vec![k.as_bytes()]))
         }
+        "BZPOPMIN" | "BZPOPMAX" => {
+            if args.len() >= 2 {
+                Some((
+                    "zset",
+                    args[..args.len() - 1]
+                        .iter()
+                        .map(ByteStr::as_bytes)
+                        .collect(),
+                ))
+            } else {
+                None
+            }
+        }
+        "BZMPOP" => {
+            let ks = zset::extract_bzmpop_keys(args);
+            if ks.is_empty() {
+                None
+            } else {
+                Some(("zset", ks))
+            }
+        }
         "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK" | "XPENDING"
         | "XCLAIM" | "XSETID" => args.first().map(|k| ("stream", vec![k.as_bytes()])),
         "XGROUP" => args.get(1).map(|k| ("stream", vec![k.as_bytes()])),
@@ -1195,8 +1262,8 @@ fn check_semantic_error(
                 "{cmd_upper}: -WRONGTYPE is never valid for this command"
             ));
         };
-        // For LMOVE/RPOPLPUSH/SMOVE, if src is definitely absent/expired, dst is never checked.
-        if matches!(cmd_upper, "LMOVE" | "RPOPLPUSH" | "SMOVE") {
+        // For LMOVE/BLMOVE/RPOPLPUSH/SMOVE, if src is definitely absent/expired, dst is never checked.
+        if matches!(cmd_upper, "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "SMOVE") {
             let src_entry = keys.first().and_then(|k| state.get(db, k));
             if !is_plausibly_alive(src_entry, wall_range_ms) {
                 return ReplyMatch::Mismatch(format!(
@@ -1286,19 +1353,21 @@ fn check_semantic_error(
             }
             "SET" | "SETEX" | "PSETEX" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
             | "SETRANGE" => string::is_valid_err(state, db, cmd_upper, args, wall_range_ms),
-            "LSET" | "LPOP" | "RPOP" | "LREM" | "LTRIM" | "LRANGE" | "LINDEX" => {
-                list::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
-            }
+            "LSET" | "LPOP" | "RPOP" | "BLPOP" | "BRPOP" | "BLMOVE" | "LREM" | "LTRIM"
+            | "LRANGE" | "LINDEX" => list::is_valid_err(state, db, cmd_upper, args, wall_range_ms),
             "HINCRBY" | "HINCRBYFLOAT" | "HSETEX" | "HGETEX" | "HGETDEL" | "HEXPIRE"
             | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HTTL" | "HPTTL"
             | "HEXPIRETIME" | "HPEXPIRETIME" | "HRANDFIELD" | "HSCAN" => {
                 hash::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
             }
             "SPOP" | "SRANDMEMBER" => set::is_valid_err(cmd_upper, args),
-            "ZADD" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANGE"
-            | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX"
-            | "ZREVRANGEBYLEX" => zset::is_valid_err(state, db, cmd_upper, args, wall_range_ms),
-            "XADD" | "XGROUP" | "XSETID" | "XTRIM" | "XDEL" | "XACK" | "XRANGE" | "XREVRANGE" => {
+            "ZADD" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP"
+            | "ZCOUNT" | "ZLEXCOUNT" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
+            | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" => {
+                zset::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
+            }
+            "XADD" | "XGROUP" | "XSETID" | "XTRIM" | "XDEL" | "XACK" | "XRANGE" | "XREVRANGE"
+            | "XREAD" | "XREADGROUP" => {
                 stream::is_valid_semantic_error(state, db, cmd_upper, args, code, wall_range_ms)
             }
             _ => false,
@@ -1721,16 +1790,18 @@ pub fn check_write_reply(
             reply,
             wall_range_ms,
         ),
-        "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LMOVE" | "RPOPLPUSH"
-        | "LSET" | "LREM" | "LTRIM" | "LINSERT" => list::check_write_reply(
-            prev_state,
-            next_state,
-            db,
-            &cmd_upper,
-            args,
-            reply,
-            wall_range_ms,
-        ),
+        "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "BLPOP" | "BRPOP" | "LMOVE"
+        | "BLMOVE" | "RPOPLPUSH" | "LSET" | "LREM" | "LTRIM" | "LINSERT" => {
+            list::check_write_reply(
+                prev_state,
+                next_state,
+                db,
+                &cmd_upper,
+                args,
+                reply,
+                wall_range_ms,
+            )
+        }
         "HSET" | "HMSET" | "HSETNX" | "HSETEX" | "HDEL" | "HGETDEL" | "HGETEX" | "HEXPIRE"
         | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" => {
             hash::check_write_reply(
@@ -1754,16 +1825,18 @@ pub fn check_write_reply(
                 wall_range_ms,
             )
         }
-        "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZREMRANGEBYRANK"
-        | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" => zset::check_write_reply(
-            prev_state,
-            next_state,
-            db,
-            &cmd_upper,
-            args,
-            reply,
-            wall_range_ms,
-        ),
+        "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "BZPOPMIN" | "BZPOPMAX"
+        | "BZMPOP" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" => {
+            zset::check_write_reply(
+                prev_state,
+                next_state,
+                db,
+                &cmd_upper,
+                args,
+                reply,
+                wall_range_ms,
+            )
+        }
         "XADD" | "XDEL" | "XTRIM" | "XACK" | "XSETID" | "XGROUP" | "XREADGROUP" | "XCLAIM" => {
             stream::check_write_reply(
                 prev_state,
@@ -1894,8 +1967,10 @@ pub fn is_valid_noop_write_reply(
         "SET" | "SETNX" | "MSETNX" | "MSETEX" | "GETDEL" | "GETEX" | "SETRANGE" => {
             string::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
-        "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LMOVE" | "RPOPLPUSH" | "LREM" | "LTRIM"
-        | "LINSERT" => list::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms),
+        "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "BLPOP" | "BRPOP" | "LMOVE" | "BLMOVE"
+        | "RPOPLPUSH" | "LREM" | "LTRIM" | "LINSERT" => {
+            list::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
+        }
         "HSET" | "HSETNX" | "HSETEX" | "HDEL" | "HGETDEL" | "HGETEX" | "HEXPIRE" | "HPEXPIRE"
         | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" => {
             hash::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
@@ -1903,8 +1978,8 @@ pub fn is_valid_noop_write_reply(
         "SADD" | "SREM" | "SMOVE" | "SPOP" | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" => {
             set::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
-        "ZADD" | "ZREM" | "ZPOPMIN" | "ZPOPMAX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
-        | "ZREMRANGEBYLEX" => {
+        "ZADD" | "ZREM" | "ZPOPMIN" | "ZPOPMAX" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP"
+        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" => {
             zset::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
         "XADD" | "XDEL" | "XTRIM" | "XACK" | "XGROUP" | "XREADGROUP" | "XCLAIM" => {

@@ -575,6 +575,12 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                 ),
             );
         }
+        if pool.op_timeout_ms == Some(0) {
+            return err(
+                ValidationErrorKind::InvalidWorkerPoolConfig,
+                format!("worker_pool `{}` op_timeout_ms must be > 0", pool.pool_id),
+            );
+        }
         if pool.weights.is_empty() {
             return err(
                 ValidationErrorKind::InvalidWorkerPoolConfig,

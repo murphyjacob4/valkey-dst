@@ -505,6 +505,7 @@ fn resolve_xadd_id(
 struct ParsedXRead<'a> {
     group_consumer: Option<(&'a [u8], &'a [u8])>,
     count: Option<usize>,
+    block_ms: Option<u64>,
     noack: bool,
     streams: Vec<(&'a [u8], &'a [u8])>,
 }
@@ -513,6 +514,7 @@ fn parse_xread<'a>(cmd_upper: &str, args: &'a [ByteStr]) -> Result<ParsedXRead<'
     let mut i = 0;
     let mut group_consumer = None;
     let mut count = None;
+    let mut block_ms = None;
     let mut noack = false;
 
     while i < args.len() {
@@ -551,6 +553,7 @@ fn parse_xread<'a>(cmd_upper: &str, args: &'a [ByteStr]) -> Result<ParsedXRead<'
                     "{cmd_upper} negative BLOCK"
                 )));
             }
+            block_ms = Some(b as u64);
             i += 2;
         } else if tok.eq_ignore_ascii_case("NOACK") && cmd_upper == "XREADGROUP" {
             noack = true;
@@ -580,6 +583,7 @@ fn parse_xread<'a>(cmd_upper: &str, args: &'a [ByteStr]) -> Result<ParsedXRead<'
     Ok(ParsedXRead {
         group_consumer,
         count,
+        block_ms,
         noack,
         streams,
     })
@@ -591,6 +595,196 @@ pub fn extract_xread_keys(cmd_upper: &str, args: &[ByteStr]) -> Vec<Vec<u8>> {
         Ok(p) => p.streams.into_iter().map(|(k, _)| k.to_vec()).collect(),
         Err(_) => Vec::new(),
     }
+}
+
+/// Returns `true` iff `args` is a valid `XREAD ... BLOCK <ms> ... STREAMS ...` command with at
+/// least one `$` stream ID (which Valkey snapshots to `last_generated_id` at block time before
+/// waking on newly appended entries).
+pub(crate) fn xread_is_blocking_dollar(args: &[ByteStr]) -> bool {
+    parse_xread("XREAD", args)
+        .is_ok_and(|p| p.block_ms.is_some() && p.streams.iter().any(|(_, id)| *id == b"$"))
+}
+
+/// Fast pre-filter for `XREAD BLOCK ... $`: verifies that every stream entry returned in `reply`
+/// actually exists with exact matching fields in `wake_state` (plausibly alive).
+pub(crate) fn xread_reply_entries_present(
+    wake_state: &KvState,
+    db: DbId,
+    args: &[ByteStr],
+    reply: &RespValue,
+    wall_range_ms: (i64, i64),
+) -> bool {
+    let Ok(parsed) = parse_xread("XREAD", args) else {
+        return false;
+    };
+    let Some(got_streams) = extract_xread_reply_streams(reply) else {
+        return false;
+    };
+    if got_streams.is_empty() {
+        return false;
+    }
+    let limit = parsed.count.unwrap_or(usize::MAX);
+    for &(gk, gitems) in &got_streams {
+        if gitems.is_empty() || gitems.len() > limit {
+            return false;
+        }
+        if !parsed.streams.iter().any(|(k, _)| *k == gk) {
+            return false;
+        }
+        let entry = wake_state.get(db, gk);
+        if !is_plausibly_alive(entry, wall_range_ms) {
+            return false;
+        }
+        let KvValue::Stream(s) = &entry.unwrap().value else {
+            return false;
+        };
+        for item_val in gitems {
+            let RespValue::Array { elements: item } = item_val else {
+                return false;
+            };
+            if item.len() != 2 {
+                return false;
+            }
+            let Some(id) = item[0]
+                .as_bulk()
+                .and_then(|b| StreamId::parse_strict(b.as_bytes()))
+            else {
+                return false;
+            };
+            let Some(exp_fields) = s.entries.get(&id) else {
+                return false;
+            };
+            let RespValue::Array { elements: fv } = &item[1] else {
+                return false;
+            };
+            if fv.len() != exp_fields.len() * 2 {
+                return false;
+            }
+            for (pair, (ef, ev)) in fv.chunks_exact(2).zip(exp_fields.iter()) {
+                if pair[0].as_bulk().map(ByteStr::as_bytes) != Some(ef.as_slice())
+                    || pair[1].as_bulk().map(ByteStr::as_bytes) != Some(ev.as_slice())
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Validates a woken `XREAD [COUNT n] BLOCK <ms> STREAMS ... $ ...` reply against an atomic
+/// `(block_state, wake_state)` pair where `$` IDs were snapshotted at `block_state` (`t_stream.c:2554`)
+/// and entries were delivered from `wake_state`.
+pub(crate) fn check_xread_blocking_dollar_reply(
+    block_state: &KvState,
+    wake_state: &KvState,
+    db: DbId,
+    args: &[ByteStr],
+    reply: &RespValue,
+    wall_range_ms: (i64, i64),
+) -> ReplyMatch {
+    let Ok(parsed) = parse_xread("XREAD", args) else {
+        return ReplyMatch::Mismatch("XREAD: invalid args".into());
+    };
+    let Some(got_streams) = extract_xread_reply_streams(reply) else {
+        return ReplyMatch::Mismatch(format!("XREAD: expected Array/Map, got {reply:?}"));
+    };
+    if got_streams.is_empty() {
+        return ReplyMatch::Mismatch("XREAD: unexpected empty non-nil stream list".into());
+    }
+    let limit = parsed.count.unwrap_or(usize::MAX);
+    let mut got_idx = 0usize;
+
+    for &(key, req_id) in &parsed.streams {
+        let mut candidate_after_ids: Vec<StreamId> = Vec::with_capacity(2);
+        if req_id == b"$" {
+            let block_entry = block_state.get(db, key);
+            if is_plausibly_alive(block_entry, wall_range_ms) {
+                match &block_entry.unwrap().value {
+                    KvValue::Stream(bs) => candidate_after_ids.push(bs.last_generated_id),
+                    _ => {
+                        if !is_plausibly_expired(block_entry, wall_range_ms) {
+                            return ReplyMatch::Mismatch(
+                                "XREAD BLOCK $: non-stream key at block time".into(),
+                            );
+                        }
+                    }
+                }
+            }
+            if is_plausibly_expired(block_entry, wall_range_ms)
+                && !candidate_after_ids.contains(&StreamId::ZERO)
+            {
+                candidate_after_ids.push(StreamId::ZERO);
+            }
+        } else {
+            let Some(id) = StreamId::parse_strict(req_id) else {
+                return ReplyMatch::Mismatch("XREAD: invalid stream ID".into());
+            };
+            candidate_after_ids.push(id);
+        }
+
+        let wake_entry = wake_state.get(db, key);
+        if !is_plausibly_alive(wake_entry, wall_range_ms) {
+            continue;
+        }
+        let KvValue::Stream(ws) = &wake_entry.unwrap().value else {
+            return ReplyMatch::Mismatch("XREAD: non-stream key at wake time".into());
+        };
+
+        let next_got_matches_key = got_streams.get(got_idx).is_some_and(|&(gk, _)| gk == key);
+        if next_got_matches_key {
+            let (_, gitems) = got_streams[got_idx];
+            let matched = candidate_after_ids.iter().any(|&after_id| {
+                let items: Vec<ExpectedStreamEntry<'_>> = ws
+                    .entries
+                    .iter()
+                    .filter(|&(&id, _)| id > after_id)
+                    .take(limit)
+                    .map(|(&id, fv)| (id, Some(fv.as_slice())))
+                    .collect();
+                !items.is_empty() && check_stream_entry_list("XREAD", &items, gitems).is_match()
+            });
+            if matched {
+                got_idx += 1;
+                continue;
+            }
+            // Key could also have been skipped for this slot if a later duplicate key produced it,
+            // only if an empty outcome is valid here; otherwise mismatch immediately.
+            let can_be_empty = is_plausibly_expired(wake_entry, wall_range_ms)
+                || candidate_after_ids.iter().any(|&after_id| {
+                    ws.entries
+                        .keys()
+                        .next_back()
+                        .is_none_or(|&max_id| max_id <= after_id)
+                });
+            if !can_be_empty {
+                return ReplyMatch::Mismatch(
+                    "XREAD BLOCK $: returned entries do not match block-time $ snapshot".into(),
+                );
+            }
+        } else {
+            let can_be_empty = is_plausibly_expired(wake_entry, wall_range_ms)
+                || candidate_after_ids.iter().any(|&after_id| {
+                    ws.entries
+                        .keys()
+                        .next_back()
+                        .is_none_or(|&max_id| max_id <= after_id)
+                });
+            if !can_be_empty {
+                return ReplyMatch::Mismatch(
+                    "XREAD BLOCK $: missing stream with entries newer than block-time $".into(),
+                );
+            }
+        }
+    }
+
+    if got_idx != got_streams.len() {
+        return ReplyMatch::Mismatch(format!(
+            "XREAD BLOCK $: unmatched extra streams ({got_idx} != {})",
+            got_streams.len()
+        ));
+    }
+    ReplyMatch::Match
 }
 
 fn parse_entries_read_opt(
@@ -1694,6 +1888,18 @@ pub fn check_write_reply(
             let Ok(parsed) = parse_xread("XREADGROUP", args) else {
                 return ReplyMatch::Mismatch("XREADGROUP invalid args".into());
             };
+            // `XREADGROUP ... NOACK` on a brand-new consumer propagates `XGROUP CREATECONSUMER`
+            // (`t_stream.c:2492`) even when zero entries are delivered and the command times out
+            // with `Nil`.
+            if parsed.noack && reply.is_nil() {
+                return if is_valid_noop(prev_state, db, "XREADGROUP", args, reply, wall_range_ms) {
+                    ReplyMatch::Match
+                } else {
+                    ReplyMatch::Mismatch(
+                        "XREADGROUP NOACK: got Nil, but undelivered entries exist".into(),
+                    )
+                };
+            }
             let (group_name, consumer_name) = parsed.group_consumer.unwrap();
             let limit = parsed.count.unwrap_or(usize::MAX);
             let Some(got_streams) = extract_xread_reply_streams(reply) else {
@@ -2122,6 +2328,7 @@ pub fn is_valid_semantic_error(
                     || StreamId::parse_range_start(args[1].as_bytes()).is_none()
                     || StreamId::parse_range_end(args[2].as_bytes()).is_none()
             }
+            "XREAD" | "XREADGROUP" => parse_xread(cmd_upper, args).is_err(),
             _ => false,
         },
         _ => false,

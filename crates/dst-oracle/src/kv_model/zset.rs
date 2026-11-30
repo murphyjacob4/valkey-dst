@@ -6,12 +6,12 @@
 
 //! Sorted Set (`ZSetModel`) and command family model (`ZADD`, `ZREM`, `ZSCORE`, `ZMSCORE`,
 //! `ZCARD`, `ZCOUNT`, `ZLEXCOUNT`, `ZRANK`, `ZREVRANK`, `ZINCRBY`, `ZRANGE*`, `ZREVRANGE*`,
-//! `ZPOPMIN`, `ZPOPMAX`, `ZREMRANGEBY*`).
+//! `ZPOPMIN`, `ZPOPMAX`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `ZREMRANGEBY*`).
 
 use super::expiry::{is_plausibly_alive, is_plausibly_expired};
 use super::{
-    parse_valkey_i64, resp_as_ordered_f64, DbId, KvEntry, KvState, KvValue, ModelError, OrderedF64,
-    ReplyMatch,
+    parse_blocking_timeout_secs, parse_valkey_i64, resp_as_ordered_f64, DbId, KvEntry, KvState,
+    KvValue, ModelError, OrderedF64, ReplyMatch,
 };
 use dst_schema::{ByteStr, RespValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1012,6 +1012,103 @@ pub fn check_read_reply(
     }
 }
 
+struct ParsedBZMPop<'a> {
+    keys: &'a [ByteStr],
+    is_min: bool,
+    count: usize,
+}
+
+fn parse_bzmpop_args(args: &[ByteStr]) -> Result<ParsedBZMPop<'_>, ModelError> {
+    if args.len() < 4 {
+        return Err(ModelError::InvalidArity("BZMPOP".into()));
+    }
+    if parse_blocking_timeout_secs(&args[0]).is_none() {
+        return Err(ModelError::InvalidArgument("BZMPOP invalid timeout".into()));
+    }
+    let numkeys = parse_valkey_i64(args[1].as_bytes())
+        .and_then(|n| {
+            if n >= 1 {
+                usize::try_from(n).ok()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| ModelError::InvalidArgument("BZMPOP invalid numkeys".into()))?;
+    let where_idx = 2usize
+        .checked_add(numkeys)
+        .ok_or_else(|| ModelError::InvalidArgument("BZMPOP numkeys overflow".into()))?;
+    if where_idx >= args.len() {
+        return Err(ModelError::InvalidArity("BZMPOP missing MIN|MAX".into()));
+    }
+    let Some(where_tok) = args[where_idx].as_str() else {
+        return Err(ModelError::InvalidArgument("BZMPOP invalid MIN|MAX".into()));
+    };
+    let is_min = if where_tok.eq_ignore_ascii_case("MIN") {
+        true
+    } else if where_tok.eq_ignore_ascii_case("MAX") {
+        false
+    } else {
+        return Err(ModelError::InvalidArgument(format!(
+            "BZMPOP expected MIN or MAX, got {where_tok}"
+        )));
+    };
+    let mut count: Option<usize> = None;
+    let mut j = where_idx + 1;
+    while j < args.len() {
+        let Some(opt) = args[j].as_str() else {
+            return Err(ModelError::InvalidArgument(
+                "BZMPOP non-UTF-8 option".into(),
+            ));
+        };
+        if count.is_none() && opt.eq_ignore_ascii_case("COUNT") && j + 1 < args.len() {
+            let c = parse_valkey_i64(args[j + 1].as_bytes())
+                .and_then(|n| {
+                    if n >= 1 {
+                        usize::try_from(n).ok()
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| ModelError::InvalidArgument("BZMPOP invalid COUNT".into()))?;
+            count = Some(c);
+            j += 2;
+        } else {
+            return Err(ModelError::InvalidArgument(format!(
+                "BZMPOP unsupported option {opt}"
+            )));
+        }
+    }
+    Ok(ParsedBZMPop {
+        keys: &args[2..where_idx],
+        is_min,
+        count: count.unwrap_or(1),
+    })
+}
+
+/// Extracts key slices from `BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT n]`.
+pub(crate) fn extract_bzmpop_keys(args: &[ByteStr]) -> Vec<&[u8]> {
+    let Some(numkeys) = args
+        .get(1)
+        .and_then(|a| parse_valkey_i64(a.as_bytes()))
+        .and_then(|n| {
+            if n >= 1 {
+                usize::try_from(n).ok()
+            } else {
+                None
+            }
+        })
+    else {
+        return Vec::new();
+    };
+    let Some(end) = 2usize.checked_add(numkeys) else {
+        return Vec::new();
+    };
+    if args.len() < end {
+        return Vec::new();
+    }
+    args[2..end].iter().map(ByteStr::as_bytes).collect()
+}
+
 /// Validates a mutated Sorted Set command reply against `prev_state -> next_state`.
 pub fn check_write_reply(
     prev_state: &KvState,
@@ -1022,6 +1119,209 @@ pub fn check_write_reply(
     reply: &RespValue,
     wall_range_ms: (i64, i64),
 ) -> ReplyMatch {
+    if matches!(cmd_upper, "BZPOPMIN" | "BZPOPMAX") {
+        if args.len() < 2 {
+            return ReplyMatch::Mismatch(format!("{cmd_upper}: invalid arity"));
+        }
+        let keys = &args[..args.len() - 1];
+        let RespValue::Array { elements } = reply else {
+            return ReplyMatch::Mismatch(format!(
+                "{cmd_upper}: expected 3-element Array, got {reply:?}"
+            ));
+        };
+        if elements.len() != 3 {
+            return ReplyMatch::Mismatch(format!(
+                "{cmd_upper}: expected 3-element Array, got len {}",
+                elements.len()
+            ));
+        }
+        let (Some(got_key), Some(got_member), Some(got_score)) = (
+            elements[0].as_bulk(),
+            elements[1].as_bulk(),
+            resp_as_ordered_f64(&elements[2]),
+        ) else {
+            return ReplyMatch::Mismatch(format!(
+                "{cmd_upper}: expected [Bulk(key), Bulk(member), float(score)], got {reply:?}"
+            ));
+        };
+        let Some(key_pos) = keys.iter().position(|k| k.as_bytes() == got_key.as_bytes()) else {
+            return ReplyMatch::Mismatch(format!(
+                "{cmd_upper}: popped key {:?} is not in argument list",
+                got_key
+            ));
+        };
+        for earlier in &keys[..key_pos] {
+            if !is_plausibly_expired(prev_state.get(db, earlier.as_bytes()), wall_range_ms) {
+                return ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: popped key {:?}, but earlier key {:?} was definitely alive",
+                    got_key, earlier
+                ));
+            }
+        }
+        let Some(KvEntry {
+            value: KvValue::ZSet(prev_z),
+            ..
+        }) = prev_state.get(db, got_key.as_bytes())
+        else {
+            return ReplyMatch::Mismatch(format!(
+                "{cmd_upper}: mutated without prev zset for {:?}",
+                got_key
+            ));
+        };
+        let expected = if cmd_upper == "BZPOPMIN" {
+            prev_z.ordered.first()
+        } else {
+            prev_z.ordered.last()
+        };
+        let Some((exp_score, exp_member)) = expected else {
+            return ReplyMatch::Mismatch(format!("{cmd_upper}: prev zset was empty"));
+        };
+        if got_member.as_bytes() != exp_member.as_slice() || got_score != *exp_score {
+            return ReplyMatch::Mismatch(format!(
+                "{cmd_upper}: got ({got_member:?}, {}), expected ({:?}, {})",
+                got_score.get(),
+                ByteStr::new(exp_member.clone()),
+                exp_score.get()
+            ));
+        }
+        let next_len = match next_state.get(db, got_key.as_bytes()) {
+            Some(KvEntry {
+                value: KvValue::ZSet(z),
+                ..
+            }) => z.len(),
+            None => 0,
+            Some(other) => {
+                return ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: next state non-zset {}",
+                    other.value.type_name()
+                ));
+            }
+        };
+        if next_len + 1 != prev_z.len() {
+            return ReplyMatch::Mismatch(format!(
+                "{cmd_upper}: next len {next_len} != prev len {} - 1",
+                prev_z.len()
+            ));
+        }
+        return ReplyMatch::Match;
+    }
+
+    if cmd_upper == "BZMPOP" {
+        let Ok(parsed) = parse_bzmpop_args(args) else {
+            return ReplyMatch::Mismatch("BZMPOP: invalid args".into());
+        };
+        let RespValue::Array { elements } = reply else {
+            return ReplyMatch::Mismatch(format!(
+                "BZMPOP: expected 2-element Array, got {reply:?}"
+            ));
+        };
+        if elements.len() != 2 {
+            return ReplyMatch::Mismatch(format!(
+                "BZMPOP: expected 2-element Array, got len {}",
+                elements.len()
+            ));
+        }
+        let Some(got_key) = elements[0].as_bulk() else {
+            return ReplyMatch::Mismatch(format!(
+                "BZMPOP: expected Bulk key at [0], got {:?}",
+                elements[0]
+            ));
+        };
+        let RespValue::Array { elements: pairs } = &elements[1] else {
+            return ReplyMatch::Mismatch(format!(
+                "BZMPOP: expected Array of pairs at [1], got {:?}",
+                elements[1]
+            ));
+        };
+        let Some(key_pos) = parsed
+            .keys
+            .iter()
+            .position(|k| k.as_bytes() == got_key.as_bytes())
+        else {
+            return ReplyMatch::Mismatch(format!(
+                "BZMPOP: popped key {:?} is not in argument list",
+                got_key
+            ));
+        };
+        for earlier in &parsed.keys[..key_pos] {
+            if !is_plausibly_expired(prev_state.get(db, earlier.as_bytes()), wall_range_ms) {
+                return ReplyMatch::Mismatch(format!(
+                    "BZMPOP: popped key {:?}, but earlier key {:?} was definitely alive",
+                    got_key, earlier
+                ));
+            }
+        }
+        let Some(KvEntry {
+            value: KvValue::ZSet(prev_z),
+            ..
+        }) = prev_state.get(db, got_key.as_bytes())
+        else {
+            return ReplyMatch::Mismatch(format!(
+                "BZMPOP: mutated without prev zset for {:?}",
+                got_key
+            ));
+        };
+        let take_n = parsed.count.min(prev_z.len());
+        let expected: Vec<(&[u8], OrderedF64)> = if parsed.is_min {
+            prev_z
+                .ordered
+                .iter()
+                .take(take_n)
+                .map(|(sc, m)| (m.as_slice(), *sc))
+                .collect()
+        } else {
+            prev_z
+                .ordered
+                .iter()
+                .rev()
+                .take(take_n)
+                .map(|(sc, m)| (m.as_slice(), *sc))
+                .collect()
+        };
+        if pairs.len() != expected.len() {
+            return ReplyMatch::Mismatch(format!(
+                "BZMPOP: popped {} pairs != expected {}",
+                pairs.len(),
+                expected.len()
+            ));
+        }
+        for (i, (pair_val, &(exp_m, exp_s))) in pairs.iter().zip(expected.iter()).enumerate() {
+            let RespValue::Array { elements: pair } = pair_val else {
+                return ReplyMatch::Mismatch(format!("BZMPOP[{i}]: expected 2-element pair"));
+            };
+            if pair.len() != 2
+                || pair[0].as_bulk().map(ByteStr::as_bytes) != Some(exp_m)
+                || resp_as_ordered_f64(&pair[1]) != Some(exp_s)
+            {
+                return ReplyMatch::Mismatch(format!(
+                    "BZMPOP[{i}]: pair mismatch (got {pair:?}, expected ({:?}, {}))",
+                    ByteStr::new(exp_m.to_vec()),
+                    exp_s.get()
+                ));
+            }
+        }
+        let next_len = match next_state.get(db, got_key.as_bytes()) {
+            Some(KvEntry {
+                value: KvValue::ZSet(z),
+                ..
+            }) => z.len(),
+            None => 0,
+            Some(other) => {
+                return ReplyMatch::Mismatch(format!(
+                    "BZMPOP: next state non-zset {}",
+                    other.value.type_name()
+                ));
+            }
+        };
+        if next_len + take_n != prev_z.len() {
+            return ReplyMatch::Mismatch(format!(
+                "BZMPOP: next len {next_len} != prev len {} - {take_n}",
+                prev_z.len()
+            ));
+        }
+        return ReplyMatch::Match;
+    }
+
     let Some(key) = args.first().map(ByteStr::as_bytes) else {
         return ReplyMatch::Mismatch(format!("{cmd_upper}: missing key"));
     };
@@ -1143,6 +1443,22 @@ pub fn is_valid_noop(
     reply: &RespValue,
     wall_range_ms: (i64, i64),
 ) -> bool {
+    if matches!(cmd_upper, "BZPOPMIN" | "BZPOPMAX") {
+        return args.len() >= 2
+            && reply.is_nil()
+            && args[..args.len() - 1]
+                .iter()
+                .all(|k| is_plausibly_expired(state.get(db, k.as_bytes()), wall_range_ms));
+    }
+    if cmd_upper == "BZMPOP" {
+        return reply.is_nil()
+            && parse_bzmpop_args(args).is_ok_and(|p| {
+                p.keys
+                    .iter()
+                    .all(|k| is_plausibly_expired(state.get(db, k.as_bytes()), wall_range_ms))
+            });
+    }
+
     let Some(key) = args.first().map(ByteStr::as_bytes) else {
         return false;
     };
@@ -1272,6 +1588,10 @@ pub fn is_valid_err(
         "ZPOPMIN" | "ZPOPMAX" => args
             .get(1)
             .is_some_and(|a| parse_valkey_i64(a.as_bytes()).is_none_or(|c| c < 0)),
+        "BZPOPMIN" | "BZPOPMAX" => {
+            args.len() < 2 || args.last().and_then(parse_blocking_timeout_secs).is_none()
+        }
+        "BZMPOP" => parse_bzmpop_args(args).is_err(),
         "ZCOUNT" => {
             args.len() != 3
                 || ScoreBound::parse(args[1].as_bytes()).is_none()

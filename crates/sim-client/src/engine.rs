@@ -836,6 +836,7 @@ struct WorkerState {
     worker_id: u32,
     tracking: ClientTrackingMode,
     desired_db: u32,
+    op_timeout_us: u64,
     node_conns: Vec<ConnQueue>,
     pending_retries: VecDeque<RetryOp>,
     kind: WorkerKind,
@@ -1515,6 +1516,7 @@ impl Engine {
                         worker_id: s.worker_id,
                         tracking: s.tracking,
                         desired_db: 0,
+                        op_timeout_us: wl.timing.op_timeout_ms.max(1).saturating_mul(1_000),
                         node_conns,
                         pending_retries: VecDeque::new(),
                         kind: WorkerKind::Explicit {
@@ -1551,6 +1553,11 @@ impl Engine {
                     worker_id: wid,
                     tracking: pool.tracking,
                     desired_db: pool.dbs.first().copied().unwrap_or(0),
+                    op_timeout_us: pool
+                        .op_timeout_ms
+                        .unwrap_or(wl.timing.op_timeout_ms)
+                        .max(1)
+                        .saturating_mul(1_000),
                     node_conns,
                     pending_retries: VecDeque::new(),
                     kind: WorkerKind::Generative {
@@ -3491,6 +3498,7 @@ impl Engine {
         let mut remaining = VecDeque::new();
         let retries = std::mem::take(&mut self.workers[w_idx].pending_retries);
         let worker_id = self.workers[w_idx].worker_id;
+        let timeout_us = self.workers[w_idx].op_timeout_us;
         for retry in retries {
             let n_idx = retry.target_node_idx;
             self.workers[w_idx].node_conns[n_idx].touched = true;
@@ -3507,7 +3515,7 @@ impl Engine {
                 slot: retry.slot,
                 db: retry.db,
                 now_us,
-                timeout_us: self.op_timeout_us,
+                timeout_us,
             };
             let nc = &mut self.workers[w_idx].node_conns[n_idx];
             nc.ensure_db(retry.db);
@@ -3851,7 +3859,7 @@ impl Engine {
             slot,
             db: self.workers[w_idx].desired_db,
             now_us,
-            timeout_us: self.op_timeout_us,
+            timeout_us: self.workers[w_idx].op_timeout_us,
         };
         let nc = &mut self.workers[w_idx].node_conns[n_idx];
         nc.ensure_db(meta.db);
@@ -3885,7 +3893,7 @@ impl Engine {
             slot,
             db: self.workers[w_idx].desired_db,
             now_us,
-            timeout_us: self.op_timeout_us,
+            timeout_us: self.workers[w_idx].op_timeout_us,
         };
         let nc = &mut self.workers[w_idx].node_conns[n_idx];
         nc.ensure_db(meta.db);
@@ -3911,6 +3919,7 @@ impl Engine {
         let op_ids: Vec<u64> = (0..batch.len()).map(|_| self.alloc_op_id()).collect();
         let wid = self.workers[w_idx].worker_id;
         let db = self.workers[w_idx].desired_db;
+        let timeout_us = self.workers[w_idx].op_timeout_us;
         let target_node = self.nodes[n_idx].spec.node_id.clone();
         let nc = &mut self.workers[w_idx].node_conns[n_idx];
         nc.ensure_db(db);
@@ -3925,7 +3934,7 @@ impl Engine {
                     slot: *slot,
                     db,
                     now_us,
-                    timeout_us: self.op_timeout_us,
+                    timeout_us,
                 },
                 argv,
             );

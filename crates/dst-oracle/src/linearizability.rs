@@ -14,6 +14,10 @@ use crate::kv_model::script::{
     check_function_write_reply, check_mutating_script_reply, check_script_cmd_reply,
     identify_catalog_script, is_mutating_function_subcmd, CatalogScript,
 };
+use crate::kv_model::stream::{
+    check_xread_blocking_dollar_reply, extract_xread_keys, xread_is_blocking_dollar,
+    xread_reply_entries_present,
+};
 use crate::kv_model::{
     apply_propagated_argv, check_read_reply, check_write_reply, extract_op_keys,
     is_plausibly_expired, is_valid_noop_write_reply, parse_valkey_i64, CustomCommandModel,
@@ -2009,6 +2013,26 @@ fn compute_single_cmd_intervals(
     wall_range: (i64, i64),
     write_window: (usize, usize),
 ) -> (Intervals, Vec<(DbId, Vec<u8>)>) {
+    // `XREAD [COUNT n] BLOCK <ms> STREAMS ... $ ...` snapshots `$` at block time (`s_block >= w_lo`)
+    // and delivers entries appended before wakeup (`s_wake >= s_block`), so a non-nil wakeup reply
+    // must be validated against an atomic `(s_block, s_wake)` state pair rather than a single state.
+    if is_read
+        && cmd_upper == "XREAD"
+        && !reply.is_nil()
+        && !matches!(reply, RespValue::Error { .. })
+        && xread_is_blocking_dollar(args)
+    {
+        return eval_xread_blocking_dollar_intervals(
+            db,
+            args,
+            reply,
+            timeline,
+            vindex,
+            wall_range,
+            write_window,
+        );
+    }
+
     let matches_state = |st: &KvState| -> bool {
         if is_read {
             check_read_reply(st, db, cmd_upper.as_bytes(), args, reply, wall_range).is_match()
@@ -2227,6 +2251,71 @@ where
         }
     }
     coalesce_intervals(raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_xread_blocking_dollar_intervals(
+    db: DbId,
+    args: &[ByteStr],
+    reply: &RespValue,
+    timeline: &NodeTimeline,
+    vindex: &VersionIndex,
+    wall_range: (i64, i64),
+    write_window: (usize, usize),
+) -> (Intervals, Vec<(DbId, Vec<u8>)>) {
+    let keys = extract_xread_keys("XREAD", args);
+    if keys.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let w_lo = write_window.0.min(vindex.max_idx);
+    let mut starts: BTreeSet<usize> = BTreeSet::new();
+    starts.insert(0);
+    starts.insert(w_lo);
+    for k in &keys {
+        if let Some(spans) = vindex.spans_for(db, k) {
+            for sp in spans {
+                starts.insert(sp.start_idx);
+            }
+        }
+    }
+    let bp: Vec<usize> = starts.into_iter().collect();
+    let mut raw = Vec::new();
+    for (wi, &a) in bp.iter().enumerate() {
+        let b = bp
+            .get(wi + 1)
+            .map_or(vindex.max_idx, |&next| next.saturating_sub(1));
+        if a > b || b < w_lo {
+            continue;
+        }
+        let wake_state = &timeline.states[a];
+        if !xread_reply_entries_present(wake_state, db, args, reply, wall_range) {
+            continue;
+        }
+        for bi in (0..=wi).rev() {
+            let block_a = bp[bi];
+            let block_b = bp
+                .get(bi + 1)
+                .map_or(vindex.max_idx, |&next| next.saturating_sub(1));
+            if block_b < w_lo {
+                break;
+            }
+            if check_xread_blocking_dollar_reply(
+                &timeline.states[block_a],
+                wake_state,
+                db,
+                args,
+                reply,
+                wall_range,
+            )
+            .is_match()
+            {
+                raw.push((a.max(w_lo), b));
+                break;
+            }
+        }
+    }
+    let obs = keys.into_iter().map(|k| (db, k)).collect();
+    (coalesce_intervals(raw), obs)
 }
 
 fn is_multi_key_torn_read(
@@ -2672,12 +2761,30 @@ fn sub_matches_trace_record(
                 "HINCRBY" | "HINCRBYFLOAT" | "HSET" | "HSETEX"
             )
         }
+        "BLPOP" => rec_cmd == "LPOP",
+        "BRPOP" => rec_cmd == "RPOP",
+        "BLMOVE" => rec_cmd == "LMOVE",
+        "BZPOPMIN" => rec_cmd == "ZPOPMIN",
+        "BZPOPMAX" => rec_cmd == "ZPOPMAX",
+        "BZMPOP" => matches!(rec_cmd.as_str(), "ZPOPMIN" | "ZPOPMAX"),
         "SPOP" => rec_cmd == "SREM",
         "XREADGROUP" => matches!(rec_cmd.as_str(), "XCLAIM" | "XGROUP" | "XREADGROUP"),
         _ => rec_cmd == sub_cmd,
     };
     if !cmd_compat {
         return false;
+    }
+    if matches!(
+        sub_cmd,
+        "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP"
+    ) {
+        let Some(rec_key) = rec.argv.get(1) else {
+            return false;
+        };
+        return match extract_op_keys(sub_cmd.as_bytes(), sub_args) {
+            KeyAccess::WriteKeys(keys) => keys.iter().any(|k| k.as_slice() == rec_key.as_bytes()),
+            _ => false,
+        };
     }
     match (sub_args.first(), rec.argv.get(1)) {
         (Some(a), Some(b)) if !matches!(sub_cmd, "XREADGROUP" | "MSETEX" | "SWAPDB") => a == b,
@@ -3165,7 +3272,11 @@ fn is_potentially_noop_write_reply(cmd_upper: &str, args: &[ByteStr], reply: &Re
             reply.is_nil()
                 || matches!(reply, RespValue::Array { elements } if elements.is_empty())
                 || (cmd_upper == "GETEX" && reply.as_bulk().is_some())
+                || (cmd_upper == "XREADGROUP"
+                    && !args.iter().any(|a| a.as_bytes() == b">")
+                    && matches!(reply, RespValue::Array { .. } | RespValue::Map { .. }))
         }
+        "BLPOP" | "BRPOP" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" => reply.is_nil(),
         "ZPOPMIN" | "ZPOPMAX" | "XCLAIM" => {
             matches!(reply, RespValue::Array { elements } if elements.is_empty())
         }

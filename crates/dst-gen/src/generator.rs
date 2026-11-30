@@ -340,6 +340,7 @@ struct TopoChoice {
     chained_replication: bool,
     hash_field_expiry: bool,
     scripting_functions: bool,
+    blocking_and_pause: bool,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
 
@@ -735,6 +736,7 @@ fn build_topology_choice(
         chained_replication,
         hash_field_expiry: opts.profile.hash_field_expiry,
         scripting_functions: opts.profile.scripting_functions,
+        blocking_and_pause: opts.profile.blocking_and_pause,
         valkey_config: cfg,
     })
 }
@@ -2486,6 +2488,127 @@ fn build_fault_plan(
         });
     }
 
+    // M4: Schedule 1..=2 non-overlapping `CLIENT PAUSE <300..800> WRITE|ALL` director atoms
+    // strictly inside the pre-quiesce fault window so quiesce is never paused.
+    if topo.blocking_and_pause {
+        let pause_cutoff = settle_deadline.min(non_settle_deadline);
+        let pause_target = if is_multi {
+            FaultNodeRef::CurrentRole {
+                role: InitialRole::Primary,
+            }
+        } else {
+            FaultNodeRef::Node {
+                node_id: NODE_ID.to_owned(),
+            }
+        };
+        let want_two = rng_pct(rng, 50);
+        let modes: Vec<&str> = if want_two {
+            if rng_pct(rng, 50) {
+                vec!["WRITE", "ALL"]
+            } else {
+                vec!["ALL", "WRITE"]
+            }
+        } else if rng_pct(rng, 55) {
+            vec!["WRITE"]
+        } else {
+            vec!["ALL"]
+        };
+
+        let mut earliest_next_ms = fault_start.saturating_add(150);
+        for (p_idx, mode) in modes.into_iter().enumerate() {
+            let pause_ms = rng_range_u64(rng, 300, 800);
+            let max_at_ms = pause_cutoff.saturating_sub(pause_ms.saturating_add(200));
+            if max_at_ms < earliest_next_ms {
+                if p_idx > 0 {
+                    break;
+                }
+                // Tight duration_ms_override fallback: clamp cleanly within [fault_start, safe_span_end].
+                let clamped_pause = pause_ms.min(
+                    safe_span_end
+                        .saturating_sub(fault_start)
+                        .saturating_sub(100)
+                        .max(300),
+                );
+                let at_ms = fault_start.min(safe_span_end);
+                let undo_after_ms = if rng_pct(rng, 55) {
+                    Some(rng_range_u64(
+                        rng,
+                        150,
+                        clamped_pause.saturating_sub(80).clamp(150, 500),
+                    ))
+                } else {
+                    None
+                };
+                atoms.push(FaultAtom {
+                    id: (atoms.len() + 1) as u32,
+                    rng_seed: rng_nonzero_u64(rng),
+                    trigger: AtomTrigger::Time { at_ms },
+                    window: AtomWindow {
+                        after_ms: fault_start,
+                        until_ms: at_ms.saturating_add(150).min(safe_span_end).max(at_ms),
+                        delay_ms: 0,
+                    },
+                    action: FaultAction::ValkeyAdmin {
+                        target: pause_target.clone(),
+                        settle_sensitive: false,
+                        bind_to_current_run_id: false,
+                        pipeline: vec![vec![
+                            "CLIENT".to_owned(),
+                            "PAUSE".to_owned(),
+                            clamped_pause.to_string(),
+                            mode.to_owned(),
+                        ]],
+                        undo_after_ms,
+                        quiesce_undo: Some(vec![vec!["CLIENT".to_owned(), "UNPAUSE".to_owned()]]),
+                    },
+                });
+                break;
+            }
+            let hi_ms = if want_two && p_idx == 0 {
+                let mid = earliest_next_ms + (max_at_ms - earliest_next_ms) / 2;
+                mid.max(earliest_next_ms)
+            } else {
+                max_at_ms
+            };
+            let at_ms = rng_range_u64(rng, earliest_next_ms, hi_ms);
+            let after_ms = at_ms.saturating_sub(100).max(fault_start);
+            let until_ms = at_ms.saturating_add(150).min(max_at_ms).max(at_ms);
+            let undo_after_ms = if rng_pct(rng, 55) {
+                Some(rng_range_u64(
+                    rng,
+                    150,
+                    pause_ms.saturating_sub(80).clamp(150, 500),
+                ))
+            } else {
+                None
+            };
+            atoms.push(FaultAtom {
+                id: (atoms.len() + 1) as u32,
+                rng_seed: rng_nonzero_u64(rng),
+                trigger: AtomTrigger::Time { at_ms },
+                window: AtomWindow {
+                    after_ms,
+                    until_ms,
+                    delay_ms: 0,
+                },
+                action: FaultAction::ValkeyAdmin {
+                    target: pause_target.clone(),
+                    settle_sensitive: false,
+                    bind_to_current_run_id: false,
+                    pipeline: vec![vec![
+                        "CLIENT".to_owned(),
+                        "PAUSE".to_owned(),
+                        pause_ms.to_string(),
+                        mode.to_owned(),
+                    ]],
+                    undo_after_ms,
+                    quiesce_undo: Some(vec![vec!["CLIENT".to_owned(), "UNPAUSE".to_owned()]]),
+                },
+            });
+            earliest_next_ms = until_ms.saturating_add(pause_ms).saturating_add(200);
+        }
+    }
+
     let mut active_fault_classes: Vec<FaultClass> = chosen_set.into_iter().collect();
     active_fault_classes.sort();
 
@@ -2649,17 +2772,28 @@ fn build_workload_spec(
 ) -> WorkloadSpec {
     // 1. Swarm-select active data types, always including String (dedicated hash-expiry
     //    profiles focus tightly on String + Hash for high field-TTL op density; dedicated
-    //    scripting/functions profiles focus on String + Hash + List; general encoding_churn
-    //    profiles always include all four collection types).
-    let is_dedicated_hash_expiry =
-        topo.hash_field_expiry && !topo.activedefrag && !topo.scripting_functions;
-    let is_dedicated_scripting =
-        topo.scripting_functions && !topo.hash_field_expiry && !topo.activedefrag;
+    //    scripting/functions profiles focus on String + Hash + List; dedicated blocking/pause
+    //    profiles focus on String + List + ZSet + Stream; general encoding_churn profiles
+    //    always include all four collection types).
+    let is_dedicated_hash_expiry = topo.hash_field_expiry
+        && !topo.activedefrag
+        && !topo.scripting_functions
+        && !topo.blocking_and_pause;
+    let is_dedicated_scripting = topo.scripting_functions
+        && !topo.hash_field_expiry
+        && !topo.activedefrag
+        && !topo.blocking_and_pause;
+    let is_dedicated_blocking_and_pause = topo.blocking_and_pause
+        && !topo.hash_field_expiry
+        && !topo.scripting_functions
+        && !topo.activedefrag;
     let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
     if is_dedicated_hash_expiry {
         active_types.push(KeyDataType::Hash);
     } else if is_dedicated_scripting {
         active_types.extend([KeyDataType::Hash, KeyDataType::List]);
+    } else if is_dedicated_blocking_and_pause {
+        active_types.extend([KeyDataType::List, KeyDataType::ZSet, KeyDataType::Stream]);
     } else if topo.encoding_churn {
         active_types.extend([
             KeyDataType::List,
@@ -2671,6 +2805,9 @@ fn build_workload_spec(
         rng_shuffle(rng, &mut extra_types);
         let extra_cnt = rng_range_u64(rng, 0, 2) as usize;
         active_types.extend(extra_types.into_iter().take(extra_cnt));
+        if topo.blocking_and_pause && !active_types.contains(&KeyDataType::Stream) {
+            active_types.push(KeyDataType::Stream);
+        }
     } else {
         let mut optional_types = vec![
             KeyDataType::IntCounter,
@@ -2696,6 +2833,13 @@ fn build_workload_spec(
             }
             if !active_types.contains(&KeyDataType::List) {
                 active_types.push(KeyDataType::List);
+            }
+        }
+        if topo.blocking_and_pause {
+            for ty in [KeyDataType::List, KeyDataType::ZSet, KeyDataType::Stream] {
+                if !active_types.contains(&ty) {
+                    active_types.push(ty);
+                }
             }
         }
     }
@@ -2776,12 +2920,15 @@ fn build_workload_spec(
             slot_spec: default_slot_spec.clone(),
         });
     }
+    let mut stream_key_count: u32 = 0;
     if has_type(KeyDataType::Stream) {
+        let count = rng_range_u64(rng, 2, 6) as u32;
+        stream_key_count = count;
         keyspaces.push(KeyspaceSpec {
             id: "ks_stream".to_owned(),
             data_type: KeyDataType::Stream,
             prefix: "st:".to_owned(),
-            count: rng_range_u64(rng, 2, 6) as u32,
+            count,
             hot_key_bias_pct: rng_range_u64(rng, 15, 35) as u8,
             slot_spec: default_slot_spec,
         });
@@ -3010,6 +3157,58 @@ fn build_workload_spec(
             "v_flush_mode".to_owned(),
             ValueGenSpec::EnumSet {
                 values: vec!["SYNC".to_owned(), "ASYNC".to_owned()],
+            },
+        );
+    }
+    if topo.blocking_and_pause {
+        // M4: Short deterministic blocking timeouts (300ms..1s) paired with `pool_blockers`
+        // `op_timeout_ms: Some(4000)` and mid-block abrupt disconnects (`20..150ms`).
+        value_generators.insert(
+            "v_block_sec".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["0.3".to_owned(), "0.5".to_owned(), "1".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_block_sec_short".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["0.3".to_owned(), "0.5".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_block_ms".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["300".to_owned(), "500".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_list_dir".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["LEFT".to_owned(), "RIGHT".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_zset_where".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["MIN".to_owned(), "MAX".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_block_count".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["1".to_owned(), "2".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_xread_id".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["$".to_owned(), "0-0".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_stream_consumer".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["c1".to_owned(), "c2".to_owned()],
             },
         );
     }
@@ -3409,6 +3608,7 @@ fn build_workload_spec(
     }
 
     if has_type(KeyDataType::List) {
+        let list_prod_bonus = if topo.blocking_and_pause { 6 } else { 0 };
         add_tpl(
             single_tpl(
                 "list_lpush",
@@ -3416,7 +3616,7 @@ fn build_workload_spec(
                 true,
                 vec![lit("LPUSH"), key_expr("ks_list"), val_expr("v_list_elem")],
             ),
-            10,
+            10 + list_prod_bonus,
             0,
         );
         add_tpl(
@@ -3426,7 +3626,7 @@ fn build_workload_spec(
                 true,
                 vec![lit("RPUSH"), key_expr("ks_list"), val_expr("v_list_elem")],
             ),
-            8,
+            8 + list_prod_bonus,
             0,
         );
         add_tpl(
@@ -4294,6 +4494,7 @@ fn build_workload_spec(
     }
 
     if has_type(KeyDataType::ZSet) {
+        let zset_prod_bonus = if topo.blocking_and_pause { 8 } else { 0 };
         add_tpl(
             single_tpl(
                 "zset_zadd",
@@ -4310,7 +4511,7 @@ fn build_workload_spec(
                     },
                 ],
             ),
-            10,
+            10 + zset_prod_bonus,
             0,
         );
         add_tpl(
@@ -4481,6 +4682,7 @@ fn build_workload_spec(
         let avoid_stream_trim =
             !opts.profile.allow_resp_aof_stream_pel_loss_bug && resp_aof_rewrite_possible;
 
+        let stream_prod_bonus = if topo.blocking_and_pause { 8 } else { 0 };
         if avoid_stream_trim {
             // Guard clean sweeps against upstream Valkey 9.2.0 Bug #4 (`src/aof.c:2324-2348`,
             // `src/t_stream.c:3381-3406`): RESP AOF rewrite emits `XCLAIM ... FORCE` for trimmed
@@ -4500,7 +4702,7 @@ fn build_workload_spec(
                         val_expr("v_stream_val"),
                     ],
                 ),
-                10,
+                10 + stream_prod_bonus,
                 0,
             );
         } else {
@@ -4521,7 +4723,7 @@ fn build_workload_spec(
                         val_expr("v_stream_val"),
                     ],
                 ),
-                10,
+                10 + stream_prod_bonus,
                 0,
             );
             add_tpl(
@@ -5078,6 +5280,268 @@ fn build_workload_spec(
         );
     }
 
+    let mut blocker_weights: Vec<TemplateWeight> = Vec::new();
+    if topo.blocking_and_pause {
+        // M4: Ensure consumer group `g1` is also created dynamically if writers switch DBs or
+        // recreate streams after eviction/flush.
+        add_tpl(
+            single_tpl(
+                "stream_xgroup_create_g1",
+                true,
+                true,
+                vec![
+                    lit("XGROUP"),
+                    lit("CREATE"),
+                    key_expr("ks_stream"),
+                    lit("g1"),
+                    lit("0"),
+                    lit("MKSTREAM"),
+                ],
+            ),
+            4,
+            0,
+        );
+
+        let mut add_blocker_tpl = |tpl: CommandTemplate, weight: u32| {
+            let id = tpl.id.clone();
+            add_tpl(tpl, 0, 0);
+            blocker_weights.push(TemplateWeight {
+                template_id: id,
+                weight,
+            });
+        };
+
+        // 1. BLPOP (1-key & 2-key)
+        add_blocker_tpl(
+            single_tpl(
+                "blk_blpop_1",
+                true,
+                false,
+                vec![lit("BLPOP"), key_expr("ks_list"), val_expr("v_block_sec")],
+            ),
+            10,
+        );
+        add_blocker_tpl(
+            single_tpl(
+                "blk_blpop_2",
+                true,
+                false,
+                vec![
+                    lit("BLPOP"),
+                    key_bind("ks_list", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_list", "k1")
+                    } else {
+                        key_distinct("ks_list", "k1")
+                    },
+                    val_expr("v_block_sec"),
+                ],
+            ),
+            10,
+        );
+
+        // 2. BRPOP (1-key & 2-key)
+        add_blocker_tpl(
+            single_tpl(
+                "blk_brpop_1",
+                true,
+                false,
+                vec![lit("BRPOP"), key_expr("ks_list"), val_expr("v_block_sec")],
+            ),
+            10,
+        );
+        add_blocker_tpl(
+            single_tpl(
+                "blk_brpop_2",
+                true,
+                false,
+                vec![
+                    lit("BRPOP"),
+                    key_bind("ks_list", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_list", "k1")
+                    } else {
+                        key_distinct("ks_list", "k1")
+                    },
+                    val_expr("v_block_sec"),
+                ],
+            ),
+            10,
+        );
+
+        // 3. BLMOVE (LEFT|RIGHT -> LEFT|RIGHT)
+        add_blocker_tpl(
+            single_tpl(
+                "blk_blmove",
+                true,
+                false,
+                vec![
+                    lit("BLMOVE"),
+                    key_bind("ks_list", "src"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_list", "src")
+                    } else {
+                        key_distinct("ks_list", "src")
+                    },
+                    val_expr("v_list_dir"),
+                    val_expr("v_list_dir"),
+                    val_expr("v_block_sec_short"),
+                ],
+            ),
+            12,
+        );
+
+        // 4. BZPOPMIN (1-key & 2-key)
+        add_blocker_tpl(
+            single_tpl(
+                "blk_bzpopmin_1",
+                true,
+                false,
+                vec![
+                    lit("BZPOPMIN"),
+                    key_expr("ks_zset"),
+                    val_expr("v_block_sec"),
+                ],
+            ),
+            10,
+        );
+        add_blocker_tpl(
+            single_tpl(
+                "blk_bzpopmin_2",
+                true,
+                false,
+                vec![
+                    lit("BZPOPMIN"),
+                    key_bind("ks_zset", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_zset", "k1")
+                    } else {
+                        key_distinct("ks_zset", "k1")
+                    },
+                    val_expr("v_block_sec"),
+                ],
+            ),
+            8,
+        );
+
+        // 5. BZPOPMAX (1-key & 2-key)
+        add_blocker_tpl(
+            single_tpl(
+                "blk_bzpopmax_1",
+                true,
+                false,
+                vec![
+                    lit("BZPOPMAX"),
+                    key_expr("ks_zset"),
+                    val_expr("v_block_sec"),
+                ],
+            ),
+            10,
+        );
+        add_blocker_tpl(
+            single_tpl(
+                "blk_bzpopmax_2",
+                true,
+                false,
+                vec![
+                    lit("BZPOPMAX"),
+                    key_bind("ks_zset", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_zset", "k1")
+                    } else {
+                        key_distinct("ks_zset", "k1")
+                    },
+                    val_expr("v_block_sec"),
+                ],
+            ),
+            8,
+        );
+
+        // 6. BZMPOP (1-key & 2-key, MIN|MAX, COUNT 1|2)
+        add_blocker_tpl(
+            single_tpl(
+                "blk_bzmpop_1",
+                true,
+                false,
+                vec![
+                    lit("BZMPOP"),
+                    lit("0.5"),
+                    lit("1"),
+                    key_expr("ks_zset"),
+                    val_expr("v_zset_where"),
+                    lit("COUNT"),
+                    val_expr("v_block_count"),
+                ],
+            ),
+            10,
+        );
+        add_blocker_tpl(
+            single_tpl(
+                "blk_bzmpop_2",
+                true,
+                false,
+                vec![
+                    lit("BZMPOP"),
+                    lit("0.5"),
+                    lit("2"),
+                    key_bind("ks_zset", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_zset", "k1")
+                    } else {
+                        key_distinct("ks_zset", "k1")
+                    },
+                    val_expr("v_zset_where"),
+                    lit("COUNT"),
+                    val_expr("v_block_count"),
+                ],
+            ),
+            8,
+        );
+
+        // 7. XREAD COUNT 1|2 BLOCK 300|500 STREAMS <k> $|0-0
+        add_blocker_tpl(
+            single_tpl(
+                "blk_xread",
+                false,
+                false,
+                vec![
+                    lit("XREAD"),
+                    lit("COUNT"),
+                    val_expr("v_block_count"),
+                    lit("BLOCK"),
+                    val_expr("v_block_ms"),
+                    lit("STREAMS"),
+                    key_expr("ks_stream"),
+                    val_expr("v_xread_id"),
+                ],
+            ),
+            12,
+        );
+
+        // 8. XREADGROUP GROUP g1 c1|c2 COUNT 1|2 BLOCK 300|500 STREAMS <k> >
+        add_blocker_tpl(
+            single_tpl(
+                "blk_xreadgroup",
+                true,
+                false,
+                vec![
+                    lit("XREADGROUP"),
+                    lit("GROUP"),
+                    lit("g1"),
+                    val_expr("v_stream_consumer"),
+                    lit("COUNT"),
+                    val_expr("v_block_count"),
+                    lit("BLOCK"),
+                    val_expr("v_block_ms"),
+                    lit("STREAMS"),
+                    key_expr("ks_stream"),
+                    lit(">"),
+                ],
+            ),
+            14,
+        );
+    }
+
     // Series 2: optional WAIT / WAITAOF replication quorum templates on primary writer pools.
     if opts.profile.enable_wait_commands {
         add_tpl(
@@ -5244,6 +5708,7 @@ fn build_workload_spec(
             },
             pipeline: writer_pipeline,
             abrupt_disconnect: writer_disconnect,
+            op_timeout_ms: None,
             weights: writer_weights.clone(),
         },
         WorkerPoolSpec {
@@ -5276,12 +5741,13 @@ fn build_workload_spec(
                 mechanism: DisconnectMechanism::CloseFin,
                 delay_after_send_us: RangeU64 { min: 0, max: 1500 },
             },
+            op_timeout_ms: None,
             weights: writer_weights,
         },
         WorkerPoolSpec {
             pool_id: "pool_readers".to_owned(),
             count: 1,
-            target: primary_target,
+            target: primary_target.clone(),
             protocol: reader_proto,
             tracking: reader_tracking,
             dbs: pool_dbs.clone(),
@@ -5304,9 +5770,45 @@ fn build_workload_spec(
                 mechanism: DisconnectMechanism::CloseFin,
                 delay_after_send_us: RangeU64 { min: 0, max: 0 },
             },
+            op_timeout_ms: None,
             weights: reader_weights.clone(),
         },
     ];
+    if topo.blocking_and_pause {
+        let blocker_proto = if rng_pct(rng, 50) {
+            RespProtocolVersion::Resp3
+        } else {
+            RespProtocolVersion::Resp2
+        };
+        worker_pools.push(WorkerPoolSpec {
+            pool_id: "pool_blockers".to_owned(),
+            count: rng_range_u64(rng, 2, 4) as u32,
+            target: primary_target,
+            protocol: blocker_proto,
+            tracking: ClientTrackingMode::Off,
+            dbs: vec![0],
+            db_switch_prob_pct: 0,
+            pacing_us: RangeU64 {
+                min: 15_000,
+                max: 45_000,
+            },
+            pipeline: PipelineSpec {
+                prob_pct: 0,
+                min_depth: 2,
+                max_depth: 2,
+            },
+            abrupt_disconnect: AbruptDisconnectSpec {
+                prob_pct: rng_range_u64(rng, 10, 20) as u8,
+                mechanism: DisconnectMechanism::CloseFin,
+                delay_after_send_us: RangeU64 {
+                    min: 20_000,
+                    max: 150_000,
+                },
+            },
+            op_timeout_ms: Some(4000),
+            weights: blocker_weights,
+        });
+    }
     if is_repl {
         worker_pools.push(WorkerPoolSpec {
             pool_id: "pool_replica_readers".to_owned(),
@@ -5332,6 +5834,7 @@ fn build_workload_spec(
                 mechanism: DisconnectMechanism::CloseFin,
                 delay_after_send_us: RangeU64 { min: 0, max: 0 },
             },
+            op_timeout_ms: None,
             weights: reader_weights,
         });
     }
@@ -5542,6 +6045,44 @@ fn build_workload_spec(
             init_commands.push(InitCmdSpec {
                 target: all_or_n1.clone(),
                 argv: vec!["SCRIPT".to_owned(), "LOAD".to_owned(), script.to_owned()],
+                reapply_on_run_id_change: false,
+            });
+        }
+    }
+    if topo.blocking_and_pause && !is_cluster {
+        // Bootstrap consumer group `g1` on every `ks_stream` key (`st:0..st:{N-1}`) BEFORE `SAVE`
+        // so `XREADGROUP GROUP g1 ... BLOCK` consumers block immediately without `-NOGROUP` spam.
+        for idx in 0..stream_key_count {
+            init_commands.push(InitCmdSpec {
+                target: EndpointSelector::Node {
+                    node_id: NODE_ID.to_owned(),
+                },
+                argv: vec![
+                    "XGROUP".to_owned(),
+                    "CREATE".to_owned(),
+                    format!("st:{idx}"),
+                    "g1".to_owned(),
+                    "0".to_owned(),
+                    "MKSTREAM".to_owned(),
+                ],
+                reapply_on_run_id_change: false,
+            });
+        }
+        if is_repl && stream_key_count > 0 {
+            let direct_replicas = if topo.chained_replication {
+                1
+            } else {
+                topo.node_count - 1
+            };
+            init_commands.push(InitCmdSpec {
+                target: EndpointSelector::Node {
+                    node_id: NODE_ID.to_owned(),
+                },
+                argv: vec![
+                    "WAIT".to_owned(),
+                    direct_replicas.to_string(),
+                    "2000".to_owned(),
+                ],
                 reapply_on_run_id_change: false,
             });
         }
@@ -5822,6 +6363,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         chained_replication: topo.chained_replication,
         hash_field_expiry: topo.hash_field_expiry,
         scripting_functions: topo.scripting_functions,
+        blocking_and_pause: topo.blocking_and_pause,
     };
 
     Ok(GeneratedRun {
