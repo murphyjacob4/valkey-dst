@@ -545,14 +545,43 @@ fn check_replica_eu_provenance(
     }
 }
 
+fn is_redundant_empty_hash_del(hdel: &MutateSubOp, del: &MutateSubOp) -> bool {
+    hdel.cause == MutateCause::Internal
+        && del.cause == MutateCause::Internal
+        && hdel.db == del.db
+        && hdel.argv.len() >= 3
+        && del.argv.len() == 2
+        && hdel.argv[0].as_bytes().eq_ignore_ascii_case(b"HDEL")
+        && (del.argv[0].as_bytes().eq_ignore_ascii_case(b"DEL")
+            || del.argv[0].as_bytes().eq_ignore_ascii_case(b"UNLINK"))
+        && hdel.argv[1] == del.argv[1]
+}
+
 fn replicated_eu_payload_matches(repl_recs: &[MutateSubOp], prim_recs: &[MutateSubOp]) -> bool {
-    if repl_recs.len() != prim_recs.len() {
-        return false;
+    let mut ri = 0;
+    let mut pi = 0;
+    while ri < repl_recs.len() && pi < prim_recs.len() {
+        if !replicated_subop_matches(&repl_recs[ri], &prim_recs[pi]) {
+            return false;
+        }
+        ri += 1;
+        // Valkey's hash-field expiry (`src/db.c`, `dbReclaimExpiredFields` / `expireFieldIfNeeded`)
+        // emits `[internal HDEL <key> <fields...>, internal DEL|UNLINK <key>]` in the same EU when
+        // the last field expires. On the replica, `hdelCommand` (`src/t_hash.c`) already deletes
+        // the now-empty hash key, so the trailing `DEL`/`UNLINK` deletes 0 keys (`server.dirty == 0`)
+        // and emits no trace sub-op.
+        if pi + 1 < prim_recs.len()
+            && is_redundant_empty_hash_del(&prim_recs[pi], &prim_recs[pi + 1])
+            && !repl_recs
+                .get(ri)
+                .is_some_and(|next_r| replicated_subop_matches(next_r, &prim_recs[pi + 1]))
+        {
+            pi += 2;
+        } else {
+            pi += 1;
+        }
     }
-    repl_recs
-        .iter()
-        .zip(prim_recs.iter())
-        .all(|(r, p)| replicated_subop_matches(r, p))
+    ri == repl_recs.len() && pi == prim_recs.len()
 }
 
 fn replicated_subop_matches(repl: &MutateSubOp, prim: &MutateSubOp) -> bool {

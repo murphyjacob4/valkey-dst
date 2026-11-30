@@ -15,6 +15,10 @@
 //!   against executed `ExecutionUnit`s and non-`Failed` client operations.
 
 use crate::durability::{is_aof_wait_rewrite_eu, ExecutionUnit, NodeTimeline};
+use crate::kv_model::hash::{
+    hgetex_has_persist, hgetex_is_pure_read, hsetex_has_expiry,
+    is_plausible_unknown_noop as hash_is_plausible_unknown_noop,
+};
 use crate::kv_model::{is_valid_noop_write_reply, DbId, ExecutionUnitId, KvState};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
@@ -978,17 +982,25 @@ fn check_keyspace_notify(
                     .iter()
                     .any(|(d, k)| *d == db && k == key.as_bytes())
         })
+        .filter(|eu| eu_matches_hash_expiry_event(eu, db, key.as_bytes(), event.as_bytes()))
         .collect();
 
     if matching_eus.is_empty() {
-        // Two Valkey commands emit a keyspace notification without propagating any mutation to
+        // Valkey commands that can emit a keyspace notification without propagating any mutation to
         // AOF/replication (and therefore without producing a `Mutate` EU in `node_trace.jsonl`):
         // 1. `XREADGROUP` on an empty stream lazily creates a 0-PEL consumer in memory and emits
         //    `xgroup-createconsumer` (`src/t_stream.c:streamCreateConsumer`).
         // 2. `LTRIM` on an existing list calls `notifyKeyspaceEvent(NOTIFY_LIST, "ltrim", ...)`
         //    unconditionally even when `ltrim + rtrim == 0` (`src/t_list.c:ltrimCommand`).
+        // 3. `HSETEX` with an already-expired TTL (`set_expired`) where none of the target fields
+        //    existed (`changes == 0`) emits `hset`/`hexpire`/`hexpired`/`del` with zero propagation
+        //    (`src/t_hash.c:1986-1998`).
         // Corroborate strictly against a non-Failed, non-Error client op targeting `(db, key)`
         // during the active boot.
+        let is_hsetex_unprop_event = event.as_bytes().eq_ignore_ascii_case(b"hset")
+            || event.as_bytes().eq_ignore_ascii_case(b"hexpire")
+            || event.as_bytes().eq_ignore_ascii_case(b"hexpired")
+            || event.as_bytes().eq_ignore_ascii_case(b"del");
         let corroborated_unpropagated_notify = (event
             .as_bytes()
             .eq_ignore_ascii_case(b"xgroup-createconsumer")
@@ -1006,6 +1018,14 @@ fn check_keyspace_notify(
                         && op.invoke_us <= se.recv_us
                         && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
                         && ltrim_touches_key(op, key.as_bytes())
+                }))
+            || (is_hsetex_unprop_event
+                && node_ops.iter().any(|(_, op)| {
+                    op.outcome != ClientOutcome::Failed
+                        && op.db == db
+                        && op.invoke_us <= se.recv_us
+                        && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
+                        && hsetex_with_expiry_touches_key(op, key.as_bytes())
                 }));
         if corroborated_unpropagated_notify {
             return;
@@ -1139,6 +1159,74 @@ fn ltrim_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> bool {
         }
     }
     false
+}
+
+fn hsetex_with_expiry_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> bool {
+    if op.cmd.as_bytes().eq_ignore_ascii_case(b"HSETEX") {
+        if matches!(op.reply, Some(RespValue::Error { .. })) {
+            return false;
+        }
+        return op.args.first().is_some_and(|k| k.as_bytes() == key) && hsetex_has_expiry(&op.args);
+    }
+    if op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI") {
+        if let Some(sub_ops) = &op.sub_ops {
+            return sub_ops.iter().any(|sub| {
+                sub.cmd.as_bytes().eq_ignore_ascii_case(b"HSETEX")
+                    && sub.args.first().is_some_and(|k| k.as_bytes() == key)
+                    && hsetex_has_expiry(&sub.args)
+            });
+        }
+    }
+    false
+}
+
+/// Strictly corroborates Valkey 9.x hash-field-expiration keyspace events (`hexpire`, `hpersist`,
+/// `hexpired`) against EUs that actually executed a compatible hash command on `(db, key)`.
+fn eu_matches_hash_expiry_event(eu: &ExecutionUnit, db: DbId, key: &[u8], event: &[u8]) -> bool {
+    if event.eq_ignore_ascii_case(b"hexpire") {
+        return eu.records.iter().any(|sub| {
+            if sub.db != db || sub.argv.get(1).map(ByteStr::as_bytes) != Some(key) {
+                return false;
+            }
+            let Some(cmd) = sub.argv.first().and_then(ByteStr::as_str) else {
+                return false;
+            };
+            cmd.eq_ignore_ascii_case("HPEXPIREAT")
+                || cmd.eq_ignore_ascii_case("HEXPIRE")
+                || cmd.eq_ignore_ascii_case("HPEXPIRE")
+                || cmd.eq_ignore_ascii_case("HEXPIREAT")
+                || (cmd.eq_ignore_ascii_case("HSETEX") && hsetex_has_expiry(&sub.argv[1..]))
+        });
+    }
+    if event.eq_ignore_ascii_case(b"hpersist") {
+        return eu.records.iter().any(|sub| {
+            sub.db == db
+                && sub.argv.get(1).map(ByteStr::as_bytes) == Some(key)
+                && sub
+                    .argv
+                    .first()
+                    .and_then(ByteStr::as_str)
+                    .is_some_and(|c| c.eq_ignore_ascii_case("HPERSIST"))
+        });
+    }
+    if event.eq_ignore_ascii_case(b"hexpired") {
+        return eu.records.iter().any(|sub| {
+            if sub.db != db || sub.argv.get(1).map(ByteStr::as_bytes) != Some(key) {
+                return false;
+            }
+            let Some(cmd) = sub.argv.first().and_then(ByteStr::as_str) else {
+                return false;
+            };
+            cmd.eq_ignore_ascii_case("HDEL")
+                || cmd.eq_ignore_ascii_case("HSET")
+                || cmd.eq_ignore_ascii_case("HMSET")
+                || cmd.eq_ignore_ascii_case("HSETNX")
+                || cmd.eq_ignore_ascii_case("HINCRBY")
+                || cmd.eq_ignore_ascii_case("HINCRBYFLOAT")
+                || cmd.eq_ignore_ascii_case("HSETEX")
+        });
+    }
+    true
 }
 
 fn check_tracking_invalidation(
@@ -1295,12 +1383,16 @@ fn is_pure_read_command(cmd_upper: &str, args: &[ByteStr]) -> bool {
     match cmd_upper {
         "GET" | "MGET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "EXISTS" | "TYPE" | "TTL" | "PTTL"
         | "EXPIRETIME" | "PEXPIRETIME" | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "HGET"
-        | "HMGET" | "HGETALL" | "HLEN" | "HEXISTS" | "HKEYS" | "HVALS" | "SCARD" | "SISMEMBER"
-        | "SMISMEMBER" | "SMEMBERS" | "SUNION" | "SINTER" | "SDIFF" | "SRANDMEMBER" | "ZCARD"
-        | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK" | "ZREVRANK" | "ZRANGE"
-        | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX"
-        | "XLEN" | "XRANGE" | "XREVRANGE" | "XREAD" | "XPENDING" | "XINFO" | "KEYS" | "SCAN"
-        | "RANDOMKEY" | "DBSIZE" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => true,
+        | "HMGET" | "HGETALL" | "HLEN" | "HEXISTS" | "HSTRLEN" | "HKEYS" | "HVALS"
+        | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" | "SCARD"
+        | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS" | "SUNION" | "SINTER" | "SDIFF"
+        | "SRANDMEMBER" | "ZCARD" | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK"
+        | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE"
+        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "XLEN" | "XRANGE" | "XREVRANGE" | "XREAD"
+        | "XPENDING" | "XINFO" | "KEYS" | "SCAN" | "RANDOMKEY" | "DBSIZE" | "EVAL_RO"
+        | "EVALSHA_RO" | "FCALL_RO" => true,
+        "GETEX" => args.len() == 1,
+        "HGETEX" => hgetex_is_pure_read(args),
         // `XREADGROUP` with non-`>` IDs reads PEL without mutating state.
         "XREADGROUP" => !args.iter().any(|a| a.as_bytes() == b">"),
         _ => false,
@@ -1310,6 +1402,46 @@ fn is_pure_read_command(cmd_upper: &str, args: &[ByteStr]) -> bool {
 fn is_ok_status_noop_cmd(cmd_upper: &str, reply: &RespValue) -> bool {
     matches!(cmd_upper, "LTRIM" | "FLUSHDB" | "FLUSHALL" | "SWAPDB")
         && matches!(reply, RespValue::Status { val } if val.as_bytes().eq_ignore_ascii_case(b"OK"))
+}
+
+fn is_non_mutating_hash_expiry_reply(cmd_upper: &str, args: &[ByteStr], reply: &RespValue) -> bool {
+    match cmd_upper {
+        "HSETEX" => {
+            reply.as_int() == Some(0) || (reply.as_int() == Some(1) && hsetex_has_expiry(args))
+        }
+        "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" => {
+            matches!(
+                reply,
+                RespValue::Array { elements }
+                    if !elements.is_empty()
+                        && elements.iter().all(|e| matches!(e.as_int(), Some(-2 | 0)))
+            )
+        }
+        "HPERSIST" => {
+            matches!(
+                reply,
+                RespValue::Array { elements }
+                    if !elements.is_empty()
+                        && elements.iter().all(|e| matches!(e.as_int(), Some(-2 | -1)))
+            )
+        }
+        "HGETDEL" => {
+            matches!(
+                reply,
+                RespValue::Array { elements } if elements.iter().all(RespValue::is_nil)
+            )
+        }
+        "HGETEX" => {
+            matches!(
+                reply,
+                RespValue::Array { elements }
+                    if elements.iter().all(RespValue::is_nil)
+                        || (hgetex_has_persist(args)
+                            && elements.iter().all(|e| e.is_nil() || e.as_bulk().is_some()))
+            )
+        }
+        _ => false,
+    }
 }
 
 fn is_valid_non_mutating_ok_op(
@@ -1330,11 +1462,18 @@ fn is_valid_non_mutating_ok_op(
         }
         if let RespValue::Array { elements } = reply {
             if let Some(sub_idx) = sub_slot {
+                let sub_args = op
+                    .sub_ops
+                    .as_ref()
+                    .and_then(|subs| subs.get(sub_idx))
+                    .map(|s| s.args.as_slice())
+                    .unwrap_or(&[]);
                 return elements.get(sub_idx).is_some_and(|r| {
                     matches!(
                         r,
                         RespValue::Int { val: 0 } | RespValue::Nil | RespValue::Error { .. }
                     ) || is_ok_status_noop_cmd(cmd_upper, r)
+                        || is_non_mutating_hash_expiry_reply(cmd_upper, sub_args, r)
                 });
             }
             if cmd_upper == "EXEC" {
@@ -1349,6 +1488,7 @@ fn is_valid_non_mutating_ok_op(
                             RespValue::Int { val: 0 } | RespValue::Nil | RespValue::Error { .. }
                         )
                         || is_ok_status_noop_cmd(&sub_cmd, r)
+                        || is_non_mutating_hash_expiry_reply(&sub_cmd, &sub.args, r)
                 });
             }
         }
@@ -1360,6 +1500,7 @@ fn is_valid_non_mutating_ok_op(
         RespValue::Int { val: 0 } | RespValue::Nil | RespValue::Error { .. }
     ) || matches!(reply, RespValue::Array { elements } if elements.is_empty())
         || is_ok_status_noop_cmd(cmd_upper, reply)
+        || is_non_mutating_hash_expiry_reply(cmd_upper, &op.args, reply)
 }
 
 fn is_plausible_unknown_noop_write(
@@ -1370,60 +1511,75 @@ fn is_plausible_unknown_noop_write(
     recv_us: u64,
 ) -> bool {
     // Only conditionally-noop single commands can legitimately execute with 0 mutations.
-    let candidate_replies: Vec<RespValue> = match cmd_upper {
-        "DEL" | "UNLINK" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST"
-        | "SETNX" | "MSETNX" | "COPY" | "MOVE" | "LPUSHX" | "RPUSHX" | "LREM" | "HSETNX"
-        | "HDEL" | "SADD" | "SREM" | "SMOVE" | "ZADD" | "ZREM" | "ZREMRANGEBYRANK"
-        | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XDEL" | "XTRIM" | "XACK" => {
-            vec![RespValue::Int { val: 0 }]
+    let is_hash_array_noop_cmd = matches!(
+        cmd_upper,
+        "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HGETDEL" | "HGETEX"
+    );
+    let candidate_replies: Vec<RespValue> = if is_hash_array_noop_cmd {
+        Vec::new()
+    } else {
+        match cmd_upper {
+            "DEL" | "UNLINK" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST"
+            | "SETNX" | "MSETNX" | "COPY" | "MOVE" | "LPUSHX" | "RPUSHX" | "LREM" | "HSETNX"
+            | "HDEL" | "SADD" | "SREM" | "SMOVE" | "ZADD" | "ZREM" | "ZREMRANGEBYRANK"
+            | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XDEL" | "XTRIM" | "XACK" => {
+                vec![RespValue::Int { val: 0 }]
+            }
+            "HSETEX" => {
+                let mut v = vec![RespValue::Int { val: 0 }];
+                if hsetex_has_expiry(&op.args) {
+                    v.push(RespValue::Int { val: 1 });
+                }
+                v
+            }
+            "RENAME" => vec![
+                RespValue::Status {
+                    val: ByteStr::from("OK"),
+                },
+                RespValue::Error {
+                    code: "ERR".to_owned(),
+                    val: ByteStr::from("ERR"),
+                },
+            ],
+            "RENAMENX" => vec![
+                RespValue::Int { val: 0 },
+                RespValue::Error {
+                    code: "ERR".to_owned(),
+                    val: ByteStr::from("ERR"),
+                },
+            ],
+            "SET" | "GETDEL" | "GETEX" | "LPOP" | "RPOP" | "LMOVE" | "RPOPLPUSH" | "SPOP" => {
+                vec![RespValue::Nil]
+            }
+            "LTRIM" | "FLUSHDB" | "FLUSHALL" | "SWAPDB" => {
+                vec![RespValue::Status {
+                    val: ByteStr::from("OK"),
+                }]
+            }
+            "XREADGROUP" => vec![
+                RespValue::Nil,
+                RespValue::Error {
+                    code: "NOGROUP".to_owned(),
+                    val: ByteStr::from("NOGROUP"),
+                },
+            ],
+            "XGROUP" => vec![
+                RespValue::Error {
+                    code: "BUSYGROUP".to_owned(),
+                    val: ByteStr::from("BUSYGROUP"),
+                },
+                RespValue::Error {
+                    code: "NOGROUP".to_owned(),
+                    val: ByteStr::from("NOGROUP"),
+                },
+                RespValue::Error {
+                    code: "ERR".to_owned(),
+                    val: ByteStr::from("ERR"),
+                },
+            ],
+            "ZPOPMIN" | "ZPOPMAX" => vec![RespValue::Array { elements: vec![] }],
+            _ => return false,
         }
-        "RENAME" => vec![
-            RespValue::Status {
-                val: ByteStr::from("OK"),
-            },
-            RespValue::Error {
-                code: "ERR".to_owned(),
-                val: ByteStr::from("ERR"),
-            },
-        ],
-        "RENAMENX" => vec![
-            RespValue::Int { val: 0 },
-            RespValue::Error {
-                code: "ERR".to_owned(),
-                val: ByteStr::from("ERR"),
-            },
-        ],
-        "SET" | "GETDEL" | "GETEX" | "LPOP" | "RPOP" | "LMOVE" | "RPOPLPUSH" | "SPOP" => {
-            vec![RespValue::Nil]
-        }
-        "LTRIM" | "FLUSHDB" | "FLUSHALL" | "SWAPDB" => {
-            vec![RespValue::Status {
-                val: ByteStr::from("OK"),
-            }]
-        }
-        "XREADGROUP" => vec![
-            RespValue::Nil,
-            RespValue::Error {
-                code: "NOGROUP".to_owned(),
-                val: ByteStr::from("NOGROUP"),
-            },
-        ],
-        "XGROUP" => vec![
-            RespValue::Error {
-                code: "BUSYGROUP".to_owned(),
-                val: ByteStr::from("BUSYGROUP"),
-            },
-            RespValue::Error {
-                code: "NOGROUP".to_owned(),
-                val: ByteStr::from("NOGROUP"),
-            },
-            RespValue::Error {
-                code: "ERR".to_owned(),
-                val: ByteStr::from("ERR"),
-            },
-        ],
-        "ZPOPMIN" | "ZPOPMAX" => vec![RespValue::Array { elements: vec![] }],
-        _ => return false,
     };
 
     let wall_range = ctx
@@ -1477,6 +1633,11 @@ fn is_plausible_unknown_noop_write(
     }
 
     for st in candidate_states {
+        if is_hash_array_noop_cmd
+            && hash_is_plausible_unknown_noop(st, op.db, cmd_upper, &op.args, wall_range)
+        {
+            return true;
+        }
         for cand_reply in &candidate_replies {
             if is_valid_noop_write_reply(
                 st,

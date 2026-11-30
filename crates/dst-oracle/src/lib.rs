@@ -522,21 +522,101 @@ fn diff_value(
             }
         }
         (ObservedValue::Hash(o), KvValue::Hash(e)) => {
-            if o != e {
+            let mut missing_fields = 0usize;
+            let mut extra_fields = 0usize;
+            let mut value_mismatches = 0usize;
+            let mut expiry_mismatches = 0usize;
+            let mut sample_expiry_diffs: Vec<serde_json::Value> = Vec::new();
+            let mut sample_value_diffs: Vec<String> = Vec::new();
+
+            for (field, exp_fe) in e.fields() {
+                match o.get(field) {
+                    None => {
+                        missing_fields += 1;
+                        if sample_value_diffs.len() < 8 {
+                            sample_value_diffs.push(format!(
+                                "missing:{}",
+                                ByteStr::from(field.as_slice()).to_lossy_string()
+                            ));
+                        }
+                    }
+                    Some(obs_fe) => {
+                        if obs_fe.value != exp_fe.value {
+                            value_mismatches += 1;
+                            if sample_value_diffs.len() < 8 {
+                                sample_value_diffs.push(format!(
+                                    "value:{}",
+                                    ByteStr::from(field.as_slice()).to_lossy_string()
+                                ));
+                            }
+                        }
+                        if obs_fe.expire_at_ms != exp_fe.expire_at_ms {
+                            expiry_mismatches += 1;
+                            if sample_expiry_diffs.len() < 8 {
+                                sample_expiry_diffs.push(serde_json::json!({
+                                    "field": ByteStr::from(field.as_slice()),
+                                    "observed_expire_at_ms": obs_fe.expire_at_ms,
+                                    "expected_expire_at_ms": exp_fe.expire_at_ms,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            for field in o.keys() {
+                if !e.contains_key(field) {
+                    extra_fields += 1;
+                    if sample_value_diffs.len() < 8 {
+                        sample_value_diffs.push(format!(
+                            "extra:{}",
+                            ByteStr::from(field.as_slice()).to_lossy_string()
+                        ));
+                    }
+                }
+            }
+
+            if missing_fields > 0 || extra_fields > 0 || value_mismatches > 0 {
                 diffs.push(SnapshotStateDiff {
                     db,
                     key: Some(key.clone()),
                     kind: "value_mismatch",
                     message: format!(
-                        "hash key {:?} mismatch (observed_fields={}, expected_fields={})",
+                        "hash key {:?} mismatch (observed_fields={}, expected_fields={}, missing={}, extra={}, value_mismatch={}, field_expiry_mismatch={})",
                         key.to_lossy_string(),
                         o.len(),
-                        e.len()
+                        e.len(),
+                        missing_fields,
+                        extra_fields,
+                        value_mismatches,
+                        expiry_mismatches
                     ),
                     evidence: serde_json::json!({
                         "type": "hash",
                         "observed_fields": o.len(),
                         "expected_fields": e.len(),
+                        "missing_fields": missing_fields,
+                        "extra_fields": extra_fields,
+                        "value_mismatches": value_mismatches,
+                        "field_expiry_mismatches": expiry_mismatches,
+                        "sample_value_diffs": sample_value_diffs,
+                        "sample_expiry_diffs": sample_expiry_diffs,
+                    }),
+                });
+            } else if expiry_mismatches > 0 {
+                diffs.push(SnapshotStateDiff {
+                    db,
+                    key: Some(key.clone()),
+                    kind: "hash_field_expiry_mismatch",
+                    message: format!(
+                        "hash key {:?} per-field HPEXPIRETIME mismatch ({expiry_mismatches} field(s))",
+                        key.to_lossy_string(),
+                    ),
+                    evidence: serde_json::json!({
+                        "type": "hash",
+                        "observed_fields": o.len(),
+                        "expected_fields": e.len(),
+                        "field_expiry_mismatches": expiry_mismatches,
+                        "sample_expiry_diffs": sample_expiry_diffs,
                     }),
                 });
             }

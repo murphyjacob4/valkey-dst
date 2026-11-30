@@ -32,7 +32,8 @@ use crate::invariants::cluster_safety::{
     permanently_down_nodes,
 };
 use crate::kv_model::{
-    check_read_reply, extract_op_keys, DbId, ExecutionUnitId, KeyAccess, KvValue, StreamModel,
+    check_read_reply, extract_op_keys, DbId, ExecutionUnitId, HashModel, KeyAccess, KvEntry,
+    KvValue, StreamModel,
 };
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
@@ -47,9 +48,66 @@ const ZERO_REPLID: &str = "0000000000000000000000000000000000000000";
 // Shared semantic comparison & replication-topology helpers
 // ---------------------------------------------------------------------------
 
+pub(crate) fn is_expiring_kv_entry(entry: &KvEntry, max_wall_ms: i64) -> bool {
+    if is_expiring_entry(entry.expire_at_ms, max_wall_ms) {
+        return true;
+    }
+    match &entry.value {
+        KvValue::Hash(h) => {
+            !h.is_empty()
+                && h.fields()
+                    .values()
+                    .all(|fe| is_expiring_entry(fe.expire_at_ms, max_wall_ms))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_all_fields_expired_hash(val: &Option<KvValue>, max_wall_ms: i64) -> bool {
+    match val {
+        Some(KvValue::Hash(h)) => {
+            !h.is_empty()
+                && h.fields()
+                    .values()
+                    .all(|fe| fe.expire_at_ms.is_some_and(|e| e <= max_wall_ms))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn hashes_converged_at(a: &HashModel, b: &HashModel, max_wall_ms: i64) -> bool {
+    for (f, fa) in a.fields() {
+        if is_expiring_entry(fa.expire_at_ms, max_wall_ms) {
+            continue;
+        }
+        match b.get(f) {
+            Some(fb) if fb == fa => {}
+            _ => return false,
+        }
+    }
+    for (f, fb) in b.fields() {
+        if is_expiring_entry(fb.expire_at_ms, max_wall_ms) {
+            continue;
+        }
+        match a.get(f) {
+            Some(fa) if fa == fb => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub(crate) fn kv_values_converged(a: &KvValue, b: &KvValue) -> bool {
     match (a, b) {
         (KvValue::Stream(sa), KvValue::Stream(sb)) => streams_converged(sa, sb),
+        _ => a == b,
+    }
+}
+
+pub(crate) fn kv_values_converged_at(a: &KvValue, b: &KvValue, max_wall_ms: i64) -> bool {
+    match (a, b) {
+        (KvValue::Stream(sa), KvValue::Stream(sb)) => streams_converged(sa, sb),
+        (KvValue::Hash(ha), KvValue::Hash(hb)) => hashes_converged_at(ha, hb, max_wall_ms),
         _ => a == b,
     }
 }
@@ -713,7 +771,7 @@ impl Invariant for ReplicationReplicaConvergence {
 
                 if let Some(pm) = p_entries {
                     for (k, pe) in pm {
-                        if is_expiring_entry(pe.expire_at_ms, max_wall_ms) {
+                        if is_expiring_kv_entry(pe, max_wall_ms) {
                             continue;
                         }
                         match r_entries.and_then(|rm| rm.get(k)) {
@@ -727,7 +785,9 @@ impl Invariant for ReplicationReplicaConvergence {
                                     ));
                                 }
                             }
-                            Some(re) if !kv_values_converged(&pe.value, &re.value) => {
+                            Some(re)
+                                if !kv_values_converged_at(&pe.value, &re.value, max_wall_ms) =>
+                            {
                                 mismatch_count += 1;
                                 divergent_dbs.insert(db);
                                 if value_mismatches.len() < 8 {
@@ -753,7 +813,7 @@ impl Invariant for ReplicationReplicaConvergence {
                 }
                 if let Some(rm) = r_entries {
                     for (k, re) in rm {
-                        if is_expiring_entry(re.expire_at_ms, max_wall_ms) {
+                        if is_expiring_kv_entry(re, max_wall_ms) {
                             continue;
                         }
                         if p_entries.and_then(|pm| pm.get(k)).is_none() {
@@ -906,7 +966,7 @@ impl Invariant for ReplicationReadMonotonicity {
     fn check(&self, ctx: &CheckContext<'_>, out: &mut ViolationSink) {
         let (flush_times_by_db, global_flush_times, swapdb_eus) =
             collect_flush_and_swapdb_events(ctx);
-        let internal_del_by_key = collect_internal_del_times(ctx);
+        let internal_muts_by_key = collect_internal_mutations(ctx);
 
         // Map matched EUs back to their client op metadata.
         let mut op_by_eu: BTreeMap<ExecutionUnitId, ReplMatchedOpInfo> = BTreeMap::new();
@@ -1140,7 +1200,7 @@ impl Invariant for ReplicationReadMonotonicity {
                 .get(&(*db, key.clone()))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let internal_dels = internal_del_by_key
+            let internal_muts = internal_muts_by_key
                 .get(&(*db, key.clone()))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
@@ -1176,7 +1236,7 @@ impl Invariant for ReplicationReadMonotonicity {
                         Some(&w.eu_id),
                         db_flushes,
                         &global_flush_times,
-                        internal_dels,
+                        internal_muts,
                         &swapdb_eus,
                     );
                     let ok = r
@@ -1238,7 +1298,7 @@ impl Invariant for ReplicationReadMonotonicity {
                         None,
                         db_flushes,
                         &global_flush_times,
-                        internal_dels,
+                        internal_muts,
                         &swapdb_eus,
                     );
                     let ok = r2
@@ -1281,7 +1341,7 @@ impl Invariant for ReplicationReadMonotonicity {
                 .get(&(*db, key.clone()))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let internal_dels = internal_del_by_key
+            let internal_muts = internal_muts_by_key
                 .get(&(*db, key.clone()))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
@@ -1359,7 +1419,7 @@ impl Invariant for ReplicationReadMonotonicity {
                         Some(&w.eu_id),
                         db_flushes,
                         &global_flush_times,
-                        internal_dels,
+                        internal_muts,
                         &swapdb_eus,
                     );
                     let ok = r
@@ -1662,29 +1722,43 @@ fn collect_flush_and_swapdb_events<'a>(
     (by_db, global, swapdbs)
 }
 
-fn collect_internal_del_times(ctx: &CheckContext<'_>) -> BTreeMap<(DbId, Vec<u8>), Vec<u64>> {
-    let mut out: BTreeMap<(DbId, Vec<u8>), Vec<u64>> = BTreeMap::new();
+type InternalMutation = (u64, Option<KvValue>);
+type InternalMutationsByKey = BTreeMap<(DbId, Vec<u8>), Vec<InternalMutation>>;
+
+fn collect_internal_mutations(ctx: &CheckContext<'_>) -> InternalMutationsByKey {
+    let mut out: InternalMutationsByKey = BTreeMap::new();
     for tl in ctx.nodes.values() {
         for eu in &tl.units {
+            let mut state_after_cached: Option<Option<&crate::kv_model::KvState>> = None;
             for sub in &eu.records {
                 if sub.cause != MutateCause::Internal {
                     continue;
                 }
-                let is_del = sub.argv.first().and_then(ByteStr::as_str).is_some_and(|c| {
-                    c.eq_ignore_ascii_case("DEL") || c.eq_ignore_ascii_case("UNLINK")
-                });
-                if is_del {
+                let Some(cmd) = sub.argv.first().and_then(ByteStr::as_str) else {
+                    continue;
+                };
+                if cmd.eq_ignore_ascii_case("DEL") || cmd.eq_ignore_ascii_case("UNLINK") {
                     for k in sub.argv.iter().skip(1) {
                         out.entry((sub.db, k.as_bytes().to_vec()))
                             .or_default()
-                            .push(eu.t_us);
+                            .push((eu.t_us, None));
                     }
+                } else if cmd.eq_ignore_ascii_case("HDEL") && sub.argv.len() >= 2 {
+                    let key = sub.argv[1].as_bytes();
+                    let state_after =
+                        *state_after_cached.get_or_insert_with(|| tl.state_after(&eu.id));
+                    let val_after = state_after
+                        .and_then(|s| s.get(sub.db, key))
+                        .map(|e| e.value.clone());
+                    out.entry((sub.db, key.to_vec()))
+                        .or_default()
+                        .push((eu.t_us, val_after));
                 }
             }
         }
     }
     for v in out.values_mut() {
-        v.sort_unstable();
+        v.sort_by_key(|(t, _)| *t);
     }
     out
 }
@@ -2100,7 +2174,7 @@ fn build_allowed_values_for_ref(
     skip_eu_id: Option<&ExecutionUnitId>,
     db_flushes: &[u64],
     global_flushes: &[u64],
-    internal_dels: &[u64],
+    internal_mutations: &[InternalMutation],
     swapdb_eus: &[(&str, &ExecutionUnit)],
 ) -> Vec<Option<KvValue>> {
     let mut allowed: Vec<Option<KvValue>> = Vec::new();
@@ -2109,18 +2183,25 @@ fn build_allowed_values_for_ref(
             .wall_clock_range_ms(ref_node_id, ref_invoke_us, read.complete_us)
             .1,
     );
+    let wall_limit = max_wall_hi.saturating_add(1);
     let mut maybe_expired = false;
     for (val, exp) in ref_entries {
         push_unique_opt_val(&mut allowed, val.clone());
-        if exp.is_some_and(|e| e <= max_wall_hi.saturating_add(1)) {
+        if exp.is_some_and(|e| e <= wall_limit) || is_all_fields_expired_hash(val, wall_limit) {
             maybe_expired = true;
         }
     }
     let maybe_flushed = any_time_in_range(db_flushes, ref_invoke_us, read.complete_us)
         || any_time_in_range(global_flushes, ref_invoke_us, read.complete_us);
-    let maybe_internal_del = any_time_in_range(internal_dels, ref_t_us, read.complete_us);
-    if maybe_expired || maybe_flushed || maybe_internal_del {
+    if maybe_expired || maybe_flushed {
         push_unique_opt_val(&mut allowed, None);
+    }
+    let start = internal_mutations.partition_point(|(t, _)| *t < ref_t_us);
+    for (t_us, val_after) in &internal_mutations[start..] {
+        if *t_us > read.complete_us {
+            break;
+        }
+        push_unique_opt_val(&mut allowed, val_after.clone());
     }
 
     for &(s_nid, s_eu) in swapdb_eus {
@@ -2161,10 +2242,11 @@ fn build_replica_local_allowed_values(
     r2: &ReplKeyReadOp,
 ) -> Vec<Option<KvValue>> {
     let mut allowed: Vec<Option<KvValue>> = Vec::new();
+    let wall_limit = r2.wall_hi.saturating_add(1);
     let mut maybe_expired = false;
     for (val, exp) in &r1.feasible_entries {
         push_unique_opt_val(&mut allowed, val.clone());
-        if exp.is_some_and(|e| e <= r2.wall_hi.saturating_add(1)) {
+        if exp.is_some_and(|e| e <= wall_limit) || is_all_fields_expired_hash(val, wall_limit) {
             maybe_expired = true;
         }
     }

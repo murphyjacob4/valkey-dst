@@ -95,6 +95,10 @@ pub(crate) const LAZYFREE_CONFIG_KEYS: &[&str] = &[
 /// Aggregate lazyfree modes tracked in pairwise coverage reporting.
 pub(crate) const LAZYFREE_MODES: &[&str] = &["off", "all", "mixed"];
 
+/// Shadow simulation wall-clock epoch (`2000-01-01T00:00:00Z`) in seconds and milliseconds.
+const SHADOW_EPOCH_SEC: i64 = 946_684_800;
+const SHADOW_EPOCH_MS: i64 = 946_684_800_000;
+
 /// Derives an independent 256-bit `ChaCha8Rng` stream from `(seed, domain_tag)`.
 pub(crate) fn derive_domain_rng(seed: u64, domain_tag: &str) -> ChaCha8Rng {
     let mut hasher = Sha256::new();
@@ -288,6 +292,7 @@ struct TopoChoice {
     aof_timestamp: bool,
     min_replicas_to_write: bool,
     chained_replication: bool,
+    hash_field_expiry: bool,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
 
@@ -681,6 +686,7 @@ fn build_topology_choice(
         aof_timestamp: eff_aof_timestamp,
         min_replicas_to_write: eff_min_replicas,
         chained_replication,
+        hash_field_expiry: opts.profile.hash_field_expiry,
         valkey_config: cfg,
     })
 }
@@ -869,6 +875,24 @@ fn build_fault_plan(
             .collect();
         if !part_pool.is_empty() && chosen.len() < target_count && rng_pct(rng, 65) {
             let pick = *rng_choose(rng, &part_pool);
+            chosen.push(pick);
+            chosen_set.insert(pick);
+        }
+    }
+
+    // On dedicated standalone hash-field-expiry profiles, gently encourage ClockJump/ClockSkew
+    // alongside field TTLs (multi-node profiles already fill priority slots with partitions).
+    if !is_multi && topo.hash_field_expiry && !topo.activedefrag && chosen.len() < target_count {
+        let clock_pool: Vec<FaultClass> = allowed
+            .iter()
+            .copied()
+            .filter(|&fc| {
+                matches!(fc, FaultClass::ClockJump | FaultClass::ClockSkew)
+                    && !chosen_set.contains(&fc)
+            })
+            .collect();
+        if !clock_pool.is_empty() && rng_pct(rng, 45) {
+            let pick = *rng_choose(rng, &clock_pool);
             chosen.push(pick);
             chosen_set.insert(pick);
         }
@@ -2575,10 +2599,14 @@ fn build_workload_spec(
     is_smoke: bool,
     rng: &mut ChaCha8Rng,
 ) -> WorkloadSpec {
-    // 1. Swarm-select active data types, always including String (and always including all
-    //    four encoding-transition collection types under encoding_churn).
+    // 1. Swarm-select active data types, always including String (dedicated hash-expiry
+    //    profiles focus tightly on String + Hash for high field-TTL op density; general
+    //    encoding_churn profiles always include all four collection types).
+    let is_dedicated_hash_expiry = topo.hash_field_expiry && !topo.activedefrag;
     let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
-    if topo.encoding_churn {
+    if is_dedicated_hash_expiry {
+        active_types.push(KeyDataType::Hash);
+    } else if topo.encoding_churn {
         active_types.extend([
             KeyDataType::List,
             KeyDataType::Hash,
@@ -2605,6 +2633,9 @@ fn build_workload_spec(
             rng_range_u64(rng, 1, 5) as usize
         };
         active_types.extend(optional_types.into_iter().take(extra_type_count));
+        if topo.hash_field_expiry && !active_types.contains(&KeyDataType::Hash) {
+            active_types.push(KeyDataType::Hash);
+        }
     }
 
     let is_cluster = topo.topology_mode == TopologyMode::Cluster && topo.node_count >= 3;
@@ -2755,9 +2786,9 @@ fn build_workload_spec(
             max_bytes: 32,
         },
     );
-    if topo.encoding_churn || topo.activedefrag {
+    if topo.encoding_churn || topo.activedefrag || topo.hash_field_expiry {
         // <= 12 bytes stays below hash/zset-max-listpack-value (16) so collections grow inside
-        // listpack before crossing entry-count or big-value thresholds into hashtable/skiplist.
+        // listpack (and HASH_LISTPACK_EX) before crossing entry-count or big-value thresholds.
         value_generators.insert(
             "v_tiny".to_owned(),
             ValueGenSpec::TaggedAscii {
@@ -2765,6 +2796,8 @@ fn build_workload_spec(
                 max_bytes: 12,
             },
         );
+    }
+    if topo.encoding_churn || topo.activedefrag {
         // 8 distinct integers spanning int16, int32, and int64 encodings to exercise intset
         // creation, intsetUpgradeAndAdd, and intset -> listpack/hashtable conversion (> 4 entries).
         value_generators.insert(
@@ -2805,6 +2838,80 @@ fn build_workload_spec(
             ValueGenSpec::TaggedAscii {
                 min_bytes: 256,
                 max_bytes: 1024,
+            },
+        );
+    }
+    if topo.hash_field_expiry {
+        // M2: Deterministic relative & absolute hash-field-expiry generators anchored to Shadow's
+        // wall-clock epoch (2000-01-01T00:00:00Z = 946684800s / 946684800000ms). Includes past
+        // timestamps (immediate expiry -> reply 2 / HDEL), near-future (mid-run expiry + ClockJump
+        // / ClockSkew interaction), and far-future (+120s, surviving into Stage-2 snapshot check).
+        value_generators.insert(
+            "v_hexpire_sec_short".to_owned(),
+            ValueGenSpec::IntRange { min: 1, max: 5 },
+        );
+        value_generators.insert(
+            "v_hexpire_sec_long".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["60".to_owned(), "120".to_owned(), "300".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_hexpire_ms".to_owned(),
+            ValueGenSpec::IntRange {
+                min: 300,
+                max: 3500,
+            },
+        );
+        value_generators.insert(
+            "v_hexpire_at_sec".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: [
+                    SHADOW_EPOCH_SEC - 100, // past: immediate expiry
+                    SHADOW_EPOCH_SEC + 2,
+                    SHADOW_EPOCH_SEC + 4,
+                    SHADOW_EPOCH_SEC + 6,
+                    SHADOW_EPOCH_SEC + 9,
+                    SHADOW_EPOCH_SEC + 12,
+                    SHADOW_EPOCH_SEC + 120, // far-future: survives to snapshot
+                ]
+                .into_iter()
+                .map(|t| t.to_string())
+                .collect(),
+            },
+        );
+        value_generators.insert(
+            "v_hexpire_at_ms".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: [
+                    SHADOW_EPOCH_MS - 100_000, // past: immediate expiry
+                    SHADOW_EPOCH_MS + 2_500,
+                    SHADOW_EPOCH_MS + 4_500,
+                    SHADOW_EPOCH_MS + 7_000,
+                    SHADOW_EPOCH_MS + 10_000,
+                    SHADOW_EPOCH_MS + 13_000,
+                    SHADOW_EPOCH_MS + 120_000, // far-future: survives to snapshot
+                ]
+                .into_iter()
+                .map(|t| t.to_string())
+                .collect(),
+            },
+        );
+        value_generators.insert(
+            "v_hexpire_cond".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "NX".to_owned(),
+                    "XX".to_owned(),
+                    "GT".to_owned(),
+                    "LT".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_hsetex_cond".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["FNX".to_owned(), "FXX".to_owned()],
             },
         );
     }
@@ -3470,6 +3577,505 @@ fn build_workload_spec(
                     vec![lit("UNLINK"), key_expr("ks_hash")],
                 ),
                 5,
+                0,
+            );
+        }
+        if topo.hash_field_expiry {
+            // M2: Full Valkey 9.x 12-command hash field expiration suite sharing the `f0..f7`
+            // field namespace with `HSET`/`HDEL`/`HGET`/`HGETALL`.
+            let w: u32 = if is_dedicated_hash_expiry { 2 } else { 1 };
+            let hf = || ArgExpr::Field {
+                prefix: "f".to_owned(),
+                count: 8,
+            };
+
+            // 1. HEXPIRE (relative seconds, plain + NX/XX/GT/LT)
+            add_tpl(
+                single_tpl(
+                    "hash_hexpire_1",
+                    true,
+                    true,
+                    vec![
+                        lit("HEXPIRE"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hexpire_sec_short"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hexpire_cond",
+                    true,
+                    true,
+                    vec![
+                        lit("HEXPIRE"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hexpire_sec_long"),
+                        val_expr("v_hexpire_cond"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+
+            // 2. HPEXPIRE (relative ms, plain + NX/XX/GT/LT)
+            add_tpl(
+                single_tpl(
+                    "hash_hpexpire_2",
+                    true,
+                    true,
+                    vec![
+                        lit("HPEXPIRE"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hexpire_ms"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                7 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hpexpire_cond",
+                    true,
+                    true,
+                    vec![
+                        lit("HPEXPIRE"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hexpire_ms"),
+                        val_expr("v_hexpire_cond"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                    ],
+                ),
+                5 * w,
+                0,
+            );
+
+            // 3. HEXPIREAT (absolute unix seconds: past / near-future / far-future + NX/XX/GT/LT)
+            add_tpl(
+                single_tpl(
+                    "hash_hexpireat",
+                    true,
+                    true,
+                    vec![
+                        lit("HEXPIREAT"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hexpire_at_sec"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hexpireat_cond",
+                    true,
+                    true,
+                    vec![
+                        lit("HEXPIREAT"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hexpire_at_sec"),
+                        val_expr("v_hexpire_cond"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                    ],
+                ),
+                4 * w,
+                0,
+            );
+
+            // 4. HPEXPIREAT (absolute unix ms: past / near-future / far-future + NX/XX/GT/LT)
+            add_tpl(
+                single_tpl(
+                    "hash_hpexpireat",
+                    true,
+                    true,
+                    vec![
+                        lit("HPEXPIREAT"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hexpire_at_ms"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hpexpireat_cond",
+                    true,
+                    true,
+                    vec![
+                        lit("HPEXPIREAT"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hexpire_at_ms"),
+                        val_expr("v_hexpire_cond"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                    ],
+                ),
+                4 * w,
+                0,
+            );
+
+            // 5. HPERSIST
+            add_tpl(
+                single_tpl(
+                    "hash_hpersist",
+                    true,
+                    true,
+                    vec![
+                        lit("HPERSIST"),
+                        key_expr("ks_hash"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+
+            // 6-9. Read-only TTL / expiry-time inspection (primary + replica readers)
+            add_tpl(
+                single_tpl(
+                    "hash_httl",
+                    false,
+                    true,
+                    vec![
+                        lit("HTTL"),
+                        key_expr("ks_hash"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                4 * w,
+                8 * w,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hpttl",
+                    false,
+                    true,
+                    vec![
+                        lit("HPTTL"),
+                        key_expr("ks_hash"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                4 * w,
+                8 * w,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hexpiretime",
+                    false,
+                    true,
+                    vec![
+                        lit("HEXPIRETIME"),
+                        key_expr("ks_hash"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                4 * w,
+                8 * w,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hpexpiretime",
+                    false,
+                    true,
+                    vec![
+                        lit("HPEXPIRETIME"),
+                        key_expr("ks_hash"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                4 * w,
+                8 * w,
+            );
+
+            // 10. HSETEX (FNX/FXX + EX/PX/EXAT/PXAT/KEEPTTL, 1 & 2 fields, small & oversized vals)
+            add_tpl(
+                single_tpl(
+                    "hash_hsetex_px",
+                    true,
+                    true,
+                    vec![
+                        lit("HSETEX"),
+                        key_expr("ks_hash"),
+                        lit("PX"),
+                        val_expr("v_hexpire_ms"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        val_expr("v_tiny"),
+                        hf(),
+                        val_expr("v_tiny"),
+                    ],
+                ),
+                10 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hsetex_ex_cond",
+                    true,
+                    true,
+                    vec![
+                        lit("HSETEX"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hsetex_cond"),
+                        lit("EX"),
+                        val_expr("v_hexpire_sec_long"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                        val_expr("v_small"),
+                    ],
+                ),
+                7 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hsetex_exat",
+                    true,
+                    true,
+                    vec![
+                        lit("HSETEX"),
+                        key_expr("ks_hash"),
+                        lit("EXAT"),
+                        val_expr("v_hexpire_at_sec"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                        val_expr("v_tiny"),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hsetex_pxat_cond",
+                    true,
+                    true,
+                    vec![
+                        lit("HSETEX"),
+                        key_expr("ks_hash"),
+                        val_expr("v_hsetex_cond"),
+                        lit("PXAT"),
+                        val_expr("v_hexpire_at_ms"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        val_expr("v_tiny"),
+                        hf(),
+                        val_expr("v_tiny"),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hsetex_keepttl",
+                    true,
+                    true,
+                    vec![
+                        lit("HSETEX"),
+                        key_expr("ks_hash"),
+                        lit("KEEPTTL"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        val_expr("v_tiny"),
+                        hf(),
+                        val_expr("v_tiny"),
+                    ],
+                ),
+                8 * w,
+                0,
+            );
+
+            // 11. HGETEX (EX/PX/EXAT/PXAT/PERSIST + plain; WRITE-flagged in Valkey so primary-only)
+            add_tpl(
+                single_tpl(
+                    "hash_hgetex_px",
+                    true,
+                    true,
+                    vec![
+                        lit("HGETEX"),
+                        key_expr("ks_hash"),
+                        lit("PX"),
+                        val_expr("v_hexpire_ms"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hgetex_ex",
+                    true,
+                    true,
+                    vec![
+                        lit("HGETEX"),
+                        key_expr("ks_hash"),
+                        lit("EX"),
+                        val_expr("v_hexpire_sec_long"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                    ],
+                ),
+                5 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hgetex_exat",
+                    true,
+                    true,
+                    vec![
+                        lit("HGETEX"),
+                        key_expr("ks_hash"),
+                        lit("EXAT"),
+                        val_expr("v_hexpire_at_sec"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                    ],
+                ),
+                5 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hgetex_pxat",
+                    true,
+                    true,
+                    vec![
+                        lit("HGETEX"),
+                        key_expr("ks_hash"),
+                        lit("PXAT"),
+                        val_expr("v_hexpire_at_ms"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                    ],
+                ),
+                5 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hgetex_persist",
+                    true,
+                    true,
+                    vec![
+                        lit("HGETEX"),
+                        key_expr("ks_hash"),
+                        lit("PERSIST"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hgetex_ro",
+                    false,
+                    true,
+                    vec![
+                        lit("HGETEX"),
+                        key_expr("ks_hash"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                4 * w,
+                0,
+            );
+
+            // 12. HGETDEL (1 & 2 fields)
+            add_tpl(
+                single_tpl(
+                    "hash_hgetdel_1",
+                    true,
+                    true,
+                    vec![
+                        lit("HGETDEL"),
+                        key_expr("ks_hash"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        hf(),
+                    ],
+                ),
+                6 * w,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hgetdel_2",
+                    true,
+                    true,
+                    vec![
+                        lit("HGETDEL"),
+                        key_expr("ks_hash"),
+                        lit("FIELDS"),
+                        lit("2"),
+                        hf(),
+                        hf(),
+                    ],
+                ),
+                5 * w,
                 0,
             );
         }
@@ -4602,6 +5208,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         aof_timestamp: topo.aof_timestamp,
         min_replicas_to_write: topo.min_replicas_to_write,
         chained_replication: topo.chained_replication,
+        hash_field_expiry: topo.hash_field_expiry,
     };
 
     Ok(GeneratedRun {

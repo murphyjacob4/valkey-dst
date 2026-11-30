@@ -15,7 +15,7 @@
 use crate::clock::ClockModel;
 use crate::kv_model::{
     apply_propagated_argv, parse_valkey_i64, CustomCommandModel, DbId, ExecutionUnitId, KvState,
-    DEFAULT_DBNUM,
+    KvValue, DEFAULT_DBNUM,
 };
 use crate::loader::LoadedRun;
 use crate::snapshot_verifier::{parse_aof_manifest, scan_aof_bytes};
@@ -4096,9 +4096,16 @@ fn extract_aof_seq(name: &str) -> u64 {
     0
 }
 
-fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> BTreeSet<(DbId, Vec<u8>)> {
-    let mut internal_deleted = BTreeSet::new();
-    let mut touched_non_internal = BTreeSet::new();
+struct PreWriteInternalDeletes {
+    keys: BTreeSet<(DbId, Vec<u8>)>,
+    hash_fields: BTreeSet<(DbId, Vec<u8>, Vec<u8>)>,
+}
+
+fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDeletes {
+    let mut keep_keys = BTreeSet::new();
+    let mut keep_hash_fields = BTreeSet::new();
+    let mut touched_non_internal_whole_keys = BTreeSet::new();
+    let mut touched_non_internal_fields: BTreeSet<(DbId, Vec<u8>, Vec<u8>)> = BTreeSet::new();
     let mut flushed_dbs = BTreeSet::new();
     let mut flushed_all = false;
     for eu in eus {
@@ -4107,17 +4114,32 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> BTreeSet<(DbId, Vec
                 continue;
             };
             if sub.cause == MutateCause::Internal {
-                if (cmd.eq_ignore_ascii_case("DEL")
-                    || cmd.eq_ignore_ascii_case("UNLINK")
-                    || cmd.eq_ignore_ascii_case("HDEL"))
+                if (cmd.eq_ignore_ascii_case("DEL") || cmd.eq_ignore_ascii_case("UNLINK"))
                     && sub.argv.len() >= 2
                 {
                     let key = sub.argv[1].as_bytes().to_vec();
                     if !flushed_all
                         && !flushed_dbs.contains(&sub.db)
-                        && !touched_non_internal.contains(&(sub.db, key.clone()))
+                        && !touched_non_internal_whole_keys.contains(&(sub.db, key.clone()))
                     {
-                        internal_deleted.insert((sub.db, key));
+                        keep_keys.insert((sub.db, key));
+                    }
+                } else if cmd.eq_ignore_ascii_case("HDEL") && sub.argv.len() >= 3 {
+                    let key = sub.argv[1].as_bytes().to_vec();
+                    if !flushed_all
+                        && !flushed_dbs.contains(&sub.db)
+                        && !touched_non_internal_whole_keys.contains(&(sub.db, key.clone()))
+                    {
+                        for f in &sub.argv[2..] {
+                            let fb = f.as_bytes().to_vec();
+                            if !touched_non_internal_fields.contains(&(
+                                sub.db,
+                                key.clone(),
+                                fb.clone(),
+                            )) {
+                                keep_hash_fields.insert((sub.db, key.clone(), fb));
+                            }
+                        }
                     }
                 }
             } else if cmd.eq_ignore_ascii_case("FLUSHALL") || cmd.eq_ignore_ascii_case("SWAPDB") {
@@ -4125,18 +4147,85 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> BTreeSet<(DbId, Vec
             } else if cmd.eq_ignore_ascii_case("FLUSHDB") {
                 flushed_dbs.insert(sub.db);
             } else if sub.argv.len() >= 2 {
-                touched_non_internal.insert((sub.db, sub.argv[1].as_bytes().to_vec()));
+                let key = sub.argv[1].as_bytes().to_vec();
+                let upper = cmd.to_ascii_uppercase();
+                match upper.as_str() {
+                    "HSET" | "HMSET" => {
+                        for pair in sub.argv[2..].chunks_exact(2) {
+                            touched_non_internal_fields.insert((
+                                sub.db,
+                                key.clone(),
+                                pair[0].as_bytes().to_vec(),
+                            ));
+                        }
+                    }
+                    "HSETNX" | "HINCRBY" | "HINCRBYFLOAT" => {
+                        if let Some(f) = sub.argv.get(2) {
+                            touched_non_internal_fields.insert((
+                                sub.db,
+                                key.clone(),
+                                f.as_bytes().to_vec(),
+                            ));
+                        }
+                    }
+                    "HDEL" => {
+                        for f in &sub.argv[2..] {
+                            touched_non_internal_fields.insert((
+                                sub.db,
+                                key.clone(),
+                                f.as_bytes().to_vec(),
+                            ));
+                        }
+                    }
+                    "HSETEX" => {
+                        if let Some(pos) = sub.argv[2..]
+                            .iter()
+                            .position(|a| a.as_bytes().eq_ignore_ascii_case(b"FIELDS"))
+                        {
+                            let fields_start = 2 + pos + 2;
+                            if fields_start <= sub.argv.len() {
+                                for pair in sub.argv[fields_start..].chunks_exact(2) {
+                                    touched_non_internal_fields.insert((
+                                        sub.db,
+                                        key.clone(),
+                                        pair[0].as_bytes().to_vec(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    "HGETDEL" | "HPERSIST" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT"
+                    | "HPEXPIREAT" => {
+                        if let Some(pos) = sub.argv[2..]
+                            .iter()
+                            .position(|a| a.as_bytes().eq_ignore_ascii_case(b"FIELDS"))
+                        {
+                            let fields_start = 2 + pos + 2;
+                            if fields_start <= sub.argv.len() {
+                                for f in &sub.argv[fields_start..] {
+                                    touched_non_internal_fields.insert((
+                                        sub.db,
+                                        key.clone(),
+                                        f.as_bytes().to_vec(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        touched_non_internal_whole_keys.insert((sub.db, key));
+                    }
+                }
             }
         }
     }
-    internal_deleted
+    PreWriteInternalDeletes {
+        keys: keep_keys,
+        hash_fields: keep_hash_fields,
+    }
 }
 
-fn purge_rdb_load_expired(
-    state: &mut KvState,
-    wall_ms: i64,
-    keep_keys: &BTreeSet<(DbId, Vec<u8>)>,
-) {
+fn purge_rdb_load_expired(state: &mut KvState, wall_ms: i64, keep: &PreWriteInternalDeletes) {
     let db_count = state.dbs().len() as DbId;
     for db in 0..db_count {
         let to_remove: Vec<Vec<u8>> = state
@@ -4147,7 +4236,7 @@ fn purge_rdb_load_expired(
                     .iter()
                     .filter(|(k, e)| {
                         e.expire_at_ms.is_some_and(|exp| exp < wall_ms)
-                            && !keep_keys.contains(&(db, (*k).clone()))
+                            && !keep.keys.contains(&(db, (*k).clone()))
                     })
                     .map(|(k, _)| k.clone())
                     .collect()
@@ -4155,6 +4244,47 @@ fn purge_rdb_load_expired(
             .unwrap_or_default();
         for k in to_remove {
             state.remove_entry(db, &k);
+        }
+
+        // Mirror `rdb.c:2449-2465, 2567-2583, 2604-2608`: on non-preamble primary RDB load,
+        // Valkey skips expired hash fields (`itemexpiry < now`) and drops the hash key if all
+        // fields were skipped (`RDB_LOAD_ERR_ALL_ITEMS_EXPIRED`).
+        let hash_keys: Vec<Vec<u8>> = state
+            .db(db)
+            .map(|table| {
+                table
+                    .entries()
+                    .iter()
+                    .filter(|(_, e)| matches!(e.value, KvValue::Hash(_)))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for k in hash_keys {
+            let emptied = if let Some(KvValue::Hash(h)) = state
+                .db_mut(db)
+                .and_then(|t| t.get_mut(&k))
+                .map(|e| &mut e.value)
+            {
+                let expired_fields: Vec<Vec<u8>> = h
+                    .fields()
+                    .iter()
+                    .filter(|(f, fe)| {
+                        fe.expire_at_ms.is_some_and(|exp| exp < wall_ms)
+                            && !keep.hash_fields.contains(&(db, k.clone(), (*f).clone()))
+                    })
+                    .map(|(f, _)| f.clone())
+                    .collect();
+                for f in expired_fields {
+                    h.remove(&f);
+                }
+                h.is_empty()
+            } else {
+                false
+            };
+            if emptied {
+                state.remove_entry(db, &k);
+            }
         }
     }
 }

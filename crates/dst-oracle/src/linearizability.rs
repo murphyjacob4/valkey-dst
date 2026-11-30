@@ -9,10 +9,11 @@
 
 use crate::clock::ClockModel;
 use crate::durability::{is_aof_wait_rewrite_eu, ExecutionUnit, NodeTimeline};
+use crate::kv_model::hash::{hgetex_has_persist, hgetex_is_pure_read, hsetex_has_expiry};
 use crate::kv_model::{
     apply_propagated_argv, check_read_reply, check_write_reply, extract_op_keys,
     is_plausibly_expired, is_valid_noop_write_reply, parse_valkey_i64, CustomCommandModel,
-    CustomOpBehavior, DbId, ExecutionUnitId, KeyAccess, KvEntry, KvState, ReplyMatch,
+    CustomOpBehavior, DbId, ExecutionUnitId, KeyAccess, KvEntry, KvState, KvValue, ReplyMatch,
 };
 use crate::loader::LoadedRun;
 use dst_schema::{
@@ -789,9 +790,10 @@ pub fn solve_linearizability(
                 let wall_range = clock.wall_clock_range_ms(node_id, eu.t_us, eu.t_us);
                 let wall_hi = wall_range.1.max(eu.wall_ms.saturating_add(1));
                 let mut rolling = timeline.states[eu.timeline_idx - 1].clone();
+                let mut emptied_hash_keys: BTreeSet<(DbId, Vec<u8>)> = BTreeSet::new();
 
                 for sub in &eu.records {
-                    if sub.cause == MutateCause::Internal {
+                    let hdel_corroborated = if sub.cause == MutateCause::Internal {
                         check_internal_sub_op_corroboration(
                             node_id,
                             timeline.maxmemory,
@@ -803,9 +805,12 @@ pub fn solve_linearizability(
                             sub,
                             &rolling,
                             wall_hi,
+                            &emptied_hash_keys,
                             &mut sol.violations,
-                        );
-                    }
+                        )
+                    } else {
+                        false
+                    };
                     let _ = apply_propagated_argv(
                         &mut rolling,
                         sub.db,
@@ -813,6 +818,13 @@ pub fn solve_linearizability(
                         eu.wall_ms,
                         custom_models,
                     );
+                    if hdel_corroborated {
+                        if let Some(k) = sub.argv.get(1) {
+                            if rolling.get(sub.db, k.as_bytes()).is_none() {
+                                emptied_hash_keys.insert((sub.db, k.as_bytes().to_vec()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2306,6 +2318,22 @@ fn sub_matches_trace_record(
                 "INCR" | "DECR" | "INCRBY" | "DECRBY" | "SET"
             )
         }
+        "HSETNX" => matches!(rec_cmd.as_str(), "HSETNX" | "HSET"),
+        "HSETEX" => matches!(rec_cmd.as_str(), "HSETEX" | "HDEL"),
+        "HGETEX" => matches!(
+            rec_cmd.as_str(),
+            "HGETEX" | "HDEL" | "HPEXPIREAT" | "HPERSIST"
+        ),
+        "HGETDEL" => matches!(rec_cmd.as_str(), "HGETDEL" | "HDEL"),
+        "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" => {
+            matches!(rec_cmd.as_str(), "HPEXPIREAT" | "HDEL")
+        }
+        "HINCRBY" | "HINCRBYFLOAT" => {
+            matches!(
+                rec_cmd.as_str(),
+                "HINCRBY" | "HINCRBYFLOAT" | "HSET" | "HSETEX"
+            )
+        }
         "SPOP" => rec_cmd == "SREM",
         "XREADGROUP" => matches!(rec_cmd.as_str(), "XCLAIM" | "XGROUP" | "XREADGROUP"),
         _ => rec_cmd == sub_cmd,
@@ -2357,8 +2385,9 @@ fn check_internal_sub_op_corroboration(
     sub: &crate::durability::MutateSubOp,
     prev_state: &KvState,
     wall_hi: i64,
+    emptied_hash_keys: &BTreeSet<(DbId, Vec<u8>)>,
     violations: &mut Vec<LinearizabilityViolation>,
-) {
+) -> bool {
     let cmd = sub
         .argv
         .first()
@@ -2424,12 +2453,25 @@ fn check_internal_sub_op_corroboration(
     match cmd.as_str() {
         "DEL" | "UNLINK" => {
             if maxmemory > 0 {
-                return;
+                return false;
             }
             for k in sub.argv.iter().skip(1) {
-                let expired_ok = prev_state
-                    .get(sub.db, k.as_bytes())
-                    .is_some_and(|e| e.expire_at_ms.is_some_and(|exp| exp <= wall_hi));
+                let entry = prev_state.get(sub.db, k.as_bytes());
+                let key_expired_ok =
+                    entry.is_some_and(|e| e.expire_at_ms.is_some_and(|exp| exp <= wall_hi));
+                let all_hash_fields_expired_ok = entry.is_some_and(|e| match &e.value {
+                    KvValue::Hash(h) => {
+                        !h.is_empty()
+                            && h.fields()
+                                .values()
+                                .all(|fe| fe.expire_at_ms.is_some_and(|exp| exp <= wall_hi))
+                    }
+                    _ => false,
+                });
+                let emptied_by_prior_hdel =
+                    emptied_hash_keys.contains(&(sub.db, k.as_bytes().to_vec()));
+                let expired_ok =
+                    key_expired_ok || all_hash_fields_expired_ok || emptied_by_prior_hdel;
                 if !expired_ok && !cluster_slot_cleanup_ok(k.as_bytes()) {
                     violations.push(LinearizabilityViolation {
                         invariant: "Linearizable",
@@ -2439,7 +2481,7 @@ fn check_internal_sub_op_corroboration(
                         message: format!(
                             "uncorroborated cause=internal {cmd} on key {:?} (maxmemory=0, expire_at_ms={:?}, wall_hi={wall_hi})",
                             k,
-                            prev_state.get(sub.db, k.as_bytes()).and_then(|e| e.expire_at_ms)
+                            entry.and_then(|e| e.expire_at_ms)
                         ),
                         evidence: serde_json::json!({
                             "eu_id": eu.id,
@@ -2452,6 +2494,7 @@ fn check_internal_sub_op_corroboration(
                     });
                 }
             }
+            false
         }
         "CLUSTER" if is_cluster => {
             let subcmd = sub
@@ -2477,29 +2520,94 @@ fn check_internal_sub_op_corroboration(
                     }),
                 });
             }
+            false
         }
         "HDEL" => {
-            // Hash-field expiration (`propagateFieldsDeletion` at src/db.c:2125).
-            if maxmemory > 0 {
-                return;
-            }
-            let key_exists = sub
-                .argv
-                .get(1)
-                .is_some_and(|k| prev_state.get(sub.db, k.as_bytes()).is_some());
-            if !key_exists {
+            // Hash-field expiration (`propagateFieldsDeletion` at src/db.c:2126, called from both
+            // `dbReclaimExpiredFields` and `hsetexCommand` KEEPTTL overwrite). Maxmemory eviction
+            // never emits `HDEL`, so every targeted field must be plausibly expired at `wall_hi`.
+            let Some(key_arg) = sub.argv.get(1) else {
                 violations.push(LinearizabilityViolation {
                     invariant: "Linearizable",
                     node_id: Some(node_id.to_owned()),
                     op_id: None,
                     eu_id: Some(eu.id.clone()),
                     message: format!(
-                        "uncorroborated cause=internal HDEL on missing key at seq={}",
+                        "uncorroborated cause=internal HDEL missing key at seq={}",
                         sub.seq
                     ),
                     evidence: serde_json::json!({ "eu_id": eu.id, "seq": sub.seq }),
                 });
+                return false;
+            };
+            let Some(KvEntry {
+                value: KvValue::Hash(h),
+                ..
+            }) = prev_state.get(sub.db, key_arg.as_bytes())
+            else {
+                violations.push(LinearizabilityViolation {
+                    invariant: "Linearizable",
+                    node_id: Some(node_id.to_owned()),
+                    op_id: None,
+                    eu_id: Some(eu.id.clone()),
+                    message: format!(
+                        "uncorroborated cause=internal HDEL on missing/non-hash key {:?} at seq={}",
+                        key_arg, sub.seq
+                    ),
+                    evidence: serde_json::json!({
+                        "eu_id": eu.id,
+                        "seq": sub.seq,
+                        "key": key_arg,
+                    }),
+                });
+                return false;
+            };
+            if sub.argv.len() < 3 {
+                violations.push(LinearizabilityViolation {
+                    invariant: "Linearizable",
+                    node_id: Some(node_id.to_owned()),
+                    op_id: None,
+                    eu_id: Some(eu.id.clone()),
+                    message: format!(
+                        "uncorroborated cause=internal HDEL with no fields at seq={}",
+                        sub.seq
+                    ),
+                    evidence: serde_json::json!({
+                        "eu_id": eu.id,
+                        "seq": sub.seq,
+                        "key": key_arg,
+                    }),
+                });
+                return false;
             }
+            let mut all_ok = true;
+            for field in &sub.argv[2..] {
+                let field_exp = h.get(field.as_bytes()).and_then(|fe| fe.expire_at_ms);
+                let field_expired_ok = field_exp.is_some_and(|exp| exp <= wall_hi);
+                if !field_expired_ok {
+                    all_ok = false;
+                    violations.push(LinearizabilityViolation {
+                        invariant: "Linearizable",
+                        node_id: Some(node_id.to_owned()),
+                        op_id: None,
+                        eu_id: Some(eu.id.clone()),
+                        message: format!(
+                            "uncorroborated cause=internal HDEL on key {:?} field {:?} (field_expire_at_ms={field_exp:?}, wall_hi={wall_hi})",
+                            key_arg, field
+                        ),
+                        evidence: serde_json::json!({
+                            "eu_id": eu.id,
+                            "seq": sub.seq,
+                            "cmd": cmd,
+                            "key": key_arg,
+                            "field": field,
+                            "field_expire_at_ms": field_exp,
+                            "wall_hi": wall_hi,
+                        }),
+                    });
+                }
+            }
+            all_ok
         }
         _ => {
             violations.push(LinearizabilityViolation {
@@ -2513,6 +2621,7 @@ fn check_internal_sub_op_corroboration(
                 ),
                 evidence: serde_json::json!({ "eu_id": eu.id, "seq": sub.seq, "cmd": cmd }),
             });
+            false
         }
     }
 }
@@ -2606,6 +2715,9 @@ fn is_pure_read_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
     if cmd_upper == "GETEX" {
         return args.len() == 1;
     }
+    if cmd_upper == "HGETEX" {
+        return hgetex_is_pure_read(args);
+    }
     matches!(
         cmd_upper,
         "GET"
@@ -2638,6 +2750,10 @@ fn is_pure_read_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
             | "HSTRLEN"
             | "HRANDFIELD"
             | "HSCAN"
+            | "HTTL"
+            | "HPTTL"
+            | "HEXPIRETIME"
+            | "HPEXPIRETIME"
             | "SISMEMBER"
             | "SMISMEMBER"
             | "SCARD"
@@ -2708,6 +2824,40 @@ fn is_potentially_noop_write_reply(cmd_upper: &str, args: &[ByteStr], reply: &Re
         }
         "ZPOPMIN" | "ZPOPMAX" | "XCLAIM" => {
             matches!(reply, RespValue::Array { elements } if elements.is_empty())
+        }
+        "HSETEX" => {
+            reply.as_int() == Some(0) || (reply.as_int() == Some(1) && hsetex_has_expiry(args))
+        }
+        "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" => {
+            matches!(
+                reply,
+                RespValue::Array { elements }
+                    if !elements.is_empty()
+                        && elements.iter().all(|e| matches!(e.as_int(), Some(-2 | 0)))
+            )
+        }
+        "HPERSIST" => {
+            matches!(
+                reply,
+                RespValue::Array { elements }
+                    if !elements.is_empty()
+                        && elements.iter().all(|e| matches!(e.as_int(), Some(-2 | -1)))
+            )
+        }
+        "HGETDEL" => {
+            matches!(
+                reply,
+                RespValue::Array { elements } if elements.iter().all(RespValue::is_nil)
+            )
+        }
+        "HGETEX" => {
+            matches!(
+                reply,
+                RespValue::Array { elements }
+                    if elements.iter().all(RespValue::is_nil)
+                        || (hgetex_has_persist(args)
+                            && elements.iter().all(|e| e.is_nil() || e.as_bulk().is_some()))
+            )
         }
         "LTRIM" => {
             matches!(reply, RespValue::Status { val } if val.as_bytes().eq_ignore_ascii_case(b"OK"))

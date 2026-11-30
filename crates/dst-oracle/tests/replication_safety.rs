@@ -67,6 +67,10 @@ fn resp_int(val: i64) -> RespValue {
     RespValue::Int { val }
 }
 
+fn resp_array(elements: Vec<RespValue>) -> RespValue {
+    RespValue::Array { elements }
+}
+
 fn resp_err(code: &str, msg: &str) -> RespValue {
     RespValue::Error {
         code: code.to_owned(),
@@ -306,11 +310,12 @@ fn repl_sync_rec(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mutate_rec(
+fn mutate_rec_tx(
     node_id: &str,
     boot_id: u32,
     seq: u64,
     t_us: u64,
+    tx_index: u32,
     cause: MutateCause,
     conn_id: Option<&str>,
     wire_seq: Option<u64>,
@@ -327,7 +332,7 @@ fn mutate_rec(
         payload: NodeTracePayload::Mutate(MutateRecord {
             conn_id: conn_id.map(ToOwned::to_owned),
             wire_seq,
-            tx_index: 0,
+            tx_index,
             cause,
             db: db as i32,
             slot: -1,
@@ -340,6 +345,24 @@ fn mutate_rec(
             migration_job: None,
         }),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mutate_rec(
+    node_id: &str,
+    boot_id: u32,
+    seq: u64,
+    t_us: u64,
+    cause: MutateCause,
+    conn_id: Option<&str>,
+    wire_seq: Option<u64>,
+    db: u32,
+    argv: &[&str],
+    repl: Option<(&str, i64)>,
+) -> NodeTraceRecord {
+    mutate_rec_tx(
+        node_id, boot_id, seq, t_us, 0, cause, conn_id, wire_seq, db, argv, repl,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3453,4 +3476,1009 @@ fn replication_read_monotonicity_allows_wait_synced_read_straddling_divergent_fu
         "replica read straddling legitimate divergent FULLRESYNC after WAIT must pass cleanly, got: {:?}",
         report.violations
     );
+}
+
+#[test]
+fn replication_replica_convergence_hash_field_expiry_passes_and_catches_ttl_divergence() {
+    let far_exp = (SHADOW_EPOCH_MS + 120_000).to_string();
+    let altered_exp = (SHADOW_EPOCH_MS + 125_000).to_string();
+    let near_exp = (SHADOW_EPOCH_MS + 5_000).to_string(); // within TTL_EXPIRY_MARGIN_MS of stop_time_ms=9000
+
+    // Case 1: Primary and replica converge on persistent + far-future TTL fields; a short-TTL
+    // field within `TTL_EXPIRY_MARGIN_MS` missing on replica is tolerated.
+    let dir_ok = TempDir::new().unwrap();
+    build_repl_skeleton(
+        dir_ok.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+        ],
+        &[],
+        vec![],
+        false,
+    );
+    write_jsonl(
+        &dir_ok.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &[
+                    "HSETEX", "h:conv", "PXAT", &far_exp, "FIELDS", "1", "f_far", "v1",
+                ],
+                Some((REPLID_1, 40)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                3,
+                1_100_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(2),
+                0,
+                &["HSET", "h:conv", "f_perm", "v2"],
+                Some((REPLID_1, 80)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                4,
+                1_200_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(3),
+                0,
+                &[
+                    "HSETEX", "h:conv", "PXAT", &near_exp, "FIELDS", "1", "f_near", "v3",
+                ],
+                Some((REPLID_1, 120)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir_ok.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                1_050_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &[
+                    "HSETEX", "h:conv", "PXAT", &far_exp, "FIELDS", "1", "f_far", "v1",
+                ],
+                Some((REPLID_1, 40)),
+            ),
+            mutate_rec(
+                "n2",
+                1,
+                4,
+                1_150_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["HSET", "h:conv", "f_perm", "v2"],
+                Some((REPLID_1, 80)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir_ok.path().join("client_history.jsonl"),
+        &[
+            ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_010_000,
+                &[
+                    "HSETEX", "h:conv", "PXAT", &far_exp, "FIELDS", "1", "f_far", "v1",
+                ],
+                resp_int(1),
+            ),
+            ok_op(
+                2,
+                "n1",
+                "c1",
+                2,
+                0,
+                1_090_000,
+                1_110_000,
+                &["HSET", "h:conv", "f_perm", "v2"],
+                resp_int(1),
+            ),
+            ok_op(
+                3,
+                "n1",
+                "c1",
+                3,
+                0,
+                1_190_000,
+                1_210_000,
+                &[
+                    "HSETEX", "h:conv", "PXAT", &near_exp, "FIELDS", "1", "f_near", "v3",
+                ],
+                resp_int(1),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir_ok.path().join("node_samples.jsonl"),
+        &[
+            info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 120),
+            info_sample(
+                2,
+                "n2",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.1", 6379, "up")),
+                REPLID_1,
+                80,
+            ),
+        ],
+    );
+    let report_ok = check_run_dir(dir_ok.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report_ok.ok,
+        "converged hash field TTLs (ignoring short-TTL margin field) must pass, got: {:?}",
+        report_ok.violations
+    );
+
+    // Case 2: Replica drops `f_far` field TTL (stored as plain HSET) OR alters `f_far` expiry ->
+    // MUST fail `ReplicationReplicaConvergence`!
+    for &(label, repl_argv) in &[
+        ("dropped_field_ttl", &["HSET", "h:conv", "f_far", "v1"][..]),
+        (
+            "altered_field_ttl",
+            &[
+                "HSETEX",
+                "h:conv",
+                "PXAT",
+                &altered_exp,
+                "FIELDS",
+                "1",
+                "f_far",
+                "v1",
+            ][..],
+        ),
+    ] {
+        let dir_bad = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir_bad.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir_bad.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &[
+                        "HSETEX", "h:conv", "PXAT", &far_exp, "FIELDS", "1", "f_far", "v1",
+                    ],
+                    Some((REPLID_1, 40)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir_bad.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_050_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    repl_argv,
+                    Some((REPLID_1, 40)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir_bad.path().join("client_history.jsonl"),
+            &[ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_010_000,
+                &[
+                    "HSETEX", "h:conv", "PXAT", &far_exp, "FIELDS", "1", "f_far", "v1",
+                ],
+                resp_int(1),
+            )],
+        );
+        write_jsonl(
+            &dir_bad.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 40),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    40,
+                ),
+            ],
+        );
+        let report_bad =
+            check_run_dir(dir_bad.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report_bad
+                .violations
+                .iter()
+                .any(|v| v.invariant == "ReplicationReplicaConvergence"),
+            "{label}: replica hash field TTL divergence must fail ReplicationReplicaConvergence, got: {:?}",
+            report_bad.violations
+        );
+    }
+}
+
+#[test]
+fn replica_lineage_empty_hash_active_expiry_trailing_del_and_negative_controls() {
+    let exp_ms = (SHADOW_EPOCH_MS + 1_500).to_string();
+
+    // Positive 1: Primary emits `[internal HDEL h:0 f0, internal DEL h:0]` AND
+    // `[internal HDEL h:1 f1, internal UNLINK h:1]` (and a multi-op EU with trailing `SET`);
+    // replica emits only `[repl HDEL ...]` (since `hdelCommand` already deletes the empty hash).
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["HSETEX", "h:0", "PXAT", &exp_ms, "FIELDS", "1", "f0", "v0"],
+                    Some((REPLID_1, 40)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_100_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    1,
+                    &["HSETEX", "h:1", "PXAT", &exp_ms, "FIELDS", "1", "f1", "v1"],
+                    Some((REPLID_1, 80)),
+                ),
+                // Active expiry EU with trailing DEL on DB 0:
+                mutate_rec_tx(
+                    "n1",
+                    1,
+                    4,
+                    2_000_000,
+                    0,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    0,
+                    &["HDEL", "h:0", "f0"],
+                    Some((REPLID_1, 120)),
+                ),
+                mutate_rec_tx(
+                    "n1",
+                    1,
+                    5,
+                    2_000_000,
+                    1,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    0,
+                    &["DEL", "h:0"],
+                    Some((REPLID_1, 120)),
+                ),
+                // Active expiry EU with trailing UNLINK on DB 1:
+                mutate_rec_tx(
+                    "n1",
+                    1,
+                    6,
+                    2_100_000,
+                    0,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    1,
+                    &["HDEL", "h:1", "f1"],
+                    Some((REPLID_1, 160)),
+                ),
+                mutate_rec_tx(
+                    "n1",
+                    1,
+                    7,
+                    2_100_000,
+                    1,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    1,
+                    &["UNLINK", "h:1"],
+                    Some((REPLID_1, 160)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["HSETEX", "h:0", "PXAT", &exp_ms, "FIELDS", "1", "f0", "v0"],
+                    Some((REPLID_1, 40)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    1_120_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["HSETEX", "h:1", "PXAT", &exp_ms, "FIELDS", "1", "f1", "v1"],
+                    Some((REPLID_1, 80)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    5,
+                    2_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["HDEL", "h:0", "f0"],
+                    Some((REPLID_1, 120)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    6,
+                    2_120_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["HDEL", "h:1", "f1"],
+                    Some((REPLID_1, 160)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_010_000,
+                    &["HSETEX", "h:0", "PXAT", &exp_ms, "FIELDS", "1", "f0", "v0"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    1,
+                    1_090_000,
+                    1_110_000,
+                    &["HSETEX", "h:1", "PXAT", &exp_ms, "FIELDS", "1", "f1", "v1"],
+                    resp_int(1),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 160),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    160,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report.ok,
+            "replica `[repl HDEL]` matching primary `[internal HDEL, internal DEL|UNLINK]` must pass, got: {:?}",
+            report.violations
+        );
+    }
+
+    // Negative controls: mismatched trailing DEL key, mismatched HDEL field, or non-internal
+    // client trailing DEL must STILL fail `ReplicaLineage`.
+    for &(label, prim_cause, prim_del_key, repl_field) in &[
+        ("mismatched_del_key", MutateCause::Internal, "h:other", "f0"),
+        (
+            "mismatched_hdel_field",
+            MutateCause::Internal,
+            "h:0",
+            "f_bad",
+        ),
+        ("client_trailing_del", MutateCause::Client, "h:0", "f0"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        let (conn, ws) = if prim_cause == MutateCause::Client {
+            (Some("c1"), Some(2))
+        } else {
+            (None, None)
+        };
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["HSETEX", "h:0", "PXAT", &exp_ms, "FIELDS", "1", "f0", "v0"],
+                    Some((REPLID_1, 40)),
+                ),
+                mutate_rec_tx(
+                    "n1",
+                    1,
+                    3,
+                    2_000_000,
+                    0,
+                    prim_cause,
+                    conn,
+                    ws,
+                    0,
+                    &["HDEL", "h:0", "f0"],
+                    Some((REPLID_1, 80)),
+                ),
+                mutate_rec_tx(
+                    "n1",
+                    1,
+                    4,
+                    2_000_000,
+                    1,
+                    prim_cause,
+                    conn,
+                    ws,
+                    0,
+                    &["DEL", prim_del_key],
+                    Some((REPLID_1, 80)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["HSETEX", "h:0", "PXAT", &exp_ms, "FIELDS", "1", "f0", "v0"],
+                    Some((REPLID_1, 40)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    2_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["HDEL", "h:0", repl_field],
+                    Some((REPLID_1, 80)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_010_000,
+                &["HSETEX", "h:0", "PXAT", &exp_ms, "FIELDS", "1", "f0", "v0"],
+                resp_int(1),
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 80),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    80,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "ReplicaLineage"),
+            "{label}: must fail ReplicaLineage, got: {:?}",
+            report.violations
+        );
+    }
+}
+
+#[test]
+fn replication_read_monotonicity_allows_post_wait_internal_hdel_and_rejects_stale_hash_read() {
+    let short_exp = (SHADOW_EPOCH_MS + 2_500).to_string();
+
+    // Positive: Primary sets `h:2 = {f1(exp=2500), f4(exp=2500), f6(perm)}`, client executes
+    // `WAIT 1 1000 -> 1`, primary later emits partial `cause=internal HDEL h:2 f1 f4` (leaving
+    // `{f6: v6}`), replica applies `cause=repl HDEL h:2 f1 f4`, and a post-WAIT replica read
+    // (`HPEXPIRETIME` & `HGETALL`) observes `{f6: v6}` -> MUST PASS `ReplicationReadMonotonicity`.
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    1,
+                    &[
+                        "HSETEX", "h:2", "PXAT", &short_exp, "FIELDS", "2", "f1", "v1", "f4", "v4",
+                    ],
+                    Some((REPLID_1, 60)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_200_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    1,
+                    &["HSET", "h:2", "f6", "v6"],
+                    Some((REPLID_1, 90)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    4,
+                    2_600_000,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    1,
+                    &["HDEL", "h:2", "f1", "f4"],
+                    Some((REPLID_1, 120)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &[
+                        "HSETEX", "h:2", "PXAT", &short_exp, "FIELDS", "2", "f1", "v1", "f4", "v4",
+                    ],
+                    Some((REPLID_1, 60)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    1_220_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["HSET", "h:2", "f6", "v6"],
+                    Some((REPLID_1, 90)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    5,
+                    2_620_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["HDEL", "h:2", "f1", "f4"],
+                    Some((REPLID_1, 120)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    1,
+                    990_000,
+                    1_010_000,
+                    &[
+                        "HSETEX", "h:2", "PXAT", &short_exp, "FIELDS", "2", "f1", "v1", "f4", "v4",
+                    ],
+                    resp_int(1),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    1,
+                    1_190_000,
+                    1_210_000,
+                    &["HSET", "h:2", "f6", "v6"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    1,
+                    1_220_000,
+                    1_260_000,
+                    &["WAIT", "1", "1000"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    4,
+                    "n2",
+                    "c2",
+                    1,
+                    1,
+                    2_700_000,
+                    2_720_000,
+                    &["HPEXPIRETIME", "h:2", "FIELDS", "2", "f6", "f1"],
+                    resp_array(vec![resp_int(-1), resp_int(-2)]),
+                ),
+                ok_op(
+                    5,
+                    "n2",
+                    "c2",
+                    2,
+                    1,
+                    2_740_000,
+                    2_760_000,
+                    &["HGETALL", "h:2"],
+                    resp_array(vec![bulk("f6"), bulk("v6")]),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 120),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    120,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report.ok,
+            "post-WAIT replica read observing partial internal HDEL state must pass, got: {:?}",
+            report.violations
+        );
+    }
+
+    // Negative control: Replica misses `op 2` (`HSET h:2 f6 v6`) despite `WAIT 1 1000 -> 1` and
+    // returns `[-2, -2]` (missing `f6`, i.e. stale pre-`op 2` state) -> MUST FAIL
+    // `ReplicationReadMonotonicity` (`wait_synced_stale_replica_read`).
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    1,
+                    &[
+                        "HSETEX", "h:2", "PXAT", &short_exp, "FIELDS", "2", "f1", "v1", "f4", "v4",
+                    ],
+                    Some((REPLID_1, 60)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_200_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    1,
+                    &["HSET", "h:2", "f6", "v6"],
+                    Some((REPLID_1, 90)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    4,
+                    2_600_000,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    1,
+                    &["HDEL", "h:2", "f1", "f4"],
+                    Some((REPLID_1, 120)),
+                ),
+            ],
+        );
+        // Replica applied op 1 and a stale earlier read sees only op 1 (before op 2 arrived at 3s).
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &[
+                        "HSETEX", "h:2", "PXAT", &short_exp, "FIELDS", "2", "f1", "v1", "f4", "v4",
+                    ],
+                    Some((REPLID_1, 60)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    3_500_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["HSET", "h:2", "f6", "v6"],
+                    Some((REPLID_1, 90)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    5,
+                    3_600_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["HDEL", "h:2", "f1", "f4"],
+                    Some((REPLID_1, 120)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    1,
+                    990_000,
+                    1_010_000,
+                    &[
+                        "HSETEX", "h:2", "PXAT", &short_exp, "FIELDS", "2", "f1", "v1", "f4", "v4",
+                    ],
+                    resp_int(1),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    1,
+                    1_190_000,
+                    1_210_000,
+                    &["HSET", "h:2", "f6", "v6"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    1,
+                    1_220_000,
+                    1_260_000,
+                    &["WAIT", "1", "1000"],
+                    resp_int(1),
+                ),
+                // Stale replica read at 2.7s before op 2 arrived at 3.5s: sees f6 missing (-2)!
+                ok_op(
+                    4,
+                    "n2",
+                    "c2",
+                    1,
+                    1,
+                    2_700_000,
+                    2_720_000,
+                    &["HPEXPIRETIME", "h:2", "FIELDS", "2", "f6", "f1"],
+                    resp_array(vec![resp_int(-2), resp_int(-2)]),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 120),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    120,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        let v = report
+            .violations
+            .iter()
+            .find(|v| v.invariant == "ReplicationReadMonotonicity")
+            .expect("stale pre-write replica hash read after WAIT must fail ReplicationReadMonotonicity");
+        assert_eq!(
+            v.evidence.get("kind").and_then(|x| x.as_str()),
+            Some("wait_synced_stale_replica_read")
+        );
+    }
 }

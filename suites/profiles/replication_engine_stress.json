@@ -1,6 +1,6 @@
 {
   "profile_id": "replication_engine_stress",
-  "description": "Multi-node (2- and 3-node, including chained P -> R1 -> R2) replication engine stress sweep exercising encoding transitions, activedefrag, lazyfree matrix, all 9 eviction policies, AOF timestamps, min-replicas-to-write, WAIT/WAITAOF, partitions, FULLRESYNC, and failover.",
+  "description": "Multi-node (2- and 3-node, including chained P -> R1 -> R2) replication engine stress sweep exercising encoding transitions, activedefrag, lazyfree matrix, all 9 eviction policies, hash field expiration, AOF timestamps, min-replicas-to-write, WAIT/WAITAOF, partitions, FULLRESYNC, and failover.",
   "topology_mode": "replication",
   "node_count_choices": [2, 3],
   "enable_wait_commands": true,
@@ -37,5 +37,6 @@
   "allow_fsync_dir_eio_during_bgrewrite": false,
   "allow_forkless_socket_close_assert_bug": false,
   "encoding_churn": true,
-  "enable_activedefrag": true
+  "enable_activedefrag": true,
+  "hash_field_expiry": true
 }

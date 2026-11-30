@@ -3162,10 +3162,12 @@ fn acked_durable_always_and_no_lost_visibility_read_survival() {
 fn diff_observed_vs_expected_covers_all_types_expiry_and_streams() {
     use dst_oracle::diff_observed_vs_expected;
     use dst_oracle::kv_model::{
-        ConsumerGroupModel, KvState, KvValue, OrderedF64, StreamId, StreamModel, ZSetModel,
+        ConsumerGroupModel, HashFieldEntry, HashModel, KvState, KvValue, OrderedF64, StreamId,
+        StreamModel, ZSetModel,
     };
     use dst_oracle::snapshot_verifier::{
-        ObservedConsumerGroup, ObservedEntry, ObservedSnapshot, ObservedStream, ObservedValue,
+        ObservedConsumerGroup, ObservedEntry, ObservedHashField, ObservedSnapshot, ObservedStream,
+        ObservedValue,
     };
     use std::collections::VecDeque;
 
@@ -3185,7 +3187,10 @@ fn diff_observed_vs_expected_covers_all_types_expiry_and_streams() {
     expected.set_value(
         0,
         b"h".to_vec(),
-        KvValue::Hash(BTreeMap::from([(b"f".to_vec(), b"v".to_vec())])),
+        KvValue::Hash(HashModel::from_fields(BTreeMap::from([(
+            b"f".to_vec(),
+            HashFieldEntry::with_expiry(b"v".to_vec(), Some(54321)),
+        )]))),
         None,
     );
     expected.set_value(
@@ -3227,7 +3232,10 @@ fn diff_observed_vs_expected_covers_all_types_expiry_and_streams() {
     db0.insert(
         b"h".to_vec(),
         ObservedEntry {
-            value: ObservedValue::Hash(BTreeMap::from([(b"f".to_vec(), b"v".to_vec())])),
+            value: ObservedValue::Hash(BTreeMap::from([(
+                b"f".to_vec(),
+                ObservedHashField::with_expiry(b"v".to_vec(), Some(54321)),
+            )])),
             expire_at_ms: None,
         },
     );
@@ -3309,5 +3317,1179 @@ fn diff_observed_vs_expected_covers_all_types_expiry_and_streams() {
     assert_eq!(
         kinds,
         BTreeSet::from(["expiry_mismatch", "stream_pel_mismatch"])
+    );
+}
+
+#[test]
+fn m2_hash_field_expiry_all_12_commands_model_and_plausibility() {
+    use dst_oracle::kv_model::{
+        apply_propagated_argv, check_read_reply, check_write_reply, extract_op_keys,
+        is_valid_noop_write_reply, KeyAccess, KvState, KvValue,
+    };
+
+    let bsv = |xs: &[&str]| -> Vec<ByteStr> { xs.iter().map(|s| bs(s)).collect() };
+    let apply = |st: &mut KvState, db: u32, argv: &[&str], wall_ms: i64| {
+        apply_propagated_argv(st, db, &bsv(argv), wall_ms, &[]).expect("apply succeeded")
+    };
+
+    // 1. Key extraction for all 12 Valkey 9.x hash-field-expiration commands.
+    for cmd in ["HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME"] {
+        assert_eq!(
+            extract_op_keys(cmd.as_bytes(), &bsv(&["h:1", "FIELDS", "1", "f0"])),
+            KeyAccess::ReadKeys(vec![b"h:1".to_vec()]),
+            "{cmd} must be ReadKeys"
+        );
+    }
+    assert_eq!(
+        extract_op_keys(b"HGETEX", &bsv(&["h:1", "FIELDS", "1", "f0"])),
+        KeyAccess::ReadKeys(vec![b"h:1".to_vec()])
+    );
+    assert_eq!(
+        extract_op_keys(b"HGETEX", &bsv(&["h:1", "PX", "5000", "FIELDS", "1", "f0"])),
+        KeyAccess::WriteKeys(vec![b"h:1".to_vec()])
+    );
+    for (cmd, args) in [
+        ("HSETEX", &["h:1", "EX", "5", "FIELDS", "1", "f0", "v0"][..]),
+        ("HGETDEL", &["h:1", "FIELDS", "1", "f0"][..]),
+        ("HEXPIRE", &["h:1", "5", "FIELDS", "1", "f0"][..]),
+        ("HPEXPIRE", &["h:1", "5000", "FIELDS", "1", "f0"][..]),
+        ("HEXPIREAT", &["h:1", "946684900", "FIELDS", "1", "f0"][..]),
+        (
+            "HPEXPIREAT",
+            &["h:1", "946684900000", "FIELDS", "1", "f0"][..],
+        ),
+        ("HPERSIST", &["h:1", "FIELDS", "1", "f0"][..]),
+    ] {
+        assert_eq!(
+            extract_op_keys(cmd.as_bytes(), &bsv(args)),
+            KeyAccess::WriteKeys(vec![b"h:1".to_vec()]),
+            "{cmd} must be WriteKeys"
+        );
+    }
+
+    // 2. HSETEX replay, HSET clearing TTL, HINCRBY/HINCRBYFLOAT preserving TTL.
+    let t0 = 1_000_000i64;
+    let mut st = KvState::new(4);
+    apply(
+        &mut st,
+        0,
+        &[
+            "HSETEX", "h", "PXAT", "1005000", "FIELDS", "2", "f1", "10", "f2", "2.5",
+        ],
+        t0,
+    );
+    apply(&mut st, 0, &["HSET", "h", "f3", "persist"], t0);
+    // HINCRBY preserves f1's expiry (`t_hash.c:1242,1263`).
+    let prev = st.clone();
+    apply(&mut st, 0, &["HINCRBY", "h", "f1", "5"], t0);
+    assert!(check_write_reply(
+        &prev,
+        &st,
+        0,
+        b"HINCRBY",
+        &bsv(&["h", "f1", "5"]),
+        &resp_int(15),
+        (t0, t0 + 1)
+    )
+    .is_match());
+    // HINCRBYFLOAT preserves f2's expiry (`t_hash.c:1323,1347`).
+    let prev = st.clone();
+    apply(&mut st, 0, &["HINCRBYFLOAT", "h", "f2", "1.5"], t0);
+    assert!(check_write_reply(
+        &prev,
+        &st,
+        0,
+        b"HINCRBYFLOAT",
+        &bsv(&["h", "f2", "1.5"]),
+        &bulk("4"),
+        (t0, t0 + 1)
+    )
+    .is_match());
+    if let KvValue::Hash(h) = &st.get(0, b"h").unwrap().value {
+        assert_eq!(h.get(b"f1").unwrap().expire_at_ms, Some(1_005_000));
+        assert_eq!(h.get(b"f2").unwrap().expire_at_ms, Some(1_005_000));
+        assert_eq!(h.get(b"f3").unwrap().expire_at_ms, None);
+    } else {
+        panic!("expected Hash");
+    }
+
+    // 3. Exact numeric HTTL / HPTTL / HEXPIRETIME / HPEXPIRETIME window algebra.
+    let wr = (1_001_000, 1_001_002);
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HPTTL",
+        &bsv(&["h", "FIELDS", "3", "f1", "f3", "missing"]),
+        &resp_array(vec![resp_int(3999), resp_int(-1), resp_int(-2)]),
+        wr
+    )
+    .is_match());
+    assert!(!check_read_reply(
+        &st,
+        0,
+        b"HPTTL",
+        &bsv(&["h", "FIELDS", "1", "f1"]),
+        &resp_array(vec![resp_int(3990)]),
+        wr
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HTTL",
+        &bsv(&["h", "FIELDS", "2", "f1", "f3"]),
+        &resp_array(vec![resp_int(4), resp_int(-1)]),
+        wr
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HPEXPIRETIME",
+        &bsv(&["h", "FIELDS", "2", "f1", "f3"]),
+        &resp_array(vec![resp_int(1_005_000), resp_int(-1)]),
+        wr
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HEXPIRETIME",
+        &bsv(&["h", "FIELDS", "2", "f1", "f3"]),
+        &resp_array(vec![resp_int(1005), resp_int(-1)]),
+        wr
+    )
+    .is_match());
+
+    // 4. HEXPIRE / HPEXPIRE / HEXPIREAT / HPEXPIREAT with NX / XX / GT / LT + duplicates.
+    // NX fails on f1 (has expiry), succeeds on f3 (no expiry), fails on duplicate f3 (`[0, 1, 0, -2]`).
+    let prev = st.clone();
+    apply(
+        &mut st,
+        0,
+        &["HPEXPIREAT", "h", "1020000", "NX", "FIELDS", "1", "f3"],
+        1_001_000,
+    );
+    assert!(check_write_reply(
+        &prev,
+        &st,
+        0,
+        b"HPEXPIREAT",
+        &bsv(&["h", "1020000", "NX", "FIELDS", "4", "f1", "f3", "f3", "no"]),
+        &resp_array(vec![resp_int(0), resp_int(1), resp_int(0), resp_int(-2)]),
+        wr
+    )
+    .is_match());
+    // GT noop when target <= current expiry; LT noop when target >= current expiry.
+    assert!(is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HPEXPIREAT",
+        &bsv(&["h", "1004000", "GT", "FIELDS", "2", "f1", "no"]),
+        &resp_array(vec![resp_int(0), resp_int(-2)]),
+        wr
+    ));
+    assert!(is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HPEXPIREAT",
+        &bsv(&["h", "1005000", "LT", "FIELDS", "1", "f1"]),
+        &resp_array(vec![resp_int(0)]),
+        wr
+    ));
+    assert!(!is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HPEXPIREAT",
+        &bsv(&["h", "1004000", "LT", "FIELDS", "1", "f1"]),
+        &resp_array(vec![resp_int(0)]),
+        wr
+    ));
+    // Immediate expiry (`2`) + duplicate field (`-2`), propagated as HDEL.
+    let prev = st.clone();
+    apply(&mut st, 0, &["HDEL", "h", "f2"], 1_001_000);
+    assert!(check_write_reply(
+        &prev,
+        &st,
+        0,
+        b"HPEXPIREAT",
+        &bsv(&["h", "999000", "FIELDS", "2", "f2", "f2"]),
+        &resp_array(vec![resp_int(2), resp_int(-2)]),
+        wr
+    )
+    .is_match());
+
+    // 5. HPERSIST (mutating + duplicate `[1, -1]` + noop `[-1, -2]`).
+    let prev = st.clone();
+    apply(
+        &mut st,
+        0,
+        &["HPERSIST", "h", "FIELDS", "1", "f3"],
+        1_001_000,
+    );
+    assert!(check_write_reply(
+        &prev,
+        &st,
+        0,
+        b"HPERSIST",
+        &bsv(&["h", "FIELDS", "3", "f3", "f3", "missing"]),
+        &resp_array(vec![resp_int(1), resp_int(-1), resp_int(-2)]),
+        wr
+    )
+    .is_match());
+    assert!(is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HPERSIST",
+        &bsv(&["h", "FIELDS", "2", "f3", "missing"]),
+        &resp_array(vec![resp_int(-1), resp_int(-2)]),
+        wr
+    ));
+
+    // 6. HGETEX (pure read, PERSIST noop, PX immediate expiry duplicate) & HGETDEL (auto-delete).
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HGETEX",
+        &bsv(&["h", "FIELDS", "2", "f1", "f3"]),
+        &resp_array(vec![bulk("15"), bulk("persist")]),
+        wr
+    )
+    .is_match());
+    assert!(is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HGETEX",
+        &bsv(&["h", "PERSIST", "FIELDS", "2", "f3", "missing"]),
+        &resp_array(vec![bulk("persist"), RespValue::Nil]),
+        wr
+    ));
+    let prev = st.clone();
+    apply(&mut st, 0, &["HDEL", "h", "f3"], 1_001_000);
+    assert!(check_write_reply(
+        &prev,
+        &st,
+        0,
+        b"HGETEX",
+        &bsv(&["h", "PX", "0", "FIELDS", "2", "f3", "f3"]),
+        &resp_array(vec![bulk("persist"), RespValue::Nil]),
+        wr
+    )
+    .is_match());
+
+    // 7. Per-field expiry plausibility + all-fields-expired hash absence (`f1` expires at 1_005_000).
+    let after_exp = (1_006_000, 1_006_002);
+    // HGET / HEXISTS / HSTRLEN / HGETALL / HKEYS / HVALS / HTTL / HRANDFIELD / HSCAN see f1 expired.
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HGET",
+        &bsv(&["h", "f1"]),
+        &RespValue::Nil,
+        after_exp
+    )
+    .is_match());
+    assert!(
+        !check_read_reply(&st, 0, b"HGET", &bsv(&["h", "f1"]), &bulk("15"), after_exp).is_match()
+    );
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HEXISTS",
+        &bsv(&["h", "f1"]),
+        &resp_int(0),
+        after_exp
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HSTRLEN",
+        &bsv(&["h", "f1"]),
+        &resp_int(0),
+        after_exp
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HGETALL",
+        &bsv(&["h"]),
+        &resp_array(vec![]),
+        after_exp
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HKEYS",
+        &bsv(&["h"]),
+        &resp_array(vec![]),
+        after_exp
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HVALS",
+        &bsv(&["h"]),
+        &resp_array(vec![]),
+        after_exp
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HRANDFIELD",
+        &bsv(&["h"]),
+        &RespValue::Nil,
+        after_exp
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HSCAN",
+        &bsv(&["h", "0", "MATCH", "f*", "NOVALUES"]),
+        &resp_array(vec![bulk("0"), resp_array(vec![])]),
+        after_exp
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"HTTL",
+        &bsv(&["h", "FIELDS", "1", "f1"]),
+        &resp_array(vec![resp_int(-2)]),
+        after_exp
+    )
+    .is_match());
+    // Whole-hash keyspace reads accept BOTH unreaped physical hash AND logically absent key:
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"TYPE",
+        &bsv(&["h"]),
+        &RespValue::Status { val: bs("none") },
+        after_exp
+    )
+    .is_match());
+    assert!(check_read_reply(
+        &st,
+        0,
+        b"TYPE",
+        &bsv(&["h"]),
+        &RespValue::Status { val: bs("hash") },
+        after_exp
+    )
+    .is_match());
+    assert!(check_read_reply(&st, 0, b"EXISTS", &bsv(&["h"]), &resp_int(0), after_exp).is_match());
+    assert!(check_read_reply(&st, 0, b"EXISTS", &bsv(&["h"]), &resp_int(1), after_exp).is_match());
+    assert!(check_read_reply(&st, 0, b"HLEN", &bsv(&["h"]), &resp_int(0), after_exp).is_match());
+    assert!(check_read_reply(&st, 0, b"HLEN", &bsv(&["h"]), &resp_int(1), after_exp).is_match());
+    // HSET overwriting expired f1 counts as added=1 and clears TTL; HSETEX FXX fails with 0.
+    assert!(!is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HSETEX",
+        &bsv(&["h", "FXX", "FIELDS", "1", "f1", "new"]),
+        &resp_array(vec![]),
+        after_exp
+    ));
+    assert!(is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HSETEX",
+        &bsv(&["h", "FXX", "FIELDS", "1", "f1", "new"]),
+        &resp_int(0),
+        after_exp
+    ));
+    // Unpropagated HSETEX with past expiry returning Int(1) on missing field:
+    assert!(is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HSETEX",
+        &bsv(&["h", "PXAT", "500000", "FIELDS", "1", "nonexistent", "v"]),
+        &resp_int(1),
+        after_exp
+    ));
+    // HSETEX KEEPTTL after internal HDEL clears expired f1's TTL while keeping live f_keep's TTL.
+    apply(
+        &mut st,
+        0,
+        &[
+            "HSETEX", "h", "PXAT", "1050000", "FIELDS", "1", "f_keep", "k",
+        ],
+        1_006_000,
+    );
+    apply(&mut st, 0, &["HDEL", "h", "f1"], 1_006_000);
+    apply(
+        &mut st,
+        0,
+        &[
+            "HSETEX", "h", "KEEPTTL", "FIELDS", "2", "f1", "reborn", "f_keep", "k2",
+        ],
+        1_006_000,
+    );
+    if let KvValue::Hash(h) = &st.get(0, b"h").unwrap().value {
+        assert_eq!(h.get(b"f1").unwrap().expire_at_ms, None);
+        assert_eq!(h.get(b"f1").unwrap().value, b"reborn");
+        assert_eq!(h.get(b"f_keep").unwrap().expire_at_ms, Some(1_050_000));
+        assert_eq!(h.get(b"f_keep").unwrap().value, b"k2");
+    } else {
+        panic!("expected Hash");
+    }
+
+    // 8. HGETDEL deletes remaining fields and removes the empty hash key.
+    let prev = st.clone();
+    apply(
+        &mut st,
+        0,
+        &["HGETDEL", "h", "FIELDS", "2", "f1", "f_keep"],
+        1_006_000,
+    );
+    assert!(st.get(0, b"h").is_none());
+    assert!(check_write_reply(
+        &prev,
+        &st,
+        0,
+        b"HGETDEL",
+        &bsv(&["h", "FIELDS", "3", "f1", "f1", "f_keep"]),
+        &resp_array(vec![bulk("reborn"), RespValue::Nil, bulk("k2")]),
+        after_exp
+    )
+    .is_match());
+
+    // 9. Error validation (`-ERR` on negative expire time / bad numfields; `-WRONGTYPE` on string).
+    apply(&mut st, 0, &["SET", "s", "hello"], 1_006_000);
+    assert!(is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HEXPIRE",
+        &bsv(&["s", "10", "FIELDS", "1", "f1"]),
+        &resp_err("WRONGTYPE", "WRONGTYPE"),
+        after_exp
+    ));
+    assert!(is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HEXPIRE",
+        &bsv(&["h", "-5", "FIELDS", "1", "f1"]),
+        &resp_err("ERR", "ERR invalid expire time"),
+        after_exp
+    ));
+    assert!(is_valid_noop_write_reply(
+        &st,
+        0,
+        b"HSETEX",
+        &bsv(&["h", "NX", "XX", "FIELDS", "1", "f1", "v1"]),
+        &resp_err("ERR", "ERR syntax error"),
+        after_exp
+    ));
+
+    // 10. `KvState::purge_expired_before` removes expired fields and auto-deletes empty hashes.
+    apply(
+        &mut st,
+        0,
+        &[
+            "HSETEX", "h_purge", "PXAT", "2000000", "FIELDS", "1", "a", "1",
+        ],
+        1_006_000,
+    );
+    assert_eq!(st.purge_expired_before(2_000_000), 0);
+    assert!(st.get(0, b"h_purge").is_some());
+    assert_eq!(st.purge_expired_before(2_000_001), 1);
+    assert!(st.get(0, b"h_purge").is_none());
+}
+
+#[test]
+fn m2_internal_hdel_corroboration_and_keyspace_notifications() {
+    let exp_ms = SHADOW_EPOCH_MS + 1_200; // expires at t = 1.2s
+    let exp_s = exp_ms.to_string();
+    let past_s = (SHADOW_EPOCH_MS - 10_000).to_string();
+
+    // Part A: Clean run with:
+    //  1) HSETEX setting short field TTL on h:active (`hexpire` + `hset` notifications),
+    //  2) active reaper EU (`tx_index=0: cause=internal HDEL`, `tx_index=1: cause=internal DEL`)
+    //     emitting `hexpired` + `del`,
+    //  3) HSETEX KEEPTTL overwriting expired field on h:keep (`tx_index=0: cause=internal HDEL`,
+    //     `tx_index=1: cause=client HSETEX`),
+    //  4) HPERSIST emitting `hpersist`,
+    //  5) unpropagated HSETEX with past PXAT returning Int(1) and emitting `hset`/`hexpire`/`hexpired`/`del`.
+    let mut b = SyntheticRunBuilder::new(false, "everysec");
+    b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+
+    b.push_write_op(
+        "n1",
+        1,
+        "w0",
+        0,
+        "HSETEX",
+        &["h:active", "PXAT", &exp_s, "FIELDS", "1", "f0", "v0"],
+        None,
+        resp_int(1),
+        1_000_000,
+        1_010_000,
+        1_020_000,
+        None,
+    );
+    b.push_write_op(
+        "n1",
+        1,
+        "w0",
+        0,
+        "HSETEX",
+        &["h:keep", "PXAT", &exp_s, "FIELDS", "1", "f0", "v0"],
+        None,
+        resp_int(1),
+        1_030_000,
+        1_040_000,
+        1_050_000,
+        None,
+    );
+    b.push_write_op(
+        "n1",
+        1,
+        "w0",
+        0,
+        "HSETEX",
+        &[
+            "h:pers",
+            "PXAT",
+            &(SHADOW_EPOCH_MS + 90_000).to_string(),
+            "FIELDS",
+            "1",
+            "f0",
+            "v0",
+        ],
+        None,
+        resp_int(1),
+        1_060_000,
+        1_070_000,
+        1_080_000,
+        None,
+    );
+    b.push_write_op(
+        "n1",
+        1,
+        "w0",
+        0,
+        "HPERSIST",
+        &["h:pers", "FIELDS", "1", "f0"],
+        None,
+        resp_array(vec![resp_int(1)]),
+        1_090_000,
+        1_100_000,
+        1_110_000,
+        None,
+    );
+
+    // Active field reaper at t=1.5s (`wall_ms = SHADOW_EPOCH_MS + 1500 > exp_ms`):
+    // tx_index=0: cause=internal HDEL h:active f0
+    // tx_index=1: cause=internal DEL h:active (emptied by tx_index=0!)
+    let seq0 = b.alloc_node_seq("n1", 1);
+    let seq1 = b.alloc_node_seq("n1", 1);
+    let wall_reap = SHADOW_EPOCH_MS + 1_500;
+    b.repl_off += 40;
+    b.node_traces.entry("n1".into()).or_default().extend([
+        NodeTraceRecord {
+            node_id: "n1".into(),
+            boot_id: 1,
+            seq: seq0,
+            t_us: 1_500_000,
+            wall_ms: wall_reap,
+            payload: NodeTracePayload::Mutate(MutateRecord {
+                conn_id: None,
+                wire_seq: None,
+                tx_index: 0,
+                cause: MutateCause::Internal,
+                db: 0,
+                slot: -1,
+                argv: vec![bs("HDEL"), bs("h:active"), bs("f0")],
+                aof: None,
+                repl: Some(ReplAnchor {
+                    replid: REPLID_A.into(),
+                    end_off: b.repl_off,
+                }),
+                migration_job: None,
+            }),
+        },
+        NodeTraceRecord {
+            node_id: "n1".into(),
+            boot_id: 1,
+            seq: seq1,
+            t_us: 1_500_000,
+            wall_ms: wall_reap,
+            payload: NodeTracePayload::Mutate(MutateRecord {
+                conn_id: None,
+                wire_seq: None,
+                tx_index: 1,
+                cause: MutateCause::Internal,
+                db: 0,
+                slot: -1,
+                argv: vec![bs("DEL"), bs("h:active")],
+                aof: None,
+                repl: Some(ReplAnchor {
+                    replid: REPLID_A.into(),
+                    end_off: b.repl_off,
+                }),
+                migration_job: None,
+            }),
+        },
+    ]);
+
+    // HSETEX ... KEEPTTL overwriting expired `h:keep f0` at t=1.6s:
+    // tx_index=0: cause=internal HDEL h:keep f0
+    // tx_index=1: cause=client HSETEX h:keep KEEPTTL FIELDS 1 f0 v1
+    let keep_wseq = b.alloc_wire_seq("w0");
+    let kseq0 = b.alloc_node_seq("n1", 1);
+    let kseq1 = b.alloc_node_seq("n1", 1);
+    let wall_keep = SHADOW_EPOCH_MS + 1_600;
+    b.repl_off += 40;
+    b.node_traces.entry("n1".into()).or_default().extend([
+        NodeTraceRecord {
+            node_id: "n1".into(),
+            boot_id: 1,
+            seq: kseq0,
+            t_us: 1_600_000,
+            wall_ms: wall_keep,
+            payload: NodeTracePayload::Mutate(MutateRecord {
+                conn_id: None,
+                wire_seq: None,
+                tx_index: 0,
+                cause: MutateCause::Internal,
+                db: 0,
+                slot: -1,
+                argv: vec![bs("HDEL"), bs("h:keep"), bs("f0")],
+                aof: None,
+                repl: Some(ReplAnchor {
+                    replid: REPLID_A.into(),
+                    end_off: b.repl_off,
+                }),
+                migration_job: None,
+            }),
+        },
+        NodeTraceRecord {
+            node_id: "n1".into(),
+            boot_id: 1,
+            seq: kseq1,
+            t_us: 1_600_000,
+            wall_ms: wall_keep,
+            payload: NodeTracePayload::Mutate(MutateRecord {
+                conn_id: Some("w0".into()),
+                wire_seq: Some(keep_wseq),
+                tx_index: 1,
+                cause: MutateCause::Client,
+                db: 0,
+                slot: -1,
+                argv: vec![
+                    bs("HSETEX"),
+                    bs("h:keep"),
+                    bs("KEEPTTL"),
+                    bs("FIELDS"),
+                    bs("1"),
+                    bs("f0"),
+                    bs("v1"),
+                ],
+                aof: None,
+                repl: Some(ReplAnchor {
+                    replid: REPLID_A.into(),
+                    end_off: b.repl_off,
+                }),
+                migration_job: None,
+            }),
+        },
+    ]);
+    let keep_op_id = b.next_op_id;
+    b.next_op_id += 1;
+    b.client_ops.push(ClientHistoryRecord {
+        op_id: keep_op_id,
+        attempt: 1,
+        worker_id: 0,
+        pipe_id: None,
+        target_node: "n1".into(),
+        conn_id: "w0".into(),
+        wire_seq: Some(keep_wseq),
+        slot: None,
+        db: 0,
+        cmd: bs("HSETEX"),
+        args: vec![
+            bs("h:keep"),
+            bs("KEEPTTL"),
+            bs("FIELDS"),
+            bs("1"),
+            bs("f0"),
+            bs("v1"),
+        ],
+        sub_ops: None,
+        outcome: ClientOutcome::Ok,
+        error: None,
+        reply: Some(resp_int(1)),
+        invoke_us: 1_590_000,
+        complete_us: Some(1_610_000),
+        disconnect_us: None,
+    });
+
+    // Unpropagated HSETEX with past PXAT on absent key `h:past` -> returns Int(1) + emits notifications.
+    b.push_unpinned_op(
+        "n1",
+        "w0",
+        0,
+        "HSETEX",
+        &["h:past", "PXAT", &past_s, "FIELDS", "1", "f0", "v0"],
+        ClientOutcome::Ok,
+        Some(resp_int(1)),
+        None,
+        1_700_000,
+        Some(1_710_000),
+    );
+
+    // Keyspace notifications for all legitimate events.
+    for (t_us, key, ev) in [
+        (1_015_000, "h:active", "hset"),
+        (1_016_000, "h:active", "hexpire"),
+        (1_105_000, "h:pers", "hpersist"),
+        (1_505_000, "h:active", "hexpired"),
+        (1_506_000, "h:active", "del"),
+        (1_605_000, "h:keep", "hexpired"),
+        (1_606_000, "h:keep", "hset"),
+        (1_705_000, "h:past", "hset"),
+        (1_706_000, "h:past", "hexpire"),
+        (1_707_000, "h:past", "hexpired"),
+        (1_708_000, "h:past", "del"),
+    ] {
+        b.push_keyspace_notify("n1", t_us, 0, key, ev);
+    }
+
+    let run_dir = b.write_to_disk();
+    let cfg = OracleConfig {
+        verify_snapshots: false,
+        ..OracleConfig::default()
+    };
+    let report = check_run_dir(&run_dir, &cfg, &PluginRegistry::new()).unwrap();
+    assert!(
+        report.ok,
+        "clean hash field expiry internal HDEL + keyspace notify run should pass, got: {:?}",
+        report.violations
+    );
+
+    // Part B (Negative control 1): Phantom cause=internal HDEL on non-expired persistent field
+    // MUST fail `Linearizable` even when maxmemory > 0!
+    let mut bad_hdel = SyntheticRunBuilder::new(false, "everysec");
+    bad_hdel.schedule.topology.nodes[0]
+        .valkey_config
+        .insert("maxmemory".into(), vec!["10485760".into()]);
+    bad_hdel.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+    bad_hdel.push_write_op(
+        "n1",
+        1,
+        "w0",
+        0,
+        "HSET",
+        &["h:live", "f_perm", "val"],
+        None,
+        resp_int(1),
+        1_000_000,
+        1_010_000,
+        1_020_000,
+        None,
+    );
+    let pseq = bad_hdel.alloc_node_seq("n1", 1);
+    bad_hdel.repl_off += 40;
+    bad_hdel
+        .node_traces
+        .entry("n1".into())
+        .or_default()
+        .push(NodeTraceRecord {
+            node_id: "n1".into(),
+            boot_id: 1,
+            seq: pseq,
+            t_us: 1_500_000,
+            wall_ms: SHADOW_EPOCH_MS + 1_500,
+            payload: NodeTracePayload::Mutate(MutateRecord {
+                conn_id: None,
+                wire_seq: None,
+                tx_index: 0,
+                cause: MutateCause::Internal,
+                db: 0,
+                slot: -1,
+                argv: vec![bs("HDEL"), bs("h:live"), bs("f_perm")],
+                aof: None,
+                repl: Some(ReplAnchor {
+                    replid: REPLID_A.into(),
+                    end_off: bad_hdel.repl_off,
+                }),
+                migration_job: None,
+            }),
+        });
+    let bad_hdel_dir = bad_hdel.write_to_disk();
+    let bad_hdel_report = check_run_dir(&bad_hdel_dir, &cfg, &PluginRegistry::new()).unwrap();
+    assert!(
+        bad_hdel_report.violations.iter().any(|v| {
+            v.invariant == "Linearizable"
+                && v.message.contains("uncorroborated cause=internal HDEL")
+        }),
+        "phantom internal HDEL on persistent field must fail Linearizable, got: {:?}",
+        bad_hdel_report.violations
+    );
+
+    // Part C (Negative control 2): Phantom `hexpire` notification on a String SET key MUST fail `NoLostVisibility`.
+    let mut bad_ks = SyntheticRunBuilder::new(false, "everysec");
+    bad_ks.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+    bad_ks.push_write_op(
+        "n1",
+        1,
+        "w0",
+        0,
+        "SET",
+        &["s:1", "v"],
+        None,
+        status_ok(),
+        1_000_000,
+        1_010_000,
+        1_020_000,
+        None,
+    );
+    bad_ks.push_keyspace_notify("n1", 1_050_000, 0, "s:1", "hexpire");
+    let bad_ks_dir = bad_ks.write_to_disk();
+    let bad_ks_report = check_run_dir(&bad_ks_dir, &cfg, &PluginRegistry::new()).unwrap();
+    assert!(
+        bad_ks_report
+            .violations
+            .iter()
+            .any(|v| v.invariant == "NoLostVisibility"),
+        "phantom hexpire notification on String key must fail NoLostVisibility, got: {:?}",
+        bad_ks_report.violations
+    );
+}
+
+#[test]
+fn m2_live_snapshot_hash_field_expiry_roundtrip_and_tamper_detection() {
+    use dst_oracle::diff_observed_vs_expected;
+    use dst_oracle::kv_model::{apply_propagated_argv, KvState};
+    use dst_oracle::snapshot_verifier::{
+        verify_snapshot, ObservedHashField, ObservedValue, SnapshotVerifyRequest,
+    };
+
+    let Some(bins) = locate_live_bins() else {
+        return;
+    };
+
+    let pxat_1 = "946684920000"; // Shadow epoch + 120s
+    let pxat_2 = "946684980000"; // Shadow epoch + 180s
+    let pxat_1_i64 = 946_684_920_000i64;
+    let pxat_2_i64 = 946_684_980_000i64;
+
+    // Seed both RDB-only (`RDB_TYPE_HASH_2` + listpack_ex / hashtable) AND AOF (BGREWRITEAOF) snapshots.
+    for &(appendonly, rewrite_aof) in &[(false, false), (true, true)] {
+        let dir = Builder::new()
+            .prefix("valkey-dst-m2-hash-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock = dir.path().join("seed.sock");
+        let log_f = File::create(dir.path().join("seed.log")).unwrap();
+        let log_f2 = log_f.try_clone().unwrap();
+
+        let mut cmd = Command::new(&bins.valkey_server);
+        cmd.env("LD_PRELOAD", &bins.simfaults_preload)
+            .env("SIMFAULTS_FIXED_REALTIME_MS", "946684800000")
+            .arg("--dir")
+            .arg(dir.path())
+            .args(["--port", "0", "--unixsocket"])
+            .arg(&sock)
+            .args([
+                "--unixsocketperm",
+                "700",
+                "--databases",
+                "4",
+                "--appendonly",
+                if appendonly { "yes" } else { "no" },
+                "--appenddirname",
+                "appendonlydir",
+                "--dbfilename",
+                "dump.rdb",
+                "--appendfsync",
+                "always",
+                "--aof-use-rdb-preamble",
+                "no",
+                "--auto-aof-rewrite-percentage",
+                "0",
+                "--hash-max-listpack-entries",
+                "8",
+                "--save",
+                "",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_f))
+            .stderr(Stdio::from(log_f2));
+
+        let mut child = cmd.spawn().expect("spawn live valkey-server");
+        let mut client = LiveRespClient::connect_with_retry(&sock, &mut child);
+        let mut guard = LiveChildGuard(Some(child));
+
+        // 1. Small listpack_ex hash with mixed volatile + persistent fields + HINCRBY preserving TTL.
+        assert_eq!(
+            client
+                .cmd(&[
+                    b"HSETEX",
+                    b"h:lp",
+                    b"PXAT",
+                    pxat_1.as_bytes(),
+                    b"FIELDS",
+                    b"2",
+                    b"f_ttl",
+                    b"10",
+                    b"f_del",
+                    b"bye",
+                ])
+                .unwrap(),
+            resp_int(1)
+        );
+        assert_eq!(
+            client.cmd(&[b"HSET", b"h:lp", b"f_perm", b"stay"]).unwrap(),
+            resp_int(1)
+        );
+        assert_eq!(
+            client.cmd(&[b"HINCRBY", b"h:lp", b"f_ttl", b"5"]).unwrap(),
+            resp_int(15)
+        );
+        assert_eq!(
+            client
+                .cmd(&[b"HGETDEL", b"h:lp", b"FIELDS", b"1", b"f_del"])
+                .unwrap(),
+            resp_array(vec![bulk("bye")])
+        );
+
+        // 2. Hashtable-encoded hash (>8 entries) with per-field expiries + HPERSIST on one field.
+        for i in 0..12 {
+            let f = format!("k{i}");
+            let v = format!("val{i}");
+            assert_eq!(
+                client
+                    .cmd(&[
+                        b"HSETEX",
+                        b"h:ht",
+                        b"PXAT",
+                        if i % 2 == 0 {
+                            pxat_1.as_bytes()
+                        } else {
+                            pxat_2.as_bytes()
+                        },
+                        b"FIELDS",
+                        b"1",
+                        f.as_bytes(),
+                        v.as_bytes(),
+                    ])
+                    .unwrap(),
+                resp_int(1)
+            );
+        }
+        assert_eq!(
+            client
+                .cmd(&[b"HPERSIST", b"h:ht", b"FIELDS", b"1", b"k0"])
+                .unwrap(),
+            resp_array(vec![resp_int(1)])
+        );
+
+        if rewrite_aof {
+            let _ = client.cmd(&[b"BGREWRITEAOF"]).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let info = client.cmd(&[b"INFO", b"persistence"]).unwrap();
+                if let Some(b) = info.as_bulk() {
+                    let s = b.to_lossy_string();
+                    if s.contains("aof_rewrite_in_progress:0") {
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "BGREWRITEAOF timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
+            assert_eq!(client.cmd(&[b"SAVE"]).unwrap(), status_ok());
+        }
+
+        client.shutdown_nosave();
+        if let Some(mut c) = guard.0.take() {
+            let _ = c.wait();
+        }
+
+        // Build expected KvState via our oracle's apply_propagated_argv.
+        let mut expected = KvState::new(4);
+        let apply = |st: &mut KvState, argv: &[&str]| {
+            let bs_argv: Vec<ByteStr> = argv.iter().map(|s| bs(s)).collect();
+            apply_propagated_argv(st, 0, &bs_argv, 946_684_800_000, &[]).unwrap();
+        };
+        apply(
+            &mut expected,
+            &[
+                "HSETEX", "h:lp", "PXAT", pxat_1, "FIELDS", "2", "f_ttl", "10", "f_del", "bye",
+            ],
+        );
+        apply(&mut expected, &["HSET", "h:lp", "f_perm", "stay"]);
+        apply(&mut expected, &["HINCRBY", "h:lp", "f_ttl", "5"]);
+        apply(&mut expected, &["HGETDEL", "h:lp", "FIELDS", "1", "f_del"]);
+        for i in 0..12 {
+            let f = format!("k{i}");
+            let v = format!("val{i}");
+            let px = if i % 2 == 0 { pxat_1 } else { pxat_2 };
+            apply(
+                &mut expected,
+                &["HSETEX", "h:ht", "PXAT", px, "FIELDS", "1", &f, &v],
+            );
+        }
+        apply(&mut expected, &["HPERSIST", "h:ht", "FIELDS", "1", "k0"]);
+
+        let mut req = SnapshotVerifyRequest::new(dir.path(), appendonly);
+        req.dbnum = 4;
+        let mut observed = verify_snapshot(&bins, &req).expect("verify_snapshot failed");
+        assert!(
+            observed.issues.is_empty(),
+            "unexpected snapshot issues (appendonly={appendonly}): {:?}",
+            observed.issues
+        );
+
+        let db0 = &observed.dbs[&0];
+        assert_eq!(
+            db0[b"h:lp".as_slice()].value,
+            ObservedValue::Hash(BTreeMap::from([
+                (
+                    b"f_perm".to_vec(),
+                    ObservedHashField::plain(b"stay".to_vec())
+                ),
+                (
+                    b"f_ttl".to_vec(),
+                    ObservedHashField::with_expiry(b"15".to_vec(), Some(pxat_1_i64))
+                ),
+            ]))
+        );
+        if let ObservedValue::Hash(ref ht) = db0[b"h:ht".as_slice()].value {
+            assert_eq!(ht.len(), 12);
+            assert_eq!(ht[b"k0".as_slice()].expire_at_ms, None);
+            assert_eq!(ht[b"k1".as_slice()].expire_at_ms, Some(pxat_2_i64));
+            assert_eq!(ht[b"k2".as_slice()].expire_at_ms, Some(pxat_1_i64));
+        } else {
+            panic!("expected h:ht to be ObservedValue::Hash");
+        }
+
+        // Exact match with predicted KvState!
+        assert!(
+            diff_observed_vs_expected(&observed, &expected).is_empty(),
+            "observed vs expected diffs (appendonly={appendonly}): {:?}",
+            diff_observed_vs_expected(&observed, &expected)
+        );
+
+        // Tamper 1: Drop a field TTL -> caught as `hash_field_expiry_mismatch`!
+        if let ObservedValue::Hash(ref mut lp) = observed
+            .dbs
+            .get_mut(&0)
+            .unwrap()
+            .get_mut(b"h:lp".as_slice())
+            .unwrap()
+            .value
+        {
+            lp.get_mut(b"f_ttl".as_slice()).unwrap().expire_at_ms = None;
+        }
+        let dropped_diffs = diff_observed_vs_expected(&observed, &expected);
+        assert_eq!(dropped_diffs.len(), 1);
+        assert_eq!(dropped_diffs[0].kind, "hash_field_expiry_mismatch");
+
+        // Tamper 2: Alter a field TTL -> caught as `hash_field_expiry_mismatch`!
+        if let ObservedValue::Hash(ref mut lp) = observed
+            .dbs
+            .get_mut(&0)
+            .unwrap()
+            .get_mut(b"h:lp".as_slice())
+            .unwrap()
+            .value
+        {
+            lp.get_mut(b"f_ttl".as_slice()).unwrap().expire_at_ms = Some(pxat_1_i64 + 5_000);
+        }
+        let altered_diffs = diff_observed_vs_expected(&observed, &expected);
+        assert_eq!(altered_diffs.len(), 1);
+        assert_eq!(altered_diffs[0].kind, "hash_field_expiry_mismatch");
+    }
+
+    // End-to-end PersistenceIntegrity check: a real RDB snapshot whose field TTL was dropped
+    // relative to the predicted trace state MUST fail `PersistenceIntegrity`!
+    let mut b = SyntheticRunBuilder::new(false, "everysec");
+    b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+    b.push_write_op(
+        "n1",
+        1,
+        "w0",
+        0,
+        "HSETEX",
+        &["h:persist_fail", "PXAT", pxat_1, "FIELDS", "1", "f0", "v0"],
+        None,
+        resp_int(1),
+        1_000_000,
+        1_010_000,
+        1_020_000,
+        None,
+    );
+    let run_dir = b.write_to_disk();
+    // Materialize a `final` RDB snapshot where `h:persist_fail f0` lost its field TTL (plain HSET).
+    let snap_dir = run_dir.join("snapshots/n1/final");
+    fs::create_dir_all(&snap_dir).unwrap();
+    {
+        let sock = snap_dir.join("tamper.sock");
+        let log_f = File::create(snap_dir.join("tamper.log")).unwrap();
+        let log_f2 = log_f.try_clone().unwrap();
+        let mut child = Command::new(&bins.valkey_server)
+            .env("LD_PRELOAD", &bins.simfaults_preload)
+            .env("SIMFAULTS_FIXED_REALTIME_MS", "946684800000")
+            .arg("--dir")
+            .arg(&snap_dir)
+            .args([
+                "--port",
+                "0",
+                "--unixsocket",
+                sock.to_str().unwrap(),
+                "--unixsocketperm",
+                "700",
+                "--appendonly",
+                "no",
+                "--dbfilename",
+                "dump.rdb",
+                "--save",
+                "",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_f))
+            .stderr(Stdio::from(log_f2))
+            .spawn()
+            .expect("spawn tamper server");
+        let mut client = LiveRespClient::connect_with_retry(&sock, &mut child);
+        let mut guard = LiveChildGuard(Some(child));
+        assert_eq!(
+            client
+                .cmd(&[b"HSET", b"h:persist_fail", b"f0", b"v0"])
+                .unwrap(),
+            resp_int(1)
+        );
+        assert_eq!(client.cmd(&[b"SAVE"]).unwrap(), status_ok());
+        client.shutdown_nosave();
+        if let Some(mut c) = guard.0.take() {
+            let _ = c.wait();
+        }
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_file(snap_dir.join("tamper.log"));
+    }
+
+    let cfg = OracleConfig {
+        valkey_bin_dir: Some(bins.valkey_server.parent().unwrap().to_path_buf()),
+        preload_shim_dir: Some(bins.simfaults_preload.parent().unwrap().to_path_buf()),
+        verify_snapshots: true,
+        enabled_plugins: vec![],
+    };
+    let report = check_run_dir(&run_dir, &cfg, &PluginRegistry::new()).unwrap();
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.invariant == "PersistenceIntegrity"),
+        "dropped hash field TTL in final RDB snapshot must fail PersistenceIntegrity, got: {:?}",
+        report.violations
     );
 }

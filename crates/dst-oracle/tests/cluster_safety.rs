@@ -2173,3 +2173,273 @@ fn cluster_read_monotonicity_passes_clean_failover_and_overlapping_exists() {
         report.violations
     );
 }
+
+#[test]
+fn cluster_read_monotonicity_allows_partial_internal_hdel() {
+    let dir = TempDir::new().unwrap();
+    build_cluster_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None),
+            ("n2", InitialRole::Primary, None),
+            ("n3", InitialRole::Primary, None),
+            ("n4", InitialRole::Replica, Some("n1")),
+        ],
+    );
+
+    let short_exp = "1002500";
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1),
+            cc_rec(
+                "n1",
+                1,
+                2,
+                110_000,
+                CID_1,
+                NodeRole::Primary,
+                None,
+                3,
+                1,
+                vec![(0, 5460)],
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                3,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                &[
+                    "HSETEX", KEY_N1_A, "PXAT", short_exp, "FIELDS", "1", "f1", "v1",
+                ],
+                Some((REPLID_1, 40)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                4,
+                1_500_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(2),
+                &["HSET", KEY_N1_A, "f2", "v2"],
+                Some((REPLID_1, 80)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                5,
+                2_600_000,
+                MutateCause::Internal,
+                None,
+                None,
+                &["HDEL", KEY_N1_A, "f1"],
+                Some((REPLID_1, 110)),
+            ),
+            cc_rec(
+                "n1",
+                1,
+                6,
+                6_000_000,
+                CID_1,
+                NodeRole::Replica,
+                Some(CID_4),
+                4,
+                0,
+                vec![],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n2",
+                1,
+                2,
+                110_000,
+                CID_2,
+                NodeRole::Primary,
+                None,
+                3,
+                2,
+                vec![(5461, 10922)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n3/node_trace.jsonl"),
+        &[
+            boot_rec("n3", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n3",
+                1,
+                2,
+                110_000,
+                CID_3,
+                NodeRole::Primary,
+                None,
+                3,
+                3,
+                vec![(10923, 16383)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n4/node_trace.jsonl"),
+        &[
+            boot_rec("n4", 1, 1, 100_000, NodeRole::Replica, REPLID_1),
+            cc_rec(
+                "n4",
+                1,
+                2,
+                110_000,
+                CID_4,
+                NodeRole::Replica,
+                Some(CID_1),
+                3,
+                0,
+                vec![],
+            ),
+            mutate_rec(
+                "n4",
+                1,
+                3,
+                1_020_000,
+                MutateCause::Repl,
+                None,
+                None,
+                &[
+                    "HSETEX", KEY_N1_A, "PXAT", short_exp, "FIELDS", "1", "f1", "v1",
+                ],
+                Some((REPLID_1, 40)),
+            ),
+            mutate_rec(
+                "n4",
+                1,
+                4,
+                1_520_000,
+                MutateCause::Repl,
+                None,
+                None,
+                &["HSET", KEY_N1_A, "f2", "v2"],
+                Some((REPLID_1, 80)),
+            ),
+            mutate_rec(
+                "n4",
+                1,
+                5,
+                2_620_000,
+                MutateCause::Repl,
+                None,
+                None,
+                &["HDEL", KEY_N1_A, "f1"],
+                Some((REPLID_1, 110)),
+            ),
+            NodeTraceRecord {
+                node_id: "n4".to_owned(),
+                boot_id: 1,
+                seq: 6,
+                t_us: 3_000_000,
+                wall_ms: 1_003_000,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::RoleChange {
+                    role: NodeRole::Primary,
+                    replid: REPLID_4.to_owned(),
+                    repl_offset: 110,
+                    replid2: REPLID_1.to_owned(),
+                    second_replid_offset: 111,
+                    primary_host: None,
+                    primary_port: None,
+                }),
+            },
+            cc_rec(
+                "n4",
+                1,
+                7,
+                3_010_000,
+                CID_4,
+                NodeRole::Primary,
+                None,
+                4,
+                4,
+                vec![(0, 5460)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_read_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                990_000,
+                1_010_000,
+                &[
+                    "HSETEX", KEY_N1_A, "PXAT", short_exp, "FIELDS", "1", "f1", "v1",
+                ],
+                RespValue::Int { val: 1 },
+            ),
+            ok_read_op(
+                2,
+                "n1",
+                "c1",
+                2,
+                1_490_000,
+                1_510_000,
+                &["HSET", KEY_N1_A, "f2", "v2"],
+                RespValue::Int { val: 1 },
+            ),
+            // Pre-expiry read on n1 observes both f1 and f2.
+            ok_read_op(
+                3,
+                "n1",
+                "c1_r",
+                1,
+                1_600_000,
+                1_620_000,
+                &["HPEXPIRETIME", KEY_N1_A, "FIELDS", "2", "f2", "f1"],
+                RespValue::Array {
+                    elements: vec![
+                        RespValue::Int { val: -1 },
+                        RespValue::Int { val: 1_002_500 },
+                    ],
+                },
+            ),
+            // Post-failover read on n4 after partial `internal HDEL` observes f2 only -> MUST PASS!
+            ok_read_op(
+                4,
+                "n4",
+                "c4",
+                1,
+                3_200_000,
+                3_220_000,
+                &["HPEXPIRETIME", KEY_N1_A, "FIELDS", "2", "f2", "f1"],
+                RespValue::Array {
+                    elements: vec![RespValue::Int { val: -1 }, RespValue::Int { val: -2 }],
+                },
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            cluster_sample(1, "n1", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(2, "n2", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(3, "n3", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(4, "n4", 8_500_000, "ok", "4", "16384", "0"),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report.ok,
+        "post-failover cluster read after partial internal HDEL must pass ClusterReadMonotonicity, got: {:?}",
+        report.violations
+    );
+}

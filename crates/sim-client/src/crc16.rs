@@ -164,19 +164,18 @@ pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
         | "PEXPIRETIME" | "TTL" | "PTTL" | "PERSIST" | "TYPE" | "DUMP" | "RESTORE" | "MOVE"
         | "SORT" | "SORT_RO" | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP"
         | "LLEN" | "LRANGE" | "LTRIM" | "LINDEX" | "LSET" | "LREM" | "LINSERT" | "LPOS"
-        | "HSET" | "HSETNX" | "HMSET" | "HGET" | "HMGET" | "HGETALL" | "HDEL" | "HEXISTS"
-        | "HLEN" | "HKEYS" | "HVALS" | "HINCRBY" | "HINCRBYFLOAT" | "HSTRLEN" | "HRANDFIELD"
-        | "HSCAN" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HTTL" | "HPTTL"
-        | "HPERSIST" | "HGETEX" | "HGETDEL" | "SADD" | "SREM" | "SMEMBERS" | "SISMEMBER"
-        | "SMISMEMBER" | "SCARD" | "SPOP" | "SRANDMEMBER" | "SSCAN" | "ZADD" | "ZREM"
-        | "ZINCRBY" | "ZSCORE" | "ZMSCORE" | "ZRANK" | "ZREVRANK" | "ZCARD" | "ZCOUNT"
-        | "ZLEXCOUNT" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE"
-        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZPOPMIN" | "ZPOPMAX" | "ZREMRANGEBYRANK"
-        | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZRANDMEMBER" | "ZSCAN" | "XADD" | "XLEN"
-        | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK" | "XPENDING" | "XCLAIM"
-        | "XAUTOCLAIM" | "PFADD" | "GEOADD" | "GEODIST" | "GEOHASH" | "GEOPOS" | "GEOSEARCH" => {
-            argv.get(1).map(|k| key_hash_slot(k.as_bytes()))
-        }
+        | "HSET" | "HSETNX" | "HSETEX" | "HMSET" | "HGET" | "HMGET" | "HGETALL" | "HDEL"
+        | "HEXISTS" | "HLEN" | "HKEYS" | "HVALS" | "HINCRBY" | "HINCRBYFLOAT" | "HSTRLEN"
+        | "HRANDFIELD" | "HSCAN" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
+        | "HEXPIRETIME" | "HPEXPIRETIME" | "HTTL" | "HPTTL" | "HPERSIST" | "HGETEX" | "HGETDEL"
+        | "SADD" | "SREM" | "SMEMBERS" | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SPOP"
+        | "SRANDMEMBER" | "SSCAN" | "ZADD" | "ZREM" | "ZINCRBY" | "ZSCORE" | "ZMSCORE"
+        | "ZRANK" | "ZREVRANK" | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANGE" | "ZREVRANGE"
+        | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZPOPMIN"
+        | "ZPOPMAX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZRANDMEMBER"
+        | "ZSCAN" | "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK"
+        | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" | "PFADD" | "GEOADD" | "GEODIST" | "GEOHASH"
+        | "GEOPOS" | "GEOSEARCH" => argv.get(1).map(|k| key_hash_slot(k.as_bytes())),
 
         // Two-key commands at argv[1] and argv[2].
         "COPY" | "RENAME" | "RENAMENX" | "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "BRPOPLPUSH"
@@ -376,6 +375,34 @@ mod tests {
                 compute_cmd_slot(&bs(&keyless)),
                 None,
                 "expected None for {keyless:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_cmd_slot_covers_all_12_hash_field_expiration_commands() {
+        let tag = HashTagTable::global().tag_for_slot(137);
+        let hk = format!("{{{tag}}}:h:0");
+
+        let cmds: &[Vec<&str>] = &[
+            vec!["HEXPIRE", &hk, "5", "FIELDS", "1", "f0"],
+            vec!["HPEXPIRE", &hk, "2500", "NX", "FIELDS", "1", "f0"],
+            vec!["HEXPIREAT", &hk, "946684920", "FIELDS", "1", "f0"],
+            vec!["HPEXPIREAT", &hk, "946684920000", "GT", "FIELDS", "1", "f0"],
+            vec!["HPERSIST", &hk, "FIELDS", "1", "f0"],
+            vec!["HTTL", &hk, "FIELDS", "1", "f0"],
+            vec!["HPTTL", &hk, "FIELDS", "1", "f0"],
+            vec!["HEXPIRETIME", &hk, "FIELDS", "1", "f0"],
+            vec!["HPEXPIRETIME", &hk, "FIELDS", "1", "f0"],
+            vec!["HSETEX", &hk, "EX", "10", "FIELDS", "1", "f0", "v0"],
+            vec!["HGETEX", &hk, "PERSIST", "FIELDS", "1", "f0"],
+            vec!["HGETDEL", &hk, "FIELDS", "1", "f0"],
+        ];
+        for argv in cmds {
+            assert_eq!(
+                compute_cmd_slot(&bs(argv)),
+                Some(137),
+                "expected slot 137 for {argv:?}"
             );
         }
     }

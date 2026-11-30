@@ -152,6 +152,45 @@ fn collect_evict_times_by_db0_key(ctx: &CheckContext<'_>) -> BTreeMap<Vec<u8>, V
     out
 }
 
+type InternalHashMutation = (u64, Option<KvValue>);
+type InternalHashMutationsByKey = BTreeMap<Vec<u8>, Vec<InternalHashMutation>>;
+
+fn collect_internal_hash_mutations_by_db0_key(
+    ctx: &CheckContext<'_>,
+) -> InternalHashMutationsByKey {
+    let mut out: InternalHashMutationsByKey = BTreeMap::new();
+    for tl in ctx.nodes.values() {
+        for eu in &tl.units {
+            let mut state_after_cached: Option<Option<&KvState>> = None;
+            for sub in &eu.records {
+                if sub.cause != MutateCause::Internal || sub.db != 0 {
+                    continue;
+                }
+                let is_hdel = sub
+                    .argv
+                    .first()
+                    .and_then(ByteStr::as_str)
+                    .is_some_and(|c| c.eq_ignore_ascii_case("HDEL"));
+                if is_hdel && sub.argv.len() >= 2 {
+                    let key = sub.argv[1].as_bytes();
+                    let state_after =
+                        *state_after_cached.get_or_insert_with(|| tl.state_after(&eu.id));
+                    let val_after = state_after
+                        .and_then(|s| s.get(0, key))
+                        .map(|e| e.value.clone());
+                    out.entry(key.to_vec())
+                        .or_default()
+                        .push((eu.t_us, val_after));
+                }
+            }
+        }
+    }
+    for v in out.values_mut() {
+        v.sort_by_key(|(t, _)| *t);
+    }
+    out
+}
+
 fn collect_db0_flush_times(ctx: &CheckContext<'_>) -> Vec<u64> {
     let mut times: Vec<u64> = ctx
         .nodes
@@ -1397,7 +1436,7 @@ impl Invariant for CrossFailoverDurability {
 
                 let expected_entry = state_after.get(0, key);
                 if let Some(exp) = expected_entry {
-                    if is_expiring_entry(exp.expire_at_ms, max_wall_ms) {
+                    if super::replication_safety::is_expiring_kv_entry(exp, max_wall_ms) {
                         continue;
                     }
                 } else {
@@ -1411,7 +1450,14 @@ impl Invariant for CrossFailoverDurability {
                 let final_entry = owner_final.get(0, key);
                 let expected_val = expected_entry.map(|e| &e.value);
                 let final_val = final_entry.map(|e| &e.value);
-                if final_val == expected_val {
+                let values_match = match (expected_val, final_val) {
+                    (None, None) => true,
+                    (Some(ev), Some(fv)) => {
+                        super::replication_safety::kv_values_converged_at(ev, fv, max_wall_ms)
+                    }
+                    _ => false,
+                };
+                if values_match {
                     continue;
                 }
 
@@ -1519,6 +1565,7 @@ impl Invariant for ClusterReadMonotonicity {
         let has_replicas = has_cluster_replicas(ctx);
         let flush_times = collect_db0_flush_times(ctx);
         let evict_times_by_key = collect_evict_times_by_db0_key(ctx);
+        let internal_hash_muts_by_key = collect_internal_hash_mutations_by_db0_key(ctx);
 
         // Map matched EUs back to their client op metadata so every write knows its real-time
         // invocation/completion envelope `[invoke_us, op_end_us]`.
@@ -1783,6 +1830,10 @@ impl Invariant for ClusterReadMonotonicity {
                 .get(key)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let internal_hash_muts = internal_hash_muts_by_key
+                .get(key)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
 
             // Part A: compare each read `r` against the latest acknowledged write `w` with
             // `w.complete_us < r.invoke_us`.
@@ -1805,14 +1856,26 @@ impl Invariant for ClusterReadMonotonicity {
                     }
 
                     let mut allowed: Vec<Option<KvValue>> = vec![w.val_after.clone()];
-                    let maybe_expired = w
-                        .expire_at_ms
-                        .is_some_and(|exp| exp <= r.wall_hi.saturating_add(1));
+                    let wall_limit = r.wall_hi.saturating_add(1);
+                    let maybe_expired = w.expire_at_ms.is_some_and(|exp| exp <= wall_limit)
+                        || super::replication_safety::is_all_fields_expired_hash(
+                            &w.val_after,
+                            wall_limit,
+                        );
                     let maybe_flushed = any_time_in_range(&flush_times, w.invoke_us, r.complete_us);
                     let maybe_evicted = any_time_in_range(evicts, w.eu_t_us, r.complete_us);
                     if (maybe_expired || maybe_flushed || maybe_evicted) && !allowed.contains(&None)
                     {
                         allowed.push(None);
+                    }
+                    let hm_start = internal_hash_muts.partition_point(|(t, _)| *t < w.eu_t_us);
+                    for (t_us, val_after) in &internal_hash_muts[hm_start..] {
+                        if *t_us > r.complete_us {
+                            break;
+                        }
+                        if !allowed.contains(val_after) {
+                            allowed.push(val_after.clone());
+                        }
                     }
                     for u2 in writes {
                         if u2.eu_id == w.eu_id {
@@ -1888,12 +1951,17 @@ impl Invariant for ClusterReadMonotonicity {
 
                 for r1 in latest_by_other_node.into_values() {
                     let mut allowed: Vec<Option<KvValue>> = Vec::new();
+                    let wall_limit = r2.wall_hi.saturating_add(1);
                     let mut r1_maybe_expired = false;
                     for (val, exp) in &r1.feasible_entries {
                         if !allowed.contains(val) {
                             allowed.push(val.clone());
                         }
-                        if exp.is_some_and(|e| e <= r2.wall_hi.saturating_add(1)) {
+                        if exp.is_some_and(|e| e <= wall_limit)
+                            || super::replication_safety::is_all_fields_expired_hash(
+                                val, wall_limit,
+                            )
+                        {
                             r1_maybe_expired = true;
                         }
                     }
@@ -1904,6 +1972,15 @@ impl Invariant for ClusterReadMonotonicity {
                         && !allowed.contains(&None)
                     {
                         allowed.push(None);
+                    }
+                    let hm_start = internal_hash_muts.partition_point(|(t, _)| *t < r1.invoke_us);
+                    for (t_us, val_after) in &internal_hash_muts[hm_start..] {
+                        if *t_us > r2.complete_us {
+                            break;
+                        }
+                        if !allowed.contains(val_after) {
+                            allowed.push(val_after.clone());
+                        }
                     }
                     for u2 in writes {
                         let can_linearize_after_r1 = u2.invoke_us <= r2.complete_us
@@ -2127,7 +2204,7 @@ impl Invariant for ClusterReplicaConvergence {
 
             if let Some(pm) = p_entries {
                 for (k, pe) in pm {
-                    if is_expiring_entry(pe.expire_at_ms, max_wall_ms) {
+                    if super::replication_safety::is_expiring_kv_entry(pe, max_wall_ms) {
                         continue;
                     }
                     match r_entries.and_then(|rm| rm.get(k)) {
@@ -2138,7 +2215,13 @@ impl Invariant for ClusterReplicaConvergence {
                                     .push(ByteStr::from(k.as_slice()).to_lossy_string());
                             }
                         }
-                        Some(re) if re.value != pe.value => {
+                        Some(re)
+                            if !super::replication_safety::kv_values_converged_at(
+                                &pe.value,
+                                &re.value,
+                                max_wall_ms,
+                            ) =>
+                        {
                             mismatch_count += 1;
                             if value_mismatches.len() < 8 {
                                 value_mismatches
@@ -2151,7 +2234,7 @@ impl Invariant for ClusterReplicaConvergence {
             }
             if let Some(rm) = r_entries {
                 for (k, re) in rm {
-                    if is_expiring_entry(re.expire_at_ms, max_wall_ms) {
+                    if super::replication_safety::is_expiring_kv_entry(re, max_wall_ms) {
                         continue;
                     }
                     if p_entries.and_then(|pm| pm.get(k)).is_none() {

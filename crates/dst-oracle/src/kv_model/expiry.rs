@@ -7,7 +7,7 @@
 //! Key expiration metadata (`PEXPIREAT`/`PERSIST`) and exact numeric `PTTL`/`TTL`/
 //! `PEXPIRETIME`/`EXPIRETIME` window algebra matching `src/expire.c`.
 
-use super::{parse_valkey_i64, DbId, KvEntry, KvState, ModelError, ReplyMatch};
+use super::{parse_valkey_i64, DbId, KvEntry, KvState, KvValue, ModelError, ReplyMatch};
 use dst_schema::{ByteStr, RespValue};
 
 /// Parsed optional flags on `EXPIRE`/`PEXPIRE`/`EXPIREAT`/`PEXPIREAT`.
@@ -76,8 +76,27 @@ impl ExpireFlags {
     }
 }
 
+/// Returns `true` iff `entry` is a non-empty `KvValue::Hash` whose fields are ALL plausibly
+/// expired in `[w_lo_ms, w_hi_ms]` (`now > field_exp` for some `now` in the window).
+fn is_hash_all_fields_plausibly_expired(entry: &KvEntry, wall_range_ms: (i64, i64)) -> bool {
+    match &entry.value {
+        KvValue::Hash(h) => {
+            !h.is_empty()
+                && h.fields()
+                    .values()
+                    .all(|fe| fe.expire_at_ms.is_some_and(|exp| wall_range_ms.1 > exp))
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` iff `entry` could be observed as alive at some wall clock instant in
 /// `[w_lo_ms, w_hi_ms]` (Valkey expires when `now > exp_ms`).
+///
+/// Note: in Valkey 9.2, a hash object whose fields have all lazily expired stays physically
+/// present in `db->keys` until active expiry (`dbReclaimExpiredFields`) or `rdbLoad` deletes it,
+/// so `lookupKeyRead` can still return the hash object (`TYPE -> hash`, `EXISTS -> 1`,
+/// `HLEN -> physical_len`, `GET -> -WRONGTYPE`).
 pub fn is_plausibly_alive(entry: Option<&KvEntry>, wall_range_ms: (i64, i64)) -> bool {
     let Some(e) = entry else {
         return false;
@@ -86,17 +105,21 @@ pub fn is_plausibly_alive(entry: Option<&KvEntry>, wall_range_ms: (i64, i64)) ->
 }
 
 /// Returns `true` iff `entry` is absent or could be observed as expired at some wall clock
-/// instant in `[w_lo_ms, w_hi_ms]`.
+/// instant in `[w_lo_ms, w_hi_ms]` (including a hash whose fields are all plausibly expired).
 pub fn is_plausibly_expired(entry: Option<&KvEntry>, wall_range_ms: (i64, i64)) -> bool {
     let Some(e) = entry else {
         return true;
     };
     e.expire_at_ms.is_some_and(|exp| wall_range_ms.1 > exp)
+        || is_hash_all_fields_plausibly_expired(e, wall_range_ms)
 }
 
 /// Returns `true` iff `entry` is guaranteed alive across the entire `[w_lo_ms, w_hi_ms]` window.
 pub fn is_definitely_alive(entry: Option<&KvEntry>, wall_range_ms: (i64, i64)) -> bool {
-    entry.is_some_and(|e| e.expire_at_ms.is_none_or(|exp| wall_range_ms.1 <= exp))
+    entry.is_some_and(|e| {
+        e.expire_at_ms.is_none_or(|exp| wall_range_ms.1 <= exp)
+            && !is_hash_all_fields_plausibly_expired(e, wall_range_ms)
+    })
 }
 
 /// Returns `true` iff `entry` is guaranteed absent or expired across the entire window.

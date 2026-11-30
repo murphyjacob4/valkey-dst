@@ -19,6 +19,7 @@ pub use expiry::{
     check_ttl_reply, is_definitely_alive, is_definitely_expired, is_plausibly_alive,
     is_plausibly_expired,
 };
+pub use hash::{HashFieldEntry, HashModel};
 pub use stream::{ConsumerGroupModel, PelEntry, StreamId, StreamModel};
 pub use zset::ZSetModel;
 
@@ -136,7 +137,7 @@ impl fmt::Display for OrderedF64 {
 pub enum KvValue {
     String(Vec<u8>),
     List(VecDeque<Vec<u8>>),
-    Hash(BTreeMap<Vec<u8>, Vec<u8>>),
+    Hash(HashModel),
     Set(BTreeSet<Vec<u8>>),
     ZSet(ZSetModel),
     Stream(StreamModel),
@@ -231,7 +232,9 @@ impl DbTable {
         self.by_slot.get(&slot)
     }
 
-    /// Deletes all entries whose `expire_at_ms < wall_ms` (matching `rdb.c:4154` and `expire.c:981`).
+    /// Deletes all entries whose `expire_at_ms < wall_ms` (matching `rdb.c:4154` and
+    /// `expire.c:981`), and purges expired hash fields (`rdb.c:2450,2568`), removing any hash that
+    /// becomes empty (`rdb.c:2604`). Returns the number of keys removed.
     pub fn purge_expired_before(&mut self, wall_ms: i64) -> usize {
         let expired: Vec<Vec<u8>> = self
             .entries
@@ -239,8 +242,21 @@ impl DbTable {
             .filter(|(_, e)| e.expire_at_ms.is_some_and(|exp| exp < wall_ms))
             .map(|(k, _)| k.clone())
             .collect();
-        let count = expired.len();
+        let mut count = expired.len();
         for k in expired {
+            self.remove(&k);
+        }
+        let mut emptied_hashes = Vec::new();
+        for (k, entry) in &mut self.entries {
+            if let KvValue::Hash(h) = &mut entry.value {
+                h.purge_expired_before(wall_ms);
+                if h.is_empty() {
+                    emptied_hashes.push(k.clone());
+                }
+            }
+        }
+        count += emptied_hashes.len();
+        for k in emptied_hashes {
             self.remove(&k);
         }
         count
@@ -767,9 +783,10 @@ pub fn apply_propagated_argv(
             list::apply_propagated(state, db, &cmd_upper, args)
         }
 
-        // Hash commands.
-        "HSET" | "HMSET" | "HSETNX" | "HDEL" | "HINCRBY" | "HINCRBYFLOAT" => {
-            hash::apply_propagated(state, db, &cmd_upper, args)
+        // Hash commands (including Valkey 9.x Hash Field Expiration).
+        "HSET" | "HMSET" | "HSETNX" | "HSETEX" | "HDEL" | "HGETDEL" | "HEXPIRE" | "HPEXPIRE"
+        | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" => {
+            hash::apply_propagated(state, db, &cmd_upper, args, wall_ms)
         }
 
         // Set commands.
@@ -841,11 +858,11 @@ pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
         "GET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "TYPE" | "TTL" | "PTTL" | "EXPIRETIME"
         | "PEXPIRETIME" | "DUMP" | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "HGET" | "HMGET"
         | "HGETALL" | "HLEN" | "HEXISTS" | "HKEYS" | "HVALS" | "HSTRLEN" | "HRANDFIELD"
-        | "HSCAN" | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SMEMBERS" | "SRANDMEMBER" | "SSCAN"
-        | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK" | "ZREVRANK"
-        | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX"
-        | "ZREVRANGEBYLEX" | "ZRANDMEMBER" | "ZSCAN" | "XLEN" | "XRANGE" | "XREVRANGE"
-        | "XPENDING" => args
+        | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" | "SISMEMBER"
+        | "SMISMEMBER" | "SCARD" | "SMEMBERS" | "SRANDMEMBER" | "SSCAN" | "ZSCORE" | "ZMSCORE"
+        | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE"
+        | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX"
+        | "ZRANDMEMBER" | "ZSCAN" | "XLEN" | "XRANGE" | "XREVRANGE" | "XPENDING" => args
             .first()
             .map(|k| KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()]))
             .unwrap_or(KeyAccess::Keyless),
@@ -892,7 +909,8 @@ pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
         | "DECRBY" | "INCRBYFLOAT" | "APPEND" | "SETRANGE" | "EXPIRE" | "PEXPIRE" | "EXPIREAT"
         | "PEXPIREAT" | "PERSIST" | "RESTORE" | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX"
         | "LPOP" | "RPOP" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "HSET" | "HMSET" | "HSETNX"
-        | "HDEL" | "HINCRBY" | "HINCRBYFLOAT" | "SADD" | "SREM" | "SPOP" | "ZADD" | "ZREM"
+        | "HSETEX" | "HDEL" | "HGETDEL" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
+        | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "SADD" | "SREM" | "SPOP" | "ZADD" | "ZREM"
         | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
         | "ZREMRANGEBYLEX" | "XADD" | "XDEL" | "XTRIM" | "XACK" | "XCLAIM" | "XAUTOCLAIM"
         | "XSETID" => args
@@ -902,6 +920,14 @@ pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
 
         "GETEX" => match args.first() {
             Some(k) if args.len() == 1 => KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()]),
+            Some(k) => KeyAccess::WriteKeys(vec![k.as_bytes().to_vec()]),
+            None => KeyAccess::Keyless,
+        },
+
+        "HGETEX" => match args.first() {
+            Some(k) if hash::hgetex_is_pure_read(args) => {
+                KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()])
+            }
             Some(k) => KeyAccess::WriteKeys(vec![k.as_bytes().to_vec()]),
             None => KeyAccess::Keyless,
         },
@@ -1076,8 +1102,10 @@ fn wrongtype_target_keys<'a>(
             }
             Some(("list", ks))
         }
-        "HSET" | "HMSET" | "HSETNX" | "HGET" | "HMGET" | "HDEL" | "HLEN" | "HEXISTS"
-        | "HINCRBY" | "HINCRBYFLOAT" | "HKEYS" | "HVALS" | "HGETALL" | "HSTRLEN" => {
+        "HSET" | "HMSET" | "HSETNX" | "HSETEX" | "HGET" | "HMGET" | "HGETEX" | "HGETDEL"
+        | "HDEL" | "HLEN" | "HEXISTS" | "HINCRBY" | "HINCRBYFLOAT" | "HKEYS" | "HVALS"
+        | "HGETALL" | "HSTRLEN" | "HRANDFIELD" | "HSCAN" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT"
+        | "HPEXPIREAT" | "HPERSIST" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" => {
             args.first().map(|k| ("hash", vec![k.as_bytes()]))
         }
         "SADD" | "SREM" | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SMEMBERS" | "SPOP"
@@ -1247,7 +1275,9 @@ fn check_semantic_error(
             "LSET" | "LPOP" | "RPOP" | "LREM" | "LTRIM" | "LRANGE" | "LINDEX" => {
                 list::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
             }
-            "HINCRBY" | "HINCRBYFLOAT" => {
+            "HINCRBY" | "HINCRBYFLOAT" | "HSETEX" | "HGETEX" | "HGETDEL" | "HEXPIRE"
+            | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HTTL" | "HPTTL"
+            | "HEXPIRETIME" | "HPEXPIRETIME" | "HRANDFIELD" | "HSCAN" => {
                 hash::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
             }
             "SPOP" | "SRANDMEMBER" => set::is_valid_err(cmd_upper, args),
@@ -1571,7 +1601,9 @@ pub fn check_read_reply(
         }
 
         // Hash reads.
-        "HGET" | "HMGET" | "HLEN" | "HEXISTS" | "HSTRLEN" | "HKEYS" | "HVALS" | "HGETALL" => {
+        "HGET" | "HMGET" | "HGETEX" | "HLEN" | "HEXISTS" | "HSTRLEN" | "HKEYS" | "HVALS"
+        | "HGETALL" | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME"
+        | "HPEXPIRETIME" => {
             hash::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
 
@@ -1678,7 +1710,8 @@ pub fn check_write_reply(
             reply,
             wall_range_ms,
         ),
-        "HSET" | "HMSET" | "HSETNX" | "HDEL" | "HINCRBY" | "HINCRBYFLOAT" => {
+        "HSET" | "HMSET" | "HSETNX" | "HSETEX" | "HDEL" | "HGETDEL" | "HGETEX" | "HEXPIRE"
+        | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" => {
             hash::check_write_reply(
                 prev_state,
                 next_state,
@@ -1825,7 +1858,8 @@ pub fn is_valid_noop_write_reply(
         }
         "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LMOVE" | "RPOPLPUSH" | "LREM" | "LTRIM"
         | "LINSERT" => list::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms),
-        "HSET" | "HSETNX" | "HDEL" => {
+        "HSET" | "HSETNX" | "HSETEX" | "HDEL" | "HGETDEL" | "HGETEX" | "HEXPIRE" | "HPEXPIRE"
+        | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" => {
             hash::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
         "SADD" | "SREM" | "SMOVE" | "SPOP" | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" => {

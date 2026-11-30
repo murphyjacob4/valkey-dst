@@ -1,6 +1,6 @@
 {
   "profile_id": "engine_stress",
-  "description": "Single-node engine stress sweep exercising encoding transitions (intset/listpack/quicklist/hashtable/skiplist), activedefrag, lazyfree matrix, all 9 eviction policies, and AOF timestamps across BGSAVE, forkless RDB, BGREWRITEAOF, and crash/disk faults.",
+  "description": "Single-node engine stress sweep exercising encoding transitions (intset/listpack/quicklist/hashtable/skiplist), activedefrag, lazyfree matrix, all 9 eviction policies, hash field expiration, and AOF timestamps across BGSAVE, forkless RDB, BGREWRITEAOF, and crash/disk faults.",
   "topology_mode": "standalone",
   "node_count_choices": [],
   "enable_wait_commands": false,
@@ -35,5 +35,6 @@
   "extra_director_actions": [],
   "allow_fsync_dir_eio_during_bgrewrite": false,
   "encoding_churn": true,
-  "enable_activedefrag": true
+  "enable_activedefrag": true,
+  "hash_field_expiry": true
 }

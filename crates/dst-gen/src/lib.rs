@@ -173,6 +173,11 @@ pub struct FeatureWorkloadProfile {
     /// can tune or disable individual defrag directives cleanly.
     #[serde(default)]
     pub enable_activedefrag: bool,
+    /// Enables Valkey 9.x hash field expiration (all 12 commands: `HEXPIRE`, `HPEXPIRE`,
+    /// `HEXPIREAT`, `HPEXPIREAT`, `HPERSIST`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`,
+    /// `HSETEX`, `HGETEX`, `HGETDEL`), always keeping `KeyDataType::Hash` active.
+    #[serde(default)]
+    pub hash_field_expiry: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -214,6 +219,8 @@ pub struct SwarmCoverageDims {
     pub min_replicas_to_write: bool,
     #[serde(default)]
     pub chained_replication: bool,
+    #[serde(default)]
+    pub hash_field_expiry: bool,
 }
 
 /// Options controlling [`generate_run`].

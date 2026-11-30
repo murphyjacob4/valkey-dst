@@ -39,9 +39,11 @@ fn identical_seed_produces_byte_identical_json() {
         "hybrid_crash",
         "persistence_single",
         "engine_stress",
+        "hash_expiry",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
+        "replication_hash_expiry",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -431,9 +433,11 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "hybrid_crash",
         "persistence_single",
         "engine_stress",
+        "hash_expiry",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
+        "replication_hash_expiry",
     ] {
         assert!(
             loaded_profiles.contains(required),
@@ -2274,4 +2278,307 @@ fn m1_replication_chained_min_replicas_and_engine_stress() {
         report.uncovered_pairs
     );
     assert_eq!(report.covered_pairs, report.total_pairs);
+}
+
+#[test]
+fn m2_hash_expiry_and_replication_hash_expiry_all_12_commands() {
+    let profiles_dir = suites_root().join("profiles");
+    let standalone_prof =
+        load_profile_from_file(&profiles_dir.join("hash_expiry.json")).expect("hash_expiry.json");
+    assert_eq!(
+        standalone_prof,
+        builtin_profile("hash_expiry").expect("builtin hash_expiry")
+    );
+    assert!(standalone_prof.hash_field_expiry);
+    assert!(standalone_prof.encoding_churn);
+
+    let repl_prof = load_profile_from_file(&profiles_dir.join("replication_hash_expiry.json"))
+        .expect("replication_hash_expiry.json");
+    assert_eq!(
+        repl_prof,
+        builtin_profile("replication_hash_expiry").expect("builtin replication_hash_expiry")
+    );
+    assert!(repl_prof.hash_field_expiry);
+    assert!(repl_prof.encoding_churn);
+    assert!(repl_prof.enable_wait_commands);
+
+    let all_12_cmds: BTreeSet<&str> = [
+        "HEXPIRE",
+        "HPEXPIRE",
+        "HEXPIREAT",
+        "HPEXPIREAT",
+        "HPERSIST",
+        "HTTL",
+        "HPTTL",
+        "HEXPIRETIME",
+        "HPEXPIRETIME",
+        "HSETEX",
+        "HGETEX",
+        "HGETDEL",
+    ]
+    .into_iter()
+    .collect();
+    let ro_4_cmds: BTreeSet<&str> = ["HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME"]
+        .into_iter()
+        .collect();
+
+    // Verify every single hash-field-expiry template's Valkey 9.2 FIELDS <numfields> syntax
+    // across standalone hash_expiry, replication_hash_expiry, and engine_stress.
+    for prof_name in ["hash_expiry", "replication_hash_expiry", "engine_stress"] {
+        let prof = builtin_profile(prof_name).unwrap();
+        let run = generate_run(&GenOptions {
+            seed: 42,
+            profile: prof,
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+        assert!(run.coverage.hash_field_expiry);
+
+        let mut seen_cmds: BTreeSet<String> = BTreeSet::new();
+        let mut hsetex_flags: BTreeSet<String> = BTreeSet::new();
+        let mut hgetex_flags: BTreeSet<String> = BTreeSet::new();
+        let mut tpl_cmd_by_id: BTreeMap<String, String> = BTreeMap::new();
+
+        for tpl in &run.workload.command_templates {
+            let Some(ArgExpr::Lit { val: cmd }) = tpl.argv.first() else {
+                continue;
+            };
+            tpl_cmd_by_id.insert(tpl.id.clone(), cmd.clone());
+            if !all_12_cmds.contains(cmd.as_str()) {
+                continue;
+            }
+            seen_cmds.insert(cmd.clone());
+
+            // Validate exact `FIELDS <numfields>` count against trailing arguments.
+            let fields_pos = tpl
+                .argv
+                .iter()
+                .position(|a| matches!(a, ArgExpr::Lit { val } if val == "FIELDS"))
+                .unwrap_or_else(|| panic!("{prof_name} template `{}` missing FIELDS", tpl.id));
+            let num_fields: usize = match tpl.argv.get(fields_pos + 1) {
+                Some(ArgExpr::Lit { val }) => val.parse().expect("numeric numfields"),
+                other => panic!(
+                    "{prof_name} template `{}` expected numeric numfields, got {other:?}",
+                    tpl.id
+                ),
+            };
+            let trailing = tpl.argv.len() - (fields_pos + 2);
+            let expected_trailing = if cmd == "HSETEX" {
+                num_fields * 2
+            } else {
+                num_fields
+            };
+            assert_eq!(
+                trailing, expected_trailing,
+                "{prof_name} template `{}` ({cmd}) has trailing={trailing} != expected={expected_trailing}",
+                tpl.id
+            );
+
+            for arg in &tpl.argv[2..fields_pos] {
+                if let ArgExpr::Lit { val } = arg {
+                    if cmd == "HSETEX" {
+                        hsetex_flags.insert(val.clone());
+                    } else if cmd == "HGETEX" {
+                        hgetex_flags.insert(val.clone());
+                    }
+                }
+            }
+        }
+
+        let seen_refs: BTreeSet<&str> = seen_cmds.iter().map(String::as_str).collect();
+        assert_eq!(
+            seen_refs, all_12_cmds,
+            "{prof_name} must emit all 12 hash field expiration commands"
+        );
+        for flag in ["EX", "PX", "EXAT", "PXAT", "KEEPTTL"] {
+            assert!(
+                hsetex_flags.contains(flag),
+                "{prof_name} missing HSETEX {flag} template"
+            );
+        }
+        for flag in ["EX", "PX", "EXAT", "PXAT", "PERSIST"] {
+            assert!(
+                hgetex_flags.contains(flag),
+                "{prof_name} missing HGETEX {flag} template"
+            );
+        }
+
+        // Check condition & timestamp value generators.
+        let conds = match run.workload.value_generators.get("v_hexpire_cond") {
+            Some(dst_schema::ValueGenSpec::EnumSet { values }) => values,
+            other => panic!("{prof_name} missing v_hexpire_cond: {other:?}"),
+        };
+        for c in ["NX", "XX", "GT", "LT"] {
+            assert!(conds.iter().any(|v| v == c));
+        }
+        let hsetex_conds = match run.workload.value_generators.get("v_hsetex_cond") {
+            Some(dst_schema::ValueGenSpec::EnumSet { values }) => values,
+            other => panic!("{prof_name} missing v_hsetex_cond: {other:?}"),
+        };
+        for c in ["FNX", "FXX"] {
+            assert!(hsetex_conds.iter().any(|v| v == c));
+        }
+        for (gen_name, epoch) in [
+            ("v_hexpire_at_sec", 946_684_800i64),
+            ("v_hexpire_at_ms", 946_684_800_000i64),
+        ] {
+            let vals = match run.workload.value_generators.get(gen_name) {
+                Some(dst_schema::ValueGenSpec::EnumSet { values }) => values,
+                other => panic!("{prof_name} missing {gen_name}: {other:?}"),
+            };
+            let parsed: Vec<i64> = vals.iter().map(|s| s.parse().unwrap()).collect();
+            assert!(
+                parsed.iter().any(|&v| v < epoch),
+                "{gen_name} must include a past timestamp for immediate expiry"
+            );
+            assert!(
+                parsed.iter().any(|&v| v > epoch && v < epoch + 20_000),
+                "{gen_name} must include near-future timestamps"
+            );
+            assert!(
+                parsed
+                    .iter()
+                    .any(|&v| v >= epoch + if epoch > 10_000_000_000 { 60_000 } else { 60 }),
+                "{gen_name} must include far-future timestamps surviving to snapshot"
+            );
+        }
+
+        // Reader & replica-reader pools must include all 4 read-only TTL commands and NEVER HGETEX.
+        for pool in &run.workload.worker_pools {
+            if pool.pool_id == "pool_readers" || pool.pool_id == "pool_replica_readers" {
+                let pool_cmds: BTreeSet<&str> = pool
+                    .weights
+                    .iter()
+                    .filter_map(|tw| tpl_cmd_by_id.get(&tw.template_id).map(String::as_str))
+                    .collect();
+                for ro in &ro_4_cmds {
+                    assert!(
+                        pool_cmds.contains(ro),
+                        "{prof_name} pool `{}` missing read-only command {ro}",
+                        pool.pool_id
+                    );
+                }
+                assert!(
+                    !pool_cmds.contains("HGETEX"),
+                    "{prof_name} pool `{}` must not issue WRITE-flagged HGETEX",
+                    pool.pool_id
+                );
+            }
+        }
+    }
+
+    // Smoke and persistence_single must remain free of hash-field-expiry templates.
+    for untouched in ["smoke", "persistence_single"] {
+        let run = generate_run(&GenOptions {
+            seed: 7,
+            profile: builtin_profile(untouched).unwrap(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        assert!(!run.coverage.hash_field_expiry);
+        for tpl in &run.workload.command_templates {
+            if let Some(ArgExpr::Lit { val }) = tpl.argv.first() {
+                assert!(
+                    !all_12_cmds.contains(val.as_str()),
+                    "{untouched} should not emit {val}"
+                );
+            }
+        }
+    }
+
+    // Sweep standalone hash_expiry across 250 seeds: encoding churn, clock faults, bg ops, matrix.
+    let mut saw_clock_jump = false;
+    let mut saw_clock_skew = false;
+    let mut saw_bgsave = false;
+    let mut saw_bgrewrite = false;
+    let mut saw_forkless = false;
+    for seed in 1u64..=250 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: standalone_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("hash_expiry seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair hash_expiry");
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        assert_eq!(
+            cfg.get("hash-max-listpack-entries"),
+            Some(&vec!["4".to_owned()])
+        );
+        assert_eq!(
+            cfg.get("hash-max-listpack-value"),
+            Some(&vec!["16".to_owned()])
+        );
+        assert!(run.workload.keyspaces.iter().any(|k| k.id == "ks_hash"));
+        if run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::ClockJump)
+        {
+            saw_clock_jump = true;
+        }
+        if run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::ClockSkew)
+        {
+            saw_clock_skew = true;
+        }
+        if run.coverage.bg_op == "bgsave" {
+            saw_bgsave = true;
+        }
+        if run.coverage.bg_op == "bgrewriteaof" {
+            saw_bgrewrite = true;
+        }
+        if cfg.get("forkless-policy") == Some(&vec!["prefer-forkless".to_owned()]) {
+            saw_forkless = true;
+        }
+    }
+    assert!(saw_clock_jump && saw_clock_skew);
+    assert!(saw_bgsave && saw_bgrewrite && saw_forkless);
+
+    let report_standalone =
+        compute_pairwise_matrix(&standalone_prof, &(1..=250).collect::<Vec<_>>())
+            .expect("hash_expiry pairwise matrix");
+    assert_eq!(
+        report_standalone.uncovered_pairs,
+        Vec::<String>::new(),
+        "hash_expiry uncovered pairs: {:?}",
+        report_standalone.uncovered_pairs
+    );
+
+    // Sweep replication_hash_expiry across 300 seeds: 2-node, 3-node star, 3-node chained, matrix.
+    let mut saw_2node = false;
+    let mut saw_3node_star = false;
+    let mut saw_3node_chained = false;
+    for seed in 1u64..=300 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_hash_expiry seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair replication_hash_expiry");
+        match run.schedule.topology.nodes.len() {
+            2 => saw_2node = true,
+            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 => saw_3node_star = true,
+            other => panic!("unexpected node count {other}"),
+        }
+    }
+    assert!(saw_2node && saw_3node_star && saw_3node_chained);
+
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+        .expect("replication_hash_expiry pairwise matrix");
+    assert_eq!(
+        report_repl.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_hash_expiry uncovered pairs: {:?}",
+        report_repl.uncovered_pairs
+    );
 }

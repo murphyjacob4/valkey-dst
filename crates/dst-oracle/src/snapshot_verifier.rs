@@ -173,12 +173,37 @@ pub struct ObservedEntry {
     pub expire_at_ms: Option<i64>,
 }
 
+/// Single observed hash field value and optional absolute millisecond expiry (`HPEXPIRETIME`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedHashField {
+    pub value: Vec<u8>,
+    pub expire_at_ms: Option<i64>,
+}
+
+impl ObservedHashField {
+    /// Creates a persistent (no-TTL) observed hash field.
+    pub fn plain(value: Vec<u8>) -> Self {
+        Self {
+            value,
+            expire_at_ms: None,
+        }
+    }
+
+    /// Creates an observed hash field with an explicit optional absolute millisecond expiry.
+    pub fn with_expiry(value: Vec<u8>, expire_at_ms: Option<i64>) -> Self {
+        Self {
+            value,
+            expire_at_ms,
+        }
+    }
+}
+
 /// Observed Valkey data structure value across all 6 core types.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ObservedValue {
     String(Vec<u8>),
     List(Vec<Vec<u8>>),
-    Hash(BTreeMap<Vec<u8>, Vec<u8>>),
+    Hash(BTreeMap<Vec<u8>, ObservedHashField>),
     Set(BTreeSet<Vec<u8>>),
     ZSet(Vec<(Vec<u8>, f64)>),
     Stream(ObservedStream),
@@ -1695,6 +1720,92 @@ fn inspect_db_keys(
         }
     }
 
+    // Pass 3: Pipeline `HPEXPIRETIME <key> FIELDS <n> <f1> ... <fn>` for every non-empty Hash key
+    // so Valkey 9.x per-field expirations (`RDB_TYPE_HASH_2` / `HSETEX` / `HPEXPIREAT`) are
+    // verified with zero blind spots under the pinned clock (`SIMFAULTS_FIXED_REALTIME_MS=1000`).
+    const PIPELINE_MAX_HASH_FIELDS: usize = 512;
+    let mut hash_work: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+    for (key, entry) in &entries {
+        if let ObservedValue::Hash(map) = &entry.value {
+            if !map.is_empty() {
+                let all_fields: Vec<Vec<u8>> = map.keys().cloned().collect();
+                for field_chunk in all_fields.chunks(PIPELINE_MAX_HASH_FIELDS) {
+                    hash_work.push((key.clone(), field_chunk.to_vec()));
+                }
+            }
+        }
+    }
+
+    for work_batch in hash_work.chunks(PIPELINE_MAX_KEYS) {
+        let count_strs: Vec<String> = work_batch
+            .iter()
+            .map(|(_, fields)| fields.len().to_string())
+            .collect();
+        let mut cmds: Vec<Vec<&[u8]>> = Vec::with_capacity(work_batch.len());
+        for ((key, fields), count_s) in work_batch.iter().zip(count_strs.iter()) {
+            let mut argv: Vec<&[u8]> = Vec::with_capacity(4 + fields.len());
+            argv.push(b"HPEXPIRETIME");
+            argv.push(key.as_slice());
+            argv.push(b"FIELDS");
+            argv.push(count_s.as_bytes());
+            for f in fields {
+                argv.push(f.as_slice());
+            }
+            cmds.push(argv);
+        }
+
+        let replies = client.send_pipeline(&cmds)?;
+        for ((key, fields), reply) in work_batch.iter().zip(replies.iter()) {
+            let RespValue::Array { elements } = reply else {
+                return Err(format!("HPEXPIRETIME returned non-array: {reply:?}"));
+            };
+            if elements.len() != fields.len() {
+                return Err(format!(
+                    "HPEXPIRETIME reply length {} != field count {}",
+                    elements.len(),
+                    fields.len()
+                ));
+            }
+            let Some(ObservedEntry {
+                value: ObservedValue::Hash(map),
+                ..
+            }) = entries.get_mut(key)
+            else {
+                continue;
+            };
+            for (field, elem) in fields.iter().zip(elements.iter()) {
+                let ts = elem
+                    .as_int()
+                    .ok_or_else(|| format!("HPEXPIRETIME returned non-int element: {elem:?}"))?;
+                if ts == -2 {
+                    issues.push(SnapshotIssue {
+                        stage: SnapshotCheckStage::Inspect,
+                        message: format!(
+                            "db={db} hash field vanished during pinned-clock HPEXPIRETIME inspection: key={:?} field={:?}",
+                            String::from_utf8_lossy(key),
+                            String::from_utf8_lossy(field)
+                        ),
+                        path: None,
+                        exit_code: None,
+                        detail: None,
+                    });
+                } else if ts == -1 {
+                    if let Some(fe) = map.get_mut(field) {
+                        fe.expire_at_ms = None;
+                    }
+                } else if ts >= 0 {
+                    if let Some(fe) = map.get_mut(field) {
+                        fe.expire_at_ms = Some(ts);
+                    }
+                } else {
+                    return Err(format!(
+                        "HPEXPIRETIME returned unexpected negative timestamp: {ts}"
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(entries)
 }
 
@@ -1729,7 +1840,10 @@ fn parse_hash_reply(reply: &RespValue) -> Result<ObservedValue, String> {
         let vb = v
             .as_bulk()
             .ok_or_else(|| format!("HGETALL value non-bulk: {v:?}"))?;
-        map.insert(kb.as_bytes().to_vec(), vb.as_bytes().to_vec());
+        map.insert(
+            kb.as_bytes().to_vec(),
+            ObservedHashField::plain(vb.as_bytes().to_vec()),
+        );
     }
     Ok(ObservedValue::Hash(map))
 }
@@ -2381,8 +2495,8 @@ mod tests {
             assert_eq!(
                 db0[b"hash:1".as_slice()].value,
                 ObservedValue::Hash(BTreeMap::from([
-                    (b"f1".to_vec(), b"v1".to_vec()),
-                    (b"f2".to_vec(), b"v2".to_vec()),
+                    (b"f1".to_vec(), ObservedHashField::plain(b"v1".to_vec())),
+                    (b"f2".to_vec(), ObservedHashField::plain(b"v2".to_vec())),
                 ]))
             );
             assert_eq!(
