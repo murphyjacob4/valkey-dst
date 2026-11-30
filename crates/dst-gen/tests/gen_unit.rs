@@ -44,6 +44,7 @@ fn identical_seed_produces_byte_identical_json() {
         "blocking_and_pause",
         "extended_types",
         "side_effects_completeness",
+        "acl_durability",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -52,6 +53,7 @@ fn identical_seed_produces_byte_identical_json() {
         "replication_blocking_and_pause",
         "replication_extended_types",
         "replication_side_effects_completeness",
+        "replication_acl_durability",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -446,6 +448,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "blocking_and_pause",
         "extended_types",
         "side_effects_completeness",
+        "acl_durability",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
@@ -454,6 +457,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "replication_blocking_and_pause",
         "replication_extended_types",
         "replication_side_effects_completeness",
+        "replication_acl_durability",
     ] {
         assert!(
             loaded_profiles.contains(required),
@@ -4170,6 +4174,270 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
         report_repl.uncovered_pairs,
         Vec::<String>::new(),
         "replication_side_effects_completeness uncovered pairs: {:?}",
+        report_repl.uncovered_pairs
+    );
+}
+
+#[test]
+fn m7_acl_durability_and_replication_profiles_and_matrix() {
+    // 1. Standalone & replication JSON profiles match builtin_profile() verbatim.
+    let standalone_prof =
+        load_profile_from_file(&suites_root().join("profiles/acl_durability.json"))
+            .expect("load acl_durability.json");
+    assert_eq!(
+        standalone_prof,
+        builtin_profile("acl_durability").expect("builtin acl_durability")
+    );
+    assert!(standalone_prof.acl_durability);
+
+    let repl_prof =
+        load_profile_from_file(&suites_root().join("profiles/replication_acl_durability.json"))
+            .expect("load replication_acl_durability.json");
+    assert_eq!(
+        repl_prof,
+        builtin_profile("replication_acl_durability").expect("builtin replication_acl_durability")
+    );
+    assert!(repl_prof.acl_durability);
+
+    // 2. Inspect generated standalone & replication ACL runs for users.acl config, bootstrap
+    //    users + ACL SAVE (reapply_on_run_id_change == false), mixed authenticated worker pools,
+    //    ACL/permission templates, and MONITOR observer.
+    for prof_name in ["acl_durability", "replication_acl_durability"] {
+        let prof = builtin_profile(prof_name).unwrap();
+        let is_repl = prof_name == "replication_acl_durability";
+        let run = generate_run(&GenOptions {
+            seed: 707,
+            profile: prof,
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("{prof_name} seed=707 failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+        assert!(run.coverage.acl_durability);
+
+        // Every node configures `aclfile users.acl`.
+        for node in &run.schedule.topology.nodes {
+            assert_eq!(
+                node.valkey_config.get("aclfile").map(Vec::as_slice),
+                Some(&["users.acl".to_owned()][..]),
+                "{prof_name} node {} missing aclfile users.acl",
+                node.node_id
+            );
+        }
+
+        // Bootstrap creates rw_user, ro_user, key_user and runs ACL SAVE with reapply=false.
+        let init_cmds = &run.workload.bootstrap.init_commands;
+        for user in ["rw_user", "ro_user", "key_user"] {
+            assert!(
+                init_cmds.iter().any(|ic| {
+                    ic.argv.len() >= 3
+                        && ic.argv[0] == "ACL"
+                        && ic.argv[1] == "SETUSER"
+                        && ic.argv[2] == user
+                        && !ic.reapply_on_run_id_change
+                }),
+                "{prof_name} bootstrap missing ACL SETUSER {user}"
+            );
+        }
+        assert!(
+            init_cmds
+                .iter()
+                .any(|ic| { ic.argv == ["ACL", "SAVE"] && !ic.reapply_on_run_id_change }),
+            "{prof_name} bootstrap missing ACL SAVE"
+        );
+        assert!(
+            init_cmds.iter().any(|ic| {
+                ic.argv.len() >= 3
+                    && ic.argv[0] == "FUNCTION"
+                    && ic.argv[1] == "LOAD"
+                    && !ic.reapply_on_run_id_change
+            }),
+            "{prof_name} bootstrap missing FUNCTION LOAD"
+        );
+
+        // Mixed authenticated worker pools present.
+        let pool_ids: BTreeSet<&str> = run
+            .workload
+            .worker_pools
+            .iter()
+            .map(|p| p.pool_id.as_str())
+            .collect();
+        for expected in ["pool_admin_rw", "pool_rw_r3", "pool_ro", "pool_key_scoped"] {
+            assert!(
+                pool_ids.contains(expected),
+                "{prof_name} missing worker pool `{expected}`"
+            );
+        }
+        if is_repl {
+            assert!(pool_ids.contains("pool_replica_readers"));
+        }
+
+        let ro_pool = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_ro")
+            .unwrap();
+        assert_eq!(
+            ro_pool.auth.as_ref().map(|a| a.username.as_str()),
+            Some("ro_user")
+        );
+        let key_pool = run
+            .workload
+            .worker_pools
+            .iter()
+            .find(|p| p.pool_id == "pool_key_scoped")
+            .unwrap();
+        assert_eq!(
+            key_pool.auth.as_ref().map(|a| a.username.as_str()),
+            Some("key_user")
+        );
+
+        // Required ACL & cross-subsystem templates present.
+        let tpl_ids: BTreeSet<&str> = run
+            .workload
+            .command_templates
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        for expected_tpl in [
+            "acl_setuser_dyn1_ro",
+            "acl_setuser_dyn1_rw",
+            "acl_deluser_dyn1",
+            "acl_save",
+            "acl_load",
+            "acl_list",
+            "acl_multi_set_s",
+            "acl_multi_hset_h",
+            "acl_eval_set_s",
+            "acl_eval_hset_h",
+            "acl_fcall_set_s",
+            "acl_fcall_set_h",
+            "acl_pub_ch",
+            "acl_pub_denied",
+        ] {
+            assert!(
+                tpl_ids.contains(expected_tpl),
+                "{prof_name} missing template `{expected_tpl}`"
+            );
+        }
+
+        // MONITOR observer always attached on n1.
+        assert!(run
+            .workload
+            .observer_pools
+            .iter()
+            .any(|o| matches!(o, ObserverPoolSpec::Monitor { .. })));
+    }
+
+    // 3. Untouched baseline profiles remain free of acl_durability and aclfile.
+    for base_name in ["smoke", "persistence_single", "replication_async"] {
+        let run = generate_run(&GenOptions {
+            seed: 42,
+            profile: builtin_profile(base_name).unwrap(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        assert!(!run.coverage.acl_durability);
+        assert!(run
+            .schedule
+            .topology
+            .nodes
+            .iter()
+            .all(|n| !n.valkey_config.contains_key("aclfile")));
+        assert!(run.workload.worker_pools.iter().all(|p| p.auth.is_none()));
+    }
+
+    // 4. Sweep standalone acl_durability across 250 seeds: validate all seeds, verify ACL DiskErrno
+    //    globs (Write/Fsync/Rename/Open/FsyncDir), and assert zero uncovered pairwise matrix pairs.
+    let mut saw_acl_write_errno = false;
+    let mut saw_acl_fsync_errno = false;
+    let mut saw_acl_rename_errno = false;
+    let mut saw_acl_fsyncdir_errno = false;
+    for seed in 1u64..=250 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: standalone_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("acl_durability seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair acl_durability");
+        for atom in &run.schedule.atoms {
+            if let FaultAction::DiskErrno { ops, path_glob, .. } = &atom.action {
+                if path_glob == "users.acl.tmp-*" && ops.contains(&DiskOpKind::Write) {
+                    saw_acl_write_errno = true;
+                }
+                if path_glob == "users.acl.tmp-*"
+                    && (ops.contains(&DiskOpKind::Fsync) || ops.contains(&DiskOpKind::Fdatasync))
+                {
+                    saw_acl_fsync_errno = true;
+                }
+                if path_glob == "users.acl" && ops.contains(&DiskOpKind::Rename) {
+                    saw_acl_rename_errno = true;
+                }
+                if ops.contains(&DiskOpKind::FsyncDir) {
+                    saw_acl_fsyncdir_errno = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_acl_write_errno
+            && saw_acl_fsync_errno
+            && saw_acl_rename_errno
+            && saw_acl_fsyncdir_errno,
+        "expected ACL DiskErrno coverage across write={saw_acl_write_errno} fsync={saw_acl_fsync_errno} rename={saw_acl_rename_errno} fsyncdir={saw_acl_fsyncdir_errno}"
+    );
+
+    let report_standalone =
+        compute_pairwise_matrix(&standalone_prof, &(1..=250).collect::<Vec<_>>())
+            .expect("acl_durability pairwise matrix");
+    assert_eq!(
+        report_standalone.uncovered_pairs,
+        Vec::<String>::new(),
+        "acl_durability uncovered pairs: {:?}",
+        report_standalone.uncovered_pairs
+    );
+
+    // 5. Sweep replication_acl_durability across 300 seeds + pairwise matrix.
+    let mut saw_2node = false;
+    let mut saw_3node_star = false;
+    let mut saw_3node_chained = false;
+    let mut saw_role_promotion = false;
+    for seed in 1u64..=300 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_acl_durability seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule)
+            .expect("validate_pair replication_acl_durability");
+        if run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::RolePromotion)
+        {
+            saw_role_promotion = true;
+        }
+        match run.schedule.topology.nodes.len() {
+            2 => saw_2node = true,
+            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 => saw_3node_star = true,
+            other => panic!("unexpected node count {other}"),
+        }
+    }
+    assert!(saw_2node && saw_3node_star && saw_3node_chained && saw_role_promotion);
+
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+        .expect("replication_acl_durability pairwise matrix");
+    assert_eq!(
+        report_repl.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_acl_durability uncovered pairs: {:?}",
         report_repl.uncovered_pairs
     );
 }

@@ -42,6 +42,7 @@ fn parse_args() -> Result<SimDiskServerConfig, String> {
     let mut snapshots_dir = PathBuf::from("snapshots");
     let mut seed: u64 = 1;
     let mut ready_file: Option<PathBuf> = None;
+    let mut seed_dir: Option<PathBuf> = None;
 
     let mut args = env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -76,10 +77,15 @@ fn parse_args() -> Result<SimDiskServerConfig, String> {
                 let val = args.next().ok_or("--ready-file requires an argument")?;
                 ready_file = Some(PathBuf::from(val));
             }
+            "--seed-dir" => {
+                let val = args.next().ok_or("--seed-dir requires an argument")?;
+                seed_dir = Some(PathBuf::from(val));
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: simdisk_server [--data-addr IP:PORT] [--ctrl-addr IP:PORT] \
-                     [--history-file PATH] [--snapshots-dir DIR] [--seed U64] [--ready-file PATH]"
+                     [--history-file PATH] [--snapshots-dir DIR] [--seed U64] \
+                     [--ready-file PATH] [--seed-dir DIR]"
                 );
                 process::exit(0);
             }
@@ -94,6 +100,7 @@ fn parse_args() -> Result<SimDiskServerConfig, String> {
         snapshots_dir,
         seed,
         ready_file,
+        seed_dir,
     })
 }
 

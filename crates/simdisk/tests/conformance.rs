@@ -1024,6 +1024,7 @@ impl ManagedServer {
             snapshots_dir: tmp.path().join("snapshots"),
             seed: 1,
             ready_file: None,
+            seed_dir: None,
         };
         let mut srv = SimDiskServer::bind(cfg).expect("bind simdisk_server");
         let data_addr = srv.data_local_addr();

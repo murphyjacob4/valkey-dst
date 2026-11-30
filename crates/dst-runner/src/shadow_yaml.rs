@@ -51,6 +51,24 @@ impl ShadowRunSpec {
     }
 }
 
+/// Default initial `users.acl` content seeded before server boot when a node configures `aclfile`.
+pub const DEFAULT_INITIAL_ACLFILE_CONTENT: &str = "user default on nopass ~* &* +@all\n";
+
+/// Returns the configured `aclfile` path for `node`, if any non-empty value is present.
+pub fn configured_aclfile(node: &ServerNodeSpec) -> Option<&str> {
+    for (k, vals) in &node.valkey_config {
+        if k.eq_ignore_ascii_case("aclfile") {
+            if let Some(raw) = vals.last() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Parses `io-threads` from `node.valkey_config`, defaulting to `1`.
 pub fn parsed_io_threads(node: &ServerNodeSpec) -> u32 {
     for (k, vals) in &node.valkey_config {
@@ -371,21 +389,26 @@ pub fn render_shadow_yaml(spec: &ShadowRunSpec) -> String {
         "      - path: {}",
         yaml_quote(&path_str(&spec.simdisk_server_bin))
     );
-    write_yaml_args(
-        &mut out,
-        &[
-            "--data-addr".to_owned(),
-            simdisk_data_addr.clone(),
-            "--ctrl-addr".to_owned(),
-            simdisk_ctrl_addr.clone(),
-            "--history-file".to_owned(),
-            path_str(&simdisk_history),
-            "--snapshots-dir".to_owned(),
-            path_str(&snapshots_dir),
-            "--seed".to_owned(),
-            spec.schedule.seed.to_string(),
-        ],
-    );
+    let mut simdisk_args = vec![
+        "--data-addr".to_owned(),
+        simdisk_data_addr.clone(),
+        "--ctrl-addr".to_owned(),
+        simdisk_ctrl_addr.clone(),
+        "--history-file".to_owned(),
+        path_str(&simdisk_history),
+        "--snapshots-dir".to_owned(),
+        path_str(&snapshots_dir),
+        "--seed".to_owned(),
+        spec.schedule.seed.to_string(),
+    ];
+    if nodes
+        .iter()
+        .any(|n| n.simdisk_enabled && configured_aclfile(n).is_some())
+    {
+        simdisk_args.push("--seed-dir".to_owned());
+        simdisk_args.push(path_str(&spec.work_root.join("data")));
+    }
+    write_yaml_args(&mut out, &simdisk_args);
     let _ = writeln!(out, "        start_time: \"0s\"");
     let _ = writeln!(out, "        expected_final_state: running");
     let _ = writeln!(out, "        environment:");
@@ -770,5 +793,35 @@ mod tests {
         assert!(rendered.contains("cluster-config-file nodes.conf\n"));
         assert!(rendered.contains("cluster-announce-ip 11.0.0.4\n"));
         assert!(rendered.contains("cluster-port 16379\n"));
+    }
+
+    #[test]
+    fn render_shadow_yaml_adds_simdisk_seed_dir_only_when_aclfile_configured() {
+        let base_yaml = render_shadow_yaml(&sample_spec(None, None));
+        assert!(
+            !base_yaml.contains("--seed-dir"),
+            "non-ACL shadow.yaml must omit --seed-dir"
+        );
+
+        let mut acl_spec = sample_spec(None, None);
+        acl_spec.schedule.topology.nodes[0]
+            .valkey_config
+            .insert("aclfile".to_owned(), vec!["users.acl".to_owned()]);
+        let acl_yaml = render_shadow_yaml(&acl_spec);
+        assert!(
+            acl_yaml.contains("--seed-dir"),
+            "ACL shadow.yaml must pass --seed-dir to simdisk_server"
+        );
+        let expected_seed_dir = format!("\"{}\"", acl_spec.work_root.join("data").display());
+        assert!(
+            acl_yaml.contains(&expected_seed_dir),
+            "expected `{expected_seed_dir}` in:\n{acl_yaml}"
+        );
+
+        let conf = render_valkey_conf(
+            &acl_spec.schedule.topology.nodes[0],
+            Path::new("/tmp/work/data/n1"),
+        );
+        assert!(conf.contains("aclfile users.acl\n"));
     }
 }

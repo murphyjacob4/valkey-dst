@@ -1811,6 +1811,14 @@ fn compute_unpinned_op_intervals(
             if is_control_or_admin_cmd(&sub_cmd) || is_script_cmd(&sub_cmd) {
                 continue;
             }
+            // Dynamic ACL revocation between MULTI queueing and EXEC (`src/multi.c:377-395`)
+            // rejects individual queued sub-commands with `-NOPERM` without touching keyspace state.
+            if matches!(
+                sub_reply,
+                RespValue::Error { code, .. } if code.eq_ignore_ascii_case("NOPERM")
+            ) {
+                continue;
+            }
             let is_read = is_pure_read_cmd(&sub_cmd, &sub.args);
             if !is_read
                 && !matches!(sub_reply, RespValue::Error { .. })
@@ -2489,6 +2497,16 @@ fn verify_mutating_multi_reply(
             let _ =
                 apply_propagated_argv(&mut cur_state, rec.db, &rec.argv, eu.wall_ms, custom_models);
             trace_pos += 1;
+        }
+
+        // Dynamic ACL revocation between MULTI queueing and EXEC (`src/multi.c:377-395`)
+        // rejects individual queued read/write sub-commands with `-NOPERM` without executing or
+        // propagating them (`AclConfigDurability` independently verifies zero-mutation leakage).
+        if matches!(
+            sub_reply,
+            RespValue::Error { code, .. } if code.eq_ignore_ascii_case("NOPERM")
+        ) {
+            continue;
         }
 
         if is_pure_read_cmd(&sub_cmd, &sub.args) {

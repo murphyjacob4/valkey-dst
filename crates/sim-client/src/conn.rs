@@ -7,7 +7,7 @@
 //! parity with Valkey's `resetClient` (`src/networking.c:3822`).
 
 use crate::resp::{encode_command_bytes, RespDecoder};
-use dst_schema::{ByteStr, ClientTrackingMode, RespProtocolVersion, RespValue};
+use dst_schema::{ByteStr, ClientTrackingMode, RespProtocolVersion, RespValue, WorkerAuthSpec};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -36,6 +36,7 @@ pub struct HandshakeConfig {
     pub tracking_noloop: bool,
     pub tracking_optin: bool,
     pub send_readonly_on_replica: bool,
+    pub auth: Option<WorkerAuthSpec>,
 }
 
 impl Default for HandshakeConfig {
@@ -47,6 +48,7 @@ impl Default for HandshakeConfig {
             tracking_noloop: false,
             tracking_optin: false,
             send_readonly_on_replica: false,
+            auth: None,
         }
     }
 }
@@ -359,6 +361,15 @@ impl RespConn {
 
     fn begin_handshake_phase2(&mut self, now_us: u64) -> Result<bool, String> {
         let mut count = 0usize;
+        if let Some(ref auth) = self.handshake.auth {
+            let cmd = [
+                ByteStr::from("AUTH"),
+                ByteStr::from(auth.username.as_str()),
+                ByteStr::from(auth.password.as_str()),
+            ];
+            self.queue_command(&cmd);
+            count += 1;
+        }
         if self.handshake.protocol == RespProtocolVersion::Resp3 {
             let cmd = [ByteStr::from("HELLO"), ByteStr::from("3")];
             self.queue_command(&cmd);
@@ -793,6 +804,85 @@ mod tests {
                 Some(3_000),
                 Some(3_000)
             )
+        );
+    }
+
+    #[test]
+    fn handshake_auth_advances_wire_seq_and_rejects_wrongpass() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let drive_handshake = |protocol: RespProtocolVersion, auth_reply: &'static [u8]| {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+
+            let hs = HandshakeConfig {
+                protocol,
+                auth: Some(WorkerAuthSpec {
+                    username: "ro_user".into(),
+                    password: "ropass".into(),
+                }),
+                ..HandshakeConfig::default()
+            };
+            let mut conn = RespConn::new(addr, hs);
+            conn.start_connect("c9".into(), 1_000).expect("connect");
+
+            let (mut srv, _) = listener.accept().expect("accept");
+            srv.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            if conn.state == ConnState::Connecting {
+                conn.finish_connect(1_100).expect("finish_connect");
+            }
+            assert_eq!(conn.state, ConnState::HandshakePhase1);
+
+            let mut buf = [0u8; 512];
+            let n1 = srv.read(&mut buf).expect("read phase1");
+            let phase1 = String::from_utf8_lossy(&buf[..n1]);
+            assert!(phase1.contains("SETNAME") && phase1.contains("PING"));
+
+            srv.write_all(b"+OK\r\n+PONG\r\n").expect("reply phase1");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let r1 = conn.read_and_decode(1_200);
+            assert!(r1.closed_err.is_none());
+            assert_eq!(conn.state, ConnState::HandshakePhase2);
+
+            let n2 = srv.read(&mut buf).expect("read phase2");
+            let phase2 = String::from_utf8_lossy(&buf[..n2]);
+            assert!(
+                phase2.contains("AUTH") && phase2.contains("ro_user") && phase2.contains("ropass"),
+                "phase2 missing AUTH: {phase2:?}"
+            );
+            if protocol == RespProtocolVersion::Resp3 {
+                assert!(phase2.contains("HELLO"));
+            }
+
+            srv.write_all(auth_reply).expect("reply phase2");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let r2 = conn.read_and_decode(1_300);
+            (conn, r2)
+        };
+
+        // RESP2 + AUTH: SETNAME(0), PING(1), AUTH(2) -> next_wire_seq == 3.
+        let (conn_r2, r2) = drive_handshake(RespProtocolVersion::Resp2, b"+OK\r\n");
+        assert!(r2.became_ready && r2.closed_err.is_none());
+        assert_eq!(conn_r2.state, ConnState::Ready);
+        assert_eq!(conn_r2.next_wire_seq, 3);
+
+        // RESP3 + AUTH: SETNAME(0), PING(1), AUTH(2), HELLO 3(3) -> next_wire_seq == 4.
+        let (conn_r3, r3) = drive_handshake(RespProtocolVersion::Resp3, b"+OK\r\n%0\r\n");
+        assert!(r3.became_ready && r3.closed_err.is_none());
+        assert_eq!(conn_r3.state, ConnState::Ready);
+        assert_eq!(conn_r3.next_wire_seq, 4);
+
+        // AUTH -WRONGPASS fails handshake cleanly.
+        let (_conn_bad, r_bad) = drive_handshake(
+            RespProtocolVersion::Resp2,
+            b"-WRONGPASS invalid username-password pair\r\n",
+        );
+        assert!(!r_bad.became_ready);
+        assert_eq!(
+            r_bad.closed_err.as_deref(),
+            Some("handshake_phase2_err:WRONGPASS")
         );
     }
 }

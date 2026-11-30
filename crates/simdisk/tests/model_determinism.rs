@@ -56,6 +56,7 @@ impl LoopbackServer {
             snapshots_dir: snapshots_dir.clone(),
             seed,
             ready_file: Some(ready_file.clone()),
+            seed_dir: None,
         };
 
         let mut server = SimDiskServer::bind(cfg).expect("bind server");
@@ -2066,4 +2067,132 @@ fn stale_fenced_incarnation_hello_and_rpcs_rejected_with_eio() {
             .err_no,
         libc::ENOENT
     );
+}
+
+#[test]
+fn seed_dir_prepopulates_durable_files_and_survives_crash_drop() {
+    let tmp = TempDir::new().expect("tempdir");
+    let seed_dir = tmp.path().join("seed_data");
+    let n1_dir = seed_dir.join("n1");
+    let n1_sub = n1_dir.join("sub");
+    fs::create_dir_all(&n1_sub).expect("create n1 seed dirs");
+    fs::create_dir_all(seed_dir.join("n2")).expect("create empty n2 seed dir");
+
+    let acl_bytes = b"user default on nopass ~* &* +@all\n";
+    let extra_bytes = b"nested-seed-data\n";
+    fs::write(n1_dir.join("users.acl"), acl_bytes).expect("write users.acl");
+    fs::write(n1_sub.join("extra.txt"), extra_bytes).expect("write extra.txt");
+
+    let history_path = tmp.path().join("simdisk_history.jsonl");
+    let snapshots_dir = tmp.path().join("snapshots");
+
+    let cfg = SimDiskServerConfig {
+        data_addr: "127.0.0.1:0".parse().unwrap(),
+        ctrl_addr: "127.0.0.1:0".parse().unwrap(),
+        history_file: Some(history_path.clone()),
+        snapshots_dir: snapshots_dir.clone(),
+        seed: 99,
+        ready_file: None,
+        seed_dir: Some(seed_dir),
+    };
+    let mut server = SimDiskServer::bind(cfg).expect("bind server with seed_dir");
+    let data_addr = server.data_local_addr();
+    let ctrl_addr = server.ctrl_local_addr();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        server.run_until(&stop_bg, 10).expect("server loop");
+    });
+
+    // 1. Client can immediately open & read the seeded users.acl via simdisk RPCs.
+    let mut client = WireClient::connect_hello(data_addr, "n1", 1, 100, 0, ClientRole::RpcWorker);
+    let (open_resp, _) = client.rpc(WireOpcode::Open, SIMDISK_O_RDONLY, 10, 0, 0, b"users.acl");
+    assert_eq!(open_resp.err_no, 0, "seeded users.acl must open cleanly");
+    let (read_resp, read_bytes) = client.rpc(WireOpcode::Pread, 0, 10, 0, 4096, &[]);
+    assert_eq!(read_resp.err_no, 0);
+    assert_eq!(read_bytes, acl_bytes);
+    let _ = client.rpc(WireOpcode::Close, 0, 10, 0, 0, &[]);
+
+    // 2. Immediate CrashDrop preserves seeded durable files verbatim in crash_1 snapshot.
+    let resp = send_ctrl(
+        ctrl_addr,
+        &SimDiskCtrlCmd::FenceCrash {
+            node_id: "n1".into(),
+            incarnation_id: 1,
+        },
+    );
+    assert!(resp.ok, "FenceCrash failed: {resp:?}");
+    let cid = resp.crash_id.expect("crash_id");
+    assert_eq!(cid, 1);
+
+    let crash_dir = snapshots_dir.join("n1").join("crash_1");
+    assert_eq!(
+        fs::read(crash_dir.join("users.acl")).expect("read crash_1/users.acl"),
+        acl_bytes
+    );
+    assert_eq!(
+        fs::read(crash_dir.join("sub/extra.txt")).expect("read crash_1/sub/extra.txt"),
+        extra_bytes
+    );
+
+    // 3. Post-crash boot still sees seeded users.acl intact.
+    let mut boot2 = WireClient::connect_hello(data_addr, "n1", 2, 200, 0, ClientRole::RpcWorker);
+    let (o2, _) = boot2.rpc(WireOpcode::Open, SIMDISK_O_RDONLY, 11, 0, 0, b"users.acl");
+    assert_eq!(o2.err_no, 0);
+    let (r2, b2) = boot2.rpc(WireOpcode::Pread, 0, 11, 0, 4096, &[]);
+    assert_eq!(r2.err_no, 0);
+    assert_eq!(b2, acl_bytes);
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().expect("join server");
+
+    // 4. simdisk_history.jsonl contains deterministic t_us=0 Complete events (Mkdir/Open/Write/Fsync/FsyncDir)
+    //    for n1 (and zero events for empty n2), plus matching Crash durable_files inventory & HistoryReplayer parity.
+    let events: Vec<SimDiskEventRecord> = fs::read_to_string(&history_path)
+        .expect("read simdisk_history.jsonl")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid SimDiskEventRecord"))
+        .collect();
+    assert!(events.iter().all(|e| e.node_id != "n2"));
+    let seed_events: Vec<&SimDiskEventRecord> = events
+        .iter()
+        .filter(|e| e.t_us == 0 && e.phase == SimDiskPhase::Complete && e.errno == 0)
+        .collect();
+    assert!(seed_events
+        .iter()
+        .any(|e| e.op == SimDiskOp::Mkdir && e.path.as_deref() == Some("sub")));
+    assert!(seed_events
+        .iter()
+        .any(|e| e.op == SimDiskOp::Open && e.path.as_deref() == Some("users.acl")));
+    assert!(seed_events.iter().any(|e| e.op == SimDiskOp::Write
+        && e.path.as_deref() == Some("users.acl")
+        && e.write_len == Some(acl_bytes.len() as u64)));
+    assert!(seed_events.iter().any(|e| e.op == SimDiskOp::Fsync
+        && e.path.as_deref() == Some("users.acl")
+        && e.durable_size == Some(acl_bytes.len() as u64)));
+    assert!(seed_events
+        .iter()
+        .any(|e| e.op == SimDiskOp::FsyncDir && e.inode == Some(1)));
+
+    let mut replayer = HistoryReplayer::new();
+    for ev in &events {
+        replayer.apply_event(ev);
+    }
+    let crash_ev = events
+        .iter()
+        .find(|e| e.phase == SimDiskPhase::Crash)
+        .expect("crash event");
+    let dur = crash_ev.durable_files.as_ref().expect("durable_files");
+    assert!(dur
+        .iter()
+        .any(|f| f.path == "users.acl" && f.size == acl_bytes.len() as u64));
+    assert!(dur
+        .iter()
+        .any(|f| f.path == "sub/extra.txt" && f.size == extra_bytes.len() as u64));
+    let reported_map: BTreeMap<String, (u64, u64)> = dur
+        .iter()
+        .map(|f| (f.path.clone(), (f.inode, f.size)))
+        .collect();
+    assert_eq!(replayer.durable_file_map(), reported_map);
 }

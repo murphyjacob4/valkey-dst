@@ -181,6 +181,13 @@ pub fn check_run_dir_with_projection(
     let mut verified_keys: BTreeSet<(String, String)> = BTreeSet::new();
 
     let is_cluster_run = loaded.schedule.topology.mode == dst_schema::TopologyMode::Cluster;
+    let acl_filenames: BTreeMap<String, String> = loaded
+        .schedule
+        .topology
+        .nodes
+        .iter()
+        .filter_map(|n| node_acl_filename(n).map(|f| (n.node_id.clone(), f)))
+        .collect();
     if let Some(bins) = &verifier_bins {
         for (node_id, timeline) in &dur.nodes {
             for snap in &timeline.snapshots {
@@ -196,6 +203,7 @@ pub fn check_run_dir_with_projection(
                 req.allow_torn_final_incr = snap.allow_torn_final_incr;
                 req.expect_load_failure = snap.has_manifest_error;
                 req.cluster_mode = is_cluster_run;
+                req.acl_filename = acl_filenames.get(node_id).map(String::as_str);
 
                 let observed = verify_snapshot(bins, &req)?;
                 let boot_failed = observed
@@ -214,6 +222,7 @@ pub fn check_run_dir_with_projection(
                     issues: observed.issues,
                     diffs,
                     nodes_conf: observed.nodes_conf,
+                    acl_users: observed.acl_users,
                 });
             }
         }
@@ -234,6 +243,7 @@ pub fn check_run_dir_with_projection(
             req.rdb_filename = &timeline.rdb_filename;
             req.dbnum = timeline.dbnum;
             req.cluster_mode = is_cluster_run;
+            req.acl_filename = acl_filenames.get(node_id).map(String::as_str);
 
             let observed = verify_snapshot(bins, &req)?;
             let boot_failed = observed
@@ -257,6 +267,7 @@ pub fn check_run_dir_with_projection(
                 issues: observed.issues,
                 diffs,
                 nodes_conf: observed.nodes_conf,
+                acl_users: observed.acl_users,
             });
         }
     }
@@ -348,6 +359,25 @@ pub fn check_run_dir_with_projection(
     };
 
     Ok((report, projected_count))
+}
+
+/// Extracts the relative `aclfile` path inside a node's `data_dir` / `snap_dir` when
+/// `node.valkey_config` configures `"aclfile"` (handling both relative paths like `"users.acl"`
+/// and absolute paths like `"/.../data/n1/users.acl"`).
+pub fn node_acl_filename(spec: &dst_schema::ServerNodeSpec) -> Option<String> {
+    let raw = spec
+        .valkey_config
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("aclfile"))
+        .and_then(|(_, vals)| vals.last())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())?;
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.file_name().map(|n| n.to_string_lossy().into_owned())
+    } else {
+        Some(raw.trim_start_matches("./").to_owned())
+    }
 }
 
 /// Projects a run directory's traces into abstract Lean 4 [`ProtocolEvent`] NDJSON records.

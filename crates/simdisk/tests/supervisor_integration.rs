@@ -96,6 +96,7 @@ impl ManagedSimDisk {
             snapshots_dir: snapshots_dir.clone(),
             seed: 42,
             ready_file: None,
+            seed_dir: None,
         };
         let mut srv = SimDiskServer::bind(cfg).expect("bind SimDiskServer");
         let data_addr = srv.data_local_addr();

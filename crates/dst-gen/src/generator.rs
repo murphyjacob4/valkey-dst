@@ -29,8 +29,9 @@ use dst_schema::{
     PartitionEndpoint, PartitionLinkRule, PipelineSpec, PortFilter, PreExecErrorRules,
     PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy,
     ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec, SometimesAssertion,
-    TemplateMode, TemplateWeight, TopologyMode, TopologySpec, ValueGenSpec, WorkerPoolSpec,
-    WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
+    TemplateMode, TemplateWeight, TopologyMode, TopologySpec, ValueGenSpec, WorkerAuthSpec,
+    WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, DUMP_PAYLOAD_PLACEHOLDER,
+    SCHEMA_VERSION_V1,
 };
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -343,6 +344,7 @@ struct TopoChoice {
     blocking_and_pause: bool,
     extended_types: bool,
     side_effects_completeness: bool,
+    acl_durability: bool,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
 
@@ -700,6 +702,16 @@ fn build_topology_choice(
         1
     };
 
+    if opts.profile.acl_durability
+        && !opts
+            .profile
+            .server_conf_overrides
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("aclfile"))
+    {
+        cfg.insert("aclfile".to_owned(), vec!["users.acl".to_owned()]);
+    }
+
     for (k, vals) in &opts.profile.server_conf_overrides {
         cfg.insert(k.clone(), vals.clone());
     }
@@ -748,6 +760,7 @@ fn build_topology_choice(
         blocking_and_pause: opts.profile.blocking_and_pause,
         extended_types: opts.profile.extended_types,
         side_effects_completeness: opts.profile.side_effects_completeness,
+        acl_durability: opts.profile.acl_durability,
         valkey_config: cfg,
     })
 }
@@ -1545,7 +1558,17 @@ fn build_fault_plan(
                 quiesce_undo: None,
             },
             FaultClass::DiskStall => {
-                let (ops, path_glob, holds_sync) = if is_cluster && rng_pct(rng, 20) {
+                let (ops, path_glob, holds_sync) = if topo.acl_durability && rng_pct(rng, 30) {
+                    if rng_pct(rng, 65) {
+                        (
+                            vec![DiskOpKind::Write, DiskOpKind::Fsync, DiskOpKind::Fdatasync],
+                            "users.acl.tmp-*".to_owned(),
+                            true,
+                        )
+                    } else {
+                        (vec![DiskOpKind::Rename], "users.acl".to_owned(), false)
+                    }
+                } else if is_cluster && rng_pct(rng, 20) {
                     (
                         vec![DiskOpKind::Write, DiskOpKind::Fsync, DiskOpKind::Fdatasync],
                         "nodes.conf.tmp-*".to_owned(),
@@ -1593,7 +1616,12 @@ fn build_fault_plan(
                 }
             }
             FaultClass::DiskDelay => {
-                let (ops, path_glob) = if is_cluster && rng_pct(rng, 20) {
+                let (ops, path_glob) = if topo.acl_durability && rng_pct(rng, 30) {
+                    (
+                        vec![DiskOpKind::Write, DiskOpKind::Fsync, DiskOpKind::Fdatasync],
+                        "users.acl.tmp-*".to_owned(),
+                    )
+                } else if is_cluster && rng_pct(rng, 20) {
                     (
                         vec![DiskOpKind::Write, DiskOpKind::Fsync, DiskOpKind::Fdatasync],
                         "nodes.conf.tmp-*".to_owned(),
@@ -1629,7 +1657,27 @@ fn build_fault_plan(
                 };
                 // Respect Stock Bug 2 caveat: never inject FsyncDir EIO on appendonlydir during
                 // BGREWRITEAOF unless explicitly requested by profile.allow_fsync_dir_eio_during_bgrewrite.
-                let (ops, path_glob) = if is_cluster && rng_pct(rng, 25) {
+                let (ops, path_glob) = if topo.acl_durability && rng_pct(rng, 60) {
+                    let roll = rng_below(rng, 100);
+                    if roll < 25 {
+                        (vec![DiskOpKind::Write], "users.acl.tmp-*".to_owned())
+                    } else if roll < 50 {
+                        (
+                            vec![DiskOpKind::Fsync, DiskOpKind::Fdatasync],
+                            "users.acl.tmp-*".to_owned(),
+                        )
+                    } else if roll < 70 {
+                        (vec![DiskOpKind::Rename], "users.acl".to_owned())
+                    } else if roll < 85 {
+                        (vec![DiskOpKind::Open], "users.acl.tmp-*".to_owned())
+                    } else if bg_op != "bgrewriteaof"
+                        || profile.allow_fsync_dir_eio_during_bgrewrite
+                    {
+                        (vec![DiskOpKind::FsyncDir], "*".to_owned())
+                    } else {
+                        (vec![DiskOpKind::Rename], "users.acl".to_owned())
+                    }
+                } else if is_cluster && rng_pct(rng, 25) {
                     let roll = rng_below(rng, 100);
                     if roll < 35 {
                         (vec![DiskOpKind::Write], "nodes.conf.tmp-*".to_owned())
@@ -2110,18 +2158,23 @@ fn build_fault_plan(
                 }
             }
             FaultClass::ClientChurn => {
+                let churn_pool_id = if topo.acl_durability {
+                    "pool_rw_r3"
+                } else {
+                    WRITER_POOL_ID
+                };
                 let directive = match rng_below(rng, 3) {
                     0 => ClientDirectiveSpec::LoadBurst {
-                        pool_id: Some(WRITER_POOL_ID.to_owned()),
+                        pool_id: Some(churn_pool_id.to_owned()),
                         duration_ms: rng_range_u64(rng, 400, 900),
                     },
                     1 => ClientDirectiveSpec::ForcePipeline {
-                        pool_id: Some(WRITER_POOL_ID.to_owned()),
+                        pool_id: Some(churn_pool_id.to_owned()),
                         depth: rng_range_u64(rng, 3, 6) as u8,
                         count: rng_range_u64(rng, 4, 10) as u32,
                     },
                     _ => ClientDirectiveSpec::AbruptDisconnect {
-                        pool_id: Some(WRITER_POOL_ID.to_owned()),
+                        pool_id: Some(churn_pool_id.to_owned()),
                         mechanism: DisconnectMechanism::CloseFin,
                         count: rng_range_u64(rng, 1, 3) as u32,
                     },
@@ -2808,29 +2861,40 @@ fn build_workload_spec(
         && !topo.scripting_functions
         && !topo.blocking_and_pause
         && !topo.extended_types
-        && !topo.side_effects_completeness;
+        && !topo.side_effects_completeness
+        && !topo.acl_durability;
     let is_dedicated_scripting = topo.scripting_functions
         && !topo.hash_field_expiry
         && !topo.activedefrag
         && !topo.blocking_and_pause
         && !topo.extended_types
-        && !topo.side_effects_completeness;
+        && !topo.side_effects_completeness
+        && !topo.acl_durability;
     let is_dedicated_blocking_and_pause = topo.blocking_and_pause
         && !topo.hash_field_expiry
         && !topo.scripting_functions
         && !topo.activedefrag
         && !topo.extended_types
-        && !topo.side_effects_completeness;
+        && !topo.side_effects_completeness
+        && !topo.acl_durability;
     let is_dedicated_side_effects = topo.side_effects_completeness
         && !topo.hash_field_expiry
         && !topo.scripting_functions
         && !topo.activedefrag
         && !topo.blocking_and_pause
-        && !topo.extended_types;
+        && !topo.extended_types
+        && !topo.acl_durability;
+    let is_dedicated_acl = topo.acl_durability
+        && !topo.hash_field_expiry
+        && !topo.scripting_functions
+        && !topo.activedefrag
+        && !topo.blocking_and_pause
+        && !topo.extended_types
+        && !topo.side_effects_completeness;
     let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
     if is_dedicated_hash_expiry {
         active_types.push(KeyDataType::Hash);
-    } else if is_dedicated_scripting {
+    } else if is_dedicated_scripting || is_dedicated_acl {
         active_types.extend([KeyDataType::Hash, KeyDataType::List]);
     } else if is_dedicated_blocking_and_pause {
         active_types.extend([KeyDataType::List, KeyDataType::ZSet, KeyDataType::Stream]);
@@ -2905,6 +2969,14 @@ fn build_workload_spec(
         }
         if topo.side_effects_completeness && !active_types.contains(&KeyDataType::Hash) {
             active_types.push(KeyDataType::Hash);
+        }
+        if topo.acl_durability {
+            if !active_types.contains(&KeyDataType::Hash) {
+                active_types.push(KeyDataType::Hash);
+            }
+            if !active_types.contains(&KeyDataType::List) {
+                active_types.push(KeyDataType::List);
+            }
         }
     }
 
@@ -3107,6 +3179,7 @@ fn build_workload_spec(
         || topo.scripting_functions
         || topo.extended_types
         || topo.side_effects_completeness
+        || topo.acl_durability
     {
         // <= 12 bytes stays below hash/zset-max-listpack-value (16) so collections grow inside
         // listpack (and HASH_LISTPACK_EX) before crossing entry-count or big-value thresholds.
@@ -7064,6 +7137,292 @@ fn build_workload_spec(
         }
     }
 
+    let mut acl_admin_weights: Vec<TemplateWeight> = Vec::new();
+    let mut acl_ro_weights: Vec<TemplateWeight> = Vec::new();
+    let mut acl_key_weights: Vec<TemplateWeight> = Vec::new();
+    if topo.acl_durability {
+        // M7: Multi-user ACL management (`ACL SETUSER`/`DELUSER`/`SAVE`/`LOAD`/`LIST`) and
+        // cross-subsystem permission enforcement (`MULTI/EXEC`, Lua `EVAL`, `FCALL`, `PUBLISH`).
+        let mut push_acl_tpl = |tpl: CommandTemplate| {
+            templates.push(tpl);
+        };
+        push_acl_tpl(single_tpl(
+            "acl_setuser_dyn1_ro",
+            false,
+            false,
+            vec![
+                lit("ACL"),
+                lit("SETUSER"),
+                lit("dyn_user"),
+                lit("reset"),
+                lit("on"),
+                lit(">dynpass1"),
+                lit("~s:*"),
+                lit("+@read"),
+                lit("-@write"),
+                lit("+ping"),
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_setuser_dyn1_rw",
+            false,
+            false,
+            vec![
+                lit("ACL"),
+                lit("SETUSER"),
+                lit("dyn_user"),
+                lit("reset"),
+                lit("on"),
+                lit(">dynpass2"),
+                lit("~s:*"),
+                lit("~h:*"),
+                lit("+@read"),
+                lit("+@write"),
+                lit("+ping"),
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_deluser_dyn1",
+            false,
+            false,
+            vec![lit("ACL"), lit("DELUSER"), lit("dyn_user")],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_setuser_dyn2",
+            false,
+            false,
+            vec![
+                lit("ACL"),
+                lit("SETUSER"),
+                lit("dyn_user2"),
+                lit("reset"),
+                lit("on"),
+                lit(">dynpass3"),
+                lit("~*"),
+                lit("+@read"),
+                lit("-@write"),
+                lit("+ping"),
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_deluser_dyn2",
+            false,
+            false,
+            vec![lit("ACL"), lit("DELUSER"), lit("dyn_user2")],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_ro_revoke_hget",
+            false,
+            false,
+            vec![
+                lit("ACL"),
+                lit("SETUSER"),
+                lit("ro_user"),
+                lit("reset"),
+                lit("on"),
+                lit(">ropass"),
+                lit("~*"),
+                lit("&*"),
+                lit("+@read"),
+                lit("-@write"),
+                lit("-hget"),
+                lit("+@transaction"),
+                lit("+ping"),
+                lit("+select"),
+                lit("+hello"),
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_ro_grant_hget",
+            false,
+            false,
+            vec![
+                lit("ACL"),
+                lit("SETUSER"),
+                lit("ro_user"),
+                lit("reset"),
+                lit("on"),
+                lit(">ropass"),
+                lit("~*"),
+                lit("&*"),
+                lit("+@read"),
+                lit("-@write"),
+                lit("+@transaction"),
+                lit("+ping"),
+                lit("+select"),
+                lit("+hello"),
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_save",
+            false,
+            false,
+            vec![lit("ACL"), lit("SAVE")],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_load",
+            false,
+            false,
+            vec![lit("ACL"), lit("LOAD")],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_list",
+            false,
+            false,
+            vec![lit("ACL"), lit("LIST")],
+        ));
+        push_acl_tpl(CommandTemplate {
+            id: "acl_multi_set_s".to_owned(),
+            mode: TemplateMode::MultiExec,
+            mutates_state_hint: true,
+            pipeline_eligible: false,
+            argv: Vec::new(),
+            watch_keys: Vec::new(),
+            sub_commands: vec![vec![lit("SET"), key_expr("ks_str"), val_expr("v_tiny")]],
+        });
+        push_acl_tpl(CommandTemplate {
+            id: "acl_multi_hset_h".to_owned(),
+            mode: TemplateMode::MultiExec,
+            mutates_state_hint: true,
+            pipeline_eligible: false,
+            argv: Vec::new(),
+            watch_keys: Vec::new(),
+            sub_commands: vec![vec![
+                lit("HSET"),
+                key_expr("ks_hash"),
+                ArgExpr::Field {
+                    prefix: "f".to_owned(),
+                    count: 6,
+                },
+                val_expr("v_tiny"),
+            ]],
+        });
+        push_acl_tpl(single_tpl(
+            "acl_eval_set_s",
+            true,
+            false,
+            vec![
+                lit("EVAL"),
+                lit("return server.call('SET', KEYS[1], ARGV[1])"),
+                lit("1"),
+                key_expr("ks_str"),
+                val_expr("v_tiny"),
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_eval_hset_h",
+            true,
+            false,
+            vec![
+                lit("EVAL"),
+                lit("return server.call('HSET', KEYS[1], 'f0', ARGV[1])"),
+                lit("1"),
+                key_expr("ks_hash"),
+                val_expr("v_tiny"),
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_fcall_set_s",
+            true,
+            false,
+            vec![
+                lit("FCALL"),
+                lit("dst_get_set"),
+                lit("1"),
+                key_expr("ks_str"),
+                val_expr("v_tiny"),
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_fcall_set_h",
+            true,
+            false,
+            vec![
+                lit("FCALL"),
+                lit("dst_get_set"),
+                lit("1"),
+                key_expr("ks_hash"),
+                val_expr("v_tiny"),
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_pub_ch",
+            false,
+            true,
+            vec![
+                lit("PUBLISH"),
+                lit("ch:0"),
+                ArgExpr::Seq {
+                    prefix: "aclps".to_owned(),
+                },
+            ],
+        ));
+        push_acl_tpl(single_tpl(
+            "acl_pub_denied",
+            false,
+            true,
+            vec![
+                lit("PUBLISH"),
+                lit("other:0"),
+                ArgExpr::Seq {
+                    prefix: "aclps".to_owned(),
+                },
+            ],
+        ));
+
+        let wt = |id: &str, w: u32| TemplateWeight {
+            template_id: id.to_owned(),
+            weight: w,
+        };
+        acl_admin_weights.extend(writer_weights.iter().cloned());
+        acl_admin_weights.extend([
+            wt("acl_setuser_dyn1_ro", 14),
+            wt("acl_setuser_dyn1_rw", 12),
+            wt("acl_deluser_dyn1", 10),
+            wt("acl_setuser_dyn2", 10),
+            wt("acl_deluser_dyn2", 8),
+            wt("acl_ro_revoke_hget", 6),
+            wt("acl_ro_grant_hget", 8),
+            wt("acl_save", 26),
+            wt("acl_load", 10),
+            wt("acl_list", 6),
+            wt("acl_multi_set_s", 8),
+            wt("acl_multi_hset_h", 6),
+            wt("acl_eval_set_s", 8),
+            wt("acl_fcall_set_s", 8),
+            wt("acl_pub_ch", 8),
+        ]);
+
+        // pool_ro: allowed reads + intentional disallowed writes across single, MULTI, EVAL, FCALL, PUBLISH.
+        acl_ro_weights.extend(reader_weights.iter().cloned());
+        acl_ro_weights.extend([
+            wt("str_set", 12),
+            wt("hash_hset", 10),
+            wt("list_lpush", 8),
+            wt("acl_multi_set_s", 10),
+            wt("acl_eval_set_s", 10),
+            wt("acl_fcall_set_s", 10),
+            wt("acl_pub_ch", 8),
+        ]);
+
+        // pool_key_scoped: allowed ops on s:* and ch:* + disallowed ops on h:*/l:*/other:*/scripting.
+        acl_key_weights.extend([
+            wt("str_set", 24),
+            wt("str_get", 18),
+            wt("str_del", 8),
+            wt("acl_multi_set_s", 10),
+            wt("acl_pub_ch", 10),
+            wt("hash_hset", 12),
+            wt("hash_hget", 10),
+            wt("list_lpush", 10),
+            wt("list_lrange", 8),
+            wt("acl_multi_hset_h", 10),
+            wt("acl_eval_hset_h", 10),
+            wt("acl_fcall_set_h", 10),
+            wt("acl_pub_denied", 10),
+        ]);
+    }
+
     // Append any profile-declared extra command templates.
     let mut existing_ids: BTreeSet<String> = templates.iter().map(|t| t.id.clone()).collect();
     for extra in &opts.profile.extra_command_templates {
@@ -7152,95 +7511,231 @@ fn build_workload_spec(
     };
     let pool_dbs = if is_cluster { vec![0] } else { vec![0, 1] };
 
-    let mut worker_pools = vec![
-        WorkerPoolSpec {
-            pool_id: WRITER_POOL_ID.to_owned(),
-            count: if is_smoke {
-                2
-            } else {
-                rng_range_u64(rng, 2, 3) as u32
+    let mut worker_pools = if topo.acl_durability {
+        let admin_auth = if rng_pct(rng, 50) {
+            Some(WorkerAuthSpec {
+                username: "rw_user".to_owned(),
+                password: "rwpass".to_owned(),
+            })
+        } else {
+            None
+        };
+        let admin_proto = if rng_pct(rng, 50) {
+            RespProtocolVersion::Resp3
+        } else {
+            RespProtocolVersion::Resp2
+        };
+        let ro_proto = if rng_pct(rng, 50) {
+            RespProtocolVersion::Resp3
+        } else {
+            RespProtocolVersion::Resp2
+        };
+        let key_proto = if rng_pct(rng, 50) {
+            RespProtocolVersion::Resp3
+        } else {
+            RespProtocolVersion::Resp2
+        };
+        vec![
+            WorkerPoolSpec {
+                pool_id: "pool_admin_rw".to_owned(),
+                count: 1,
+                target: primary_target.clone(),
+                protocol: admin_proto,
+                tracking: ClientTrackingMode::Off,
+                dbs: pool_dbs.clone(),
+                db_switch_prob_pct: if is_cluster { 0 } else { 15 },
+                pacing_us: RangeU64 {
+                    min: 18_000,
+                    max: 45_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: admin_auth,
+                weights: acl_admin_weights,
             },
-            target: primary_target.clone(),
-            protocol: RespProtocolVersion::Resp2,
-            tracking: ClientTrackingMode::Off,
-            dbs: pool_dbs.clone(),
-            db_switch_prob_pct: if is_cluster {
-                0
-            } else {
-                rng_range_u64(rng, 15, 30) as u8
+            WorkerPoolSpec {
+                pool_id: "pool_rw_r3".to_owned(),
+                count: 1,
+                target: primary_target.clone(),
+                protocol: RespProtocolVersion::Resp3,
+                tracking: resp3_tracking,
+                dbs: pool_dbs.clone(),
+                db_switch_prob_pct: if is_cluster { 0 } else { 15 },
+                pacing_us: RangeU64 {
+                    min: 20_000,
+                    max: 50_000,
+                },
+                pipeline: writer_pipeline,
+                abrupt_disconnect: writer_disconnect,
+                op_timeout_ms: None,
+                auth: Some(WorkerAuthSpec {
+                    username: "rw_user".to_owned(),
+                    password: "rwpass".to_owned(),
+                }),
+                weights: writer_weights,
             },
-            pacing_us: RangeU64 {
-                min: 15_000,
-                max: 45_000,
+            WorkerPoolSpec {
+                pool_id: "pool_ro".to_owned(),
+                count: rng_range_u64(rng, 1, 2) as u32,
+                target: primary_target.clone(),
+                protocol: ro_proto,
+                tracking: ClientTrackingMode::Off,
+                dbs: pool_dbs.clone(),
+                db_switch_prob_pct: if is_cluster { 0 } else { 15 },
+                pacing_us: RangeU64 {
+                    min: 18_000,
+                    max: 45_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 20,
+                    min_depth: 2,
+                    max_depth: 3,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: if churn_active { 2 } else { 0 },
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 1500 },
+                },
+                op_timeout_ms: None,
+                auth: Some(WorkerAuthSpec {
+                    username: "ro_user".to_owned(),
+                    password: "ropass".to_owned(),
+                }),
+                weights: acl_ro_weights,
             },
-            pipeline: writer_pipeline,
-            abrupt_disconnect: writer_disconnect,
-            op_timeout_ms: None,
-            weights: writer_weights.clone(),
-        },
-        WorkerPoolSpec {
-            pool_id: "pool_mixed_r3".to_owned(),
-            count: if is_smoke {
-                1
-            } else {
-                rng_range_u64(rng, 1, 2) as u32
+            WorkerPoolSpec {
+                pool_id: "pool_key_scoped".to_owned(),
+                count: rng_range_u64(rng, 1, 2) as u32,
+                target: primary_target.clone(),
+                protocol: key_proto,
+                tracking: ClientTrackingMode::Off,
+                dbs: pool_dbs.clone(),
+                db_switch_prob_pct: if is_cluster { 0 } else { 15 },
+                pacing_us: RangeU64 {
+                    min: 18_000,
+                    max: 45_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 20,
+                    min_depth: 2,
+                    max_depth: 3,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: if churn_active { 2 } else { 0 },
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 1500 },
+                },
+                op_timeout_ms: None,
+                auth: Some(WorkerAuthSpec {
+                    username: "key_user".to_owned(),
+                    password: "keypass".to_owned(),
+                }),
+                weights: acl_key_weights,
             },
-            target: primary_target.clone(),
-            protocol: RespProtocolVersion::Resp3,
-            tracking: resp3_tracking,
-            dbs: pool_dbs.clone(),
-            db_switch_prob_pct: if is_cluster {
-                0
-            } else {
-                rng_range_u64(rng, 10, 25) as u8
+        ]
+    } else {
+        vec![
+            WorkerPoolSpec {
+                pool_id: WRITER_POOL_ID.to_owned(),
+                count: if is_smoke {
+                    2
+                } else {
+                    rng_range_u64(rng, 2, 3) as u32
+                },
+                target: primary_target.clone(),
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                dbs: pool_dbs.clone(),
+                db_switch_prob_pct: if is_cluster {
+                    0
+                } else {
+                    rng_range_u64(rng, 15, 30) as u8
+                },
+                pacing_us: RangeU64 {
+                    min: 15_000,
+                    max: 45_000,
+                },
+                pipeline: writer_pipeline,
+                abrupt_disconnect: writer_disconnect,
+                op_timeout_ms: None,
+                auth: None,
+                weights: writer_weights.clone(),
             },
-            pacing_us: RangeU64 {
-                min: 20_000,
-                max: 55_000,
+            WorkerPoolSpec {
+                pool_id: "pool_mixed_r3".to_owned(),
+                count: if is_smoke {
+                    1
+                } else {
+                    rng_range_u64(rng, 1, 2) as u32
+                },
+                target: primary_target.clone(),
+                protocol: RespProtocolVersion::Resp3,
+                tracking: resp3_tracking,
+                dbs: pool_dbs.clone(),
+                db_switch_prob_pct: if is_cluster {
+                    0
+                } else {
+                    rng_range_u64(rng, 10, 25) as u8
+                },
+                pacing_us: RangeU64 {
+                    min: 20_000,
+                    max: 55_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: rng_range_u64(rng, 15, 35) as u8,
+                    min_depth: 2,
+                    max_depth: 4,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: if churn_active { 2 } else { 0 },
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 1500 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                weights: writer_weights,
             },
-            pipeline: PipelineSpec {
-                prob_pct: rng_range_u64(rng, 15, 35) as u8,
-                min_depth: 2,
-                max_depth: 4,
+            WorkerPoolSpec {
+                pool_id: "pool_readers".to_owned(),
+                count: 1,
+                target: primary_target.clone(),
+                protocol: reader_proto,
+                tracking: reader_tracking,
+                dbs: pool_dbs.clone(),
+                db_switch_prob_pct: if is_cluster {
+                    0
+                } else {
+                    rng_range_u64(rng, 15, 25) as u8
+                },
+                pacing_us: RangeU64 {
+                    min: 18_000,
+                    max: 42_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 25,
+                    min_depth: 2,
+                    max_depth: 4,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: None,
+                weights: reader_weights.clone(),
             },
-            abrupt_disconnect: AbruptDisconnectSpec {
-                prob_pct: if churn_active { 2 } else { 0 },
-                mechanism: DisconnectMechanism::CloseFin,
-                delay_after_send_us: RangeU64 { min: 0, max: 1500 },
-            },
-            op_timeout_ms: None,
-            weights: writer_weights,
-        },
-        WorkerPoolSpec {
-            pool_id: "pool_readers".to_owned(),
-            count: 1,
-            target: primary_target.clone(),
-            protocol: reader_proto,
-            tracking: reader_tracking,
-            dbs: pool_dbs.clone(),
-            db_switch_prob_pct: if is_cluster {
-                0
-            } else {
-                rng_range_u64(rng, 15, 25) as u8
-            },
-            pacing_us: RangeU64 {
-                min: 18_000,
-                max: 42_000,
-            },
-            pipeline: PipelineSpec {
-                prob_pct: 25,
-                min_depth: 2,
-                max_depth: 4,
-            },
-            abrupt_disconnect: AbruptDisconnectSpec {
-                prob_pct: 0,
-                mechanism: DisconnectMechanism::CloseFin,
-                delay_after_send_us: RangeU64 { min: 0, max: 0 },
-            },
-            op_timeout_ms: None,
-            weights: reader_weights.clone(),
-        },
-    ];
+        ]
+    };
     if topo.blocking_and_pause {
         let blocker_proto = if rng_pct(rng, 50) {
             RespProtocolVersion::Resp3
@@ -7273,10 +7768,19 @@ fn build_workload_spec(
                 },
             },
             op_timeout_ms: Some(4000),
+            auth: None,
             weights: blocker_weights,
         });
     }
     if is_repl {
+        let repl_reader_auth = if topo.acl_durability && rng_pct(rng, 50) {
+            Some(WorkerAuthSpec {
+                username: "ro_user".to_owned(),
+                password: "ropass".to_owned(),
+            })
+        } else {
+            None
+        };
         worker_pools.push(WorkerPoolSpec {
             pool_id: "pool_replica_readers".to_owned(),
             count: (topo.node_count - 1).min(2),
@@ -7302,6 +7806,7 @@ fn build_workload_spec(
                 delay_after_send_us: RangeU64 { min: 0, max: 0 },
             },
             op_timeout_ms: None,
+            auth: repl_reader_auth,
             weights: reader_weights,
         });
     }
@@ -7335,7 +7840,7 @@ fn build_workload_spec(
         sections: info_sections,
     }];
 
-    if rng_pct(rng, 65) {
+    if rng_pct(rng, 65) || topo.acl_durability {
         observer_pools.push(ObserverPoolSpec::Monitor {
             observer_id: "obs_monitor".to_owned(),
             target: EndpointSelector::Node {
@@ -7608,6 +8113,89 @@ fn build_workload_spec(
                     direct_replicas.to_string(),
                     "2000".to_owned(),
                 ],
+                reapply_on_run_id_change: false,
+            });
+        }
+    }
+    if topo.acl_durability {
+        if !topo.scripting_functions {
+            // Load `dstlib` once on primary before `SAVE` so `FCALL dst_get_set` executes cleanly
+            // for `rw_user` and hits `-NOPERM` for `ro_user`/`key_user` across crashes and replicas.
+            init_commands.push(InitCmdSpec {
+                target: EndpointSelector::Node {
+                    node_id: NODE_ID.to_owned(),
+                },
+                argv: vec![
+                    "FUNCTION".to_owned(),
+                    "LOAD".to_owned(),
+                    "REPLACE".to_owned(),
+                    DSTLIB_CODE.to_owned(),
+                ],
+                reapply_on_run_id_change: false,
+            });
+            if is_repl {
+                let direct_replicas = if topo.chained_replication {
+                    1
+                } else {
+                    topo.node_count - 1
+                };
+                init_commands.push(InitCmdSpec {
+                    target: EndpointSelector::Node {
+                        node_id: NODE_ID.to_owned(),
+                    },
+                    argv: vec![
+                        "WAIT".to_owned(),
+                        direct_replicas.to_string(),
+                        "2000".to_owned(),
+                    ],
+                    reapply_on_run_id_change: false,
+                });
+            }
+        }
+        // Bootstrap initial ACL users and persist via `ACL SAVE` with
+        // `reapply_on_run_id_change: false` so post-crash reboot MUST recover users from `users.acl`.
+        for argv in [
+            vec![
+                "ACL", "SETUSER", "rw_user", "on", ">rwpass", "~*", "&*", "+@all",
+            ],
+            vec![
+                "ACL",
+                "SETUSER",
+                "ro_user",
+                "on",
+                ">ropass",
+                "~*",
+                "&*",
+                "+@read",
+                "-@write",
+                "+@transaction",
+                "+ping",
+                "+select",
+                "+hello",
+            ],
+            vec![
+                "ACL",
+                "SETUSER",
+                "key_user",
+                "on",
+                ">keypass",
+                "~s:*",
+                "&ch:*",
+                "+@read",
+                "+@write",
+                "+@transaction",
+                "+publish",
+                "-@dangerous",
+                "-@admin",
+                "+ping",
+                "+select",
+                "+hello",
+            ],
+            vec!["ACL", "SAVE"],
+        ] {
+            init_commands.push(InitCmdSpec {
+                target: all_or_n1.clone(),
+                argv: argv.into_iter().map(str::to_owned).collect(),
                 reapply_on_run_id_change: false,
             });
         }
@@ -7891,6 +8479,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         blocking_and_pause: topo.blocking_and_pause,
         extended_types: topo.extended_types,
         side_effects_completeness: topo.side_effects_completeness,
+        acl_durability: topo.acl_durability,
     };
 
     Ok(GeneratedRun {

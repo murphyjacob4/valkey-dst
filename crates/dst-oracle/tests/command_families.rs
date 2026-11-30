@@ -3371,6 +3371,7 @@ fn diff_observed_vs_expected_covers_all_types_expiry_and_streams() {
         dbs: BTreeMap::from([(0, db0)]),
         functions: BTreeMap::new(),
         nodes_conf: None,
+        acl_users: None,
         issues: vec![],
     };
 
@@ -6893,6 +6894,7 @@ fn m5_live_hll_sparse_dense_and_snapshot_diff_crosscheck() {
         dbs: BTreeMap::new(),
         functions: BTreeMap::new(),
         nodes_conf: None,
+        acl_users: None,
         issues: Vec::new(),
     };
     obs_clean.dbs.entry(0).or_default().insert(
@@ -6921,6 +6923,7 @@ fn m5_live_hll_sparse_dense_and_snapshot_diff_crosscheck() {
         dbs: BTreeMap::new(),
         functions: BTreeMap::new(),
         nodes_conf: None,
+        acl_users: None,
         issues: Vec::new(),
     };
     obs_bad.dbs.entry(0).or_default().insert(

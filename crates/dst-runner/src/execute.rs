@@ -8,7 +8,10 @@
 
 use crate::determinism::{hash_run_tree, RunTreeDigest};
 use crate::paths::{RunnerPaths, ValidatedShadowBins};
-use crate::shadow_yaml::{render_shadow_yaml, render_valkey_conf_for_topology, ShadowRunSpec};
+use crate::shadow_yaml::{
+    configured_aclfile, render_shadow_yaml, render_valkey_conf_for_topology, ShadowRunSpec,
+    DEFAULT_INITIAL_ACLFILE_CONTENT,
+};
 use crate::sometimes::{evaluate_run_observations, RunSometimesInput, StoredOracleReport};
 use dst_minimise::{CandidateEvaluator, EvalOutcome};
 use dst_oracle::{check_run_dir, CheckReport, OracleConfig, PluginRegistry};
@@ -420,6 +423,19 @@ fn stage_run_dir(
                 .map_err(|e| format!("failed to create `{}`: {e}", dir.display()))?;
         }
         let data_dir = work_root.join("data").join(&node.node_id);
+        if let Some(acl_rel) = configured_aclfile(node) {
+            let acl_path = if Path::new(acl_rel).is_absolute() {
+                PathBuf::from(acl_rel)
+            } else {
+                data_dir.join(acl_rel)
+            };
+            if let Some(parent) = acl_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create `{}`: {e}", parent.display()))?;
+            }
+            fs::write(&acl_path, DEFAULT_INITIAL_ACLFILE_CONTENT)
+                .map_err(|e| format!("failed to seed `{}`: {e}", acl_path.display()))?;
+        }
         let conf_text =
             render_valkey_conf_for_topology(node, &req.schedule.topology.nodes, &data_dir);
         let conf_path = work_root

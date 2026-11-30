@@ -1525,7 +1525,7 @@ impl Engine {
     }
 
     fn build_workers(wl: &WorkloadSpec, nodes: &[NodeRuntime]) -> Result<Vec<WorkerState>, String> {
-        let make_hs = |protocol, tracking, role_hint| HandshakeConfig {
+        let make_hs = |protocol, tracking, role_hint, auth| HandshakeConfig {
             protocol,
             tracking,
             tracking_prefixes: Vec::new(),
@@ -1533,6 +1533,7 @@ impl Engine {
             tracking_optin: false,
             send_readonly_on_replica: wl.redirect_policy.send_readonly_on_replica
                 && role_hint == NodeRoleHint::Replica,
+            auth,
         };
         if let Some(scripts) = &wl.explicit_worker_ops {
             return scripts
@@ -1548,7 +1549,7 @@ impl Engine {
                         .map(|(i, n)| {
                             ConnQueue::new(
                                 n.addr,
-                                make_hs(s.protocol, s.tracking, n.spec.role_hint),
+                                make_hs(s.protocol, s.tracking, n.spec.role_hint, None),
                                 i == target_node_idx,
                             )
                         })
@@ -1586,7 +1587,12 @@ impl Engine {
                         };
                         ConnQueue::new(
                             n.addr,
-                            make_hs(pool.protocol, pool.tracking, n.spec.role_hint),
+                            make_hs(
+                                pool.protocol,
+                                pool.tracking,
+                                n.spec.role_hint,
+                                pool.auth.clone(),
+                            ),
                             touched,
                         )
                     })
@@ -1652,6 +1658,7 @@ impl Engine {
                             tracking_noloop: false,
                             tracking_optin: false,
                             send_readonly_on_replica: false,
+                            auth: None,
                         },
                         ObserverKind::PubSub {
                             patterns: patterns.clone(),
@@ -1676,6 +1683,7 @@ impl Engine {
                             tracking_noloop: *noloop,
                             tracking_optin: *optin,
                             send_readonly_on_replica: ro,
+                            auth: None,
                         },
                         ObserverKind::TrackingProbe {
                             mode: *mode,
@@ -1704,6 +1712,7 @@ impl Engine {
                                 tracking_noloop: false,
                                 tracking_optin: false,
                                 send_readonly_on_replica: ro,
+                                auth: None,
                             },
                             ObserverKind::ScanPttlReader {
                                 worker_id: wid,
@@ -2914,9 +2923,13 @@ impl Engine {
     }
 
     fn ensure_connections(&mut self, now_us: u64) {
+        let bootstrap_done = matches!(self.bootstrap.phase, BootstrapPhase::Done);
         for w in &mut self.workers {
             for nc in &mut w.node_conns {
-                if nc.touched && nc.conn.can_reconnect(now_us) {
+                if nc.touched
+                    && (nc.conn.handshake.auth.is_none() || bootstrap_done)
+                    && nc.conn.can_reconnect(now_us)
+                {
                     let cid = next_prefixed_id(&mut self.next_conn_ids[0], "c");
                     let _ = nc.conn.start_connect(cid, now_us);
                 }

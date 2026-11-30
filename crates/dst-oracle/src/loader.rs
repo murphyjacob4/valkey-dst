@@ -1025,6 +1025,7 @@ mod tests {
                 },
                 protocol: RespProtocolVersion::Resp2,
                 tracking: ClientTrackingMode::Off,
+                auth: None,
                 dbs: vec![0],
                 db_switch_prob_pct: 0,
                 pacing_us: RangeU64 { min: 100, max: 200 },

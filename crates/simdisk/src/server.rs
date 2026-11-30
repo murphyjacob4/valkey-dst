@@ -11,7 +11,8 @@ use crate::model::{derive_rng, glob_match, SimDiskModel};
 use crate::snapshot::{crash_snapshot_dir, final_snapshot_dir, materialize_durable_tree};
 use crate::wire::{
     decode_rename_payload, encode_readdir_payload, ClientRole, SimdiskReqHdr, SimdiskRespHdr,
-    WireOpcode, SIMDISK_IO_AT_OFFSET, SIMDISK_MAX_CHUNK_BYTES, SIMDISK_REQ_HDR_LEN,
+    WireOpcode, SIMDISK_IO_AT_OFFSET, SIMDISK_MAX_CHUNK_BYTES, SIMDISK_O_CREAT,
+    SIMDISK_O_DIRECTORY, SIMDISK_O_RDONLY, SIMDISK_O_TRUNC, SIMDISK_O_WRONLY, SIMDISK_REQ_HDR_LEN,
 };
 use dst_schema::{
     CrashPolicy, DiskOpKind, ErrorDirtyBehavior, InjectedErrno, ReleaseOrder, SimDiskCtrlCmd,
@@ -25,7 +26,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Configuration for [`SimDiskServer`].
@@ -37,6 +38,9 @@ pub struct SimDiskServerConfig {
     pub snapshots_dir: PathBuf,
     pub seed: u64,
     pub ready_file: Option<PathBuf>,
+    /// Optional host directory containing `<node_id>/<rel_path>` files pre-populated
+    /// as initial durable state (with matching `t_us = 0` journal events) at startup.
+    pub seed_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,7 +276,7 @@ impl SimDiskServer {
             fs::rename(&tmp_path, &ready_path)?;
         }
 
-        Ok(Self {
+        let mut server = Self {
             data_listener,
             ctrl_listener,
             data_local_addr,
@@ -291,7 +295,217 @@ impl SimDiskServer {
             fault_rules: BTreeMap::new(),
             held_ops: Vec::new(),
             delayed_ops: Vec::new(),
-        })
+        };
+        if let Some(seed_dir) = config.seed_dir {
+            server.load_seed_dir(&seed_dir)?;
+        }
+        Ok(server)
+    }
+
+    fn load_seed_dir(&mut self, seed_dir: &Path) -> io::Result<()> {
+        const SEED_PID: u32 = 0;
+        const SEED_FD: i32 = 1;
+
+        if !seed_dir.is_dir() {
+            return Ok(());
+        }
+
+        let mut node_dirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(seed_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                node_dirs.push((name.to_owned(), path));
+            }
+        }
+        node_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (node_id, node_root) in node_dirs {
+            let mut rel_dirs: Vec<String> = Vec::new();
+            let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
+            collect_seed_entries(&node_root, "", &mut rel_dirs, &mut rel_files)?;
+            if rel_dirs.is_empty() && rel_files.is_empty() {
+                continue;
+            }
+
+            // 1. Create any nested directories deterministically (parents precede children).
+            for rel_dir in &rel_dirs {
+                let out = self
+                    .model
+                    .node_mut(&node_id)
+                    .mkdir(rel_dir, 0o755)
+                    .map_err(|e| {
+                        io::Error::other(format!(
+                            "simdisk seed mkdir `{node_id}/{rel_dir}` failed: errno={e}"
+                        ))
+                    })?;
+                let rec = self.make_event(
+                    &node_id,
+                    0,
+                    0,
+                    SimDiskPhase::Complete,
+                    SimDiskOp::Mkdir,
+                    Some(out.ino),
+                    Some(out.dir_inode),
+                    Some(out.path),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                );
+                self.emit_event(&rec)?;
+            }
+
+            // 2. Open, write, fsync, and close each seeded file.
+            for (rel_path, host_path) in &rel_files {
+                let bytes = fs::read(host_path)?;
+                let open_out = self
+                    .model
+                    .node_mut(&node_id)
+                    .open(
+                        SEED_PID,
+                        SEED_FD,
+                        rel_path,
+                        SIMDISK_O_CREAT | SIMDISK_O_WRONLY | SIMDISK_O_TRUNC,
+                        0o644,
+                    )
+                    .map_err(|e| {
+                        io::Error::other(format!(
+                            "simdisk seed open `{node_id}/{rel_path}` failed: errno={e}"
+                        ))
+                    })?;
+                let open_rec = self.make_event(
+                    &node_id,
+                    0,
+                    0,
+                    SimDiskPhase::Complete,
+                    SimDiskOp::Open,
+                    Some(open_out.ino),
+                    Some(open_out.dir_inode),
+                    Some(open_out.path.clone()),
+                    None,
+                    None,
+                    None,
+                    open_out.staged_size,
+                    open_out.durable_size,
+                    0,
+                );
+                self.emit_event(&open_rec)?;
+
+                if !bytes.is_empty() {
+                    let w_out = self
+                        .model
+                        .node_mut(&node_id)
+                        .write(SEED_PID, SEED_FD, &bytes, 0, false, None)
+                        .map_err(|e| {
+                            io::Error::other(format!(
+                                "simdisk seed write `{node_id}/{rel_path}` failed: errno={e}"
+                            ))
+                        })?;
+                    let w_rec = self.make_event(
+                        &node_id,
+                        0,
+                        0,
+                        SimDiskPhase::Complete,
+                        SimDiskOp::Write,
+                        Some(w_out.ino),
+                        Some(open_out.dir_inode),
+                        Some(open_out.path.clone()),
+                        None,
+                        Some(w_out.offset),
+                        Some(w_out.written as u64),
+                        Some(w_out.staged_size),
+                        Some(w_out.durable_size),
+                        0,
+                    );
+                    self.emit_event(&w_rec)?;
+                }
+
+                let f_out = self
+                    .model
+                    .node_mut(&node_id)
+                    .sync_fd(SEED_PID, SEED_FD)
+                    .map_err(|e| {
+                        io::Error::other(format!(
+                            "simdisk seed fsync `{node_id}/{rel_path}` failed: errno={e}"
+                        ))
+                    })?;
+                let f_rec = self.make_event(
+                    &node_id,
+                    0,
+                    0,
+                    SimDiskPhase::Complete,
+                    SimDiskOp::Fsync,
+                    Some(f_out.ino),
+                    Some(open_out.dir_inode),
+                    Some(open_out.path),
+                    None,
+                    None,
+                    None,
+                    f_out.staged_size,
+                    f_out.durable_size,
+                    0,
+                );
+                self.emit_event(&f_rec)?;
+
+                let _ = self.model.node_mut(&node_id).close(SEED_PID, SEED_FD);
+            }
+
+            // 3. Fsync root and all created subdirectories so every seeded entry is durable.
+            let mut dirs_to_sync = vec![String::new()];
+            dirs_to_sync.extend(rel_dirs);
+            for dir_rel in dirs_to_sync {
+                let d_open = self
+                    .model
+                    .node_mut(&node_id)
+                    .open(
+                        SEED_PID,
+                        SEED_FD,
+                        &dir_rel,
+                        SIMDISK_O_RDONLY | SIMDISK_O_DIRECTORY,
+                        0,
+                    )
+                    .map_err(|e| {
+                        io::Error::other(format!(
+                            "simdisk seed open dir `{node_id}/{dir_rel}` failed: errno={e}"
+                        ))
+                    })?;
+                let d_sync = self
+                    .model
+                    .node_mut(&node_id)
+                    .sync_fd(SEED_PID, SEED_FD)
+                    .map_err(|e| {
+                        io::Error::other(format!(
+                            "simdisk seed fsync_dir `{node_id}/{dir_rel}` failed: errno={e}"
+                        ))
+                    })?;
+                let _ = self.model.node_mut(&node_id).close(SEED_PID, SEED_FD);
+                let d_rec = self.make_event(
+                    &node_id,
+                    0,
+                    0,
+                    SimDiskPhase::Complete,
+                    SimDiskOp::FsyncDir,
+                    Some(d_sync.ino),
+                    d_sync.dir_inode,
+                    Some(d_open.path),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                );
+                self.emit_event(&d_rec)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn data_local_addr(&self) -> SocketAddr {
@@ -2489,6 +2703,39 @@ impl OpPreview {
             write_len: None,
         }
     }
+}
+
+fn collect_seed_entries(
+    host_dir: &Path,
+    rel_prefix: &str,
+    rel_dirs: &mut Vec<String>,
+    rel_files: &mut Vec<(String, PathBuf)>,
+) -> io::Result<()> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(host_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            entries.push((name.to_owned(), path));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in entries {
+        let meta = fs::symlink_metadata(&path)?;
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if meta.file_type().is_dir() {
+            rel_dirs.push(rel.clone());
+            collect_seed_entries(&path, &rel, rel_dirs, rel_files)?;
+        } else if meta.file_type().is_file() {
+            rel_files.push((rel, path));
+        }
+    }
+    Ok(())
 }
 
 fn injected_errno_code(e: InjectedErrno) -> i32 {

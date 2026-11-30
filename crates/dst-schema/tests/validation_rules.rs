@@ -116,6 +116,7 @@ fn base_workload() -> WorkloadSpec {
                 delay_after_send_us: RangeU64 { min: 0, max: 0 },
             },
             op_timeout_ms: None,
+            auth: None,
             weights: vec![TemplateWeight {
                 template_id: "set_k".into(),
                 weight: 10,
@@ -1156,6 +1157,45 @@ fn dump_restore_template_mode_validation_and_serde() {
     w.command_templates[idx].sub_commands[1][3] = ArgExpr::Lit { val: "raw".into() };
     assert_workload_err(&w, ValidationErrorKind::InvalidTemplateConfig);
     w.command_templates[idx] = valid_tpl;
+}
+
+#[test]
+fn worker_pool_auth_validation_and_backward_compat_serde() {
+    let mut w = base_workload();
+    let s = base_schedule();
+
+    // Omitting `auth` in JSON deserializes cleanly as `None` and omits the field on serialize.
+    let raw = serde_json::to_string(&w).unwrap();
+    assert!(!raw.contains("\"auth\""));
+    let parsed: WorkloadSpec = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed.worker_pools[0].auth, None);
+    validate_pair(&parsed, &s).unwrap();
+
+    // Valid auth spec roundtrips and validates.
+    w.worker_pools[0].auth = Some(WorkerAuthSpec {
+        username: "ro_user".into(),
+        password: "ropass".into(),
+    });
+    validate_pair(&w, &s).unwrap();
+    let raw_auth = serde_json::to_string(&w).unwrap();
+    assert!(raw_auth.contains("\"ro_user\""));
+    let parsed_auth: WorkloadSpec = serde_json::from_str(&raw_auth).unwrap();
+    assert_eq!(parsed_auth, w);
+
+    // Empty or whitespace username fails validation.
+    w.worker_pools[0].auth = Some(WorkerAuthSpec {
+        username: "   ".into(),
+        password: "pw".into(),
+    });
+    let err = validate_workload(&w).unwrap_err();
+    assert_eq!(err.kind, ValidationErrorKind::EmptyField);
+
+    w.worker_pools[0].auth = Some(WorkerAuthSpec {
+        username: "bad user".into(),
+        password: "pw".into(),
+    });
+    let err = validate_workload(&w).unwrap_err();
+    assert_eq!(err.kind, ValidationErrorKind::EmptyField);
 }
 
 proptest! {

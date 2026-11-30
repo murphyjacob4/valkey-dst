@@ -655,6 +655,17 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                 format!("worker_pool `{}` op_timeout_ms must be > 0", pool.pool_id),
             );
         }
+        if let Some(ref auth) = pool.auth {
+            if auth.username.trim().is_empty() || auth.username.chars().any(char::is_whitespace) {
+                return err(
+                    ValidationErrorKind::EmptyField,
+                    format!(
+                        "worker_pool `{}` auth.username must be non-empty and contain no whitespace",
+                        pool.pool_id
+                    ),
+                );
+            }
+        }
         if pool.weights.is_empty() {
             return err(
                 ValidationErrorKind::InvalidWorkerPoolConfig,

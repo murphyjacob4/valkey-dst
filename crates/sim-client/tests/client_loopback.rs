@@ -17,8 +17,8 @@ use dst_schema::{
     RedirectPolicy, ReleaseOrder, RespProtocolVersion, RespValue, ServerNodeSpec, SideEffectKind,
     SideEffectRecord, SimDiskEndpointSpec, SimDiskEventRecord, SimDiskOp, SimDiskPhase,
     TemplateMode, TemplateWeight, TopologyMode, TopologySpec, TrackingInvalidationMode,
-    ValueGenSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, ENV_BOOT_ID,
-    ENV_NODE_ID, ENV_TRACE_FILE, SCHEMA_VERSION_V1,
+    ValueGenSpec, WorkerAuthSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming,
+    ENV_BOOT_ID, ENV_NODE_ID, ENV_TRACE_FILE, SCHEMA_VERSION_V1,
 };
 use serde::de::DeserializeOwned;
 use sim_client::crc16::key_hash_slot;
@@ -1171,6 +1171,7 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
         snapshots_dir,
         seed: 777,
         ready_file: None,
+        seed_dir: None,
     })
     .expect("bind real SimDiskServer");
     let data_addr = simdisk.data_local_addr();
@@ -1281,6 +1282,7 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
             delay_after_send_us: RangeU64 { min: 0, max: 0 },
         },
         op_timeout_ms: None,
+        auth: None,
         weights: vec![TemplateWeight {
             template_id: "set".into(),
             weight: 1,
@@ -1922,6 +1924,7 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                     delay_after_send_us: RangeU64 { min: 0, max: 0 },
                 },
                 op_timeout_ms: None,
+                auth: None,
                 weights: vec![
                     TemplateWeight {
                         template_id: "set".into(),
@@ -1958,6 +1961,7 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                     delay_after_send_us: RangeU64 { min: 0, max: 0 },
                 },
                 op_timeout_ms: None,
+                auth: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 100,
@@ -2393,6 +2397,7 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
                     delay_after_send_us: RangeU64 { min: 0, max: 0 },
                 },
                 op_timeout_ms: Some(60),
+                auth: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 10,
@@ -2423,6 +2428,7 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
                     delay_after_send_us: RangeU64 { min: 0, max: 0 },
                 },
                 op_timeout_ms: Some(1500),
+                auth: None,
                 weights: vec![TemplateWeight {
                     template_id: "get".into(),
                     weight: 10,
@@ -3100,6 +3106,7 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
                 },
             },
             op_timeout_ms: Some(4000),
+            auth: None,
             weights: vec![TemplateWeight {
                 template_id: "blpop_disc".into(),
                 weight: 10,
@@ -3375,6 +3382,7 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
                 delay_after_send_us: RangeU64 { min: 100, max: 200 },
             },
             op_timeout_ms: Some(1500),
+            auth: None,
             weights: vec![TemplateWeight {
                 template_id: tpl_id,
                 weight: 10,
@@ -4042,4 +4050,782 @@ fn live_valkey_tracking_arm_invalidation_and_pubsub_ack_delivery() {
         && matches!(&r.kind, SideEffectKind::ObserverDisconnect { .. })));
     assert!(ses.iter().any(|r| r.observer_id == "obs_ps_r3"
         && matches!(&r.kind, SideEffectKind::ObserverDisconnect { .. })));
+}
+
+#[test]
+fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
+    let Some(valkey_bin) = locate_live_valkey_server() else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let out_dir = tmp.path().join("out");
+    let ctl_dir = tmp.path().join("ctl");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(&ctl_dir).unwrap();
+
+    // Seed initial users.acl inside data_dir so Valkey boots cleanly with relative `--aclfile users.acl`.
+    let acl_path = data_dir.join("users.acl");
+    fs::write(&acl_path, "user default on nopass ~* &* +@all\n").unwrap();
+
+    let trace_path = tmp.path().join("node_trace.jsonl");
+    let port = pick_ephemeral_port();
+
+    let child = Command::new(&valkey_bin)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--dir",
+            data_dir.to_str().unwrap(),
+            "--aclfile",
+            "users.acl",
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--hz",
+            "100",
+            "--loglevel",
+            "warning",
+        ])
+        .env(ENV_NODE_ID, "n1")
+        .env(ENV_BOOT_ID, "1")
+        .env(ENV_TRACE_FILE, &trace_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live valkey-server with --aclfile");
+    let _guard = ChildGuard(Some(child));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let pong = try_send_raw_resp(&mut s, &["PING"]);
+            if matches!(pong, Some(RespValue::Status { ref val }) if val.as_bytes() == b"PONG") {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live valkey-server with --aclfile failed to start"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let fn_code = "#!lua name=m7lib\nserver.register_function('m7_set', function(keys, args) return server.call('SET', keys[1], args[1]) end)";
+    let init_cmd = |argv: &[&str]| InitCmdSpec {
+        target: EndpointSelector::Node {
+            node_id: "n1".into(),
+        },
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+        reapply_on_run_id_change: false,
+    };
+
+    let mut value_generators = BTreeMap::new();
+    value_generators.insert(
+        "v_str".into(),
+        ValueGenSpec::TaggedAscii {
+            min_bytes: 12,
+            max_bytes: 20,
+        },
+    );
+
+    let key_s = |bind: Option<&str>| ArgExpr::Key {
+        keyspace: "ks_str".into(),
+        bind: bind.map(str::to_owned),
+        same_slot_as: None,
+        distinct_from: None,
+    };
+    let key_h = |bind: Option<&str>| ArgExpr::Key {
+        keyspace: "ks_hash".into(),
+        bind: bind.map(str::to_owned),
+        same_slot_as: None,
+        distinct_from: None,
+    };
+    let lit = |s: &str| ArgExpr::Lit { val: s.into() };
+
+    let wl = WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 707,
+        suite: "m7_acl_loopback".into(),
+        timing: WorkloadTiming {
+            start_ms: 150,
+            fault_start_ms: 300,
+            fault_stop_ms: 1500,
+            stop_time_ms: 1850,
+            drain_lead_ms: 250,
+            op_timeout_ms: 1500,
+            no_quiesce: false,
+        },
+        nodes: vec![ClientNodeEndpoint {
+            node_id: "n1".into(),
+            ip: "127.0.0.1".into(),
+            port,
+            role_hint: NodeRoleHint::Primary,
+        }],
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 2000,
+            wait_repl_connected: false,
+            wait_cluster_ok: false,
+            init_commands: vec![
+                init_cmd(&["FUNCTION", "LOAD", "REPLACE", fn_code]),
+                init_cmd(&[
+                    "ACL", "SETUSER", "rw_user", "on", ">rwpass", "~*", "&*", "+@all",
+                ]),
+                init_cmd(&[
+                    "ACL",
+                    "SETUSER",
+                    "ro_user",
+                    "on",
+                    ">ropass",
+                    "~*",
+                    "&*",
+                    "+@read",
+                    "-@write",
+                    "+@transaction",
+                    "+ping",
+                    "+select",
+                    "+hello",
+                ]),
+                init_cmd(&[
+                    "ACL",
+                    "SETUSER",
+                    "key_user",
+                    "on",
+                    ">keypass",
+                    "~s:*",
+                    "&ch:*",
+                    "+@read",
+                    "+@write",
+                    "+@transaction",
+                    "+publish",
+                    "-@dangerous",
+                    "-@admin",
+                    "+ping",
+                    "+select",
+                    "+hello",
+                ]),
+                init_cmd(&["ACL", "SAVE"]),
+            ],
+        },
+        preload: PreloadSpec {
+            enabled: true,
+            target_node: "n1".into(),
+            db: 0,
+            key_prefix: "s:".into(),
+            key_count: 2,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 16,
+            stop_on_oom: false,
+            trigger_bgrewriteaof_min_bytes: None,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces: vec![
+            KeyspaceSpec {
+                id: "ks_str".into(),
+                prefix: "s:".into(),
+                count: 3,
+                data_type: KeyDataType::String,
+                slot_spec: KeySlotSpec::Untagged,
+                hot_key_bias_pct: 0,
+            },
+            KeyspaceSpec {
+                id: "ks_hash".into(),
+                prefix: "h:".into(),
+                count: 2,
+                data_type: KeyDataType::Hash,
+                slot_spec: KeySlotSpec::Untagged,
+                hot_key_bias_pct: 0,
+            },
+        ],
+        value_generators,
+        command_templates: vec![
+            CommandTemplate {
+                id: "set_s".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: true,
+                pipeline_eligible: true,
+                argv: vec![
+                    lit("SET"),
+                    key_s(None),
+                    ArgExpr::Val {
+                        gen: "v_str".into(),
+                    },
+                ],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "get_s".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: true,
+                argv: vec![lit("GET"), key_s(None)],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "hset_h".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: true,
+                pipeline_eligible: true,
+                argv: vec![
+                    lit("HSET"),
+                    key_h(None),
+                    lit("f0"),
+                    ArgExpr::Val {
+                        gen: "v_str".into(),
+                    },
+                ],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "multi_set_s".into(),
+                mode: TemplateMode::MultiExec,
+                mutates_state_hint: true,
+                pipeline_eligible: false,
+                argv: Vec::new(),
+                watch_keys: Vec::new(),
+                sub_commands: vec![vec![
+                    lit("SET"),
+                    key_s(None),
+                    ArgExpr::Val {
+                        gen: "v_str".into(),
+                    },
+                ]],
+            },
+            CommandTemplate {
+                id: "multi_hset_h".into(),
+                mode: TemplateMode::MultiExec,
+                mutates_state_hint: true,
+                pipeline_eligible: false,
+                argv: Vec::new(),
+                watch_keys: Vec::new(),
+                sub_commands: vec![vec![
+                    lit("HSET"),
+                    key_h(None),
+                    lit("f0"),
+                    ArgExpr::Val {
+                        gen: "v_str".into(),
+                    },
+                ]],
+            },
+            CommandTemplate {
+                id: "eval_set_s".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: true,
+                pipeline_eligible: false,
+                argv: vec![
+                    lit("EVAL"),
+                    lit("return server.call('SET', KEYS[1], ARGV[1])"),
+                    lit("1"),
+                    key_s(None),
+                    ArgExpr::Val {
+                        gen: "v_str".into(),
+                    },
+                ],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "eval_hset_h".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: true,
+                pipeline_eligible: false,
+                argv: vec![
+                    lit("EVAL"),
+                    lit("return server.call('HSET', KEYS[1], 'f0', ARGV[1])"),
+                    lit("1"),
+                    key_h(None),
+                    ArgExpr::Val {
+                        gen: "v_str".into(),
+                    },
+                ],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "fcall_set_s".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: true,
+                pipeline_eligible: false,
+                argv: vec![
+                    lit("FCALL"),
+                    lit("m7_set"),
+                    lit("1"),
+                    key_s(None),
+                    ArgExpr::Val {
+                        gen: "v_str".into(),
+                    },
+                ],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "fcall_set_h".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: true,
+                pipeline_eligible: false,
+                argv: vec![
+                    lit("FCALL"),
+                    lit("m7_set"),
+                    lit("1"),
+                    key_h(None),
+                    ArgExpr::Val {
+                        gen: "v_str".into(),
+                    },
+                ],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "pub_allowed".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: true,
+                argv: vec![lit("PUBLISH"), lit("ch:0"), lit("msg")],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "pub_denied".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: true,
+                argv: vec![lit("PUBLISH"), lit("other:0"), lit("msg")],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "acl_set_dyn".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: false,
+                argv: vec![
+                    lit("ACL"),
+                    lit("SETUSER"),
+                    lit("dyn_user"),
+                    lit("on"),
+                    lit(">dynpass"),
+                    lit("~s:*"),
+                    lit("+@read"),
+                ],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "acl_save".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: false,
+                argv: vec![lit("ACL"), lit("SAVE")],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "acl_revoke_ro".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: false,
+                argv: vec![lit("ACL"), lit("SETUSER"), lit("ro_user"), lit("off")],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "acl_restore_ro".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: false,
+                argv: vec![lit("ACL"), lit("SETUSER"), lit("ro_user"), lit("on")],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+            CommandTemplate {
+                id: "acl_load".into(),
+                mode: TemplateMode::Single,
+                mutates_state_hint: false,
+                pipeline_eligible: false,
+                argv: vec![lit("ACL"), lit("LOAD")],
+                watch_keys: Vec::new(),
+                sub_commands: Vec::new(),
+            },
+        ],
+        worker_pools: vec![
+            WorkerPoolSpec {
+                pool_id: "pool_admin_rw".into(),
+                count: 1,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp3,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 20_000,
+                    max: 30_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: Some(WorkerAuthSpec {
+                    username: "rw_user".into(),
+                    password: "rwpass".into(),
+                }),
+                weights: vec![
+                    TemplateWeight {
+                        template_id: "set_s".into(),
+                        weight: 25,
+                    },
+                    TemplateWeight {
+                        template_id: "hset_h".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "acl_set_dyn".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "acl_save".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "acl_revoke_ro".into(),
+                        weight: 8,
+                    },
+                    TemplateWeight {
+                        template_id: "acl_restore_ro".into(),
+                        weight: 12,
+                    },
+                    TemplateWeight {
+                        template_id: "acl_load".into(),
+                        weight: 15,
+                    },
+                ],
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_ro".into(),
+                count: 1,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp2,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 15_000,
+                    max: 25_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: Some(WorkerAuthSpec {
+                    username: "ro_user".into(),
+                    password: "ropass".into(),
+                }),
+                weights: vec![
+                    TemplateWeight {
+                        template_id: "get_s".into(),
+                        weight: 30,
+                    },
+                    TemplateWeight {
+                        template_id: "set_s".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "multi_set_s".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "eval_set_s".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "fcall_set_s".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "pub_allowed".into(),
+                        weight: 10,
+                    },
+                ],
+            },
+            WorkerPoolSpec {
+                pool_id: "pool_key".into(),
+                count: 1,
+                target: WorkerTargetPolicy::FixedNode {
+                    node_id: "n1".into(),
+                },
+                protocol: RespProtocolVersion::Resp3,
+                tracking: ClientTrackingMode::Off,
+                dbs: vec![0],
+                db_switch_prob_pct: 0,
+                pacing_us: RangeU64 {
+                    min: 15_000,
+                    max: 25_000,
+                },
+                pipeline: PipelineSpec {
+                    prob_pct: 0,
+                    min_depth: 2,
+                    max_depth: 2,
+                },
+                abrupt_disconnect: AbruptDisconnectSpec {
+                    prob_pct: 0,
+                    mechanism: DisconnectMechanism::CloseFin,
+                    delay_after_send_us: RangeU64 { min: 0, max: 0 },
+                },
+                op_timeout_ms: None,
+                auth: Some(WorkerAuthSpec {
+                    username: "key_user".into(),
+                    password: "keypass".into(),
+                }),
+                weights: vec![
+                    TemplateWeight {
+                        template_id: "set_s".into(),
+                        weight: 25,
+                    },
+                    TemplateWeight {
+                        template_id: "hset_h".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "multi_hset_h".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "eval_hset_h".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "fcall_set_h".into(),
+                        weight: 15,
+                    },
+                    TemplateWeight {
+                        template_id: "pub_allowed".into(),
+                        weight: 10,
+                    },
+                    TemplateWeight {
+                        template_id: "pub_denied".into(),
+                        weight: 10,
+                    },
+                ],
+            },
+        ],
+        observer_pools: Vec::new(),
+        explicit_worker_ops: None,
+    };
+
+    dst_schema::validate_workload(&wl).expect("valid M7 ACL loopback workload");
+    let wl_path = out_dir.join("workload.json");
+    fs::write(&wl_path, serde_json::to_string_pretty(&wl).unwrap()).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_sim_client"))
+        .args([
+            "--workload",
+            wl_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--ctl-dir",
+            ctl_dir.to_str().unwrap(),
+            "--simdisk-ctrl",
+            "none",
+        ])
+        .status()
+        .expect("run sim_client");
+    assert!(status.success(), "sim_client failed: {status}");
+
+    // (b) ACL SAVE persisted users.acl on disk.
+    let saved_acl = fs::read_to_string(&acl_path).expect("read users.acl");
+    for user in [
+        "user default",
+        "user rw_user",
+        "user ro_user",
+        "user key_user",
+    ] {
+        assert!(
+            saved_acl.contains(user),
+            "users.acl missing `{user}`:\n{saved_acl}"
+        );
+    }
+
+    let ops: Vec<ClientHistoryRecord> = read_jsonl(&out_dir.join("client_history.jsonl"));
+    // Worker 0 = rw_user, Worker 1 = ro_user, Worker 2 = key_user.
+    let rw_ops: Vec<&ClientHistoryRecord> = ops.iter().filter(|o| o.worker_id == 0).collect();
+    let ro_ops: Vec<&ClientHistoryRecord> = ops.iter().filter(|o| o.worker_id == 1).collect();
+    let key_ops: Vec<&ClientHistoryRecord> = ops.iter().filter(|o| o.worker_id == 2).collect();
+
+    assert!(
+        rw_ops
+            .iter()
+            .any(|o| o.cmd == "SET" && o.outcome == ClientOutcome::Ok),
+        "rw_user should succeed on SET"
+    );
+    assert!(
+        rw_ops.iter().any(|o| o.cmd == "ACL"
+            && o.args.first().map(|a| a.as_bytes()) == Some(b"SAVE")
+            && o.outcome == ClientOutcome::Ok),
+        "rw_user should succeed on ACL SAVE"
+    );
+    assert!(
+        rw_ops.iter().any(|o| o.cmd == "ACL"
+            && o.args.first().map(|a| a.as_bytes()) == Some(b"LOAD")
+            && o.outcome == ClientOutcome::Ok),
+        "rw_user should succeed on ACL LOAD"
+    );
+
+    // (c) ro_user: GET succeeds, while SET/MULTI/EVAL/FCALL/PUBLISH get preexec NOPERM/EXECABORT.
+    assert!(
+        ro_ops
+            .iter()
+            .any(|o| o.cmd == "GET" && o.outcome == ClientOutcome::Ok),
+        "ro_user should succeed on GET"
+    );
+    for denied_cmd in ["SET", "MULTI", "EVAL", "FCALL", "PUBLISH"] {
+        assert!(
+            ro_ops.iter().any(|o| {
+                o.cmd == denied_cmd
+                    && o.outcome == ClientOutcome::Failed
+                    && o.error
+                        .as_deref()
+                        .is_some_and(|e| e == "preexec:NOPERM" || e == "preexec:EXECABORT")
+            }),
+            "ro_user should get preexec NOPERM/EXECABORT on `{denied_cmd}`; ops={ro_ops:?}"
+        );
+    }
+
+    // (c) key_user: SET on s:* and PUBLISH on ch:0 succeed; HSET/MULTI/EVAL/FCALL on h:* and
+    // PUBLISH on other:0 get preexec NOPERM/EXECABORT.
+    assert!(
+        key_ops
+            .iter()
+            .any(|o| o.cmd == "SET" && o.outcome == ClientOutcome::Ok),
+        "key_user should succeed on SET s:*"
+    );
+    assert!(
+        key_ops.iter().any(|o| {
+            o.cmd == "PUBLISH"
+                && o.args.first().map(|a| a.as_bytes()) == Some(b"ch:0")
+                && o.outcome == ClientOutcome::Ok
+        }),
+        "key_user should succeed on PUBLISH ch:0"
+    );
+    for denied_cmd in ["HSET", "MULTI", "EVAL", "FCALL", "PUBLISH"] {
+        assert!(
+            key_ops.iter().any(|o| {
+                o.cmd == denied_cmd
+                    && o.outcome == ClientOutcome::Failed
+                    && o.error
+                        .as_deref()
+                        .is_some_and(|e| e == "preexec:NOPERM" || e == "preexec:EXECABORT")
+            }),
+            "key_user should get preexec NOPERM/EXECABORT on `{denied_cmd}`; ops={key_ops:?}"
+        );
+    }
+
+    // (d) Dynamic revocation + ACL LOAD recovery: ro_user reconnects cleanly if disconnected and
+    // completes GET ops after an ACL LOAD.
+    if let Some(first_load_us) = rw_ops
+        .iter()
+        .filter(|o| {
+            o.cmd == "ACL"
+                && o.args.first().map(|a| a.as_bytes()) == Some(b"LOAD")
+                && o.outcome == ClientOutcome::Ok
+        })
+        .filter_map(|o| o.complete_us)
+        .min()
+    {
+        assert!(
+            ro_ops.iter().any(|o| {
+                o.cmd == "GET"
+                    && o.outcome == ClientOutcome::Ok
+                    && o.complete_us.is_some_and(|t| t >= first_load_us)
+            }),
+            "ro_user should continue completing GET ops after ACL LOAD"
+        );
+    }
+
+    // (e) Exact (conn_id, wire_seq) trace alignment between client_history.jsonl and
+    // node_trace.jsonl for authenticated workers, and zero mutations for NOPERM/EXECABORT ops.
+    let traces: Vec<NodeTraceRecord> = read_jsonl(&trace_path);
+    let mut op_by_conn_seq: BTreeMap<(&str, u64), &ClientHistoryRecord> = BTreeMap::new();
+    let mut failed_noperm_keys: BTreeSet<(&str, u64)> = BTreeSet::new();
+    let mut auth_conn_ids: BTreeSet<&str> = BTreeSet::new();
+    for op in &ops {
+        if let Some(ws) = op.wire_seq {
+            op_by_conn_seq.insert((op.conn_id.as_str(), ws), op);
+            if op.worker_id <= 2 {
+                auth_conn_ids.insert(op.conn_id.as_str());
+            }
+            if op.outcome == ClientOutcome::Failed
+                && op
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e == "preexec:NOPERM" || e == "preexec:EXECABORT")
+            {
+                failed_noperm_keys.insert((op.conn_id.as_str(), ws));
+            }
+        }
+    }
+
+    let mut matched_auth_mutates = 0usize;
+    for rec in &traces {
+        if let NodeTracePayload::Mutate(m) = &rec.payload {
+            if m.cause != MutateCause::Client {
+                continue;
+            }
+            let (Some(cid), Some(ws)) = (m.conn_id.as_deref(), m.wire_seq) else {
+                continue;
+            };
+            assert!(
+                !failed_noperm_keys.contains(&(cid, ws)),
+                "preexec NOPERM/EXECABORT op ({cid}, {ws}) leaked a mutation: {rec:?}"
+            );
+            if auth_conn_ids.contains(cid) {
+                let op = op_by_conn_seq.get(&(cid, ws)).unwrap_or_else(|| {
+                    panic!(
+                        "authenticated worker mutate ({cid}, {ws}) missing from client_history (wire_seq drift!)"
+                    )
+                });
+                assert_ne!(
+                    op.outcome,
+                    ClientOutcome::Failed,
+                    "failed op ({cid}, {ws}) should not mutate: {op:?}"
+                );
+                matched_auth_mutates += 1;
+            }
+        }
+    }
+    assert!(
+        matched_auth_mutates >= 5,
+        "expected >= 5 wire_seq-aligned mutations from authenticated workers, got {matched_auth_mutates}"
+    );
 }

@@ -222,6 +222,14 @@ pub struct FeatureWorkloadProfile {
     /// `FLUSHDB`, and eviction).
     #[serde(default)]
     pub side_effects_completeness: bool,
+    /// Enables M7 multi-user ACLs (`AUTH`, `ACL SETUSER`, `ACL DELUSER`, `ACL SAVE`, `ACL LOAD`,
+    /// `ACL LIST`) and `aclfile users.acl` crash durability: seeds initial `users.acl`, bootstraps
+    /// `rw_user`, `ro_user`, and `key_user` + `ACL SAVE`, spawns mixed authenticated worker pools
+    /// exercising `-NOPERM` across single commands, `MULTI/EXEC`, Lua `EVAL`, `FCALL`, and
+    /// `PUBLISH`, and injects `DiskErrno`/`DiskDelay`/`DiskStall` targeting `users.acl.tmp-*`,
+    /// `users.acl`, and parent directory `fsync_dir`.
+    #[serde(default)]
+    pub acl_durability: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -273,6 +281,14 @@ pub struct SwarmCoverageDims {
     pub extended_types: bool,
     #[serde(default)]
     pub side_effects_completeness: bool,
+    /// Enables M7 multi-user ACLs (`AUTH`, `ACL SETUSER`, `ACL DELUSER`, `ACL SAVE`, `ACL LOAD`,
+    /// `ACL LIST`) and `aclfile users.acl` crash durability: seeds initial `users.acl`, bootstraps
+    /// `rw_user`, `ro_user`, and `key_user` + `ACL SAVE`, spawns mixed authenticated worker pools
+    /// exercising `-NOPERM` across single commands, `MULTI/EXEC`, Lua `EVAL`, `FCALL`, and
+    /// `PUBLISH`, and injects `DiskErrno`/`DiskDelay`/`DiskStall` targeting `users.acl.tmp-*`,
+    /// `users.acl`, and parent directory `fsync_dir`.
+    #[serde(default)]
+    pub acl_durability: bool,
 }
 
 /// Options controlling [`generate_run`].

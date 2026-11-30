@@ -781,6 +781,7 @@ fn is_blocking_post_monitor_error(op: &ClientHistoryRecord) -> bool {
                 | "OOM"
                 | "MASTERDOWN"
                 | "LOADING"
+                | "NOPERM"
         )
     };
     if let Some(RespValue::Error { code, .. }) = &op.reply {
@@ -813,6 +814,9 @@ fn is_script_preexec_monitor_error(op: &ClientHistoryRecord) -> bool {
                 | "CLUSTERDOWN"
                 | "TRYAGAIN"
                 | "CROSSSLOT"
+                | "NOPERM"
+                | "NOAUTH"
+                | "WRONGPASS"
         )
     };
     if let Some(RespValue::Error { code, .. }) = &op.reply {
@@ -1883,6 +1887,9 @@ fn is_valid_non_mutating_ok_op(
                 return subs.iter().zip(elements.iter()).all(|(sub, r)| {
                     let sub_cmd = sub.cmd.to_lossy_string().to_ascii_uppercase();
                     is_pure_read_command(&sub_cmd, &sub.args)
+                        || IGNORED_MONITOR_CMDS
+                            .binary_search(&sub_cmd.as_str())
+                            .is_ok()
                         || matches!(
                             r,
                             RespValue::Int { val: 0 } | RespValue::Nil | RespValue::Error { .. }

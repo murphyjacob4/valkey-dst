@@ -100,6 +100,9 @@ pub struct SnapshotVerifyRequest<'a> {
     pub expect_load_failure: bool,
     pub cluster_mode: bool,
     pub cluster_config_file: &'a str,
+    /// Relative path inside `snap_dir` of Valkey's configured `aclfile` (e.g. `"users.acl"`),
+    /// when ACL persistence is enabled on this node.
+    pub acl_filename: Option<&'a str>,
 }
 
 impl<'a> SnapshotVerifyRequest<'a> {
@@ -115,6 +118,7 @@ impl<'a> SnapshotVerifyRequest<'a> {
             expect_load_failure: false,
             cluster_mode: false,
             cluster_config_file: "nodes.conf",
+            acl_filename: None,
         }
     }
 }
@@ -125,6 +129,7 @@ impl<'a> SnapshotVerifyRequest<'a> {
 pub enum SnapshotCheckStage {
     ManifestParse,
     NodesConfParse,
+    AclConfParse,
     CheckRdb,
     CheckAof,
     ServerBoot,
@@ -164,6 +169,9 @@ pub struct ObservedSnapshot {
     pub dbs: BTreeMap<u32, BTreeMap<Vec<u8>, ObservedEntry>>,
     pub functions: BTreeMap<String, String>,
     pub nodes_conf: Option<ObservedNodesConf>,
+    /// Canonical `ACL LIST` user descriptions (`username -> rule_string`) extracted during Stage-2
+    /// inspection when `acl_filename` is configured on this node.
+    pub acl_users: Option<BTreeMap<String, String>>,
     pub issues: Vec<SnapshotIssue>,
 }
 
@@ -533,16 +541,17 @@ pub fn verify_snapshot(
 
     let mut issues = Vec::new();
 
-    // Stage 1: Static checks (`valkey-check-rdb`, `valkey-check-aof`, and cluster `nodes.conf`).
+    // Stage 1: Static checks (`valkey-check-rdb`, `valkey-check-aof`, cluster `nodes.conf`, `aclfile`).
     let nodes_conf = run_stage1_static_checks(bins, req, work_dir.path(), &mut issues)?;
 
     // Stage 2: Live `valkey-server` over Unix socket with pinned realtime clock.
-    let (dbs, functions) = run_stage2_live_inspect(bins, req, work_dir.path(), &mut issues)?;
+    let stage2 = run_stage2_live_inspect(bins, req, work_dir.path(), &mut issues)?;
 
     Ok(ObservedSnapshot {
-        dbs,
-        functions,
+        dbs: stage2.dbs,
+        functions: stage2.functions,
         nodes_conf,
+        acl_users: stage2.acl_users,
         issues,
     })
 }
@@ -828,12 +837,147 @@ pub fn parse_nodes_conf(content: &str) -> Result<ObservedNodesConf, String> {
     })
 }
 
+/// Strictly validates Valkey's `aclfile` (`users.acl`) static framing and line syntax before
+/// Stage-2 `valkey-server --aclfile` loads it via `ACLLoadFromFile()` (`src/acl.c:3091-3260`).
+///
+/// Rejects empty files, NUL bytes, missing trailing newline (catching torn writes and tail
+/// truncation even when a truncated prefix looks like valid ACL syntax), `#` comment lines
+/// (rejected by Valkey's `ACLLoadFromFile`), unbalanced double quotes, malformed directives,
+/// bare `user <name>` entries with no rules, and duplicate usernames.
+pub fn parse_acl_file(content: &str) -> Result<BTreeMap<String, String>, String> {
+    if content.is_empty() {
+        return Err("aclfile is empty".to_owned());
+    }
+    if content.contains('\0') {
+        return Err("aclfile contains NUL byte".to_owned());
+    }
+    if !content.ends_with('\n') {
+        return Err("aclfile missing trailing newline (possibly truncated/torn)".to_owned());
+    }
+
+    let mut users = BTreeMap::new();
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            return Err(format!(
+                "line {line_no}: `#` comment lines are rejected by Valkey ACLLoadFromFile"
+            ));
+        }
+        // Check balanced double quotes (`sdssplitargs` style) so torn quoted patterns fail fast.
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in line.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && in_quotes {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = !in_quotes;
+            }
+        }
+        if in_quotes || escaped {
+            return Err(format!("line {line_no}: unbalanced quotes in aclfile line"));
+        }
+
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        match tokens[0] {
+            "user" => {
+                if tokens.len() < 3 {
+                    return Err(format!(
+                        "line {line_no}: truncated user directive `{line}` (expected `user <name> <rules...>`)"
+                    ));
+                }
+                let username = tokens[1];
+                let rules = line
+                    .strip_prefix("user")
+                    .and_then(|s| s.trim_start().strip_prefix(username))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if rules.is_empty() {
+                    return Err(format!(
+                        "line {line_no}: user `{username}` has empty rule set"
+                    ));
+                }
+                if users
+                    .insert(username.to_owned(), rules.to_owned())
+                    .is_some()
+                {
+                    return Err(format!("line {line_no}: duplicate user entry `{username}`"));
+                }
+            }
+            "role" => {
+                if tokens.len() < 2 {
+                    return Err(format!(
+                        "line {line_no}: role directive requires a role name"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "line {line_no}: unexpected aclfile directive `{other}` (expected `user` or `role`)"
+                ));
+            }
+        }
+    }
+
+    if users.is_empty() {
+        return Err("aclfile declares zero `user` entries".to_owned());
+    }
+    Ok(users)
+}
+
 fn run_stage1_static_checks(
     bins: &SnapshotVerifierBins,
     req: &SnapshotVerifyRequest<'_>,
     work_dir: &Path,
     issues: &mut Vec<SnapshotIssue>,
 ) -> Result<Option<ObservedNodesConf>, OracleError> {
+    if let Some(acl_rel) = req.acl_filename {
+        let acl_path = work_dir.join(acl_rel);
+        if !acl_path.is_file() {
+            issues.push(SnapshotIssue {
+                stage: SnapshotCheckStage::AclConfParse,
+                message: format!("configured aclfile `{acl_rel}` is missing from snapshot"),
+                path: Some(acl_rel.to_owned()),
+                exit_code: None,
+                detail: None,
+            });
+        } else {
+            let raw_bytes = fs::read(&acl_path).map_err(|source| OracleError::Io {
+                path: acl_path.clone(),
+                source,
+            })?;
+            match std::str::from_utf8(&raw_bytes) {
+                Err(e) => {
+                    issues.push(SnapshotIssue {
+                        stage: SnapshotCheckStage::AclConfParse,
+                        message: format!("aclfile `{acl_rel}` is not valid UTF-8: {e}"),
+                        path: Some(acl_rel.to_owned()),
+                        exit_code: None,
+                        detail: Some(truncate_diag(&String::from_utf8_lossy(&raw_bytes))),
+                    });
+                }
+                Ok(raw) => {
+                    if let Err(msg) = parse_acl_file(raw) {
+                        issues.push(SnapshotIssue {
+                            stage: SnapshotCheckStage::AclConfParse,
+                            message: format!("failed to parse aclfile `{acl_rel}`: {msg}"),
+                            path: Some(acl_rel.to_owned()),
+                            exit_code: None,
+                            detail: Some(truncate_diag(raw)),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let mut parsed_nodes_conf = None;
     if req.cluster_mode {
         let nc_path = work_dir.join(req.cluster_config_file);
@@ -1174,10 +1318,12 @@ impl Drop for ChildGuard {
     }
 }
 
-type Stage2Observed = (
-    BTreeMap<u32, BTreeMap<Vec<u8>, ObservedEntry>>,
-    BTreeMap<String, String>,
-);
+#[derive(Default)]
+struct Stage2Observed {
+    dbs: BTreeMap<u32, BTreeMap<Vec<u8>, ObservedEntry>>,
+    functions: BTreeMap<String, String>,
+    acl_users: Option<BTreeMap<String, String>>,
+}
 
 fn run_stage2_live_inspect(
     bins: &SnapshotVerifierBins,
@@ -1267,32 +1413,35 @@ fn run_stage2_live_inspect(
         cmd.args(["--port", "0", "--unixsocket"]);
     }
 
-    cmd.arg(&sock_path)
-        .args([
-            "--unixsocketperm",
-            "700",
-            "--databases",
-            &req.dbnum.to_string(),
-            "--appendonly",
-            if req.appendonly { "yes" } else { "no" },
-            "--appenddirname",
-            req.aof_dirname,
-            "--dbfilename",
-            req.rdb_filename,
-            "--aof-load-truncated",
-            "yes",
-            "--appendfsync",
-            "no",
-            "--auto-aof-rewrite-percentage",
-            "0",
-            "--save",
-            "",
-            "--maxmemory",
-            "0",
-            "--loglevel",
-            "warning",
-        ])
-        .stdin(Stdio::null())
+    cmd.arg(&sock_path).args([
+        "--unixsocketperm",
+        "700",
+        "--databases",
+        &req.dbnum.to_string(),
+        "--appendonly",
+        if req.appendonly { "yes" } else { "no" },
+        "--appenddirname",
+        req.aof_dirname,
+        "--dbfilename",
+        req.rdb_filename,
+        "--aof-load-truncated",
+        "yes",
+        "--appendfsync",
+        "no",
+        "--auto-aof-rewrite-percentage",
+        "0",
+        "--save",
+        "",
+        "--maxmemory",
+        "0",
+        "--loglevel",
+        "warning",
+    ]);
+    if let Some(acl_rel) = req.acl_filename {
+        cmd.arg("--aclfile").arg(work_dir.join(acl_rel));
+    }
+
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
 
@@ -1305,7 +1454,7 @@ fn run_stage2_live_inspect(
     let mut client = match wait_for_server_ready(&sock_path, &stderr_path, &mut guard, req, issues)
     {
         Some(c) => c,
-        None => return Ok((BTreeMap::new(), BTreeMap::new())),
+        None => return Ok(Stage2Observed::default()),
     };
 
     let inspect_dbnum = if req.cluster_mode { 1 } else { req.dbnum };
@@ -1335,12 +1484,33 @@ fn run_stage2_live_inspect(
             BTreeMap::new()
         }
     };
+    let acl_users = if req.acl_filename.is_some() {
+        match inspect_acl_users(&mut client) {
+            Ok(map) => Some(map),
+            Err(msg) => {
+                issues.push(SnapshotIssue {
+                    stage: SnapshotCheckStage::Inspect,
+                    message: format!("snapshot ACL LIST inspection failed: {msg}"),
+                    path: req.acl_filename.map(str::to_owned),
+                    exit_code: None,
+                    detail: read_diag_file(&stderr_path),
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     client.send_shutdown_nosave();
     drop(client);
     let _ = guard.wait_with_timeout(SHUTDOWN_WAIT_TIMEOUT);
 
-    Ok((dbs, functions))
+    Ok(Stage2Observed {
+        dbs,
+        functions,
+        acl_users,
+    })
 }
 
 fn read_diag_file(path: &Path) -> Option<String> {
@@ -1519,6 +1689,33 @@ impl UnixRespClient {
 fn inspect_functions(client: &mut UnixRespClient) -> Result<BTreeMap<String, String>, String> {
     let reply = client.send_cmd(&[b"FUNCTION", b"LIST", b"WITHCODE"])?;
     parse_function_list_withcode(&reply)
+}
+
+fn inspect_acl_users(client: &mut UnixRespClient) -> Result<BTreeMap<String, String>, String> {
+    let reply = client.send_cmd(&[b"ACL", b"LIST"])?;
+    parse_acl_list_reply(&reply)
+}
+
+fn parse_acl_list_reply(reply: &RespValue) -> Result<BTreeMap<String, String>, String> {
+    let RespValue::Array { elements } = reply else {
+        return Err(format!("ACL LIST returned non-array: {reply:?}"));
+    };
+    let mut out = BTreeMap::new();
+    for elem in elements {
+        let Some(bytes) = elem.as_bulk() else {
+            return Err(format!("ACL LIST returned non-bulk element: {elem:?}"));
+        };
+        let line = std::str::from_utf8(bytes.as_bytes())
+            .map_err(|e| format!("ACL LIST element is not valid UTF-8: {e}"))?;
+        if let Some(rest) = line.strip_prefix("user ") {
+            if let Some((name, rules)) = rest.split_once(' ') {
+                out.insert(name.to_owned(), rules.to_owned());
+            } else if !rest.is_empty() {
+                out.insert(rest.to_owned(), String::new());
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_function_list_withcode(reply: &RespValue) -> Result<BTreeMap<String, String>, String> {

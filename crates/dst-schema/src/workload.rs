@@ -313,6 +313,15 @@ pub enum ArgExpr {
     OtherDb,
 }
 
+/// Optional multi-user ACL authentication credentials (`AUTH <username> <password>`)
+/// sent during worker connection handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerAuthSpec {
+    pub username: String,
+    pub password: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerPoolSpec {
@@ -329,6 +338,9 @@ pub struct WorkerPoolSpec {
     /// Optional per-pool operation timeout in milliseconds overriding `timing.op_timeout_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_timeout_ms: Option<u64>,
+    /// Optional per-pool ACL authentication credentials sent during connection handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<WorkerAuthSpec>,
     pub weights: Vec<TemplateWeight>,
 }
 
