@@ -6,9 +6,10 @@
 
 //! Pairwise ($k=2$) interaction coverage reporting across swarm-generated seeds.
 
-use crate::generator::{generate_run, EVICTION_MODES};
+use crate::generator::{generate_run, EVICTION_MODES, LAZYFREE_CONFIG_KEYS, LAZYFREE_MODES};
 use crate::profile::{
-    effective_fault_classes, effective_io_threads, effective_persistence_modes, validate_profile,
+    effective_fault_classes, effective_io_threads, effective_node_counts,
+    effective_persistence_modes, validate_profile,
 };
 use crate::{
     FaultClass, FeatureWorkloadProfile, GenOptions, PairwiseMatrixReport, PersistenceMode,
@@ -72,8 +73,57 @@ fn is_valid_bg_fc(bg: &str, fc: FaultClass) -> bool {
     )
 }
 
+fn bool_label(v: bool) -> &'static str {
+    if v {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+fn override_last<'a>(profile: &'a FeatureWorkloadProfile, key: &str) -> Option<&'a str> {
+    profile
+        .server_conf_overrides
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .and_then(|(_, vals)| vals.last())
+        .map(String::as_str)
+}
+
+fn effective_lazyfree_modes(profile: &FeatureWorkloadProfile) -> BTreeSet<&'static str> {
+    let mut forced_yes = 0usize;
+    let mut forced_no = 0usize;
+    for &key in LAZYFREE_CONFIG_KEYS {
+        if let Some(val) = override_last(profile, key) {
+            if val.eq_ignore_ascii_case("yes") {
+                forced_yes += 1;
+            } else {
+                forced_no += 1;
+            }
+        }
+    }
+    let total = LAZYFREE_CONFIG_KEYS.len();
+    let mut modes = BTreeSet::new();
+    if forced_yes == 0 {
+        modes.insert("off");
+    }
+    if forced_no == 0 {
+        modes.insert("all");
+    }
+    if forced_yes < total && forced_no < total {
+        modes.insert("mixed");
+    }
+    if modes.is_empty() {
+        for &m in LAZYFREE_MODES {
+            modes.insert(m);
+        }
+    }
+    modes
+}
+
 /// Computes $k=2$ pairwise interaction coverage across
-/// `(persistence_mode, io_threads, bg_op, eviction_mode, fault_class)` for `seeds`.
+/// `(persistence_mode, io_threads, bg_op, eviction_mode, fault_class, encoding_churn, lazyfree_mode, aof_timestamp)`
+/// (plus `chained_replication` and `min_replicas_to_write` on Replication profiles) for `seeds`.
 pub fn compute_pairwise_matrix(
     profile: &FeatureWorkloadProfile,
     seeds: &[u64],
@@ -84,6 +134,8 @@ pub fn compute_pairwise_matrix(
         effective_persistence_modes(profile).into_iter().collect();
     let io_threads: BTreeSet<u32> = effective_io_threads(profile).into_iter().collect();
     let has_aof_mode = pmodes.iter().any(|&m| m != PersistenceMode::RdbOnly);
+    let has_rdb_only = pmodes.contains(&PersistenceMode::RdbOnly);
+    let node_counts = effective_node_counts(profile);
 
     let mut fclasses: BTreeSet<FaultClass> = effective_fault_classes(profile).into_iter().collect();
     if !has_aof_mode {
@@ -100,8 +152,7 @@ pub fn compute_pairwise_matrix(
     }
     if profile.topology_mode == dst_schema::TopologyMode::Cluster {
         fclasses.remove(&FaultClass::ForceFullresync);
-        let counts = crate::profile::effective_node_counts(profile);
-        if !counts.contains(&6) {
+        if !node_counts.contains(&6) {
             fclasses.remove(&FaultClass::RolePromotion);
         }
     } else {
@@ -116,6 +167,58 @@ pub fn compute_pairwise_matrix(
     if fclasses.contains(&FaultClass::BackgroundRewrite) && has_aof_mode {
         bg_ops.insert("bgrewriteaof");
     }
+
+    let encoding_modes: BTreeSet<&str> = if profile.encoding_churn {
+        BTreeSet::from(["yes"])
+    } else if profile.profile_id == "smoke" {
+        BTreeSet::from(["no"])
+    } else {
+        BTreeSet::from(["no", "yes"])
+    };
+    let lazyfree_modes = effective_lazyfree_modes(profile);
+    let aof_ts_override = override_last(profile, "aof-timestamp-enabled");
+    let aof_ts_modes: BTreeSet<&str> = if !has_aof_mode {
+        BTreeSet::from(["no"])
+    } else if let Some(val) = aof_ts_override {
+        if val.eq_ignore_ascii_case("yes") {
+            if has_rdb_only {
+                BTreeSet::from(["no", "yes"])
+            } else {
+                BTreeSet::from(["yes"])
+            }
+        } else {
+            BTreeSet::from(["no"])
+        }
+    } else {
+        BTreeSet::from(["no", "yes"])
+    };
+
+    let is_repl = profile.topology_mode == dst_schema::TopologyMode::Replication;
+    let has_replicaof_override = override_last(profile, "replicaof").is_some()
+        || override_last(profile, "slaveof").is_some();
+    let chained_modes: BTreeSet<&str> =
+        if is_repl && node_counts.contains(&3) && !has_replicaof_override {
+            BTreeSet::from(["no", "yes"])
+        } else {
+            BTreeSet::from(["no"])
+        };
+    let has_min_repl_override = override_last(profile, "min-replicas-to-write").is_some()
+        || override_last(profile, "min-slaves-to-write").is_some()
+        || override_last(profile, "min-replicas-max-lag").is_some()
+        || override_last(profile, "min-slaves-max-lag").is_some();
+    let min_repl_modes: BTreeSet<&str> = if is_repl && !has_min_repl_override {
+        BTreeSet::from(["no", "yes"])
+    } else if let Some(val) = override_last(profile, "min-replicas-to-write")
+        .or_else(|| override_last(profile, "min-slaves-to-write"))
+    {
+        if val.trim().parse::<u32>().is_ok_and(|n| n > 0) {
+            BTreeSet::from(["yes"])
+        } else {
+            BTreeSet::from(["no"])
+        }
+    } else {
+        BTreeSet::from(["no"])
+    };
 
     let mut all_pairs: BTreeSet<String> = BTreeSet::new();
 
@@ -224,6 +327,95 @@ pub fn compute_pairwise_matrix(
             ));
         }
     }
+    // 11. M1 engine-stress dimensions paired with persistence_mode, bg_op, and eviction_mode.
+    for &pm in &pmodes {
+        let pm_s = persistence_label(pm);
+        for &ec in &encoding_modes {
+            all_pairs.insert(pair_key("persistence_mode", pm_s, "encoding_churn", ec));
+        }
+        for &lf in &lazyfree_modes {
+            all_pairs.insert(pair_key("persistence_mode", pm_s, "lazyfree_mode", lf));
+        }
+        for &ts in &aof_ts_modes {
+            if pm == PersistenceMode::RdbOnly && ts == "yes" {
+                continue;
+            }
+            if pm != PersistenceMode::RdbOnly
+                && ts == "no"
+                && aof_ts_override.is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+            {
+                continue;
+            }
+            all_pairs.insert(pair_key("persistence_mode", pm_s, "aof_timestamp", ts));
+        }
+    }
+    for &bg in &bg_ops {
+        for &ec in &encoding_modes {
+            all_pairs.insert(pair_key("bg_op", bg, "encoding_churn", ec));
+        }
+        for &lf in &lazyfree_modes {
+            all_pairs.insert(pair_key("bg_op", bg, "lazyfree_mode", lf));
+        }
+        for &ts in &aof_ts_modes {
+            if bg == "bgrewriteaof"
+                && ts == "no"
+                && aof_ts_override.is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+            {
+                continue;
+            }
+            all_pairs.insert(pair_key("bg_op", bg, "aof_timestamp", ts));
+        }
+    }
+    for &ev in EVICTION_MODES {
+        for &ec in &encoding_modes {
+            all_pairs.insert(pair_key("eviction_mode", ev, "encoding_churn", ec));
+        }
+        for &lf in &lazyfree_modes {
+            all_pairs.insert(pair_key("eviction_mode", ev, "lazyfree_mode", lf));
+        }
+        for &ts in &aof_ts_modes {
+            all_pairs.insert(pair_key("eviction_mode", ev, "aof_timestamp", ts));
+        }
+    }
+    if is_repl {
+        for &pm in &pmodes {
+            let pm_s = persistence_label(pm);
+            for &ch in &chained_modes {
+                all_pairs.insert(pair_key(
+                    "persistence_mode",
+                    pm_s,
+                    "chained_replication",
+                    ch,
+                ));
+            }
+            for &mr in &min_repl_modes {
+                all_pairs.insert(pair_key(
+                    "persistence_mode",
+                    pm_s,
+                    "min_replicas_to_write",
+                    mr,
+                ));
+            }
+        }
+        for &bg in &bg_ops {
+            for &ch in &chained_modes {
+                all_pairs.insert(pair_key("bg_op", bg, "chained_replication", ch));
+            }
+            for &mr in &min_repl_modes {
+                all_pairs.insert(pair_key("bg_op", bg, "min_replicas_to_write", mr));
+            }
+        }
+        for &ch in &chained_modes {
+            for &mr in &min_repl_modes {
+                all_pairs.insert(pair_key(
+                    "chained_replication",
+                    ch,
+                    "min_replicas_to_write",
+                    mr,
+                ));
+            }
+        }
+    }
 
     let mut covered: BTreeSet<String> = BTreeSet::new();
     for &seed in seeds {
@@ -238,6 +430,11 @@ pub fn compute_pairwise_matrix(
         let io_s = cov.io_threads.to_string();
         let bg_s = cov.bg_op.as_str();
         let ev_s = cov.eviction_mode.as_str();
+        let ec_s = bool_label(cov.encoding_churn);
+        let lf_s = cov.lazyfree_mode.as_str();
+        let ts_s = bool_label(cov.aof_timestamp);
+        let ch_s = bool_label(cov.chained_replication);
+        let mr_s = bool_label(cov.min_replicas_to_write);
 
         covered.insert(pair_key("persistence_mode", pm_s, "io_threads", &io_s));
         covered.insert(pair_key("persistence_mode", pm_s, "bg_op", bg_s));
@@ -245,6 +442,39 @@ pub fn compute_pairwise_matrix(
         covered.insert(pair_key("io_threads", &io_s, "bg_op", bg_s));
         covered.insert(pair_key("io_threads", &io_s, "eviction_mode", ev_s));
         covered.insert(pair_key("bg_op", bg_s, "eviction_mode", ev_s));
+
+        covered.insert(pair_key("persistence_mode", pm_s, "encoding_churn", ec_s));
+        covered.insert(pair_key("persistence_mode", pm_s, "lazyfree_mode", lf_s));
+        covered.insert(pair_key("persistence_mode", pm_s, "aof_timestamp", ts_s));
+        covered.insert(pair_key("bg_op", bg_s, "encoding_churn", ec_s));
+        covered.insert(pair_key("bg_op", bg_s, "lazyfree_mode", lf_s));
+        covered.insert(pair_key("bg_op", bg_s, "aof_timestamp", ts_s));
+        covered.insert(pair_key("eviction_mode", ev_s, "encoding_churn", ec_s));
+        covered.insert(pair_key("eviction_mode", ev_s, "lazyfree_mode", lf_s));
+        covered.insert(pair_key("eviction_mode", ev_s, "aof_timestamp", ts_s));
+
+        if is_repl {
+            covered.insert(pair_key(
+                "persistence_mode",
+                pm_s,
+                "chained_replication",
+                ch_s,
+            ));
+            covered.insert(pair_key(
+                "persistence_mode",
+                pm_s,
+                "min_replicas_to_write",
+                mr_s,
+            ));
+            covered.insert(pair_key("bg_op", bg_s, "chained_replication", ch_s));
+            covered.insert(pair_key("bg_op", bg_s, "min_replicas_to_write", mr_s));
+            covered.insert(pair_key(
+                "chained_replication",
+                ch_s,
+                "min_replicas_to_write",
+                mr_s,
+            ));
+        }
 
         for &fc in &cov.active_fault_classes {
             let fc_s = fault_class_label(fc);

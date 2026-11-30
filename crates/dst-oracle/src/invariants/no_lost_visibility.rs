@@ -507,7 +507,8 @@ fn check_monitor_frame(
         // connection before reading `Nil` or `-EXECABORT`): in Valkey (`src/multi.c:194-225`), an
         // executed `EXEC` synchronously feeds every queued sub-command to `MONITOR` immediately
         // after `EXEC` on the same `client_addr`, whereas an aborted `EXEC` (dirty `WATCH` or
-        // queuing error like `-MISCONF`) feeds `EXEC` with zero sub-commands.
+        // pre-exec/queueing error like `-MISCONF`, `-OOM`, `-NOREPLICAS`, `-READONLY`) feeds
+        // `EXEC` with zero sub-commands.
         if op.outcome == ClientOutcome::Unknown
             && sub_slot.is_none()
             && cmd_upper == "EXEC"
@@ -520,13 +521,23 @@ fn check_monitor_frame(
                     .iter()
                     .any(|sub| argv_matches_cmd_args(next_argv, &sub.cmd, &sub.args))
             });
-            let had_watch_or_disk_err = watched_for_exec.is_some()
+            let had_queue_error = op
+                .sub_ops
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .any(|sub| matches!(sub.queue_reply, Some(RespValue::Error { .. })));
+            let had_exec_abort_cause = watched_for_exec.is_some()
+                || had_queue_error
                 || timeline.is_some_and(|tl| {
-                    tl.disk_errors.iter().any(|(bid, t_us, _, _)| {
-                        active_boot_id.is_none_or(|b| *bid == b) && *t_us <= se.recv_us
-                    })
-                });
-            if !first_sub_ran && had_watch_or_disk_err {
+                    tl.maxmemory > 0
+                        || tl.disk_errors.iter().any(|(bid, t_us, _, _)| {
+                            active_boot_id.is_none_or(|b| *bid == b) && *t_us <= se.recv_us
+                        })
+                })
+                || node_has_min_replicas_to_write(ctx, node_id)
+                || node_was_replica_in_boot(ctx, timeline, node_id, active_boot_id);
+            if !first_sub_ran && had_exec_abort_cause {
                 used_op_slots.insert((op_idx, sub_slot));
                 return;
             }
@@ -1485,7 +1496,8 @@ fn is_plausible_unknown_noop_write(
 
 fn is_execabort_error(op: &ClientHistoryRecord) -> bool {
     if let Some(err) = &op.error {
-        if err.trim_start().starts_with("EXECABORT") {
+        let trimmed = err.trim_start();
+        if trimmed.starts_with("EXECABORT") || trimmed.starts_with("preexec:EXECABORT") {
             return true;
         }
     }
@@ -1493,6 +1505,66 @@ fn is_execabort_error(op: &ClientHistoryRecord) -> bool {
         &op.reply,
         Some(RespValue::Error { code, .. }) if code.eq_ignore_ascii_case("EXECABORT")
     )
+}
+
+fn node_has_min_replicas_to_write(ctx: &CheckContext<'_>, node_id: &str) -> bool {
+    let in_conf = ctx
+        .schedule
+        .topology
+        .nodes
+        .iter()
+        .find(|n| n.node_id == node_id)
+        .is_some_and(|spec| {
+            spec.valkey_config.iter().any(|(k, vals)| {
+                (k.eq_ignore_ascii_case("min-replicas-to-write")
+                    || k.eq_ignore_ascii_case("min-slaves-to-write"))
+                    && vals
+                        .iter()
+                        .any(|v| v.trim().parse::<u64>().is_ok_and(|n| n > 0))
+            })
+        });
+    if in_conf {
+        return true;
+    }
+    ctx.schedule.atoms.iter().any(|atom| {
+        if let dst_schema::FaultAction::ValkeyAdmin { pipeline, .. } = &atom.action {
+            pipeline.iter().any(|cmd| {
+                cmd.len() >= 4
+                    && cmd[0].eq_ignore_ascii_case("CONFIG")
+                    && cmd[1].eq_ignore_ascii_case("SET")
+                    && (cmd[2].eq_ignore_ascii_case("min-replicas-to-write")
+                        || cmd[2].eq_ignore_ascii_case("min-slaves-to-write"))
+                    && cmd[3].trim().parse::<u64>().is_ok_and(|n| n > 0)
+            })
+        } else {
+            false
+        }
+    })
+}
+
+fn node_was_replica_in_boot(
+    ctx: &CheckContext<'_>,
+    timeline: Option<&NodeTimeline>,
+    node_id: &str,
+    active_boot_id: Option<u32>,
+) -> bool {
+    if let Some(tl) = timeline {
+        if tl.boots.iter().any(|b| {
+            active_boot_id.is_none_or(|bid| b.boot_id == bid)
+                && b.role == dst_schema::NodeRole::Replica
+        }) || tl.role_changes.iter().any(|rc| {
+            active_boot_id.is_none_or(|bid| rc.boot_id == bid)
+                && rc.role == dst_schema::NodeRole::Replica
+        }) {
+            return true;
+        }
+    }
+    ctx.schedule
+        .topology
+        .nodes
+        .iter()
+        .find(|n| n.node_id == node_id)
+        .is_some_and(|n| n.initial_role == dst_schema::InitialRole::Replica)
 }
 
 fn is_watch_aborted_error(op: &ClientHistoryRecord) -> bool {

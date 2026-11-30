@@ -1,0 +1,272 @@
+{
+  "schema_version": 1,
+  "id": "negctl_replica_db_divergence",
+  "description": "Negative control (M1): configures replica n2 with replica-read-only no and injects a replica-only DB 1 key via ValkeyAdmin while n1 and n2 stay connected on DB 0, verifying ReplicationReplicaConvergence catches multi-DB final state divergence.",
+  "plugins": [],
+  "required_violations": [
+    "ReplicationReplicaConvergence"
+  ],
+  "allowed_extra_violations": [],
+  "workload": {
+    "schema_version": 1,
+    "seed": 74003,
+    "suite": "negctl_replica_db_divergence",
+    "timing": {
+      "start_ms": 1000,
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 5000,
+      "stop_time_ms": 8000,
+      "drain_lead_ms": 300,
+      "op_timeout_ms": 1500,
+      "no_quiesce": false
+    },
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.1",
+        "port": 6379,
+        "role_hint": "primary"
+      },
+      {
+        "node_id": "n2",
+        "ip": "11.0.0.2",
+        "port": 6379,
+        "role_hint": "replica"
+      }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 4000,
+      "wait_repl_connected": true,
+      "wait_cluster_ok": false,
+      "init_commands": []
+    },
+    "preload": {
+      "enabled": true,
+      "target_node": "n1",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 4,
+      "hash_tag_mode": {
+        "mode": "none"
+      },
+      "value_bytes": 24,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "none",
+      "max_hops": 0,
+      "update_slot_table_on_moved": false,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING",
+        "READONLY",
+        "MASTERDOWN",
+        "MOVED",
+        "ASK",
+        "TRYAGAIN",
+        "CROSSSLOT",
+        "CLUSTERDOWN",
+        "NOREPLICAS",
+        "MISCONF",
+        "BUSY",
+        "EXECABORT",
+        "NOSCRIPT",
+        "NOPERM",
+        "NOAUTH",
+        "WRONGPASS",
+        "UNBLOCKED"
+      ],
+      "single_command_codes": [
+        "OOM"
+      ]
+    },
+    "keyspaces": [
+      {
+        "id": "ks_str",
+        "data_type": "string",
+        "prefix": "s:",
+        "count": 4,
+        "hot_key_bias_pct": 50,
+        "slot_spec": {
+          "mode": "untagged"
+        }
+      }
+    ],
+    "value_generators": {
+      "v_str": {
+        "kind": "tagged_ascii",
+        "min_bytes": 16,
+        "max_bytes": 32
+      }
+    },
+    "command_templates": [
+      {
+        "id": "str_set",
+        "mode": "single",
+        "mutates_state_hint": true,
+        "pipeline_eligible": false,
+        "argv": [
+          { "kind": "lit", "val": "SET" },
+          { "kind": "key", "keyspace": "ks_str" },
+          { "kind": "val", "gen": "v_str" }
+        ]
+      },
+      {
+        "id": "str_get",
+        "mode": "single",
+        "mutates_state_hint": false,
+        "pipeline_eligible": false,
+        "argv": [
+          { "kind": "lit", "val": "GET" },
+          { "kind": "key", "keyspace": "ks_str" }
+        ]
+      }
+    ],
+    "worker_pools": [
+      {
+        "pool_id": "primary_rw",
+        "count": 1,
+        "target": {
+          "kind": "fixed_node",
+          "node_id": "n1"
+        },
+        "protocol": "resp2",
+        "tracking": "off",
+        "dbs": [0, 1],
+        "db_switch_prob_pct": 50,
+        "pacing_us": {
+          "min": 25000,
+          "max": 45000
+        },
+        "pipeline": {
+          "prob_pct": 0,
+          "min_depth": 2,
+          "max_depth": 2
+        },
+        "abrupt_disconnect": {
+          "prob_pct": 0,
+          "mechanism": "close_fin",
+          "delay_after_send_us": {
+            "min": 0,
+            "max": 0
+          }
+        },
+        "weights": [
+          { "template_id": "str_set", "weight": 60 },
+          { "template_id": "str_get", "weight": 40 }
+        ]
+      }
+    ],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": {
+          "kind": "all_nodes"
+        },
+        "interval_ms": 100,
+        "sections": ["server", "persistence", "replication", "stats"]
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 74003,
+    "scenario": "negctl_replica_db_divergence",
+    "topology": {
+      "mode": "replication",
+      "switch_latency_us": 1000,
+      "simdisk": {
+        "ip": "11.0.0.100",
+        "data_port": 19001,
+        "ctrl_port": 19002
+      },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 600,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["yes"],
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "databases": ["16"],
+            "io-threads": ["1"],
+            "repl-diskless-sync": ["no"],
+            "save": [""]
+          }
+        },
+        {
+          "node_id": "n2",
+          "ip": "11.0.0.2",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "replica",
+          "initial_primary_node": "n1",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 600,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["yes"],
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "databases": ["16"],
+            "io-threads": ["1"],
+            "replica-read-only": ["no"],
+            "save": [""]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 5000,
+      "settle_ms": 600,
+      "quiesce_lead_ms": 400,
+      "liveness_bound_ms": 1200,
+      "liveness_sustain_ms": 500,
+      "stop_time_ms": 8000,
+      "no_quiesce": false
+    },
+    "expected_violations": [
+      "ReplicationReplicaConvergence"
+    ],
+    "sometimes_assertions": [],
+    "atoms": [
+      {
+        "id": 1,
+        "rng_seed": 7403,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 3200
+        },
+        "window": {
+          "after_ms": 2500,
+          "until_ms": 4500,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "valkey_admin",
+          "target": {
+            "select": "node",
+            "node_id": "n2"
+          },
+          "settle_sensitive": false,
+          "bind_to_current_run_id": false,
+          "pipeline": [
+            ["SELECT", "1"],
+            ["SET", "div:db1", "replica_only"]
+          ]
+        }
+      }
+    ]
+  }
+}

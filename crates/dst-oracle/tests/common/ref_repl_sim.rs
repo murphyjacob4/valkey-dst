@@ -908,6 +908,37 @@ pub fn simulate_repl(scenario: &ReplScenario) -> SimulatedReplRun {
         }
     }
 
+    // Post-quiesce convergence: drain any lagging or crashed replicas onto the final primary
+    // before finalizing snapshots and healthy liveness samples (matching real Valkey quiesce).
+    let final_p_rid = nodes[prim_idx].replid.clone();
+    let final_p_off = nodes[prim_idx].repl_offset;
+    let final_p_kv = nodes[prim_idx].kv.clone();
+    let final_p_ip = nodes[prim_idx].ip.clone();
+    for (i, node) in nodes.iter_mut().enumerate() {
+        if i == prim_idx {
+            continue;
+        }
+        let needs_catchup = node.needs_resync
+            || node.replid != final_p_rid
+            || node.repl_offset != final_p_off
+            || node.kv != final_p_kv;
+        if needs_catchup && !(node.replid == final_p_rid && final_p_off < node.repl_offset) {
+            clock_us += 15_000;
+            do_replica_full_resync(
+                &mut b,
+                node,
+                &mut disk_seq,
+                clock_us,
+                &final_p_rid,
+                final_p_off,
+                &final_p_kv,
+                repl_log.len(),
+                true,
+            );
+            clock_us += 10_000;
+        }
+    }
+
     // Finalize run timing, final snapshots, healthy liveness samples, and director quiesce.
     let end_us = clock_us.max(6_500_000) + 100_000;
     let fault_stop_ms = (end_us / 1_000).saturating_sub(1_600).max(2_500);
@@ -935,6 +966,11 @@ pub fn simulate_repl(scenario: &ReplScenario) -> SimulatedReplRun {
                     "slave".into()
                 },
             );
+            if n.role == NodeRole::Replica {
+                fields.insert("master_host".into(), final_p_ip.clone());
+                fields.insert("master_port".into(), "6379".into());
+                fields.insert("master_link_status".into(), "up".into());
+            }
             fields.insert("master_replid".into(), n.replid.clone());
             fields.insert("master_repl_offset".into(), n.repl_offset.to_string());
             b.node_samples.push(NodeSampleRecord {

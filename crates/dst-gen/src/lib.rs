@@ -162,6 +162,17 @@ pub struct FeatureWorkloadProfile {
     /// `Invalid object type: 242`) as well as pre-PR-#5365 Stock Bug 1 (`src/bgiteration.c:1514`).
     #[serde(default)]
     pub allow_forkless_socket_close_assert_bug: bool,
+    /// Forces encoding-transition stress mode (low listpack/intset/quicklist thresholds,
+    /// all four collection types active, and grow/shrink encoding-churn templates). When
+    /// `false`, non-smoke profiles still sample encoding-churn mode on a subset of seeds.
+    #[serde(default)]
+    pub encoding_churn: bool,
+    /// Enables `activedefrag yes` with aggressive thresholds (`active-defrag-ignore-bytes 1mb`,
+    /// `active-defrag-threshold-lower 5`, `active-defrag-cycle-min 25`,
+    /// `active-defrag-cycle-max 75`). Always applied before `server_conf_overrides` so callers
+    /// can tune or disable individual defrag directives cleanly.
+    #[serde(default)]
+    pub enable_activedefrag: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -191,6 +202,18 @@ pub struct SwarmCoverageDims {
     pub bg_op: String,
     pub eviction_mode: String,
     pub active_fault_classes: Vec<FaultClass>,
+    #[serde(default)]
+    pub encoding_churn: bool,
+    #[serde(default)]
+    pub lazyfree_mode: String,
+    #[serde(default)]
+    pub activedefrag: bool,
+    #[serde(default)]
+    pub aof_timestamp: bool,
+    #[serde(default)]
+    pub min_replicas_to_write: bool,
+    #[serde(default)]
+    pub chained_replication: bool,
 }
 
 /// Options controlling [`generate_run`].

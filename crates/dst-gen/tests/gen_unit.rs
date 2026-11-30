@@ -38,6 +38,10 @@ fn identical_seed_produces_byte_identical_json() {
         "rdb_crash",
         "hybrid_crash",
         "persistence_single",
+        "engine_stress",
+        "replication_async",
+        "replication_waitaof",
+        "replication_engine_stress",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -420,7 +424,17 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             validate_pair(&run.workload, &run.schedule).expect("validate_pair");
         }
     }
-    for required in ["smoke", "aof_crash", "rdb_crash", "hybrid_crash"] {
+    for required in [
+        "smoke",
+        "aof_crash",
+        "rdb_crash",
+        "hybrid_crash",
+        "persistence_single",
+        "engine_stress",
+        "replication_async",
+        "replication_waitaof",
+        "replication_engine_stress",
+    ] {
         assert!(
             loaded_profiles.contains(required),
             "missing profile JSON `{required}.json`"
@@ -1768,4 +1782,496 @@ fn s3_4_cluster_profile_generates_valid_3_and_6_node_topologies_failover_and_mig
         serde_json::to_string(&a.schedule).unwrap(),
         serde_json::to_string(&b.schedule).unwrap()
     );
+}
+
+#[test]
+fn m1_engine_stress_encoding_churn_activedefrag_lazyfree_and_eviction() {
+    let profiles_dir = suites_root().join("profiles");
+    let from_file =
+        load_profile_from_file(&profiles_dir.join("engine_stress.json")).expect("engine_stress");
+    let prof = builtin_profile("engine_stress").expect("builtin engine_stress");
+    assert_eq!(from_file, prof, "engine_stress.json != builtin_profile");
+    assert!(prof.encoding_churn);
+    assert!(prof.enable_activedefrag);
+
+    let expected_evictions: BTreeSet<&str> = [
+        "none",
+        "allkeys-lru",
+        "volatile-lru",
+        "allkeys-lfu",
+        "volatile-lfu",
+        "volatile-ttl",
+        "allkeys-random",
+        "volatile-random",
+        "noeviction",
+    ]
+    .into_iter()
+    .collect();
+    let lazyfree_keys = [
+        "lazyfree-lazy-eviction",
+        "lazyfree-lazy-expire",
+        "lazyfree-lazy-server-del",
+        "replica-lazy-flush",
+        "lazyfree-lazy-user-del",
+        "lazyfree-lazy-user-flush",
+    ];
+    let required_encoding_cfg = [
+        ("hash-max-listpack-entries", "4"),
+        ("hash-max-listpack-value", "16"),
+        ("list-max-listpack-size", "2"),
+        ("list-compress-depth", "1"),
+        ("set-max-intset-entries", "4"),
+        ("set-max-listpack-entries", "4"),
+        ("set-max-listpack-value", "16"),
+        ("zset-max-listpack-entries", "4"),
+        ("zset-max-listpack-value", "16"),
+    ];
+    let required_defrag_cfg = [
+        ("activedefrag", "yes"),
+        ("active-defrag-ignore-bytes", "1mb"),
+        ("active-defrag-threshold-lower", "5"),
+        ("active-defrag-cycle-min", "25"),
+        ("active-defrag-cycle-max", "75"),
+    ];
+    let required_templates = [
+        "str_unlink",
+        "str_set_large",
+        "hash_hset_tiny",
+        "hash_hdel_multi",
+        "hash_unlink",
+        "list_rpush_compress",
+        "list_rpop",
+        "list_ltrim_shrink",
+        "list_unlink",
+        "set_sadd_int",
+        "set_sadd_bigval",
+        "set_srem_int",
+        "set_spop",
+        "set_unlink",
+        "zset_zadd_multi",
+        "zset_zadd_bigval",
+        "zset_zpopmax",
+        "zset_zremrange",
+        "zset_unlink",
+    ];
+
+    let mut seen_evictions: BTreeSet<String> = BTreeSet::new();
+    let mut seen_lazyfree_modes: BTreeSet<String> = BTreeSet::new();
+    let mut seen_lazyfree_yes: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_lazyfree_no: BTreeSet<&str> = BTreeSet::new();
+    let mut saw_aof_ts_yes = false;
+    let mut saw_aof_ts_no = false;
+    let mut saw_bgsave = false;
+    let mut saw_bgrewrite = false;
+    let mut saw_forkless = false;
+    let mut saw_preload_volatile = false;
+    let mut saw_flushdb = false;
+
+    for seed in 1u64..=250 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("engine_stress seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+
+        assert!(run.coverage.encoding_churn);
+        assert!(run.coverage.activedefrag);
+
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        for (k, v) in required_encoding_cfg {
+            assert_eq!(
+                cfg.get(k),
+                Some(&vec![v.to_owned()]),
+                "seed {seed} missing encoding threshold {k}={v}"
+            );
+        }
+        for (k, v) in required_defrag_cfg {
+            assert_eq!(
+                cfg.get(k),
+                Some(&vec![v.to_owned()]),
+                "seed {seed} missing activedefrag directive {k}={v}"
+            );
+        }
+        for k in lazyfree_keys {
+            let val = cfg
+                .get(k)
+                .and_then(|v| v.last())
+                .map(String::as_str)
+                .unwrap_or_else(|| panic!("seed {seed} missing lazyfree directive {k}"));
+            assert!(val == "yes" || val == "no", "unexpected {k}={val}");
+            if val == "yes" {
+                seen_lazyfree_yes.insert(k);
+            } else {
+                seen_lazyfree_no.insert(k);
+            }
+        }
+        seen_lazyfree_modes.insert(run.coverage.lazyfree_mode.clone());
+
+        let ev = run.coverage.eviction_mode.as_str();
+        seen_evictions.insert(ev.to_owned());
+        if ev == "none" {
+            assert_eq!(cfg.get("maxmemory"), Some(&vec!["0".to_owned()]));
+        } else {
+            assert_eq!(cfg.get("maxmemory"), Some(&vec!["4mb".to_owned()]));
+            assert_eq!(cfg.get("maxmemory-policy"), Some(&vec![ev.to_owned()]));
+        }
+        if ev.starts_with("allkeys-") || ev == "noeviction" {
+            assert!(
+                !run.workload.preload.enabled,
+                "preload must be disabled under eviction_mode={ev} (seed={seed})"
+            );
+        } else if ev.starts_with("volatile-") && run.workload.preload.enabled {
+            saw_preload_volatile = true;
+        }
+
+        let aof_on = cfg
+            .get("appendonly")
+            .and_then(|v| v.last())
+            .is_some_and(|s| s == "yes");
+        if aof_on {
+            let ts = cfg
+                .get("aof-timestamp-enabled")
+                .and_then(|v| v.last())
+                .map(String::as_str)
+                .unwrap_or_else(|| panic!("seed {seed} missing aof-timestamp-enabled"));
+            if ts == "yes" {
+                assert!(run.coverage.aof_timestamp);
+                saw_aof_ts_yes = true;
+            } else {
+                assert_eq!(ts, "no");
+                assert!(!run.coverage.aof_timestamp);
+                saw_aof_ts_no = true;
+            }
+        } else {
+            assert!(!run.coverage.aof_timestamp);
+            assert!(
+                !cfg.contains_key("aof-timestamp-enabled"),
+                "RdbOnly seed {seed} should not set aof-timestamp-enabled"
+            );
+        }
+
+        if run.coverage.bg_op == "bgsave" {
+            saw_bgsave = true;
+        }
+        if run.coverage.bg_op == "bgrewriteaof" {
+            saw_bgrewrite = true;
+        }
+        if cfg.get("forkless-policy") == Some(&vec!["prefer-forkless".to_owned()]) {
+            saw_forkless = true;
+        }
+
+        // All four encoding-transition collection types and templates must be active.
+        let ks_ids: BTreeSet<&str> = run
+            .workload
+            .keyspaces
+            .iter()
+            .map(|k| k.id.as_str())
+            .collect();
+        for ks in ["ks_str", "ks_list", "ks_hash", "ks_set", "ks_zset"] {
+            assert!(
+                ks_ids.contains(ks),
+                "engine_stress seed {seed} missing keyspace {ks}"
+            );
+        }
+        let tpl_ids: BTreeSet<&str> = run
+            .workload
+            .command_templates
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        for tpl in required_templates {
+            assert!(
+                tpl_ids.contains(tpl),
+                "engine_stress seed {seed} missing template {tpl}"
+            );
+        }
+        if tpl_ids.contains("db_flushdb") {
+            assert!(
+                ev.starts_with("allkeys-") || ev == "noeviction",
+                "db_flushdb should only be emitted when preload is disallowed (seed={seed})"
+            );
+            saw_flushdb = true;
+        }
+
+        // InfoSampler includes `memory` section from extra_info_sections.
+        let has_mem_info = run.workload.observer_pools.iter().any(|o| {
+            matches!(
+                o,
+                ObserverPoolSpec::InfoSampler { sections, .. }
+                    if sections.iter().any(|s| s == "memory")
+            )
+        });
+        assert!(has_mem_info, "engine_stress must sample INFO memory");
+    }
+
+    let seen_ev_refs: BTreeSet<&str> = seen_evictions.iter().map(String::as_str).collect();
+    assert_eq!(seen_ev_refs, expected_evictions);
+    assert_eq!(
+        seen_lazyfree_modes,
+        BTreeSet::from(["off".to_owned(), "all".to_owned(), "mixed".to_owned()])
+    );
+    assert_eq!(seen_lazyfree_yes.len(), lazyfree_keys.len());
+    assert_eq!(seen_lazyfree_no.len(), lazyfree_keys.len());
+    assert!(saw_aof_ts_yes && saw_aof_ts_no);
+    assert!(saw_bgsave && saw_bgrewrite && saw_forkless);
+    assert!(saw_preload_volatile);
+    assert!(saw_flushdb);
+
+    // Verify server_conf_overrides can cleanly disable/tune activedefrag and maxmemory-policy.
+    let mut overridden = prof.clone();
+    overridden
+        .server_conf_overrides
+        .insert("activedefrag".to_owned(), vec!["no".to_owned()]);
+    overridden.server_conf_overrides.insert(
+        "active-defrag-ignore-bytes".to_owned(),
+        vec!["2mb".to_owned()],
+    );
+    overridden
+        .server_conf_overrides
+        .insert("maxmemory-policy".to_owned(), vec!["noeviction".to_owned()]);
+    let ov_run = generate_run(&GenOptions {
+        seed: 9, // seed % 9 == 0 ("none"), overridden via maxmemory-policy
+        profile: overridden,
+        io_threads_override: None,
+        duration_ms_override: None,
+    })
+    .expect("overridden engine_stress");
+    validate_pair(&ov_run.workload, &ov_run.schedule).expect("validate_pair override");
+    let ov_cfg = &ov_run.schedule.topology.nodes[0].valkey_config;
+    assert_eq!(ov_cfg.get("activedefrag"), Some(&vec!["no".to_owned()]));
+    assert_eq!(
+        ov_cfg.get("active-defrag-ignore-bytes"),
+        Some(&vec!["2mb".to_owned()])
+    );
+    assert!(!ov_run.coverage.activedefrag);
+
+    // Pairwise matrix coverage on engine_stress reaches 100% across 250 seeds.
+    let seeds: Vec<u64> = (1..=250).collect();
+    let report = compute_pairwise_matrix(&prof, &seeds).expect("engine_stress matrix");
+    assert_eq!(
+        report.uncovered_pairs,
+        Vec::<String>::new(),
+        "engine_stress uncovered pairs: {:?}",
+        report.uncovered_pairs
+    );
+    assert_eq!(report.covered_pairs, report.total_pairs);
+}
+
+#[test]
+fn m1_replication_chained_min_replicas_and_engine_stress() {
+    let profiles_dir = suites_root().join("profiles");
+    let from_file = load_profile_from_file(&profiles_dir.join("replication_engine_stress.json"))
+        .expect("replication_engine_stress.json");
+    let prof =
+        builtin_profile("replication_engine_stress").expect("builtin replication_engine_stress");
+    assert_eq!(
+        from_file, prof,
+        "replication_engine_stress.json != builtin_profile"
+    );
+
+    let mut saw_chained = false;
+    let mut saw_star_3node = false;
+    let mut saw_chained_failover = false;
+    let mut saw_chained_fullresync_n3 = false;
+    let mut saw_chained_partition_n2_n3 = false;
+    let mut saw_min_replicas = false;
+    let mut saw_min_replicas_2node = false;
+    let mut saw_min_replicas_chained = false;
+    let mut saw_aof_ts_yes = false;
+    let mut seen_evictions: BTreeSet<String> = BTreeSet::new();
+
+    for seed in 1u64..=300 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_engine_stress seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+
+        assert_eq!(
+            run.schedule.topology.mode,
+            dst_schema::TopologyMode::Replication
+        );
+        assert!(run.coverage.encoding_churn);
+        assert!(run.coverage.activedefrag);
+        seen_evictions.insert(run.coverage.eviction_mode.clone());
+
+        let nodes = &run.schedule.topology.nodes;
+        let has_role_promotion = run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::RolePromotion);
+
+        if run.coverage.chained_replication {
+            assert_eq!(
+                nodes.len(),
+                3,
+                "chained replication only valid on 3-node topology (seed={seed})"
+            );
+            assert!(!nodes[0].valkey_config.contains_key("replicaof"));
+            assert!(!nodes[1].valkey_config.contains_key("replicaof"));
+            assert_eq!(
+                nodes[2].valkey_config.get("replicaof"),
+                Some(&vec!["11.0.0.2 6379".to_owned()]),
+                "chained n3 must set replicaof 11.0.0.2 6379 (seed={seed})"
+            );
+            assert_eq!(nodes[2].initial_primary_node.as_deref(), Some("n1"));
+            assert_eq!(run.workload.bootstrap.ready_timeout_ms, 6500);
+            saw_chained = true;
+
+            for atom in &run.schedule.atoms {
+                match &atom.action {
+                    FaultAction::ValkeyAdmin {
+                        target, pipeline, ..
+                    } => {
+                        for cmd in pipeline {
+                            if cmd.first().map(String::as_str) == Some("FAILOVER") {
+                                assert_eq!(
+                                    cmd.get(2).map(String::as_str),
+                                    Some("11.0.0.2"),
+                                    "chained FAILOVER must target direct replica n2 (11.0.0.2), got {cmd:?} (seed={seed})"
+                                );
+                                saw_chained_failover = true;
+                            }
+                        }
+                        if pipeline.len() == 2
+                            && pipeline[0].first().map(String::as_str) == Some("REPLICAOF")
+                            && matches!(
+                                target,
+                                dst_schema::FaultNodeRef::Node { node_id } if node_id == "n3"
+                            )
+                        {
+                            assert_eq!(
+                                pipeline[1].get(1).map(String::as_str),
+                                Some("11.0.0.2"),
+                                "chained ForceFullresync on n3 must re-attach to n2 (seed={seed})"
+                            );
+                            saw_chained_fullresync_n3 = true;
+                        }
+                    }
+                    FaultAction::NetworkPartition { links, .. } => {
+                        for link in links {
+                            let is_n2_n3 = matches!(
+                                (&link.src, &link.dst),
+                                (
+                                    dst_schema::PartitionEndpoint::Node { node_id: a },
+                                    dst_schema::PartitionEndpoint::Node { node_id: b }
+                                ) if (a == "n2" && b == "n3") || (a == "n3" && b == "n2")
+                            );
+                            if is_n2_n3 {
+                                saw_chained_partition_n2_n3 = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if nodes.len() == 3 {
+            assert!(!nodes[2].valkey_config.contains_key("replicaof"));
+            saw_star_3node = true;
+        } else {
+            assert_eq!(nodes.len(), 2);
+            assert!(!run.coverage.chained_replication);
+        }
+
+        if run.coverage.min_replicas_to_write {
+            assert!(
+                !has_role_promotion,
+                "min-replicas-to-write must not combine with RolePromotion (seed={seed})"
+            );
+            for node in nodes {
+                assert_eq!(
+                    node.valkey_config.get("min-replicas-to-write"),
+                    Some(&vec!["1".to_owned()])
+                );
+                assert_eq!(
+                    node.valkey_config.get("min-replicas-max-lag"),
+                    Some(&vec!["2".to_owned()])
+                );
+            }
+            saw_min_replicas = true;
+            if nodes.len() == 2 {
+                saw_min_replicas_2node = true;
+            }
+            if run.coverage.chained_replication {
+                saw_min_replicas_chained = true;
+            }
+        } else {
+            assert!(!nodes[0].valkey_config.contains_key("min-replicas-to-write"));
+        }
+
+        if run.coverage.aof_timestamp {
+            saw_aof_ts_yes = true;
+        }
+    }
+
+    assert!(saw_chained, "expected chained P -> R1 -> R2 seeds");
+    assert!(saw_star_3node, "expected non-chained 3-node seeds");
+    assert!(
+        saw_chained_failover,
+        "expected chained FAILOVER targeting n2"
+    );
+    assert!(
+        saw_chained_fullresync_n3,
+        "expected chained ForceFullresync on n3 targeting n2"
+    );
+    assert!(
+        saw_chained_partition_n2_n3,
+        "expected chained partition breaking n2 <-> n3"
+    );
+    assert!(saw_min_replicas, "expected min-replicas-to-write seeds");
+    assert!(
+        saw_min_replicas_2node,
+        "expected 2-node min-replicas-to-write seeds"
+    );
+    assert!(
+        saw_min_replicas_chained,
+        "expected chained min-replicas-to-write seeds"
+    );
+    assert!(saw_aof_ts_yes, "expected aof-timestamp-enabled=yes seeds");
+    assert_eq!(seen_evictions.len(), 9, "expected all 9 eviction modes");
+
+    // Verify Cluster uses 8mb maxmemory for all 8 active eviction policies and disables preload
+    // under allkeys-* and noeviction.
+    let cluster_prof = builtin_profile("cluster").unwrap();
+    let mut cluster_evictions: BTreeSet<String> = BTreeSet::new();
+    for seed in 1u64..=36 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: cluster_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("cluster generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster");
+        let ev = run.coverage.eviction_mode.as_str();
+        cluster_evictions.insert(ev.to_owned());
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        if ev == "none" {
+            assert_eq!(cfg.get("maxmemory"), Some(&vec!["0".to_owned()]));
+        } else {
+            assert_eq!(cfg.get("maxmemory"), Some(&vec!["8mb".to_owned()]));
+            assert_eq!(cfg.get("maxmemory-policy"), Some(&vec![ev.to_owned()]));
+        }
+        if ev.starts_with("allkeys-") || ev == "noeviction" {
+            assert!(!run.workload.preload.enabled);
+        }
+    }
+    assert_eq!(cluster_evictions.len(), 9);
+
+    // Pairwise matrix coverage on replication_engine_stress reaches 100% across 300 seeds.
+    let seeds: Vec<u64> = (1..=300).collect();
+    let report = compute_pairwise_matrix(&prof, &seeds).expect("replication_engine_stress matrix");
+    assert_eq!(
+        report.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_engine_stress uncovered pairs: {:?}",
+        report.uncovered_pairs
+    );
+    assert_eq!(report.covered_pairs, report.total_pairs);
 }

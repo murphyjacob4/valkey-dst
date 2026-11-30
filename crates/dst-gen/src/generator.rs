@@ -70,7 +70,30 @@ const CLUSTER_MIGRATION_RANGES: &[(&str, &str, u16, u16)] = &[
 const CLUSTER_INITIAL_SLOTS: &[[u16; 2]] = &[[0, 5460], [5461, 10922], [10923, 16383]];
 
 /// All eviction modes explored by the swarm generator.
-pub(crate) const EVICTION_MODES: &[&str] = &["none", "allkeys-lru", "volatile-lru"];
+pub(crate) const EVICTION_MODES: &[&str] = &[
+    "none",
+    "allkeys-lru",
+    "volatile-lru",
+    "allkeys-lfu",
+    "volatile-lfu",
+    "volatile-ttl",
+    "allkeys-random",
+    "volatile-random",
+    "noeviction",
+];
+
+/// All six Valkey lazyfree configuration directives randomized by the generator.
+pub(crate) const LAZYFREE_CONFIG_KEYS: &[&str] = &[
+    "lazyfree-lazy-eviction",
+    "lazyfree-lazy-expire",
+    "lazyfree-lazy-server-del",
+    "replica-lazy-flush",
+    "lazyfree-lazy-user-del",
+    "lazyfree-lazy-user-flush",
+];
+
+/// Aggregate lazyfree modes tracked in pairwise coverage reporting.
+pub(crate) const LAZYFREE_MODES: &[&str] = &["off", "all", "mixed"];
 
 /// Derives an independent 256-bit `ChaCha8Rng` stream from `(seed, domain_tag)`.
 pub(crate) fn derive_domain_rng(seed: u64, domain_tag: &str) -> ChaCha8Rng {
@@ -259,10 +282,46 @@ struct TopoChoice {
     eviction_mode: String,
     initial_appendonly: bool,
     initial_appendfsync: String,
+    encoding_churn: bool,
+    lazyfree_mode: String,
+    activedefrag: bool,
+    aof_timestamp: bool,
+    min_replicas_to_write: bool,
+    chained_replication: bool,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
 
-fn build_topology_choice(opts: &GenOptions, rng: &mut ChaCha8Rng) -> Result<TopoChoice, String> {
+fn config_last_value<'a>(cfg: &'a BTreeMap<String, Vec<String>>, key: &str) -> Option<&'a str> {
+    cfg.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .and_then(|(_, vals)| vals.last())
+        .map(String::as_str)
+}
+
+fn compute_lazyfree_mode(cfg: &BTreeMap<String, Vec<String>>) -> String {
+    let mut yes_count = 0usize;
+    let mut no_count = 0usize;
+    for &key in LAZYFREE_CONFIG_KEYS {
+        if config_last_value(cfg, key).is_some_and(|v| v.eq_ignore_ascii_case("yes")) {
+            yes_count += 1;
+        } else {
+            no_count += 1;
+        }
+    }
+    if yes_count == 0 {
+        "off".to_owned()
+    } else if no_count == 0 {
+        "all".to_owned()
+    } else {
+        "mixed".to_owned()
+    }
+}
+
+fn build_topology_choice(
+    opts: &GenOptions,
+    is_smoke: bool,
+    rng: &mut ChaCha8Rng,
+) -> Result<TopoChoice, String> {
     let modes = effective_persistence_modes(&opts.profile);
     let mut persistence_mode = *rng_choose(rng, &modes);
     let allow_mt_always = opts.profile.allow_io_threads_fsync_always_bug;
@@ -296,7 +355,11 @@ fn build_topology_choice(opts: &GenOptions, rng: &mut ChaCha8Rng) -> Result<Topo
         }
     }
 
-    let eviction_mode = (*rng_choose(rng, EVICTION_MODES)).to_owned();
+    // Stratify eviction mode uniformly across consecutive seeds so short sweeps and the
+    // 250-seed pairwise coverage matrix hit all 9 eviction policies evenly without starving
+    // any policy; all other dimensions are drawn independently from SHA-256 domain RNGs.
+    let eviction_mode =
+        EVICTION_MODES[(opts.seed % EVICTION_MODES.len() as u64) as usize].to_owned();
     let preamble_yes = match persistence_mode {
         PersistenceMode::HybridAofRdb => true,
         _ => rng_pct(rng, 50),
@@ -375,6 +438,15 @@ fn build_topology_choice(opts: &GenOptions, rng: &mut ChaCha8Rng) -> Result<Topo
         }
     };
 
+    if initial_appendonly {
+        let aof_ts_pct = if opts.profile.encoding_churn { 50 } else { 40 };
+        let aof_ts = rng_pct(rng, aof_ts_pct);
+        cfg.insert(
+            "aof-timestamp-enabled".to_owned(),
+            vec![if aof_ts { "yes" } else { "no" }.to_owned()],
+        );
+    }
+
     let eviction_maxmemory = if opts.profile.topology_mode == TopologyMode::Cluster {
         // Cluster startup (~3.8MB with 16384-slot kvstore + io-threads) plus a 1MB
         // replication backlog already exceeds 4MB before a single key is written.
@@ -386,23 +458,70 @@ fn build_topology_choice(opts: &GenOptions, rng: &mut ChaCha8Rng) -> Result<Topo
         "none" => {
             cfg.insert("maxmemory".to_owned(), vec!["0".to_owned()]);
         }
-        "allkeys-lru" => {
+        "allkeys-lru" | "volatile-lru" | "allkeys-lfu" | "volatile-lfu" | "volatile-ttl"
+        | "allkeys-random" | "volatile-random" | "noeviction" => {
             cfg.insert("maxmemory".to_owned(), vec![eviction_maxmemory.to_owned()]);
-            cfg.insert(
-                "maxmemory-policy".to_owned(),
-                vec!["allkeys-lru".to_owned()],
-            );
-        }
-        "volatile-lru" => {
-            cfg.insert("maxmemory".to_owned(), vec![eviction_maxmemory.to_owned()]);
-            cfg.insert(
-                "maxmemory-policy".to_owned(),
-                vec!["volatile-lru".to_owned()],
-            );
+            cfg.insert("maxmemory-policy".to_owned(), vec![eviction_mode.clone()]);
         }
         _ => {}
     }
 
+    // M1: Encoding-transition stress config (forced when profile.encoding_churn is true;
+    // sampled on 25% of non-smoke seeds on general profiles).
+    let encoding_churn = opts.profile.encoding_churn || (!is_smoke && rng_pct(rng, 25));
+    if encoding_churn {
+        cfg.insert("hash-max-listpack-entries".to_owned(), vec!["4".to_owned()]);
+        cfg.insert("hash-max-listpack-value".to_owned(), vec!["16".to_owned()]);
+        cfg.insert("list-max-listpack-size".to_owned(), vec!["2".to_owned()]);
+        cfg.insert("list-compress-depth".to_owned(), vec!["1".to_owned()]);
+        cfg.insert("set-max-intset-entries".to_owned(), vec!["4".to_owned()]);
+        cfg.insert("set-max-listpack-entries".to_owned(), vec!["4".to_owned()]);
+        cfg.insert("set-max-listpack-value".to_owned(), vec!["16".to_owned()]);
+        cfg.insert("zset-max-listpack-entries".to_owned(), vec!["4".to_owned()]);
+        cfg.insert("zset-max-listpack-value".to_owned(), vec!["16".to_owned()]);
+    }
+
+    // M1: Randomize all six lazyfree directives (25% all-off, 25% all-on, 50% per-knob mixed).
+    let lazyfree_roll = rng_below(rng, 100);
+    if lazyfree_roll < 25 {
+        for &k in LAZYFREE_CONFIG_KEYS {
+            cfg.insert(k.to_owned(), vec!["no".to_owned()]);
+        }
+    } else if lazyfree_roll < 50 {
+        for &k in LAZYFREE_CONFIG_KEYS {
+            cfg.insert(k.to_owned(), vec!["yes".to_owned()]);
+        }
+    } else {
+        let mut bits: Vec<bool> = LAZYFREE_CONFIG_KEYS
+            .iter()
+            .map(|_| rng_pct(rng, 50))
+            .collect();
+        if bits.iter().all(|&b| b) || bits.iter().all(|&b| !b) {
+            let flip = rng_usize(rng, bits.len());
+            bits[flip] = !bits[flip];
+        }
+        for (&k, b) in LAZYFREE_CONFIG_KEYS.iter().zip(bits) {
+            cfg.insert(k.to_owned(), vec![if b { "yes" } else { "no" }.to_owned()]);
+        }
+    }
+
+    // M1: Optional aggressive activedefrag configuration (applied before server_conf_overrides
+    // so callers/profiles can tune or disable individual directives cleanly).
+    if opts.profile.enable_activedefrag {
+        cfg.insert("activedefrag".to_owned(), vec!["yes".to_owned()]);
+        cfg.insert(
+            "active-defrag-ignore-bytes".to_owned(),
+            vec!["1mb".to_owned()],
+        );
+        cfg.insert(
+            "active-defrag-threshold-lower".to_owned(),
+            vec!["5".to_owned()],
+        );
+        cfg.insert("active-defrag-cycle-min".to_owned(), vec!["25".to_owned()]);
+        cfg.insert("active-defrag-cycle-max".to_owned(), vec!["75".to_owned()]);
+    }
+
+    let mut chained_replication = false;
     let node_count = if matches!(
         opts.profile.topology_mode,
         TopologyMode::Replication | TopologyMode::Cluster
@@ -487,8 +606,35 @@ fn build_topology_choice(opts: &GenOptions, rng: &mut ChaCha8Rng) -> Result<Topo
             );
             cfg.insert("repl-diskless-load".to_owned(), vec!["disabled".to_owned()]);
         }
+
+        // M1: Chained replication (P=n1 -> R1=n2 -> R2=n3) on 40% of 3-node Replication seeds
+        // unless profile server_conf_overrides explicitly pins replicaof/slaveof.
+        let has_replicaof_override = opts
+            .profile
+            .server_conf_overrides
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("replicaof") || k.eq_ignore_ascii_case("slaveof"));
+        if opts.profile.topology_mode == TopologyMode::Replication
+            && n == 3
+            && !has_replicaof_override
+            && rng_pct(rng, 40)
+        {
+            chained_replication = true;
+        }
         n
     } else {
+        // Standalone encoding-churn seeds also explore forkless RDB saves (20%) alongside
+        // standard forked BGSAVE and BGREWRITEAOF.
+        if encoding_churn && rng_pct(rng, 20) {
+            cfg.insert(
+                "forkless-infrastructure-enabled".to_owned(),
+                vec!["yes".to_owned()],
+            );
+            cfg.insert(
+                "forkless-policy".to_owned(),
+                vec!["prefer-forkless".to_owned()],
+            );
+        }
         1
     };
 
@@ -496,28 +642,81 @@ fn build_topology_choice(opts: &GenOptions, rng: &mut ChaCha8Rng) -> Result<Topo
         cfg.insert(k.clone(), vals.clone());
     }
 
-    // Recompute effective appendonly / appendfsync after profile overrides.
-    let eff_appendonly = cfg
-        .get("appendonly")
-        .and_then(|v| v.last())
+    // Recompute effective directives after profile overrides.
+    let eff_appendonly = config_last_value(&cfg, "appendonly")
         .map(|s| s.eq_ignore_ascii_case("yes"))
         .unwrap_or(initial_appendonly);
-    let eff_appendfsync = cfg
-        .get("appendfsync")
-        .and_then(|v| v.last())
+    let eff_appendfsync = config_last_value(&cfg, "appendfsync")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or(initial_appendfsync);
+    let eff_lazyfree_mode = compute_lazyfree_mode(&cfg);
+    let eff_activedefrag =
+        config_last_value(&cfg, "activedefrag").is_some_and(|s| s.eq_ignore_ascii_case("yes"));
+    let eff_aof_timestamp = eff_appendonly
+        && config_last_value(&cfg, "aof-timestamp-enabled")
+            .is_some_and(|s| s.eq_ignore_ascii_case("yes"));
+    let eff_min_replicas = config_last_value(&cfg, "min-replicas-to-write")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .is_some_and(|n| n > 0);
+    let eff_eviction_mode = if config_last_value(&cfg, "maxmemory").is_some_and(|m| m.trim() == "0")
+    {
+        "none".to_owned()
+    } else if let Some(pol) = config_last_value(&cfg, "maxmemory-policy") {
+        pol.to_ascii_lowercase()
+    } else {
+        eviction_mode
+    };
 
     Ok(TopoChoice {
         topology_mode: opts.profile.topology_mode,
         node_count,
         persistence_mode,
         io_threads,
-        eviction_mode,
+        eviction_mode: eff_eviction_mode,
         initial_appendonly: eff_appendonly,
         initial_appendfsync: eff_appendfsync,
+        encoding_churn,
+        lazyfree_mode: eff_lazyfree_mode,
+        activedefrag: eff_activedefrag,
+        aof_timestamp: eff_aof_timestamp,
+        min_replicas_to_write: eff_min_replicas,
+        chained_replication,
         valkey_config: cfg,
     })
+}
+
+/// Applies fault-plan-aware topology config knobs (`min-replicas-to-write`) after fault
+/// classes are chosen, keeping `RolePromotion` (`FAILOVER TO`) free of `min-replicas-to-write`
+/// interference while honoring any explicit `server_conf_overrides`.
+fn apply_post_fault_topology_knobs(
+    opts: &GenOptions,
+    topo: &mut TopoChoice,
+    faults: &FaultPlan,
+    rng: &mut ChaCha8Rng,
+) {
+    let has_min_repl_override = opts.profile.server_conf_overrides.keys().any(|k| {
+        k.eq_ignore_ascii_case("min-replicas-to-write")
+            || k.eq_ignore_ascii_case("min-slaves-to-write")
+            || k.eq_ignore_ascii_case("min-replicas-max-lag")
+            || k.eq_ignore_ascii_case("min-slaves-max-lag")
+    });
+    if topo.topology_mode == TopologyMode::Replication
+        && topo.node_count >= 2
+        && !faults
+            .active_fault_classes
+            .contains(&FaultClass::RolePromotion)
+        && !has_min_repl_override
+        && rng_pct(rng, 40)
+    {
+        topo.valkey_config
+            .insert("min-replicas-to-write".to_owned(), vec!["1".to_owned()]);
+        topo.valkey_config
+            .insert("min-replicas-max-lag".to_owned(), vec!["2".to_owned()]);
+    }
+    topo.min_replicas_to_write = config_last_value(&topo.valkey_config, "min-replicas-to-write")
+        .or_else(|| config_last_value(&topo.valkey_config, "min-slaves-to-write"))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .is_some_and(|n| n > 0);
 }
 
 struct FaultPlan {
@@ -1930,6 +2129,13 @@ fn build_fault_plan(
                 } else {
                     let replica_idx = 1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32);
                     let replica_id = node_id_for_index(replica_idx);
+                    // In chained replication (n1 -> n2 -> n3), partition n3 against its actual
+                    // upstream peer n2 so every inter-node partition breaks a live replication link.
+                    let upstream_id = if topo.chained_replication && replica_idx == 2 {
+                        node_id_for_index(1)
+                    } else {
+                        NODE_ID.to_owned()
+                    };
                     let port_filter = if rng_pct(rng, 70) {
                         PortFilter::DataPort
                     } else {
@@ -1938,7 +2144,7 @@ fn build_fault_plan(
                     let links = match rng_below(rng, 3) {
                         0 => vec![PartitionLinkRule {
                             src: PartitionEndpoint::Node {
-                                node_id: NODE_ID.to_owned(),
+                                node_id: upstream_id,
                             },
                             dst: PartitionEndpoint::Node {
                                 node_id: replica_id,
@@ -1950,7 +2156,7 @@ fn build_fault_plan(
                         1 => vec![
                             PartitionLinkRule {
                                 src: PartitionEndpoint::Node {
-                                    node_id: NODE_ID.to_owned(),
+                                    node_id: upstream_id,
                                 },
                                 dst: PartitionEndpoint::Node {
                                     node_id: replica_id.clone(),
@@ -2044,6 +2250,11 @@ fn build_fault_plan(
                 } else {
                     let replica_idx = 1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32);
                     let replica_id = node_id_for_index(replica_idx);
+                    let upstream_id = if topo.chained_replication && replica_idx == 2 {
+                        node_id_for_index(1)
+                    } else {
+                        NODE_ID.to_owned()
+                    };
                     let port_filter = if rng_pct(rng, 70) {
                         PortFilter::DataPort
                     } else {
@@ -2052,7 +2263,7 @@ fn build_fault_plan(
                     let (src, dst) = match rng_below(rng, 3) {
                         0 => (
                             PartitionEndpoint::Node {
-                                node_id: NODE_ID.to_owned(),
+                                node_id: upstream_id,
                             },
                             PartitionEndpoint::Node {
                                 node_id: replica_id,
@@ -2063,7 +2274,7 @@ fn build_fault_plan(
                                 node_id: replica_id,
                             },
                             PartitionEndpoint::Node {
-                                node_id: NODE_ID.to_owned(),
+                                node_id: upstream_id,
                             },
                         ),
                         _ => (
@@ -2085,21 +2296,27 @@ fn build_fault_plan(
                     }
                 }
             }
-            FaultClass::ForceFullresync => FaultAction::ValkeyAdmin {
-                target: target_ref,
-                settle_sensitive: false,
-                bind_to_current_run_id: false,
-                pipeline: vec![
-                    vec!["REPLICAOF".to_owned(), "NO".to_owned(), "ONE".to_owned()],
-                    vec![
-                        "REPLICAOF".to_owned(),
-                        NODE_IP.to_owned(),
-                        NODE_PORT.to_string(),
+            FaultClass::ForceFullresync => {
+                // Preserve chained replication (n1 -> n2 -> n3) when forcing a fullresync on n3.
+                let target_is_chained_r2 = topo.chained_replication
+                    && matches!(&target_ref, FaultNodeRef::Node { node_id } if node_id == "n3");
+                let upstream_ip = if target_is_chained_r2 {
+                    node_ip_for_index(1)
+                } else {
+                    NODE_IP.to_owned()
+                };
+                FaultAction::ValkeyAdmin {
+                    target: target_ref,
+                    settle_sensitive: false,
+                    bind_to_current_run_id: false,
+                    pipeline: vec![
+                        vec!["REPLICAOF".to_owned(), "NO".to_owned(), "ONE".to_owned()],
+                        vec!["REPLICAOF".to_owned(), upstream_ip, NODE_PORT.to_string()],
                     ],
-                ],
-                undo_after_ms: None,
-                quiesce_undo: None,
-            },
+                    undo_after_ms: None,
+                    quiesce_undo: None,
+                }
+            }
             FaultClass::RolePromotion => {
                 if is_cluster {
                     FaultAction::ValkeyAdmin {
@@ -2111,7 +2328,13 @@ fn build_fault_plan(
                         quiesce_undo: None,
                     }
                 } else {
-                    let promote_idx = 1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32);
+                    let promote_idx = if topo.chained_replication {
+                        // In P(n1) -> R1(n2) -> R2(n3), only n2 is a direct replica of n1;
+                        // Valkey's `FAILOVER TO` rejects non-direct replicas.
+                        1
+                    } else {
+                        1 + (rng_usize(rng, (topo.node_count - 1) as usize) as u32)
+                    };
                     let promote_ip = node_ip_for_index(promote_idx);
                     FaultAction::ValkeyAdmin {
                         target: target_ref,
@@ -2352,23 +2575,37 @@ fn build_workload_spec(
     is_smoke: bool,
     rng: &mut ChaCha8Rng,
 ) -> WorkloadSpec {
-    // 1. Swarm-select 2..=6 active data types, always including String.
-    let mut optional_types = vec![
-        KeyDataType::IntCounter,
-        KeyDataType::List,
-        KeyDataType::Hash,
-        KeyDataType::Set,
-        KeyDataType::ZSet,
-        KeyDataType::Stream,
-    ];
-    rng_shuffle(rng, &mut optional_types);
-    let extra_type_count = if is_smoke {
-        rng_range_u64(rng, 1, 3) as usize
-    } else {
-        rng_range_u64(rng, 1, 5) as usize
-    };
+    // 1. Swarm-select active data types, always including String (and always including all
+    //    four encoding-transition collection types under encoding_churn).
     let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
-    active_types.extend(optional_types.into_iter().take(extra_type_count));
+    if topo.encoding_churn {
+        active_types.extend([
+            KeyDataType::List,
+            KeyDataType::Hash,
+            KeyDataType::Set,
+            KeyDataType::ZSet,
+        ]);
+        let mut extra_types = vec![KeyDataType::IntCounter, KeyDataType::Stream];
+        rng_shuffle(rng, &mut extra_types);
+        let extra_cnt = rng_range_u64(rng, 0, 2) as usize;
+        active_types.extend(extra_types.into_iter().take(extra_cnt));
+    } else {
+        let mut optional_types = vec![
+            KeyDataType::IntCounter,
+            KeyDataType::List,
+            KeyDataType::Hash,
+            KeyDataType::Set,
+            KeyDataType::ZSet,
+            KeyDataType::Stream,
+        ];
+        rng_shuffle(rng, &mut optional_types);
+        let extra_type_count = if is_smoke {
+            rng_range_u64(rng, 1, 3) as usize
+        } else {
+            rng_range_u64(rng, 1, 5) as usize
+        };
+        active_types.extend(optional_types.into_iter().take(extra_type_count));
+    }
 
     let is_cluster = topo.topology_mode == TopologyMode::Cluster && topo.node_count >= 3;
     let default_slot_spec = if is_cluster {
@@ -2382,6 +2619,11 @@ fn build_workload_spec(
     // 2. Build disjoint keyspaces (all count >= 2 for distinct_from validity, disjoint from preload `p:`).
     let mut keyspaces: Vec<KeyspaceSpec> = Vec::new();
     let has_type = |ty: KeyDataType| active_types.contains(&ty);
+    let (coll_min, coll_max, coll_hot_lo, coll_hot_hi) = if topo.encoding_churn {
+        (2u64, 4u64, 35u64, 60u64)
+    } else {
+        (4u64, 10u64, 15u64, 40u64)
+    };
 
     keyspaces.push(KeyspaceSpec {
         id: "ks_str".to_owned(),
@@ -2406,8 +2648,8 @@ fn build_workload_spec(
             id: "ks_list".to_owned(),
             data_type: KeyDataType::List,
             prefix: "l:".to_owned(),
-            count: rng_range_u64(rng, 4, 10) as u32,
-            hot_key_bias_pct: rng_range_u64(rng, 15, 40) as u8,
+            count: rng_range_u64(rng, coll_min, coll_max) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, coll_hot_lo, coll_hot_hi) as u8,
             slot_spec: default_slot_spec.clone(),
         });
     }
@@ -2416,8 +2658,8 @@ fn build_workload_spec(
             id: "ks_hash".to_owned(),
             data_type: KeyDataType::Hash,
             prefix: "h:".to_owned(),
-            count: rng_range_u64(rng, 4, 10) as u32,
-            hot_key_bias_pct: rng_range_u64(rng, 15, 40) as u8,
+            count: rng_range_u64(rng, coll_min, coll_max) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, coll_hot_lo, coll_hot_hi) as u8,
             slot_spec: default_slot_spec.clone(),
         });
     }
@@ -2426,8 +2668,8 @@ fn build_workload_spec(
             id: "ks_set".to_owned(),
             data_type: KeyDataType::Set,
             prefix: "set:".to_owned(),
-            count: rng_range_u64(rng, 4, 10) as u32,
-            hot_key_bias_pct: rng_range_u64(rng, 15, 40) as u8,
+            count: rng_range_u64(rng, coll_min, coll_max) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, coll_hot_lo, coll_hot_hi) as u8,
             slot_spec: default_slot_spec.clone(),
         });
     }
@@ -2436,8 +2678,8 @@ fn build_workload_spec(
             id: "ks_zset".to_owned(),
             data_type: KeyDataType::ZSet,
             prefix: "z:".to_owned(),
-            count: rng_range_u64(rng, 4, 10) as u32,
-            hot_key_bias_pct: rng_range_u64(rng, 15, 40) as u8,
+            count: rng_range_u64(rng, coll_min, coll_max) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, coll_hot_lo, coll_hot_hi) as u8,
             slot_spec: default_slot_spec.clone(),
         });
     }
@@ -2513,6 +2755,59 @@ fn build_workload_spec(
             max_bytes: 32,
         },
     );
+    if topo.encoding_churn || topo.activedefrag {
+        // <= 12 bytes stays below hash/zset-max-listpack-value (16) so collections grow inside
+        // listpack before crossing entry-count or big-value thresholds into hashtable/skiplist.
+        value_generators.insert(
+            "v_tiny".to_owned(),
+            ValueGenSpec::TaggedAscii {
+                min_bytes: 4,
+                max_bytes: 12,
+            },
+        );
+        // 8 distinct integers spanning int16, int32, and int64 encodings to exercise intset
+        // creation, intsetUpgradeAndAdd, and intset -> listpack/hashtable conversion (> 4 entries).
+        value_generators.insert(
+            "v_int_member".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "1".to_owned(),
+                    "2".to_owned(),
+                    "3".to_owned(),
+                    "4".to_owned(),
+                    "40000".to_owned(),
+                    "-40000".to_owned(),
+                    "5000000000".to_owned(),
+                    "-5000000000".to_owned(),
+                ],
+            },
+        );
+        // Repetitive 64-byte strings exceed quicklist MIN_COMPRESS_BYTES (48) and compress cleanly
+        // under LZF (list-compress-depth 1), unlike incompressible random ASCII.
+        value_generators.insert(
+            "v_compressible".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: ['a', 'b', 'c', 'd']
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &ch)| {
+                        let mut s = std::iter::repeat_n(ch, 63).collect::<String>();
+                        s.push(char::from(b'0' + idx as u8));
+                        s
+                    })
+                    .collect(),
+            },
+        );
+        // Medium/large allocations drive jemalloc fragmentation for activedefrag and memory
+        // pressure for eviction / -OOM testing.
+        value_generators.insert(
+            "v_large".to_owned(),
+            ValueGenSpec::TaggedAscii {
+                min_bytes: 256,
+                max_bytes: 1024,
+            },
+        );
+    }
 
     // 4. Command templates (100% supported by both sim-client and dst-oracle kv_model).
     let mut templates: Vec<CommandTemplate> = Vec::new();
@@ -2658,6 +2953,28 @@ fn build_workload_spec(
         8,
         0,
     );
+    add_tpl(
+        single_tpl(
+            "str_unlink",
+            true,
+            true,
+            vec![lit("UNLINK"), key_expr("ks_str")],
+        ),
+        4,
+        0,
+    );
+    if topo.activedefrag || topo.encoding_churn {
+        add_tpl(
+            single_tpl(
+                "str_set_large",
+                true,
+                true,
+                vec![lit("SET"), key_expr("ks_str"), val_expr("v_large")],
+            ),
+            6,
+            0,
+        );
+    }
     add_tpl(
         single_tpl(
             "str_rename",
@@ -2967,6 +3284,53 @@ fn build_workload_spec(
             3,
             8,
         );
+        if topo.encoding_churn {
+            add_tpl(
+                single_tpl(
+                    "list_rpush_compress",
+                    true,
+                    true,
+                    vec![
+                        lit("RPUSH"),
+                        key_expr("ks_list"),
+                        val_expr("v_compressible"),
+                        val_expr("v_compressible"),
+                    ],
+                ),
+                10,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "list_rpop",
+                    true,
+                    true,
+                    vec![lit("RPOP"), key_expr("ks_list")],
+                ),
+                7,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "list_ltrim_shrink",
+                    true,
+                    true,
+                    vec![lit("LTRIM"), key_expr("ks_list"), lit("0"), lit("1")],
+                ),
+                6,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "list_unlink",
+                    true,
+                    true,
+                    vec![lit("UNLINK"), key_expr("ks_list")],
+                ),
+                4,
+                0,
+            );
+        }
     }
 
     if has_type(KeyDataType::Hash) {
@@ -3054,6 +3418,61 @@ fn build_workload_spec(
             4,
             10,
         );
+        if topo.encoding_churn {
+            add_tpl(
+                single_tpl(
+                    "hash_hset_tiny",
+                    true,
+                    true,
+                    vec![
+                        lit("HSET"),
+                        key_expr("ks_hash"),
+                        ArgExpr::PairList {
+                            first: Box::new(ArgExpr::Field {
+                                prefix: "f".to_owned(),
+                                count: 8,
+                            }),
+                            second: Box::new(val_expr("v_tiny")),
+                            min_pairs: 1,
+                            max_pairs: 3,
+                        },
+                    ],
+                ),
+                12,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_hdel_multi",
+                    true,
+                    true,
+                    vec![
+                        lit("HDEL"),
+                        key_expr("ks_hash"),
+                        ArgExpr::Field {
+                            prefix: "f".to_owned(),
+                            count: 8,
+                        },
+                        ArgExpr::Field {
+                            prefix: "f".to_owned(),
+                            count: 8,
+                        },
+                    ],
+                ),
+                8,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "hash_unlink",
+                    true,
+                    true,
+                    vec![lit("UNLINK"), key_expr("ks_hash")],
+                ),
+                5,
+                0,
+            );
+        }
     }
 
     if has_type(KeyDataType::Set) {
@@ -3116,6 +3535,58 @@ fn build_workload_spec(
             3,
             8,
         );
+        if topo.encoding_churn {
+            add_tpl(
+                single_tpl(
+                    "set_sadd_int",
+                    true,
+                    true,
+                    vec![lit("SADD"), key_expr("ks_set"), val_expr("v_int_member")],
+                ),
+                12,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "set_sadd_bigval",
+                    true,
+                    true,
+                    vec![lit("SADD"), key_expr("ks_set"), val_expr("v_small")],
+                ),
+                5,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "set_srem_int",
+                    true,
+                    true,
+                    vec![lit("SREM"), key_expr("ks_set"), val_expr("v_int_member")],
+                ),
+                6,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "set_spop",
+                    true,
+                    true,
+                    vec![lit("SPOP"), key_expr("ks_set")],
+                ),
+                6,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "set_unlink",
+                    true,
+                    true,
+                    vec![lit("UNLINK"), key_expr("ks_set")],
+                ),
+                5,
+                0,
+            );
+        }
     }
 
     if has_type(KeyDataType::ZSet) {
@@ -3198,6 +3669,88 @@ fn build_workload_spec(
             ),
             4,
             8,
+        );
+        if topo.encoding_churn {
+            add_tpl(
+                single_tpl(
+                    "zset_zadd_multi",
+                    true,
+                    true,
+                    vec![
+                        lit("ZADD"),
+                        key_expr("ks_zset"),
+                        ArgExpr::PairList {
+                            first: Box::new(val_expr("v_score")),
+                            second: Box::new(val_expr("v_member")),
+                            min_pairs: 2,
+                            max_pairs: 4,
+                        },
+                    ],
+                ),
+                10,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "zset_zadd_bigval",
+                    true,
+                    true,
+                    vec![
+                        lit("ZADD"),
+                        key_expr("ks_zset"),
+                        val_expr("v_score"),
+                        val_expr("v_small"),
+                    ],
+                ),
+                5,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "zset_zpopmax",
+                    true,
+                    true,
+                    vec![lit("ZPOPMAX"), key_expr("ks_zset")],
+                ),
+                6,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "zset_zremrange",
+                    true,
+                    true,
+                    vec![
+                        lit("ZREMRANGEBYRANK"),
+                        key_expr("ks_zset"),
+                        lit("0"),
+                        lit("2"),
+                    ],
+                ),
+                5,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "zset_unlink",
+                    true,
+                    true,
+                    vec![lit("UNLINK"), key_expr("ks_zset")],
+                ),
+                5,
+                0,
+            );
+        }
+    }
+
+    let preload_allowed =
+        !topo.eviction_mode.starts_with("allkeys-") && topo.eviction_mode != "noeviction";
+    if !is_cluster && topo.encoding_churn && !preload_allowed {
+        // Low-weight FLUSHDB exercises `lazyfree-lazy-user-flush` without clearing preload keys.
+        add_tpl(
+            single_tpl("db_flushdb", true, false, vec![lit("FLUSHDB")]),
+            1,
+            0,
         );
     }
 
@@ -3703,11 +4256,12 @@ fn build_workload_spec(
         });
     }
 
-    // 7. Preload: disabled under allkeys-lru so eviction cannot evict preload keys;
-    // compatible with none and volatile-lru (preload keys have no TTL).
-    let preload_enabled = topo.eviction_mode != "allkeys-lru" && (is_smoke || rng_pct(rng, 75));
+    // 7. Preload: disabled under all `allkeys-*` policies (eviction could evict preload keys)
+    // and under `noeviction` (so preload never fails on OOM); compatible with `none` and all
+    // `volatile-*` policies (preload keys have no TTL).
+    let preload_enabled = preload_allowed && (is_smoke || rng_pct(rng, 75));
     let preload = if preload_enabled {
-        let key_count = if is_smoke || topo.eviction_mode == "volatile-lru" {
+        let key_count = if is_smoke || topo.eviction_mode != "none" {
             rng_range_u64(rng, 6, 14) as u32
         } else {
             rng_range_u64(rng, 10, 28) as u32
@@ -3863,6 +4417,8 @@ fn build_workload_spec(
         bootstrap: BootstrapSpec {
             ready_timeout_ms: if is_cluster {
                 8000
+            } else if topo.chained_replication {
+                6500
             } else if is_repl {
                 5000
             } else {
@@ -3910,8 +4466,9 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
     let mut workload_rng = derive_domain_rng(opts.seed, DOMAIN_WORKLOAD);
     let mut fault_rng = derive_domain_rng(opts.seed, DOMAIN_FAULTS);
 
-    let topo = build_topology_choice(opts, &mut topo_rng)?;
+    let mut topo = build_topology_choice(opts, is_smoke, &mut topo_rng)?;
     let faults = build_fault_plan(&opts.profile, &topo, &timing, is_smoke, &mut fault_rng);
+    apply_post_fault_topology_knobs(opts, &mut topo, &faults, &mut topo_rng);
     let workload = build_workload_spec(opts, &topo, &faults, &timing, is_smoke, &mut workload_rng);
 
     let is_repl = topo.topology_mode == TopologyMode::Replication && topo.node_count >= 2;
@@ -3933,6 +4490,16 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
             } else {
                 (InitialRole::Replica, Some(NODE_ID.to_owned()), None)
             };
+            let mut valkey_config = topo.valkey_config.clone();
+            if topo.chained_replication && idx == 2 {
+                // Chained replication (P=n1 -> R1=n2 -> R2=n3): `dst-runner` honors an explicit
+                // `replicaof` entry in `valkey_config` over `initial_primary_node`, while keeping
+                // `initial_primary_node = Some("n1")` valid under `dst-schema`.
+                valkey_config.insert(
+                    "replicaof".to_owned(),
+                    vec![format!("{} {}", node_ip_for_index(1), NODE_PORT)],
+                );
+            }
             ServerNodeSpec {
                 node_id: node_id_for_index(idx),
                 ip: node_ip_for_index(idx),
@@ -3944,7 +4511,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
                 initial_slots,
                 simdisk_enabled: true,
                 auto_restart_ms: Some(AUTO_RESTART_MS),
-                valkey_config: topo.valkey_config.clone(),
+                valkey_config,
             }
         })
         .collect();
@@ -4029,6 +4596,12 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         bg_op: faults.bg_op,
         eviction_mode: topo.eviction_mode,
         active_fault_classes: faults.active_fault_classes,
+        encoding_churn: topo.encoding_churn,
+        lazyfree_mode: topo.lazyfree_mode,
+        activedefrag: topo.activedefrag,
+        aof_timestamp: topo.aof_timestamp,
+        min_replicas_to_write: topo.min_replicas_to_write,
+        chained_replication: topo.chained_replication,
     };
 
     Ok(GeneratedRun {

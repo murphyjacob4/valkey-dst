@@ -1251,7 +1251,9 @@ fn is_declared_bootstrap_or_admin_eu(run: &LoadedRun, node_id: &str, eu: &Execut
         });
     }
 
-    if cid.starts_with("admin") {
+    // `sim-client` allocates `ValkeyAdmin` connections with prefix `"adm"` (`adm1`, `adm2`, ...);
+    // `starts_with("adm")` matches both live `"adm*"` and synthetic `"admin*"` connections.
+    if cid.starts_with("adm") {
         return run.schedule.atoms.iter().any(|atom| {
             if let dst_schema::FaultAction::ValkeyAdmin {
                 pipeline,
@@ -1495,6 +1497,13 @@ fn compute_unpinned_op_intervals(
 
     // Read-only / all-noop MULTI..EXEC transaction.
     if cmd_upper == "MULTI" {
+        if timeline.maxmemory > 0
+            && matches!(reply, RespValue::Error { code, .. } if code.eq_ignore_ascii_case("OOM"))
+        {
+            // Pre-mutation `-OOM` rejection on `EXEC` under `maxmemory` (`noeviction`) commits
+            // zero mutations and carries no matched ExecutionUnit.
+            return Some((vec![(0, vindex.max_idx)], Vec::new()));
+        }
         let Some(subs) = &op.sub_ops else {
             return Some((vec![(0, vindex.max_idx)], Vec::new()));
         };

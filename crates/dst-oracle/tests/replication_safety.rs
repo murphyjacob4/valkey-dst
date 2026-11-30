@@ -1,0 +1,3456 @@
+// Copyright (c) Valkey Contributors
+// All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+
+#![forbid(unsafe_code)]
+
+//! Unit and guardrail tests for M1 `TopologyMode::Replication` invariants
+//! (`ReplicationReplicaConvergence`, `ReplicationReadMonotonicity`) and
+//! `-OOM` / `-NOREPLICAS` oracle compatibility.
+
+use dst_oracle::invariants::stock_invariants;
+use dst_oracle::{check_run_dir, OracleConfig, PluginRegistry};
+use dst_schema::{
+    BootMode, BootstrapSpec, ByteStr, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
+    ClientTrackingMode, ExplicitOpStep, ExplicitWorkerScript, FaultAction, FaultAtom, FaultNodeRef,
+    FaultSchedule, InitialRole, LifecycleEvent, MutateCause, MutateRecord, NodeRole, NodeRoleHint,
+    NodeSampleRecord, NodeTracePayload, NodeTraceRecord, PreExecErrorRules, PreloadHashTagMode,
+    PreloadSpec, QuiesceEnvelope, RedirectMode, RedirectPolicy, ReplAnchor, RespProtocolVersion,
+    RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SubOpRecord,
+    TopologyMode, TopologySpec, TraceAofState, WorkloadSpec, WorkloadTiming,
+};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+use tempfile::TempDir;
+
+const ZERO_REPLID: &str = "0000000000000000000000000000000000000000";
+const REPLID_1: &str = "1111111111111111111111111111111111111111";
+const REPLID_2: &str = "2222222222222222222222222222222222222222";
+const SHADOW_EPOCH_MS: i64 = 946_684_800_000;
+
+fn write_jsonl<T: Serialize>(path: &Path, rows: &[T]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut f = File::create(path).unwrap();
+    for r in rows {
+        serde_json::to_writer(&mut f, r).unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+}
+
+fn stock_cfg() -> OracleConfig {
+    OracleConfig {
+        valkey_bin_dir: None,
+        preload_shim_dir: None,
+        verify_snapshots: false,
+        enabled_plugins: vec![],
+    }
+}
+
+fn bulk(s: &str) -> RespValue {
+    RespValue::Bulk {
+        val: ByteStr::from(s),
+    }
+}
+
+fn status_ok() -> RespValue {
+    RespValue::Status {
+        val: ByteStr::from("OK"),
+    }
+}
+
+fn resp_int(val: i64) -> RespValue {
+    RespValue::Int { val }
+}
+
+fn resp_err(code: &str, msg: &str) -> RespValue {
+    RespValue::Error {
+        code: code.to_owned(),
+        val: ByteStr::from(msg),
+    }
+}
+
+fn wall_ms(t_us: u64) -> i64 {
+    SHADOW_EPOCH_MS + (t_us / 1_000) as i64
+}
+
+fn build_repl_skeleton(
+    dir: &Path,
+    nodes: &[(&str, InitialRole, Option<&str>, Option<&str>)],
+    extra_conf: &[(&str, &str, &str)],
+    atoms: Vec<FaultAtom>,
+    no_quiesce: bool,
+) {
+    let mut wl_nodes = Vec::new();
+    let mut topo_nodes = Vec::new();
+    for (idx, &(nid, role, init_primary, replicaof_override)) in nodes.iter().enumerate() {
+        let ip = format!("11.0.0.{}", idx + 1);
+        wl_nodes.push(ClientNodeEndpoint {
+            node_id: nid.to_owned(),
+            ip: ip.clone(),
+            port: 6379,
+            role_hint: match role {
+                InitialRole::Primary => NodeRoleHint::Primary,
+                InitialRole::Replica => NodeRoleHint::Replica,
+            },
+        });
+        let mut cfg = BTreeMap::new();
+        cfg.insert("appendonly".to_owned(), vec!["no".to_owned()]);
+        cfg.insert("save".to_owned(), vec![String::new()]);
+        cfg.insert("databases".to_owned(), vec!["16".to_owned()]);
+        if let Some(ro) = replicaof_override {
+            cfg.insert("replicaof".to_owned(), vec![ro.to_owned()]);
+        }
+        for &(target_nid, k, v) in extra_conf {
+            if target_nid == nid || target_nid == "*" {
+                cfg.insert(k.to_owned(), vec![v.to_owned()]);
+            }
+        }
+        topo_nodes.push(ServerNodeSpec {
+            node_id: nid.to_owned(),
+            ip,
+            port: 6379,
+            cluster_bus_port: None,
+            bandwidth_mbps: 1000,
+            initial_role: role,
+            initial_primary_node: init_primary.map(ToOwned::to_owned),
+            initial_slots: None,
+            simdisk_enabled: false,
+            auto_restart_ms: Some(200),
+            valkey_config: cfg,
+        });
+    }
+
+    let workload = WorkloadSpec {
+        schema_version: 1,
+        seed: 8101,
+        suite: "repl_safety_unit".to_owned(),
+        timing: WorkloadTiming {
+            start_ms: 1000,
+            fault_start_ms: 2500,
+            fault_stop_ms: 6000,
+            stop_time_ms: 9000,
+            drain_lead_ms: 200,
+            op_timeout_ms: 1000,
+            no_quiesce,
+        },
+        nodes: wl_nodes,
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 1000,
+            wait_repl_connected: true,
+            wait_cluster_ok: false,
+            init_commands: vec![],
+        },
+        preload: PreloadSpec {
+            enabled: false,
+            target_node: "n1".to_owned(),
+            db: 0,
+            key_prefix: "p:".to_owned(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 8,
+            trigger_bgrewriteaof_min_bytes: None,
+            stop_on_oom: false,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces: vec![],
+        value_generators: BTreeMap::new(),
+        command_templates: vec![],
+        worker_pools: vec![],
+        observer_pools: vec![],
+        explicit_worker_ops: Some(vec![ExplicitWorkerScript {
+            worker_id: 0,
+            target_node: nodes[0].0.to_owned(),
+            protocol: RespProtocolVersion::Resp2,
+            tracking: ClientTrackingMode::Off,
+            steps: vec![ExplicitOpStep::WaitUntilUs { t_us: 100 }],
+        }]),
+    };
+
+    let schedule = FaultSchedule {
+        schema_version: 1,
+        seed: 8101,
+        scenario: "repl_safety_unit".to_owned(),
+        topology: TopologySpec {
+            mode: TopologyMode::Replication,
+            switch_latency_us: 1000,
+            simdisk: SimDiskEndpointSpec {
+                ip: "11.0.0.100".to_owned(),
+                data_port: 19001,
+                ctrl_port: 19002,
+            },
+            client_ip: "11.0.0.10".to_owned(),
+            nodes: topo_nodes,
+        },
+        quiesce: QuiesceEnvelope {
+            fault_start_ms: 2500,
+            fault_stop_ms: 6000,
+            settle_ms: 400,
+            quiesce_lead_ms: 300,
+            liveness_bound_ms: 1000,
+            liveness_sustain_ms: 500,
+            stop_time_ms: 9000,
+            no_quiesce,
+        },
+        expected_violations: vec![],
+        sometimes_assertions: vec![],
+        atoms,
+    };
+
+    fs::write(
+        dir.join("workload.json"),
+        serde_json::to_vec_pretty(&workload).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("fault_schedule.json"),
+        serde_json::to_vec_pretty(&schedule).unwrap(),
+    )
+    .unwrap();
+}
+
+fn boot_rec(
+    node_id: &str,
+    boot_id: u32,
+    seq: u64,
+    t_us: u64,
+    role: NodeRole,
+    replid: &str,
+    repl_offset: i64,
+) -> NodeTraceRecord {
+    NodeTraceRecord {
+        node_id: node_id.to_owned(),
+        boot_id,
+        seq,
+        t_us,
+        wall_ms: wall_ms(t_us),
+        payload: NodeTracePayload::Lifecycle(LifecycleEvent::Boot {
+            schema_version: Some(1),
+            mode: BootMode::Empty,
+            run_id: format!("run-{node_id}-{boot_id}"),
+            role,
+            aof_state: TraceAofState::Off,
+            replid: replid.to_owned(),
+            repl_offset,
+            replid2: ZERO_REPLID.to_owned(),
+            second_replid_offset: -1,
+            aof_base_file: None,
+            aof_incr_files: vec![],
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn role_change_rec(
+    node_id: &str,
+    boot_id: u32,
+    seq: u64,
+    t_us: u64,
+    role: NodeRole,
+    replid: &str,
+    repl_offset: i64,
+    replid2: &str,
+    second_replid_offset: i64,
+    primary_host: Option<&str>,
+    primary_port: Option<u16>,
+) -> NodeTraceRecord {
+    NodeTraceRecord {
+        node_id: node_id.to_owned(),
+        boot_id,
+        seq,
+        t_us,
+        wall_ms: wall_ms(t_us),
+        payload: NodeTracePayload::Lifecycle(LifecycleEvent::RoleChange {
+            role,
+            replid: replid.to_owned(),
+            repl_offset,
+            replid2: replid2.to_owned(),
+            second_replid_offset,
+            primary_host: primary_host.map(ToOwned::to_owned),
+            primary_port,
+        }),
+    }
+}
+
+fn repl_sync_rec(
+    node_id: &str,
+    boot_id: u32,
+    seq: u64,
+    t_us: u64,
+    primary_replid: &str,
+    primary_initial_offset: i64,
+    full_sync: bool,
+) -> NodeTraceRecord {
+    NodeTraceRecord {
+        node_id: node_id.to_owned(),
+        boot_id,
+        seq,
+        t_us,
+        wall_ms: wall_ms(t_us),
+        payload: NodeTracePayload::Lifecycle(LifecycleEvent::ReplSync {
+            primary_replid: primary_replid.to_owned(),
+            primary_initial_offset,
+            full_sync,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mutate_rec(
+    node_id: &str,
+    boot_id: u32,
+    seq: u64,
+    t_us: u64,
+    cause: MutateCause,
+    conn_id: Option<&str>,
+    wire_seq: Option<u64>,
+    db: u32,
+    argv: &[&str],
+    repl: Option<(&str, i64)>,
+) -> NodeTraceRecord {
+    NodeTraceRecord {
+        node_id: node_id.to_owned(),
+        boot_id,
+        seq,
+        t_us,
+        wall_ms: wall_ms(t_us),
+        payload: NodeTracePayload::Mutate(MutateRecord {
+            conn_id: conn_id.map(ToOwned::to_owned),
+            wire_seq,
+            tx_index: 0,
+            cause,
+            db: db as i32,
+            slot: -1,
+            argv: argv.iter().map(|s| ByteStr::from(*s)).collect(),
+            aof: None,
+            repl: repl.map(|(rid, off)| ReplAnchor {
+                replid: rid.to_owned(),
+                end_off: off,
+            }),
+            migration_job: None,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ok_op(
+    op_id: u64,
+    node_id: &str,
+    conn_id: &str,
+    wire_seq: u64,
+    db: u32,
+    invoke_us: u64,
+    complete_us: u64,
+    argv: &[&str],
+    reply: RespValue,
+) -> ClientHistoryRecord {
+    ClientHistoryRecord {
+        op_id,
+        attempt: 1,
+        worker_id: 0,
+        pipe_id: None,
+        conn_id: conn_id.to_owned(),
+        wire_seq: Some(wire_seq),
+        slot: None,
+        target_node: node_id.to_owned(),
+        db,
+        cmd: ByteStr::from(argv[0]),
+        args: argv.iter().skip(1).map(|s| ByteStr::from(*s)).collect(),
+        sub_ops: None,
+        invoke_us,
+        complete_us: Some(complete_us),
+        disconnect_us: None,
+        outcome: ClientOutcome::Ok,
+        reply: Some(reply),
+        error: None,
+    }
+}
+
+fn info_sample(
+    seq: u64,
+    node_id: &str,
+    t_us: u64,
+    role: &str,
+    upstream: Option<(&str, u16, &str)>,
+    replid: &str,
+    offset: i64,
+) -> NodeSampleRecord {
+    let mut fields = BTreeMap::new();
+    fields.insert("role".to_owned(), role.to_owned());
+    fields.insert("master_replid".to_owned(), replid.to_owned());
+    fields.insert("master_repl_offset".to_owned(), offset.to_string());
+    if let Some((host, port, link_status)) = upstream {
+        fields.insert("master_host".to_owned(), host.to_owned());
+        fields.insert("master_port".to_owned(), port.to_string());
+        fields.insert("master_link_status".to_owned(), link_status.to_owned());
+    }
+    NodeSampleRecord {
+        seq,
+        node_id: node_id.to_owned(),
+        invoke_us: t_us.saturating_sub(500),
+        t_us,
+        reachable: true,
+        error: None,
+        fields,
+    }
+}
+
+#[test]
+fn stock_invariants_include_replication_and_cluster_invariants() {
+    let names: Vec<&str> = stock_invariants().into_iter().map(|i| i.name()).collect();
+    for expected in [
+        "ReplicationReadMonotonicity",
+        "ReplicationReplicaConvergence",
+        "ClusterReadMonotonicity",
+        "ClusterReplicaConvergence",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing `{expected}` in stock_invariants(): {names:?}"
+        );
+    }
+}
+
+#[test]
+fn replication_replica_convergence_passes_multidb_chained_stream_q9_and_ttl_margin() {
+    let dir = TempDir::new().unwrap();
+    // 3-node chained replication `n1 -> n2 -> n3`: `n3.initial_primary_node` remains "n1"
+    // while `valkey_config["replicaof"]` routes `n3` through `n2` (11.0.0.2:6379).
+    build_repl_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+            (
+                "n3",
+                InitialRole::Replica,
+                Some("n1"),
+                Some("11.0.0.2 6379"),
+            ),
+        ],
+        &[],
+        vec![],
+        false,
+    );
+
+    let far_exp = (SHADOW_EPOCH_MS + 60_000).to_string();
+    let near_exp = (SHADOW_EPOCH_MS + 9_500).to_string(); // within TTL_EXPIRY_MARGIN_MS (5000ms) of stop_time 9000ms
+    let p_xclaim_time = (SHADOW_EPOCH_MS + 3_000).to_string();
+    let r_xclaim_time = (SHADOW_EPOCH_MS + 2_500).to_string(); // Quirk Q9 clamped clock-skew timestamp
+
+    let mut n1_trace = vec![
+        boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+        mutate_rec(
+            "n1",
+            1,
+            2,
+            1_000_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(1),
+            0,
+            &["SET", "k:db0", "v0"],
+            Some((REPLID_1, 30)),
+        ),
+        mutate_rec(
+            "n1",
+            1,
+            3,
+            1_050_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(2),
+            0,
+            &["PEXPIREAT", "k:db0", &far_exp],
+            Some((REPLID_1, 60)),
+        ),
+        // Near-expiry key only present on n1 (within TTL_EXPIRY_MARGIN_MS) must not false-positive.
+        mutate_rec(
+            "n1",
+            1,
+            4,
+            1_100_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(3),
+            0,
+            &["SET", "k:expiring", "ephemeral", "PXAT", &near_exp],
+            Some((REPLID_1, 90)),
+        ),
+        mutate_rec(
+            "n1",
+            1,
+            5,
+            1_200_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(4),
+            1,
+            &["HSET", "h:db1", "f1", "val1"],
+            Some((REPLID_1, 120)),
+        ),
+        mutate_rec(
+            "n1",
+            1,
+            6,
+            1_300_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(5),
+            1,
+            &["XADD", "st:1", "1000-0", "a", "1"],
+            Some((REPLID_1, 150)),
+        ),
+        mutate_rec(
+            "n1",
+            1,
+            7,
+            1_350_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(6),
+            1,
+            &["XGROUP", "CREATE", "st:1", "g0", "0"],
+            Some((REPLID_1, 180)),
+        ),
+        mutate_rec(
+            "n1",
+            1,
+            8,
+            1_400_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(7),
+            1,
+            &[
+                "XCLAIM",
+                "st:1",
+                "g0",
+                "c0",
+                "0",
+                "1000-0",
+                "TIME",
+                &p_xclaim_time,
+                "RETRYCOUNT",
+                "1",
+                "FORCE",
+                "JUSTID",
+                "LASTID",
+                "1000-0",
+            ],
+            Some((REPLID_1, 240)),
+        ),
+    ];
+    // Lazy 0-PEL consumer created on n1 only (not on replicas) must be tolerated.
+    n1_trace.push(mutate_rec(
+        "n1",
+        1,
+        9,
+        1_450_000,
+        MutateCause::Client,
+        Some("c1"),
+        Some(8),
+        1,
+        &["XGROUP", "CREATECONSUMER", "st:1", "g0", "lazy_zero"],
+        Some((REPLID_1, 270)),
+    ));
+
+    let make_replica_trace = |nid: &str, lag_us: u64| {
+        vec![
+            boot_rec(nid, 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec(nid, 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                nid,
+                1,
+                3,
+                1_000_000 + lag_us,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "k:db0", "v0"],
+                Some((REPLID_1, 30)),
+            ),
+            mutate_rec(
+                nid,
+                1,
+                4,
+                1_050_000 + lag_us,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["PEXPIREAT", "k:db0", &far_exp],
+                Some((REPLID_1, 60)),
+            ),
+            mutate_rec(
+                nid,
+                1,
+                5,
+                1_200_000 + lag_us,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &["HSET", "h:db1", "f1", "val1"],
+                Some((REPLID_1, 120)),
+            ),
+            mutate_rec(
+                nid,
+                1,
+                6,
+                1_300_000 + lag_us,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &["XADD", "st:1", "1000-0", "a", "1"],
+                Some((REPLID_1, 150)),
+            ),
+            mutate_rec(
+                nid,
+                1,
+                7,
+                1_350_000 + lag_us,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &["XGROUP", "CREATE", "st:1", "g0", "0"],
+                Some((REPLID_1, 180)),
+            ),
+            mutate_rec(
+                nid,
+                1,
+                8,
+                1_400_000 + lag_us,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &[
+                    "XCLAIM",
+                    "st:1",
+                    "g0",
+                    "c0",
+                    "0",
+                    "1000-0",
+                    "TIME",
+                    &r_xclaim_time,
+                    "RETRYCOUNT",
+                    "1",
+                    "FORCE",
+                    "JUSTID",
+                    "LASTID",
+                    "1000-0",
+                ],
+                Some((REPLID_1, 240)),
+            ),
+        ]
+    };
+
+    write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &n1_trace);
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &make_replica_trace("n2", 10_000),
+    );
+    write_jsonl(
+        &dir.path().join("traces/n3/node_trace.jsonl"),
+        &make_replica_trace("n3", 25_000),
+    );
+
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_005_000,
+                &["SET", "k:db0", "v0"],
+                status_ok(),
+            ),
+            ok_op(
+                2,
+                "n1",
+                "c1",
+                2,
+                0,
+                1_040_000,
+                1_055_000,
+                &["PEXPIREAT", "k:db0", &far_exp],
+                resp_int(1),
+            ),
+            ok_op(
+                3,
+                "n1",
+                "c1",
+                3,
+                0,
+                1_090_000,
+                1_105_000,
+                &["SET", "k:expiring", "ephemeral", "PXAT", &near_exp],
+                status_ok(),
+            ),
+            ok_op(
+                4,
+                "n1",
+                "c1",
+                4,
+                1,
+                1_190_000,
+                1_205_000,
+                &["HSET", "h:db1", "f1", "val1"],
+                resp_int(1),
+            ),
+            ok_op(
+                5,
+                "n1",
+                "c1",
+                5,
+                1,
+                1_290_000,
+                1_305_000,
+                &["XADD", "st:1", "1000-0", "a", "1"],
+                bulk("1000-0"),
+            ),
+            ok_op(
+                6,
+                "n1",
+                "c1",
+                6,
+                1,
+                1_340_000,
+                1_355_000,
+                &["XGROUP", "CREATE", "st:1", "g0", "0"],
+                status_ok(),
+            ),
+            ok_op(
+                7,
+                "n1",
+                "c1",
+                7,
+                1,
+                1_390_000,
+                1_405_000,
+                &[
+                    "XCLAIM",
+                    "st:1",
+                    "g0",
+                    "c0",
+                    "0",
+                    "1000-0",
+                    "TIME",
+                    &p_xclaim_time,
+                    "RETRYCOUNT",
+                    "1",
+                    "FORCE",
+                    "JUSTID",
+                ],
+                RespValue::Array {
+                    elements: vec![bulk("1000-0")],
+                },
+            ),
+            ok_op(
+                8,
+                "n1",
+                "c1",
+                8,
+                1,
+                1_440_000,
+                1_455_000,
+                &["XGROUP", "CREATECONSUMER", "st:1", "g0", "lazy_zero"],
+                resp_int(1),
+            ),
+            // Post-recovery liveness read.
+            ok_op(
+                9,
+                "n1",
+                "c1",
+                9,
+                0,
+                7_500_000,
+                7_505_000,
+                &["GET", "k:db0"],
+                bulk("v0"),
+            ),
+        ],
+    );
+
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 270),
+            info_sample(
+                2,
+                "n2",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.1", 6379, "up")),
+                REPLID_1,
+                240,
+            ),
+            info_sample(
+                3,
+                "n3",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.2", 6379, "up")),
+                REPLID_1,
+                240,
+            ),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report.ok,
+        "chained multi-DB convergence with Q9 stream & TTL margin must pass, got: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn replication_replica_convergence_passes_post_failover_dynamic_chain() {
+    let dir = TempDir::new().unwrap();
+    // Flat initial topology `n2 -> n1`, `n3 -> n1`; after `FAILOVER TO n2`, `n1` demotes to
+    // follow `n2` while `n3` stays attached to `n1`, forming dynamic chain `n2 <- n1 <- n3`.
+    build_repl_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+            ("n3", InitialRole::Replica, Some("n1"), None),
+        ],
+        &[],
+        vec![],
+        false,
+    );
+
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_1, 30)),
+            ),
+            role_change_rec(
+                "n1",
+                1,
+                3,
+                3_000_000,
+                NodeRole::Replica,
+                REPLID_1,
+                30,
+                ZERO_REPLID,
+                -1,
+                Some("11.0.0.2"),
+                Some(6379),
+            ),
+            repl_sync_rec("n1", 1, 4, 3_050_000, REPLID_2, 30, false),
+            mutate_rec(
+                "n1",
+                1,
+                5,
+                4_010_000,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &["SET", "k:db1", "post_fo"],
+                Some((REPLID_2, 65)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                1_010_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_1, 30)),
+            ),
+            role_change_rec(
+                "n2",
+                1,
+                4,
+                3_005_000,
+                NodeRole::Primary,
+                REPLID_2,
+                30,
+                REPLID_1,
+                31,
+                None,
+                None,
+            ),
+            mutate_rec(
+                "n2",
+                1,
+                5,
+                4_000_000,
+                MutateCause::Client,
+                Some("c2"),
+                Some(1),
+                1,
+                &["SET", "k:db1", "post_fo"],
+                Some((REPLID_2, 65)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n3/node_trace.jsonl"),
+        &[
+            boot_rec("n3", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n3", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n3",
+                1,
+                3,
+                1_020_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_1, 30)),
+            ),
+            repl_sync_rec("n3", 1, 4, 3_100_000, REPLID_2, 30, false),
+            mutate_rec(
+                "n3",
+                1,
+                5,
+                4_025_000,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &["SET", "k:db1", "post_fo"],
+                Some((REPLID_2, 65)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_005_000,
+                &["SET", "k:0", "v1"],
+                status_ok(),
+            ),
+            ok_op(
+                2,
+                "n2",
+                "c2",
+                1,
+                1,
+                3_990_000,
+                4_005_000,
+                &["SET", "k:db1", "post_fo"],
+                status_ok(),
+            ),
+            ok_op(
+                3,
+                "n2",
+                "c2",
+                2,
+                0,
+                7_500_000,
+                7_505_000,
+                &["GET", "k:0"],
+                bulk("v1"),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            info_sample(
+                1,
+                "n1",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.2", 6379, "up")),
+                REPLID_2,
+                65,
+            ),
+            info_sample(2, "n2", 8_500_000, "master", None, REPLID_2, 65),
+            info_sample(
+                3,
+                "n3",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.1", 6379, "up")),
+                REPLID_2,
+                65,
+            ),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report.ok,
+        "post-failover dynamic chain n2 <- n1 <- n3 must converge cleanly, got: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn replication_replica_convergence_catches_db0_db1_chained_link_cycle_and_split_primary() {
+    // 1. DB 0 divergence (`missing` on n2).
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "k:0", "v0"],
+                    Some((REPLID_1, 30)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_005_000,
+                &["SET", "k:0", "v0"],
+                status_ok(),
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 30),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    0,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        let v = report
+            .violations
+            .iter()
+            .find(|v| v.invariant == "ReplicationReplicaConvergence")
+            .expect("DB 0 divergence must fire ReplicationReplicaConvergence");
+        assert_eq!(v.node_id.as_deref(), Some("n2"));
+        assert_eq!(
+            v.evidence.get("kind").and_then(|x| x.as_str()),
+            Some("replica_state_divergence")
+        );
+        assert_eq!(
+            v.evidence.get("divergent_dbs"),
+            Some(&serde_json::json!([0]))
+        );
+    }
+
+    // 2. DB 0 converged, DB 1 diverged on chained replica `n3` (`n1 -> n2 -> n3`).
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+                (
+                    "n3",
+                    InitialRole::Replica,
+                    Some("n1"),
+                    Some("11.0.0.2 6379"),
+                ),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "k:0", "v0"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_100_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    1,
+                    &["SET", "k:db1", "secret"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v0"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    1_110_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["SET", "k:db1", "secret"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        // n3 replicated DB 0, missed DB 1!
+        write_jsonl(
+            &dir.path().join("traces/n3/node_trace.jsonl"),
+            &[
+                boot_rec("n3", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n3", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n3",
+                    1,
+                    3,
+                    1_020_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v0"],
+                    Some((REPLID_1, 30)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_005_000,
+                    &["SET", "k:0", "v0"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    1,
+                    1_090_000,
+                    1_105_000,
+                    &["SET", "k:db1", "secret"],
+                    status_ok(),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 60),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    60,
+                ),
+                info_sample(
+                    3,
+                    "n3",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.2", 6379, "up")),
+                    REPLID_1,
+                    30,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        let conv: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| v.invariant == "ReplicationReplicaConvergence")
+            .collect();
+        assert_eq!(conv.len(), 1, "only n3 should diverge, got: {:?}", conv);
+        assert_eq!(conv[0].node_id.as_deref(), Some("n3"));
+        assert_eq!(
+            conv[0].evidence.get("divergent_dbs"),
+            Some(&serde_json::json!([1]))
+        );
+        assert_eq!(
+            conv[0].evidence.get("upstream_chain"),
+            Some(&serde_json::json!(["n3", "n2", "n1"]))
+        );
+    }
+
+    // 3. Disconnected replica (`master_link_status: down`) and dangling upstream.
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[boot_rec(
+                "n1",
+                1,
+                1,
+                100_000,
+                NodeRole::Primary,
+                REPLID_1,
+                0,
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[boot_rec(
+                "n2",
+                1,
+                1,
+                100_000,
+                NodeRole::Replica,
+                ZERO_REPLID,
+                0,
+            )],
+        );
+        write_jsonl::<ClientHistoryRecord>(&dir.path().join("client_history.jsonl"), &[]);
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 0),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.99", 6379, "down")),
+                    ZERO_REPLID,
+                    0,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        let kinds: Vec<&str> = report
+            .violations
+            .iter()
+            .filter(|v| v.invariant == "ReplicationReplicaConvergence")
+            .filter_map(|v| v.evidence.get("kind").and_then(|k| k.as_str()))
+            .collect();
+        assert!(kinds.contains(&"replica_link_down"), "got {kinds:?}");
+        assert!(
+            kinds.contains(&"replica_dangling_upstream"),
+            "got {kinds:?}"
+        );
+    }
+
+    // 4. Upstream cycle (`n2 -> n3 -> n2`) and split primaries (`multiple_live_primaries`).
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+                ("n3", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[boot_rec(
+                "n1",
+                1,
+                1,
+                100_000,
+                NodeRole::Primary,
+                REPLID_1,
+                0,
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[boot_rec(
+                "n2",
+                1,
+                1,
+                100_000,
+                NodeRole::Replica,
+                ZERO_REPLID,
+                0,
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n3/node_trace.jsonl"),
+            &[boot_rec(
+                "n3",
+                1,
+                1,
+                100_000,
+                NodeRole::Replica,
+                ZERO_REPLID,
+                0,
+            )],
+        );
+        write_jsonl::<ClientHistoryRecord>(&dir.path().join("client_history.jsonl"), &[]);
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 0),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.3", 6379, "up")),
+                    REPLID_1,
+                    0,
+                ),
+                info_sample(
+                    3,
+                    "n3",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.2", 6379, "up")),
+                    REPLID_1,
+                    0,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report.violations.iter().any(|v| {
+                v.invariant == "ReplicationReplicaConvergence"
+                    && v.evidence.get("kind").and_then(|k| k.as_str())
+                        == Some("replica_upstream_cycle")
+            }),
+            "expected replica_upstream_cycle, got {:?}",
+            report.violations
+        );
+
+        // Now flip n2 to master alongside n1 -> multiple_live_primaries.
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 0),
+                info_sample(2, "n2", 8_500_000, "master", None, REPLID_2, 0),
+                info_sample(
+                    3,
+                    "n3",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    0,
+                ),
+            ],
+        );
+        let report2 = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report2.violations.iter().any(|v| {
+                v.invariant == "ReplicationReplicaConvergence"
+                    && v.evidence.get("kind").and_then(|k| k.as_str())
+                        == Some("multiple_live_primaries")
+            }),
+            "expected multiple_live_primaries, got {:?}",
+            report2.violations
+        );
+    }
+}
+
+#[test]
+fn replication_read_monotonicity_allows_async_lag_and_passes_clean_failover_and_swapdb() {
+    let dir = TempDir::new().unwrap();
+    build_repl_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+        ],
+        &[],
+        vec![],
+        false,
+    );
+
+    // n1 writes k:0=v1 (db0) & k:1=db1_v1 (db1), replicated to n2.
+    // Then n1 writes k:0=v2 (db0) WITHOUT WAIT; lagging replica n2 reads k:0 -> v1 (allowed!).
+    // Then n2 catches up to v2, planned FAILOVER promotes n2, primary read on n2 observes v2,
+    // then SWAPDB 0 1 runs and primary read on db0 observes db1_v1 -> all clean!
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_1, 30)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                3,
+                1_100_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(2),
+                1,
+                &["SET", "k:0", "db1_v1"],
+                Some((REPLID_1, 60)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                4,
+                1_500_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(3),
+                0,
+                &["SET", "k:0", "v2"],
+                Some((REPLID_1, 90)),
+            ),
+            role_change_rec(
+                "n1",
+                1,
+                5,
+                3_000_000,
+                NodeRole::Replica,
+                REPLID_1,
+                90,
+                ZERO_REPLID,
+                -1,
+                Some("11.0.0.2"),
+                Some(6379),
+            ),
+            repl_sync_rec("n1", 1, 6, 3_050_000, REPLID_2, 90, false),
+            mutate_rec(
+                "n1",
+                1,
+                7,
+                4_010_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SWAPDB", "0", "1"],
+                Some((REPLID_2, 115)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                1_010_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_1, 30)),
+            ),
+            mutate_rec(
+                "n2",
+                1,
+                4,
+                1_110_000,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &["SET", "k:0", "db1_v1"],
+                Some((REPLID_1, 60)),
+            ),
+            // Replica catches up to v2 at 2_500_000 (AFTER lagging replica read at 2_000_000!).
+            mutate_rec(
+                "n2",
+                1,
+                5,
+                2_500_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "k:0", "v2"],
+                Some((REPLID_1, 90)),
+            ),
+            role_change_rec(
+                "n2",
+                1,
+                6,
+                3_005_000,
+                NodeRole::Primary,
+                REPLID_2,
+                90,
+                REPLID_1,
+                91,
+                None,
+                None,
+            ),
+            mutate_rec(
+                "n2",
+                1,
+                7,
+                4_000_000,
+                MutateCause::Client,
+                Some("c2"),
+                Some(2),
+                0,
+                &["SWAPDB", "0", "1"],
+                Some((REPLID_2, 115)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_005_000,
+                &["SET", "k:0", "v1"],
+                status_ok(),
+            ),
+            ok_op(
+                2,
+                "n1",
+                "c1",
+                2,
+                1,
+                1_090_000,
+                1_105_000,
+                &["SET", "k:0", "db1_v1"],
+                status_ok(),
+            ),
+            ok_op(
+                3,
+                "n1",
+                "c1",
+                3,
+                0,
+                1_490_000,
+                1_505_000,
+                &["SET", "k:0", "v2"],
+                status_ok(),
+            ),
+            // Lagging async replica read sees v1 (no WAIT): MUST PASS!
+            ok_op(
+                4,
+                "n2",
+                "cr2",
+                1,
+                0,
+                2_000_000,
+                2_005_000,
+                &["GET", "k:0"],
+                bulk("v1"),
+            ),
+            // Replica catches up to v2 and reads v2 (forward progress on lagging write): MUST PASS!
+            ok_op(
+                5,
+                "n2",
+                "cr2",
+                2,
+                0,
+                2_600_000,
+                2_605_000,
+                &["GET", "k:0"],
+                bulk("v2"),
+            ),
+            // Post-failover primary read on n2 observes v2: MUST PASS!
+            ok_op(
+                6,
+                "n2",
+                "c2",
+                1,
+                0,
+                3_200_000,
+                3_205_000,
+                &["GET", "k:0"],
+                bulk("v2"),
+            ),
+            // SWAPDB 0 1 on n2 followed by primary read on db0 seeing db1_v1: MUST PASS!
+            ok_op(
+                7,
+                "n2",
+                "c2",
+                2,
+                0,
+                3_990_000,
+                4_005_000,
+                &["SWAPDB", "0", "1"],
+                status_ok(),
+            ),
+            ok_op(
+                8,
+                "n2",
+                "c2",
+                3,
+                0,
+                4_100_000,
+                4_105_000,
+                &["GET", "k:0"],
+                bulk("db1_v1"),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            info_sample(
+                1,
+                "n1",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.2", 6379, "up")),
+                REPLID_2,
+                115,
+            ),
+            info_sample(2, "n2", 8_500_000, "master", None, REPLID_2, 115),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report.ok,
+        "async replica lag, clean failover, and SWAPDB must pass cleanly, got: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn replication_read_monotonicity_catches_cross_failover_stale_primary_read_and_rollback() {
+    let dir = TempDir::new().unwrap();
+    build_repl_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+        ],
+        &[],
+        vec![],
+        true,
+    );
+
+    // n1 writes k:0=v1 -> v2 (db0) and d1:0=w1 -> w2 (db1), and serves primary read k:0 -> v2.
+    // n2 only replicated v1 and w1, yet promotes to Primary and serves stale v1 & w1!
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_1, 30)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                3,
+                1_100_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(2),
+                1,
+                &["SET", "d1:0", "w1"],
+                Some((REPLID_1, 60)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                4,
+                1_500_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(3),
+                0,
+                &["SET", "k:0", "v2"],
+                Some((REPLID_1, 90)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                5,
+                1_600_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(4),
+                1,
+                &["SET", "d1:0", "w2"],
+                Some((REPLID_1, 120)),
+            ),
+            role_change_rec(
+                "n1",
+                1,
+                6,
+                3_000_000,
+                NodeRole::Replica,
+                REPLID_1,
+                120,
+                ZERO_REPLID,
+                -1,
+                Some("11.0.0.2"),
+                Some(6379),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                1_010_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_1, 30)),
+            ),
+            mutate_rec(
+                "n2",
+                1,
+                4,
+                1_110_000,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &["SET", "d1:0", "w1"],
+                Some((REPLID_1, 60)),
+            ),
+            role_change_rec(
+                "n2",
+                1,
+                5,
+                3_005_000,
+                NodeRole::Primary,
+                REPLID_2,
+                60,
+                REPLID_1,
+                61,
+                None,
+                None,
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_005_000,
+                &["SET", "k:0", "v1"],
+                status_ok(),
+            ),
+            ok_op(
+                2,
+                "n1",
+                "c1",
+                2,
+                1,
+                1_090_000,
+                1_105_000,
+                &["SET", "d1:0", "w1"],
+                status_ok(),
+            ),
+            ok_op(
+                3,
+                "n1",
+                "c1",
+                3,
+                0,
+                1_490_000,
+                1_505_000,
+                &["SET", "k:0", "v2"],
+                status_ok(),
+            ),
+            ok_op(
+                4,
+                "n1",
+                "c1",
+                4,
+                1,
+                1_590_000,
+                1_605_000,
+                &["SET", "d1:0", "w2"],
+                status_ok(),
+            ),
+            // Primary read on n1 observes v2 before failover.
+            ok_op(
+                5,
+                "n1",
+                "c1",
+                5,
+                0,
+                2_000_000,
+                2_005_000,
+                &["GET", "k:0"],
+                bulk("v2"),
+            ),
+            // Post-failover primary reads on n2 roll back to v1 (DB 0) and w1 (DB 1)!
+            ok_op(
+                6,
+                "n2",
+                "c2",
+                1,
+                0,
+                3_200_000,
+                3_205_000,
+                &["GET", "k:0"],
+                bulk("v1"),
+            ),
+            ok_op(
+                7,
+                "n2",
+                "c2",
+                2,
+                1,
+                3_250_000,
+                3_255_000,
+                &["GET", "d1:0"],
+                bulk("w1"),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            info_sample(
+                1,
+                "n1",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.2", 6379, "up")),
+                REPLID_2,
+                60,
+            ),
+            info_sample(2, "n2", 8_500_000, "master", None, REPLID_2, 60),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    let kinds: Vec<&str> = report
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "ReplicationReadMonotonicity")
+        .filter_map(|v| v.evidence.get("kind").and_then(|k| k.as_str()))
+        .collect();
+    assert!(
+        kinds.contains(&"cross_failover_stale_read_after_write"),
+        "expected cross_failover_stale_read_after_write, got {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&"cross_failover_non_monotonic_read"),
+        "expected cross_failover_non_monotonic_read, got {kinds:?}"
+    );
+    let ryw = report
+        .violations
+        .iter()
+        .find(|v| {
+            v.invariant == "ReplicationReadMonotonicity"
+                && v.evidence.get("kind").and_then(|k| k.as_str())
+                    == Some("cross_failover_stale_read_after_write")
+        })
+        .unwrap();
+    assert_eq!(
+        ryw.evidence
+            .get("affected_key_count")
+            .and_then(|n| n.as_u64()),
+        Some(2),
+        "expected both DB 0 and DB 1 stale failover reads counted"
+    );
+}
+
+#[test]
+fn replication_read_monotonicity_enforces_wait_and_waitaof_synced_replica_ryw() {
+    for is_waitaof in [false, true] {
+        // Negative: WAIT/WAITAOF returns 1 replica acked, yet replica read after WAIT returns stale v1!
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_500_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        // Replica n2 only has v1 when WAIT completes at 1_605_000 (buggy early ack!) and serves v1 at 1_700_000.
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+            ],
+        );
+        let wait_op = if is_waitaof {
+            ok_op(
+                3,
+                "n1",
+                "c1",
+                3,
+                0,
+                1_600_000,
+                1_605_000,
+                &["WAITAOF", "0", "1", "500"],
+                RespValue::Array {
+                    elements: vec![resp_int(0), resp_int(1)],
+                },
+            )
+        } else {
+            ok_op(
+                3,
+                "n1",
+                "c1",
+                3,
+                0,
+                1_600_000,
+                1_605_000,
+                &["WAIT", "1", "500"],
+                resp_int(1),
+            )
+        };
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_005_000,
+                    &["SET", "k:0", "v1"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    1_490_000,
+                    1_505_000,
+                    &["SET", "k:0", "v2"],
+                    status_ok(),
+                ),
+                wait_op,
+                ok_op(
+                    4,
+                    "n2",
+                    "cr2",
+                    1,
+                    0,
+                    1_700_000,
+                    1_705_000,
+                    &["GET", "k:0"],
+                    bulk("v1"),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 60),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    30,
+                ),
+            ],
+        );
+
+        let expected_kind = if is_waitaof {
+            "waitaof_synced_stale_replica_read"
+        } else {
+            "wait_synced_stale_replica_read"
+        };
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report.violations.iter().any(|v| {
+                v.invariant == "ReplicationReadMonotonicity"
+                    && v.evidence.get("kind").and_then(|k| k.as_str()) == Some(expected_kind)
+            }),
+            "expected {expected_kind}, got {:?}",
+            report.violations
+        );
+    }
+}
+
+#[test]
+fn replication_read_monotonicity_allows_divergent_truncation_but_catches_replica_rollback() {
+    // 1. Positive: primary crashes (non-durable) and reboots on REPLID_2 with v1; replica
+    //    legitimately truncates via divergent FULLRESYNC from (REPLID_1, 60) -> (REPLID_2, 30)
+    //    and subsequently reads v1 after earlier reading v2 -> PASSES ReplicationReadMonotonicity!
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_200_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+                // Primary crashes and reboots on a fresh non-descendant lineage REPLID_2 with only v1.
+                boot_rec("n1", 2, 1, 2_500_000, NodeRole::Primary, REPLID_2, 0),
+                mutate_rec(
+                    "n1",
+                    2,
+                    2,
+                    2_600_000,
+                    MutateCause::Client,
+                    Some("c1_b2"),
+                    Some(1),
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_2, 30)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    1_210_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+                // Legitimate divergent FULLRESYNC onto new primary lineage REPLID_2 at offset 30.
+                repl_sync_rec("n2", 1, 5, 2_700_000, REPLID_2, 30, true),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_005_000,
+                    &["SET", "k:0", "v1"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    1_190_000,
+                    1_205_000,
+                    &["SET", "k:0", "v2"],
+                    status_ok(),
+                ),
+                ok_op(
+                    3,
+                    "n2",
+                    "cr2",
+                    1,
+                    0,
+                    1_500_000,
+                    1_505_000,
+                    &["GET", "k:0"],
+                    bulk("v2"),
+                ),
+                ok_op(
+                    4,
+                    "n1",
+                    "c1_b2",
+                    1,
+                    0,
+                    2_590_000,
+                    2_605_000,
+                    &["SET", "k:0", "v1"],
+                    status_ok(),
+                ),
+                // Post-truncation replica read returns v1 -> legitimate!
+                ok_op(
+                    5,
+                    "n2",
+                    "cr2",
+                    2,
+                    0,
+                    3_000_000,
+                    3_005_000,
+                    &["GET", "k:0"],
+                    bulk("v1"),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_2, 30),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_2,
+                    30,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "ReplicationReadMonotonicity"),
+            "legitimate divergent FULLRESYNC truncation must not trigger ReplicationReadMonotonicity, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 2. Negative: illegal same-replid intra-boot FULLRESYNC regression rolls replica n2 back
+    //    from v2 (offset 60) to v1 (offset 30) -> MUST FAIL ReplicationReadMonotonicity!
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_200_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    1_210_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+                // Illegal same-replid rollback to offset 30 (v1)!
+                repl_sync_rec("n2", 1, 5, 2_000_000, REPLID_1, 30, true),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_005_000,
+                    &["SET", "k:0", "v1"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    1_190_000,
+                    1_205_000,
+                    &["SET", "k:0", "v2"],
+                    status_ok(),
+                ),
+                ok_op(
+                    3,
+                    "n2",
+                    "cr2",
+                    1,
+                    0,
+                    1_500_000,
+                    1_505_000,
+                    &["GET", "k:0"],
+                    bulk("v2"),
+                ),
+                ok_op(
+                    4,
+                    "n2",
+                    "cr2",
+                    2,
+                    0,
+                    2_200_000,
+                    2_205_000,
+                    &["GET", "k:0"],
+                    bulk("v1"),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 60),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    30,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report.violations.iter().any(|v| {
+                v.invariant == "ReplicationReadMonotonicity"
+                    && v.evidence.get("kind").and_then(|k| k.as_str())
+                        == Some("replica_non_monotonic_read")
+            }),
+            "expected replica_non_monotonic_read, got {:?}",
+            report.violations
+        );
+    }
+}
+
+#[test]
+fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
+    // Verify PreExecErrorRules default_v1 classification directly.
+    let rules = PreExecErrorRules::default_v1();
+    assert!(rules.is_preexec_rejection(b"SET", "OOM"));
+    assert!(!rules.is_preexec_rejection(b"MULTI", "OOM"));
+    assert!(rules.is_preexec_rejection(b"SET", "NOREPLICAS"));
+    assert!(rules.is_preexec_rejection(b"MULTI", "NOREPLICAS"));
+    assert!(rules.is_preexec_rejection(b"MULTI", "EXECABORT"));
+
+    let sub_set = SubOpRecord {
+        wire_seq: 1,
+        cmd: ByteStr::from("SET"),
+        args: vec![ByteStr::from("k:oom"), ByteStr::from("v")],
+        slot: None,
+        queue_reply: Some(RespValue::Status {
+            val: ByteStr::from("QUEUED"),
+        }),
+    };
+
+    // 1. Positive: single -OOM & -NOREPLICAS Failed ops (no EU, no MONITOR), Failed -EXECABORT
+    //    MULTI with MONITOR EXEC, Unknown aborted EXEC under maxmemory/min-replicas-to-write,
+    //    and unmatched Ok MULTI returning Error("OOM") under maxmemory > 0 -> all clean!
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[
+                ("n1", "maxmemory", "4mb"),
+                ("n1", "maxmemory-policy", "noeviction"),
+                ("n1", "min-replicas-to-write", "1"),
+                ("n1", "min-replicas-max-lag", "2"),
+            ],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "k:ok", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:ok", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_005_000,
+                    &["SET", "k:ok", "v1"],
+                    status_ok(),
+                ),
+                // Failed single -OOM rejection (zero EU, zero MONITOR).
+                ClientHistoryRecord {
+                    op_id: 2,
+                    attempt: 1,
+                    worker_id: 0,
+                    pipe_id: None,
+                    conn_id: "c1".to_owned(),
+                    wire_seq: Some(2),
+                    slot: None,
+                    target_node: "n1".to_owned(),
+                    db: 0,
+                    cmd: ByteStr::from("SET"),
+                    args: vec![ByteStr::from("k:oom"), ByteStr::from("v2")],
+                    sub_ops: None,
+                    invoke_us: 1_200_000,
+                    complete_us: Some(1_205_000),
+                    disconnect_us: None,
+                    outcome: ClientOutcome::Failed,
+                    reply: Some(resp_err("OOM", "OOM command not allowed")),
+                    error: Some("preexec:OOM".to_owned()),
+                },
+                // Failed single -NOREPLICAS rejection (zero EU, zero MONITOR).
+                ClientHistoryRecord {
+                    op_id: 3,
+                    attempt: 1,
+                    worker_id: 0,
+                    pipe_id: None,
+                    conn_id: "c1".to_owned(),
+                    wire_seq: Some(3),
+                    slot: None,
+                    target_node: "n1".to_owned(),
+                    db: 0,
+                    cmd: ByteStr::from("SET"),
+                    args: vec![ByteStr::from("k:nr"), ByteStr::from("v3")],
+                    sub_ops: None,
+                    invoke_us: 1_300_000,
+                    complete_us: Some(1_305_000),
+                    disconnect_us: None,
+                    outcome: ClientOutcome::Failed,
+                    reply: Some(resp_err(
+                        "NOREPLICAS",
+                        "NOREPLICAS Not enough good replicas",
+                    )),
+                    error: Some("preexec:NOREPLICAS".to_owned()),
+                },
+                // Failed MULTI -EXECABORT (Valkey feeds EXEC to MONITOR).
+                ClientHistoryRecord {
+                    op_id: 4,
+                    attempt: 1,
+                    worker_id: 0,
+                    pipe_id: None,
+                    conn_id: "c1".to_owned(),
+                    wire_seq: Some(4),
+                    slot: None,
+                    target_node: "n1".to_owned(),
+                    db: 0,
+                    cmd: ByteStr::from("MULTI"),
+                    args: vec![],
+                    sub_ops: Some(vec![sub_set.clone()]),
+                    invoke_us: 1_400_000,
+                    complete_us: Some(1_405_000),
+                    disconnect_us: None,
+                    outcome: ClientOutcome::Failed,
+                    reply: Some(resp_err(
+                        "EXECABORT",
+                        "EXECABORT Transaction discarded because of: OOM",
+                    )),
+                    error: Some("preexec:EXECABORT".to_owned()),
+                },
+                // Unknown MULTI (client disconnected before reading -EXECABORT under OOM/NOREPLICAS).
+                ClientHistoryRecord {
+                    op_id: 5,
+                    attempt: 1,
+                    worker_id: 0,
+                    pipe_id: None,
+                    conn_id: "c2".to_owned(),
+                    wire_seq: Some(1),
+                    slot: None,
+                    target_node: "n1".to_owned(),
+                    db: 0,
+                    cmd: ByteStr::from("MULTI"),
+                    args: vec![],
+                    sub_ops: Some(vec![sub_set.clone()]),
+                    invoke_us: 1_500_000,
+                    complete_us: None,
+                    disconnect_us: Some(1_506_000),
+                    outcome: ClientOutcome::Unknown,
+                    reply: None,
+                    error: Some("abrupt_disconnect".to_owned()),
+                },
+                // Unmatched Ok MULTI returning direct Error("OOM") under maxmemory > 0.
+                ClientHistoryRecord {
+                    op_id: 6,
+                    attempt: 1,
+                    worker_id: 0,
+                    pipe_id: None,
+                    conn_id: "c3".to_owned(),
+                    wire_seq: Some(1),
+                    slot: None,
+                    target_node: "n1".to_owned(),
+                    db: 0,
+                    cmd: ByteStr::from("MULTI"),
+                    args: vec![],
+                    sub_ops: Some(vec![sub_set]),
+                    invoke_us: 1_600_000,
+                    complete_us: Some(1_605_000),
+                    disconnect_us: None,
+                    outcome: ClientOutcome::Ok,
+                    reply: Some(resp_err("OOM", "OOM command not allowed")),
+                    error: None,
+                },
+                ok_op(
+                    7,
+                    "n1",
+                    "c1",
+                    5,
+                    0,
+                    7_500_000,
+                    7_505_000,
+                    &["GET", "k:ok"],
+                    bulk("v1"),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("side_effects.jsonl"),
+            &[
+                SideEffectRecord {
+                    seq: 1,
+                    recv_us: 1_404_000,
+                    observer_id: "mon0".to_owned(),
+                    node_id: "n1".to_owned(),
+                    conn_id: "obs1".to_owned(),
+                    kind: SideEffectKind::Monitor {
+                        server_ts_raw: "946684801.404000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:40001".to_owned(),
+                        argv: vec![ByteStr::from("EXEC")],
+                    },
+                },
+                SideEffectRecord {
+                    seq: 2,
+                    recv_us: 1_504_000,
+                    observer_id: "mon0".to_owned(),
+                    node_id: "n1".to_owned(),
+                    conn_id: "obs1".to_owned(),
+                    kind: SideEffectKind::Monitor {
+                        server_ts_raw: "946684801.504000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:40002".to_owned(),
+                        argv: vec![ByteStr::from("EXEC")],
+                    },
+                },
+                SideEffectRecord {
+                    seq: 3,
+                    recv_us: 1_604_000,
+                    observer_id: "mon0".to_owned(),
+                    node_id: "n1".to_owned(),
+                    conn_id: "obs1".to_owned(),
+                    kind: SideEffectKind::Monitor {
+                        server_ts_raw: "946684801.604000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:40003".to_owned(),
+                        argv: vec![ByteStr::from("EXEC")],
+                    },
+                },
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 30),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    30,
+                ),
+            ],
+        );
+
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report.ok,
+            "-OOM and -NOREPLICAS pre-exec rejections and aborted EXEC MONITOR frames must pass cleanly, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 2. Negative: MONITOR observes a Failed `-NOREPLICAS` single command -> MUST FAIL NoLostVisibility!
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[("n1", "min-replicas-to-write", "1")],
+            vec![],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[boot_rec(
+                "n1",
+                1,
+                1,
+                100_000,
+                NodeRole::Primary,
+                REPLID_1,
+                0,
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[boot_rec(
+                "n2",
+                1,
+                1,
+                100_000,
+                NodeRole::Replica,
+                ZERO_REPLID,
+                0,
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[ClientHistoryRecord {
+                op_id: 1,
+                attempt: 1,
+                worker_id: 0,
+                pipe_id: None,
+                conn_id: "c1".to_owned(),
+                wire_seq: Some(1),
+                slot: None,
+                target_node: "n1".to_owned(),
+                db: 0,
+                cmd: ByteStr::from("SET"),
+                args: vec![ByteStr::from("k:nr"), ByteStr::from("bad")],
+                sub_ops: None,
+                invoke_us: 1_300_000,
+                complete_us: Some(1_305_000),
+                disconnect_us: None,
+                outcome: ClientOutcome::Failed,
+                reply: Some(resp_err(
+                    "NOREPLICAS",
+                    "NOREPLICAS Not enough good replicas",
+                )),
+                error: Some("preexec:NOREPLICAS".to_owned()),
+            }],
+        );
+        write_jsonl(
+            &dir.path().join("side_effects.jsonl"),
+            &[SideEffectRecord {
+                seq: 1,
+                recv_us: 1_304_000,
+                observer_id: "mon0".to_owned(),
+                node_id: "n1".to_owned(),
+                conn_id: "obs1".to_owned(),
+                kind: SideEffectKind::Monitor {
+                    server_ts_raw: "946684801.304000".to_owned(),
+                    db: 0,
+                    client_addr: "11.0.0.10:40001".to_owned(),
+                    argv: vec![
+                        ByteStr::from("SET"),
+                        ByteStr::from("k:nr"),
+                        ByteStr::from("bad"),
+                    ],
+                },
+            }],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "NoLostVisibility" && v.op_id == Some(1)),
+            "MONITOR frame for Failed -NOREPLICAS op must fail NoLostVisibility, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 3. Verify ValkeyAdmin `CONFIG SET min-replicas-to-write 1` also enables Unknown EXEC abort
+    //    corroboration even when not in static valkey_config.
+    {
+        let dir = TempDir::new().unwrap();
+        let admin_atom = FaultAtom {
+            id: 1,
+            rng_seed: 1,
+            trigger: dst_schema::AtomTrigger::Time { at_ms: 2_600 },
+            window: dst_schema::AtomWindow {
+                after_ms: 2_500,
+                until_ms: 3_000,
+                delay_ms: 0,
+            },
+            action: FaultAction::ValkeyAdmin {
+                target: FaultNodeRef::Node {
+                    node_id: "n1".to_owned(),
+                },
+                settle_sensitive: false,
+                bind_to_current_run_id: false,
+                pipeline: vec![vec![
+                    "CONFIG".to_owned(),
+                    "SET".to_owned(),
+                    "min-replicas-to-write".to_owned(),
+                    "1".to_owned(),
+                ]],
+                undo_after_ms: None,
+                quiesce_undo: Some(vec![vec![
+                    "CONFIG".to_owned(),
+                    "SET".to_owned(),
+                    "min-replicas-to-write".to_owned(),
+                    "0".to_owned(),
+                ]]),
+            },
+        };
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![admin_atom],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[boot_rec(
+                "n1",
+                1,
+                1,
+                100_000,
+                NodeRole::Primary,
+                REPLID_1,
+                0,
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[boot_rec(
+                "n2",
+                1,
+                1,
+                100_000,
+                NodeRole::Replica,
+                ZERO_REPLID,
+                0,
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[ClientHistoryRecord {
+                op_id: 1,
+                attempt: 1,
+                worker_id: 0,
+                pipe_id: None,
+                conn_id: "c2".to_owned(),
+                wire_seq: Some(1),
+                slot: None,
+                target_node: "n1".to_owned(),
+                db: 0,
+                cmd: ByteStr::from("MULTI"),
+                args: vec![],
+                sub_ops: Some(vec![SubOpRecord {
+                    wire_seq: 1,
+                    cmd: ByteStr::from("SET"),
+                    args: vec![ByteStr::from("k:nr"), ByteStr::from("v")],
+                    slot: None,
+                    queue_reply: None,
+                }]),
+                invoke_us: 2_700_000,
+                complete_us: None,
+                disconnect_us: Some(2_705_000),
+                outcome: ClientOutcome::Unknown,
+                reply: None,
+                error: Some("abrupt_disconnect".to_owned()),
+            }],
+        );
+        write_jsonl(
+            &dir.path().join("side_effects.jsonl"),
+            &[SideEffectRecord {
+                seq: 1,
+                recv_us: 2_704_000,
+                observer_id: "mon0".to_owned(),
+                node_id: "n1".to_owned(),
+                conn_id: "obs1".to_owned(),
+                kind: SideEffectKind::Monitor {
+                    server_ts_raw: "946684802.704000".to_owned(),
+                    db: 0,
+                    client_addr: "11.0.0.10:40009".to_owned(),
+                    argv: vec![ByteStr::from("EXEC")],
+                },
+            }],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "NoLostVisibility"),
+            "dynamic min-replicas-to-write Unknown EXEC abort must pass NoLostVisibility, got: {:?}",
+            report.violations
+        );
+    }
+}
+
+#[test]
+fn negative_control_bundles_validate_against_schema() {
+    let negctl_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../suites/negative_controls");
+    let mut checked = 0usize;
+    for entry in fs::read_dir(&negctl_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let wl: WorkloadSpec = serde_json::from_value(val["workload"].clone())
+            .unwrap_or_else(|e| panic!("invalid workload in {}: {e}", path.display()));
+        let sc: FaultSchedule = serde_json::from_value(val["schedule"].clone())
+            .unwrap_or_else(|e| panic!("invalid schedule in {}: {e}", path.display()));
+        dst_schema::validate_pair(&wl, &sc).unwrap_or_else(|e| {
+            panic!("schema pair validation failed for {}: {e}", path.display())
+        });
+        checked += 1;
+    }
+    assert!(
+        checked >= 8,
+        "expected at least 8 negative control bundles including negctl_replica_db_divergence, got {checked}"
+    );
+}
+
+#[test]
+fn full_sync_state_resolution_prefers_highest_offset_primary_over_lagging_lower_id_replica() {
+    let dir = TempDir::new().unwrap();
+    build_repl_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+            ("n3", InitialRole::Replica, Some("n1"), None),
+        ],
+        &[],
+        vec![],
+        false,
+    );
+
+    // n2 promotes to Primary (REPLID_2), writes k:0=v1 (off=30) then k:0=v2 (off=60).
+    // Lagging lower-ID replica n1 only applied k:0=v1 (off=30) before FULLRESYNCing to off=60.
+    // n3 FULLRESYNCs to (REPLID_2, 60): durability.rs must resolve n2's state at off=60 (v2),
+    // NOT lagging n1's state at off=30 (v1)!
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            role_change_rec(
+                "n1",
+                1,
+                2,
+                1_000_000,
+                NodeRole::Replica,
+                REPLID_1,
+                0,
+                ZERO_REPLID,
+                -1,
+                Some("11.0.0.2"),
+                Some(6379),
+            ),
+            repl_sync_rec("n1", 1, 3, 1_050_000, REPLID_2, 0, true),
+            mutate_rec(
+                "n1",
+                1,
+                4,
+                1_210_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_2, 30)),
+            ),
+            repl_sync_rec("n1", 1, 5, 2_000_000, REPLID_2, 60, true),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            role_change_rec(
+                "n2",
+                1,
+                3,
+                1_005_000,
+                NodeRole::Primary,
+                REPLID_2,
+                0,
+                REPLID_1,
+                1,
+                None,
+                None,
+            ),
+            mutate_rec(
+                "n2",
+                1,
+                4,
+                1_200_000,
+                MutateCause::Client,
+                Some("c2"),
+                Some(1),
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_2, 30)),
+            ),
+            mutate_rec(
+                "n2",
+                1,
+                5,
+                1_300_000,
+                MutateCause::Client,
+                Some("c2"),
+                Some(2),
+                0,
+                &["SET", "k:0", "v2"],
+                Some((REPLID_2, 60)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n3/node_trace.jsonl"),
+        &[
+            boot_rec("n3", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n3", 1, 2, 200_000, REPLID_1, 0, true),
+            repl_sync_rec("n3", 1, 3, 2_100_000, REPLID_2, 60, true),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_op(
+                1,
+                "n2",
+                "c2",
+                1,
+                0,
+                1_190_000,
+                1_205_000,
+                &["SET", "k:0", "v1"],
+                status_ok(),
+            ),
+            ok_op(
+                2,
+                "n2",
+                "c2",
+                2,
+                0,
+                1_290_000,
+                1_305_000,
+                &["SET", "k:0", "v2"],
+                status_ok(),
+            ),
+            ok_op(
+                3,
+                "n3",
+                "cr3",
+                1,
+                0,
+                2_200_000,
+                2_205_000,
+                &["GET", "k:0"],
+                bulk("v2"),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            info_sample(
+                1,
+                "n1",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.2", 6379, "up")),
+                REPLID_2,
+                60,
+            ),
+            info_sample(2, "n2", 8_500_000, "master", None, REPLID_2, 60),
+            info_sample(
+                3,
+                "n3",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.2", 6379, "up")),
+                REPLID_2,
+                60,
+            ),
+        ],
+    );
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report.ok,
+        "n3 FULLRESYNC must resolve promoted primary n2 state at offset 60, got: {:?}",
+        report.violations
+    );
+}
+
+#[test]
+fn valkey_admin_adm_conn_id_excuses_declared_mutation_but_rejects_undeclared() {
+    let admin_atom = FaultAtom {
+        id: 1,
+        rng_seed: 1,
+        trigger: dst_schema::AtomTrigger::Time { at_ms: 3_200 },
+        window: dst_schema::AtomWindow {
+            after_ms: 2_500,
+            until_ms: 4_500,
+            delay_ms: 0,
+        },
+        action: FaultAction::ValkeyAdmin {
+            target: FaultNodeRef::Node {
+                node_id: "n2".to_owned(),
+            },
+            settle_sensitive: false,
+            bind_to_current_run_id: false,
+            pipeline: vec![
+                vec!["SELECT".to_owned(), "1".to_owned()],
+                vec![
+                    "SET".to_owned(),
+                    "div:db1".to_owned(),
+                    "replica_only".to_owned(),
+                ],
+            ],
+            undo_after_ms: None,
+            quiesce_undo: None,
+        },
+    };
+
+    let dir = TempDir::new().unwrap();
+    build_repl_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+        ],
+        &[("n2", "replica-read-only", "no")],
+        vec![admin_atom],
+        false,
+    );
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[boot_rec(
+            "n1",
+            1,
+            1,
+            100_000,
+            NodeRole::Primary,
+            REPLID_1,
+            0,
+        )],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                3_205_000,
+                MutateCause::Client,
+                Some("adm1"),
+                Some(3),
+                1,
+                &["SET", "div:db1", "replica_only"],
+                None,
+            ),
+        ],
+    );
+    write_jsonl::<ClientHistoryRecord>(&dir.path().join("client_history.jsonl"), &[]);
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 0),
+            info_sample(
+                2,
+                "n2",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.1", 6379, "up")),
+                REPLID_1,
+                0,
+            ),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    let invs: Vec<&str> = report.violations.iter().map(|v| v.invariant).collect();
+    assert_eq!(
+        invs,
+        vec!["ReplicationReplicaConvergence"],
+        "declared adm1 ValkeyAdmin SET must fire ONLY ReplicationReplicaConvergence, got: {:?}",
+        report.violations
+    );
+
+    // Undeclared mutation on adm1 must still fail Linearizable.
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                3_205_000,
+                MutateCause::Client,
+                Some("adm1"),
+                Some(3),
+                1,
+                &["SET", "undeclared:key", "evil"],
+                None,
+            ),
+        ],
+    );
+    let report2 = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report2
+            .violations
+            .iter()
+            .any(|v| v.invariant == "Linearizable"),
+        "undeclared adm1 mutation must still fail Linearizable, got: {:?}",
+        report2.violations
+    );
+}
+
+#[test]
+fn replication_read_monotonicity_allows_wait_synced_read_straddling_divergent_fullresync() {
+    let dir = TempDir::new().unwrap();
+    build_repl_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+        ],
+        &[],
+        vec![],
+        false,
+    );
+
+    // n1 writes k:0=v1 (un-fsynced) and acks WAIT 1 -> 1 after n2 applies v1.
+    // Then n1 crashes and reboots empty on REPLID_2.
+    // A pipelined replica read `GET k:0` on n2 is invoked at 3_000_000 and completes at 3_200_000,
+    // straddling n2's legitimate divergent FULLRESYNC (REPLID_2, 0) at 3_100_000 -> replies Nil!
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_1, 30)),
+            ),
+            boot_rec("n1", 2, 1, 2_500_000, NodeRole::Primary, REPLID_2, 0),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                1_010_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "k:0", "v1"],
+                Some((REPLID_1, 30)),
+            ),
+            // Divergent FULLRESYNC lands strictly inside (r.invoke_us=3_000_000, r.complete_us=3_200_000].
+            repl_sync_rec("n2", 1, 4, 3_100_000, REPLID_2, 0, true),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_005_000,
+                &["SET", "k:0", "v1"],
+                status_ok(),
+            ),
+            ok_op(
+                2,
+                "n1",
+                "c1",
+                2,
+                0,
+                1_100_000,
+                1_110_000,
+                &["WAIT", "1", "500"],
+                resp_int(1),
+            ),
+            ok_op(
+                3,
+                "n2",
+                "cr2",
+                1,
+                0,
+                3_000_000,
+                3_200_000,
+                &["GET", "k:0"],
+                RespValue::Nil,
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            info_sample(1, "n1", 8_500_000, "master", None, REPLID_2, 0),
+            info_sample(
+                2,
+                "n2",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.1", 6379, "up")),
+                REPLID_2,
+                0,
+            ),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report.ok,
+        "replica read straddling legitimate divergent FULLRESYNC after WAIT must pass cleanly, got: {:?}",
+        report.violations
+    );
+}

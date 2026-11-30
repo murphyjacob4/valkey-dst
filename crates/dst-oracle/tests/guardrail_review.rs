@@ -2694,6 +2694,12 @@ fn mutation_boundary_wait_and_waitaof_edges() {
     for mode in 0u8..3 {
         let mut b = aof_always();
         b.schedule.topology.mode = dst_schema::TopologyMode::Replication;
+        if mode == 2 {
+            // Mode 2 tests the minimal `boot.t_us == comp_us` WaitDurability boundary with an
+            // empty-boot synthetic replica that never replays primary keyspace state.
+            b.schedule.quiesce.no_quiesce = true;
+            b.workload.timing.no_quiesce = true;
+        }
         let mut n2 = b.schedule.topology.nodes[0].clone();
         n2.node_id = "n2".into();
         n2.ip = "11.0.0.4".into();
@@ -4544,15 +4550,18 @@ fn s2_6_oracle_edge_case_guardrails_positive_and_negative() {
     });
     let bump_n2_promo = |delta_off: i64, delta_off2: i64| {
         let mut b = base_ctl.builder.clone();
+        let mut promoted_replid = String::new();
         for rec in &mut b.node_traces {
             if rec.node_id == "n2" {
                 match &mut rec.payload {
                     NodeTracePayload::Lifecycle(LifecycleEvent::RoleChange {
                         role: NodeRole::Primary,
+                        replid,
                         repl_offset,
                         second_replid_offset,
                         ..
                     }) => {
+                        promoted_replid = replid.clone();
                         *repl_offset += delta_off;
                         *second_replid_offset += delta_off2;
                     }
@@ -4564,6 +4573,23 @@ fn s2_6_oracle_edge_case_guardrails_positive_and_negative() {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+        // Keep n1's post-failover quiesce FULLRESYNC aligned with n2's bumped post-failover offset.
+        if !promoted_replid.is_empty() {
+            for rec in &mut b.node_traces {
+                if rec.node_id == "n1" {
+                    if let NodeTracePayload::Lifecycle(LifecycleEvent::ReplSync {
+                        primary_replid,
+                        primary_initial_offset,
+                        full_sync: true,
+                    }) = &mut rec.payload
+                    {
+                        if *primary_replid == promoted_replid {
+                            *primary_initial_offset += delta_off;
+                        }
+                    }
                 }
             }
         }

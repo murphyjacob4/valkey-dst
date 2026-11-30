@@ -303,6 +303,42 @@ fn scan_resp_len_line(data: &[u8], line_start: usize, kind: &str) -> RespLenLine
     }
 }
 
+fn is_valid_aof_ts_annotation(line: &[u8]) -> bool {
+    let Some(digits) = line.strip_prefix(b"#TS:") else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+        && std::str::from_utf8(digits)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some()
+}
+
+fn is_valid_aof_ts_prefix_at_eof(tail: &[u8]) -> bool {
+    if b"#TS:".starts_with(tail) {
+        return true;
+    }
+    let Some(rest) = tail.strip_prefix(b"#TS:") else {
+        return false;
+    };
+    if let Some(digits) = rest.strip_suffix(b"\r") {
+        !digits.is_empty()
+            && digits.iter().all(u8::is_ascii_digit)
+            && std::str::from_utf8(digits)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some()
+    } else {
+        rest.iter().all(u8::is_ascii_digit)
+            && (rest.is_empty()
+                || std::str::from_utf8(rest)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some())
+    }
+}
+
 /// Scans a pure-RESP AOF byte slice (`*.incr.aof` or RESP `*.base.aof`), tracking
 /// `MULTI`/`EXEC` transaction boundaries to distinguish clean EOF truncation from
 /// mid-stream syntax corruption.
@@ -329,13 +365,25 @@ pub fn scan_aof_bytes(data: &[u8]) -> AofScanResult {
         match data[pos] {
             b'#' => {
                 let Some(rel_nl) = data[pos..].iter().position(|&b| b == b'\n') else {
-                    return torn(valid_up_to);
+                    if is_valid_aof_ts_prefix_at_eof(&data[pos..]) {
+                        return torn(valid_up_to);
+                    }
+                    return syntax(
+                        valid_up_to,
+                        format!("corrupt AOF annotation at offset {pos}"),
+                    );
                 };
                 let nl = pos + rel_nl;
                 if nl == pos || data[nl - 1] != b'\r' {
                     return syntax(
                         valid_up_to,
                         format!("annotation missing CR before LF at offset {pos}"),
+                    );
+                }
+                if !is_valid_aof_ts_annotation(&data[pos..nl - 1]) {
+                    return syntax(
+                        valid_up_to,
+                        format!("invalid AOF annotation at offset {pos}"),
                     );
                 }
                 pos = nl + 1;
@@ -2084,6 +2132,80 @@ mod tests {
         corrupt.extend_from_slice(b"GARBAGE\r\n");
         let res_corrupt = scan_aof_bytes(&corrupt);
         assert!(res_corrupt.syntax_error.is_some());
+    }
+
+    #[test]
+    fn aof_scanner_validates_ts_annotations_clean_torn_and_corrupt() {
+        let cmd1 = b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n";
+        let cmd2 = b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$1\r\n2\r\n";
+
+        // Clean AOF with multiple #TS: lines (including inside MULTI..EXEC).
+        let mut clean = Vec::new();
+        clean.extend_from_slice(b"#TS:946684800\r\n");
+        clean.extend_from_slice(cmd1);
+        clean.extend_from_slice(b"#TS:946684801\r\n*1\r\n$5\r\nMULTI\r\n#TS:946684802\r\n");
+        clean.extend_from_slice(cmd2);
+        clean.extend_from_slice(b"*1\r\n$4\r\nEXEC\r\n");
+        let res = scan_aof_bytes(&clean);
+        assert_eq!(res.valid_up_to, clean.len());
+        assert!(!res.has_torn_tail);
+        assert!(res.syntax_error.is_none());
+
+        // Every valid truncated prefix of `#TS:946684803\r\n` at EOF is classified as torn tail.
+        for tail in [
+            &b"#"[..],
+            &b"#T"[..],
+            &b"#TS"[..],
+            &b"#TS:"[..],
+            &b"#TS:9466"[..],
+            &b"#TS:946684803\r"[..],
+        ] {
+            let mut buf = clean.clone();
+            buf.extend_from_slice(tail);
+            let r = scan_aof_bytes(&buf);
+            assert_eq!(r.valid_up_to, clean.len(), "tail={tail:?}");
+            assert!(r.has_torn_tail, "tail={tail:?}");
+            assert!(r.syntax_error.is_none(), "tail={tail:?}");
+        }
+
+        // Torn #TS: inside an unclosed MULTI rolls valid_up_to back to before MULTI.
+        let mut torn_in_multi = clean.clone();
+        torn_in_multi.extend_from_slice(b"*1\r\n$5\r\nMULTI\r\n#TS:9466");
+        let r_multi = scan_aof_bytes(&torn_in_multi);
+        assert_eq!(r_multi.valid_up_to, clean.len());
+        assert!(r_multi.has_torn_tail);
+        assert!(r_multi.syntax_error.is_none());
+
+        // Corrupt `#...` annotations mid-file or at EOF are rejected with syntax_error.
+        for bad in [
+            &b"#GARBAGE\r\n"[..],
+            &b"#TS:\r\n"[..],
+            &b"#TS:abc\r\n"[..],
+            &b"#TS:-1\r\n"[..],
+            &b"#TS:946684803\n"[..],
+            &b"#TS:\r"[..],
+            &b"#TS:12x"[..],
+            &b"#BAD"[..],
+        ] {
+            let mut mid = clean.clone();
+            mid.extend_from_slice(bad);
+            mid.extend_from_slice(cmd1);
+            let r_mid = scan_aof_bytes(&mid);
+            assert!(
+                r_mid.syntax_error.is_some(),
+                "expected mid-file syntax_error for {bad:?}, got {r_mid:?}"
+            );
+            assert!(!r_mid.has_torn_tail, "bad={bad:?}");
+
+            let mut eof = clean.clone();
+            eof.extend_from_slice(bad);
+            let r_eof = scan_aof_bytes(&eof);
+            assert!(
+                r_eof.syntax_error.is_some(),
+                "expected EOF syntax_error for {bad:?}, got {r_eof:?}"
+            );
+            assert!(!r_eof.has_torn_tail, "bad={bad:?}");
+        }
     }
 
     fn locate_live_test_bins() -> Option<SnapshotVerifierBins> {

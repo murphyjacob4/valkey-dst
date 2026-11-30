@@ -638,15 +638,18 @@ fn resolve_full_sync_state<T>(
     sync_t_us: u64,
     allow_fallback_latest_primary: bool,
 ) -> Option<KvState> {
-    // Pass A: Exact EU match on `(primary_replid, <= primary_initial_offset)` or pre-state of
-    // first EU on `primary_replid` (handles `syncCommand()` `changeReplicationId()` right before
-    // `FULLRESYNC` fork).
+    // Pass A: Highest `r.end_off <= primary_initial_offset` across ALL peer nodes (preferring
+    // non-Repl originating primary EUs on equal offset so a lagging lower-ID replica never shadows
+    // the primary or a further-ahead peer), or pre-state of the first EU on `primary_replid`
+    // (handles `syncCommand()` `changeReplicationId()` right before `FULLRESYNC` fork).
+    let mut best_le: Option<(i64, u8, u64, &NodeTimeline, usize)> = None;
+    let mut best_first_gt: Option<(u8, u64, &NodeTimeline, usize)> = None;
     for (nid, tl) in nodes {
         if nid == sync_node_id {
             continue;
         }
-        let mut last_le: Option<(u64, usize)> = None;
-        let mut first_gt: Option<(u64, usize)> = None;
+        let mut last_le: Option<(i64, u8, u64, usize)> = None;
+        let mut first_gt: Option<(u8, u64, usize)> = None;
         for eu in &tl.units {
             let Some(ref r) = eu.repl else {
                 continue;
@@ -654,19 +657,39 @@ fn resolve_full_sync_state<T>(
             if r.replid != primary_replid {
                 continue;
             }
+            let primary_prio = u8::from(eu.cause != MutateCause::Repl);
             if r.end_off <= primary_initial_offset {
-                last_le = Some((eu.t_us, eu.timeline_idx));
+                let cand = (r.end_off, primary_prio, eu.t_us, eu.timeline_idx);
+                if last_le.is_none_or(|prev| (cand.0, cand.1, cand.2) >= (prev.0, prev.1, prev.2)) {
+                    last_le = Some(cand);
+                }
             } else if first_gt.is_none() {
-                first_gt = Some((eu.t_us, eu.timeline_idx));
+                first_gt = Some((primary_prio, eu.t_us, eu.timeline_idx));
             }
         }
-        if let Some((_, s_idx)) = last_le {
-            return tl.states.get(s_idx).cloned();
-        }
-        if let Some((_, s_idx)) = first_gt {
-            if s_idx > 0 {
-                return tl.states.get(s_idx - 1).cloned();
+        if let Some((off, prio, t_us, s_idx)) = last_le {
+            let replace = best_le
+                .as_ref()
+                .is_none_or(|prev| (off, prio, t_us) > (prev.0, prev.1, prev.2));
+            if replace {
+                best_le = Some((off, prio, t_us, tl, s_idx));
             }
+        }
+        if let Some((prio, t_us, s_idx)) = first_gt {
+            let replace = best_first_gt.as_ref().is_none_or(|prev| {
+                (prio, std::cmp::Reverse(t_us)) > (prev.0, std::cmp::Reverse(prev.1))
+            });
+            if replace {
+                best_first_gt = Some((prio, t_us, tl, s_idx));
+            }
+        }
+    }
+    if let Some((_, _, _, tl, s_idx)) = best_le {
+        return tl.states.get(s_idx).cloned();
+    }
+    if let Some((_, _, tl, s_idx)) = best_first_gt {
+        if s_idx > 0 {
+            return tl.states.get(s_idx - 1).cloned();
         }
     }
 

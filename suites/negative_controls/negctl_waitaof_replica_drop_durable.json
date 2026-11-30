@@ -12,7 +12,9 @@
     "NoLostVisibility",
     "PersistenceIntegrity",
     "MultiAtomic",
-    "ReplicaLineage"
+    "ReplicaLineage",
+    "ReplicationReadMonotonicity",
+    "ReplicationReplicaConvergence"
   ],
   "workload": {
     "schema_version": 1,

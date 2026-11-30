@@ -41,7 +41,7 @@ use dst_schema::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const CLUSTER_SLOTS: usize = 16_384;
-const TTL_EXPIRY_MARGIN_MS: i64 = 5_000;
+pub(crate) const TTL_EXPIRY_MARGIN_MS: i64 = 5_000;
 
 /// Computes Cluster safety reachability counters for `TopologyMode::Cluster` runs.
 pub fn cluster_safety_reachability_counters(ctx: &CheckContext<'_>) -> BTreeMap<String, u64> {
@@ -116,7 +116,7 @@ fn node_role_at(ctx: &CheckContext<'_>, node_id: &str, t_us: u64) -> NodeRole {
         .unwrap_or(fallback)
 }
 
-fn boot_id_at(tl: &NodeTimeline, t_us: u64) -> u32 {
+pub(crate) fn boot_id_at(tl: &NodeTimeline, t_us: u64) -> u32 {
     tl.boots
         .iter()
         .rfind(|b| b.t_us <= t_us)
@@ -164,7 +164,7 @@ fn collect_db0_flush_times(ctx: &CheckContext<'_>) -> Vec<u64> {
     times
 }
 
-fn any_time_in_range(sorted_times: &[u64], lo: u64, hi: u64) -> bool {
+pub(crate) fn any_time_in_range(sorted_times: &[u64], lo: u64, hi: u64) -> bool {
     if lo > hi {
         return false;
     }
@@ -554,7 +554,7 @@ fn collect_final_node_views(ctx: &CheckContext<'_>) -> BTreeMap<String, FinalNod
     views
 }
 
-fn permanently_down_nodes(ctx: &CheckContext<'_>) -> BTreeSet<String> {
+pub(crate) fn permanently_down_nodes(ctx: &CheckContext<'_>) -> BTreeSet<String> {
     let atom_by_id: BTreeMap<u32, &dst_schema::FaultAtom> =
         ctx.schedule.atoms.iter().map(|a| (a.id, a)).collect();
     let mut down: BTreeSet<String> = BTreeSet::new();
@@ -584,7 +584,7 @@ fn permanently_down_nodes(ctx: &CheckContext<'_>) -> BTreeSet<String> {
     down
 }
 
-fn max_run_wall_ms(ctx: &CheckContext<'_>) -> i64 {
+pub(crate) fn max_run_wall_ms(ctx: &CheckContext<'_>) -> i64 {
     let mut max_ms = 0i64;
     for tl in ctx.nodes.values() {
         for b in &tl.boots {
@@ -614,7 +614,7 @@ fn config_epoch_at_eu(tl: &NodeTimeline, eu: &ExecutionUnit) -> u64 {
         .unwrap_or(0)
 }
 
-fn is_expiring_entry(expire_at_ms: Option<i64>, max_wall_ms: i64) -> bool {
+pub(crate) fn is_expiring_entry(expire_at_ms: Option<i64>, max_wall_ms: i64) -> bool {
     expire_at_ms.is_some_and(|exp| exp <= max_wall_ms.saturating_add(TTL_EXPIRY_MARGIN_MS))
 }
 
@@ -652,7 +652,7 @@ fn latest_db0_flush_t_us(ctx: &CheckContext<'_>) -> Option<u64> {
         .max()
 }
 
-fn final_live_state(tl: &NodeTimeline) -> Option<&KvState> {
+pub(crate) fn final_live_state(tl: &NodeTimeline) -> Option<&KvState> {
     tl.states.last().or_else(|| {
         tl.snapshots
             .iter()
