@@ -162,20 +162,20 @@ pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
         | "INCRBYFLOAT" | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITFIELD"
         | "BITFIELD_RO" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "EXPIRETIME"
         | "PEXPIRETIME" | "TTL" | "PTTL" | "PERSIST" | "TYPE" | "DUMP" | "RESTORE" | "MOVE"
-        | "SORT" | "SORT_RO" | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP"
-        | "LLEN" | "LRANGE" | "LTRIM" | "LINDEX" | "LSET" | "LREM" | "LINSERT" | "LPOS"
-        | "HSET" | "HSETNX" | "HSETEX" | "HMSET" | "HGET" | "HMGET" | "HGETALL" | "HDEL"
-        | "HEXISTS" | "HLEN" | "HKEYS" | "HVALS" | "HINCRBY" | "HINCRBYFLOAT" | "HSTRLEN"
-        | "HRANDFIELD" | "HSCAN" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
-        | "HEXPIRETIME" | "HPEXPIRETIME" | "HTTL" | "HPTTL" | "HPERSIST" | "HGETEX" | "HGETDEL"
-        | "SADD" | "SREM" | "SMEMBERS" | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SPOP"
-        | "SRANDMEMBER" | "SSCAN" | "ZADD" | "ZREM" | "ZINCRBY" | "ZSCORE" | "ZMSCORE"
-        | "ZRANK" | "ZREVRANK" | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANGE" | "ZREVRANGE"
-        | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZPOPMIN"
-        | "ZPOPMAX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZRANDMEMBER"
-        | "ZSCAN" | "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK"
-        | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" | "PFADD" | "GEOADD" | "GEODIST" | "GEOHASH"
-        | "GEOPOS" | "GEOSEARCH" => argv.get(1).map(|k| key_hash_slot(k.as_bytes())),
+        | "SORT_RO" | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LLEN"
+        | "LRANGE" | "LTRIM" | "LINDEX" | "LSET" | "LREM" | "LINSERT" | "LPOS" | "HSET"
+        | "HSETNX" | "HSETEX" | "HMSET" | "HGET" | "HMGET" | "HGETALL" | "HDEL" | "HEXISTS"
+        | "HLEN" | "HKEYS" | "HVALS" | "HINCRBY" | "HINCRBYFLOAT" | "HSTRLEN" | "HRANDFIELD"
+        | "HSCAN" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HEXPIRETIME"
+        | "HPEXPIRETIME" | "HTTL" | "HPTTL" | "HPERSIST" | "HGETEX" | "HGETDEL" | "SADD"
+        | "SREM" | "SMEMBERS" | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SPOP" | "SRANDMEMBER"
+        | "SSCAN" | "ZADD" | "ZREM" | "ZINCRBY" | "ZSCORE" | "ZMSCORE" | "ZRANK" | "ZREVRANK"
+        | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
+        | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZPOPMIN" | "ZPOPMAX"
+        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZRANDMEMBER" | "ZSCAN"
+        | "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK" | "XPENDING"
+        | "XCLAIM" | "XAUTOCLAIM" | "PFADD" | "GEOADD" | "GEODIST" | "GEOHASH" | "GEOPOS"
+        | "GEOSEARCH" => argv.get(1).map(|k| key_hash_slot(k.as_bytes())),
 
         // Two-key commands at argv[1] and argv[2].
         "COPY" | "RENAME" | "RENAMENX" | "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "BRPOPLPUSH"
@@ -290,6 +290,30 @@ pub fn compute_cmd_slot(argv: &[ByteStr]) -> Option<u16> {
                 }
             }
             None
+        }
+
+        // SORT key [BY pat] [LIMIT off cnt] [GET pat]... [ASC|DESC] [ALPHA] [STORE dst]
+        "SORT" => {
+            let src = argv.get(1)?.as_bytes();
+            let mut store_dst: Option<&[u8]> = None;
+            let mut idx = 2usize;
+            while idx < argv.len() {
+                let tok = argv[idx].as_bytes();
+                if tok.eq_ignore_ascii_case(b"BY") || tok.eq_ignore_ascii_case(b"GET") {
+                    idx += 2;
+                } else if tok.eq_ignore_ascii_case(b"LIMIT") {
+                    idx += 3;
+                } else if tok.eq_ignore_ascii_case(b"STORE") {
+                    store_dst = argv.get(idx + 1).map(ByteStr::as_bytes);
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            match store_dst {
+                Some(dst) => uniform_slot([src, dst]),
+                None => Some(key_hash_slot(src)),
+            }
         }
 
         // Keyless or unrecognized commands.
@@ -576,6 +600,95 @@ mod tests {
                 compute_cmd_slot(&bs(&argv)),
                 None,
                 "expected None for {argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_cmd_slot_covers_m5_extended_types_and_serialization() {
+        let table = HashTagTable::new();
+        let t1 = table.tag_for_slot(1024);
+        let t2 = table.tag_for_slot(2048);
+        let k1 = format!("{{{t1}}}:a");
+        let k2 = format!("{{{t1}}}:b");
+        let k3 = format!("{{{t1}}}:c");
+        let other = format!("{{{t2}}}:x");
+
+        for argv in [
+            vec!["SETBIT", &k1, "12", "1"],
+            vec!["GETBIT", &k1, "12"],
+            vec!["BITCOUNT", &k1, "0", "8", "BIT"],
+            vec!["BITPOS", &k1, "1", "0", "4"],
+            vec!["BITOP", "AND", &k1, &k2, &k3],
+            vec!["BITOP", "NOT", &k1, &k2],
+            vec![
+                "BITFIELD", &k1, "OVERFLOW", "SAT", "INCRBY", "u8", "#0", "5",
+            ],
+            vec!["BITFIELD_RO", &k1, "GET", "u8", "#0"],
+            vec!["GEOADD", &k1, "-122.4194", "37.7749", "m0"],
+            vec!["GEODIST", &k1, "m0", "m1", "km"],
+            vec!["GEOPOS", &k1, "m0"],
+            vec!["GEOHASH", &k1, "m0"],
+            vec![
+                "GEOSEARCH",
+                &k1,
+                "FROMMEMBER",
+                "m0",
+                "BYRADIUS",
+                "50",
+                "km",
+                "ASC",
+            ],
+            vec![
+                "GEOSEARCHSTORE",
+                &k1,
+                &k2,
+                "FROMMEMBER",
+                "m0",
+                "BYRADIUS",
+                "50",
+                "km",
+                "STOREDIST",
+            ],
+            vec!["PFADD", &k1, "e0", "e1"],
+            vec!["PFCOUNT", &k1],
+            vec!["PFCOUNT", &k1, &k2],
+            vec!["PFMERGE", &k1, &k2, &k3],
+            vec!["DUMP", &k1],
+            vec!["RESTORE", &k1, "0", "__DUMP_PAYLOAD__", "REPLACE"],
+            vec!["COPY", &k1, &k2, "REPLACE"],
+            vec!["SORT", &k1, "ALPHA", "DESC", "LIMIT", "0", "5"],
+            vec!["SORT", &k1, "ALPHA", "LIMIT", "0", "5", "STORE", &k2],
+            vec!["SORT_RO", &k1, "ASC", "LIMIT", "0", "5"],
+        ] {
+            assert_eq!(
+                compute_cmd_slot(&bs(&argv)),
+                Some(1024),
+                "expected slot 1024 for {argv:?}"
+            );
+        }
+
+        for argv in [
+            vec!["BITOP", "OR", &k1, &other],
+            vec!["PFCOUNT", &k1, &other],
+            vec!["PFMERGE", &k1, &other],
+            vec![
+                "GEOSEARCHSTORE",
+                &k1,
+                &other,
+                "FROMMEMBER",
+                "m0",
+                "BYRADIUS",
+                "50",
+                "km",
+            ],
+            vec!["COPY", &k1, &other, "REPLACE"],
+            vec!["SORT", &k1, "ALPHA", "STORE", &other],
+        ] {
+            assert_eq!(
+                compute_cmd_slot(&bs(&argv)),
+                None,
+                "expected None for cross-slot {argv:?}"
             );
         }
     }

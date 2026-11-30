@@ -1,0 +1,43 @@
+{
+  "profile_id": "extended_types",
+  "description": "Single-node extended data types and serialization sweep exercising Bitmaps/Bitfields, Geo (52-bit Mercator geohash), HyperLogLog (sparse/dense HYLL transitions), stateful DUMP/RESTORE across all types (including volatile hash fields and ABSTTL), SORT/SORT_RO/COPY, encoding churn, BGSAVE/forkless-RDB/BGREWRITEAOF, crashes, disk faults, and ClockJump/ClockSkew.",
+  "topology_mode": "standalone",
+  "node_count_choices": [],
+  "enable_wait_commands": false,
+  "plugins": [],
+  "persistence_modes": [
+    "aof_always",
+    "aof_everysec",
+    "rdb_only",
+    "hybrid_aof_rdb",
+    "dynamic_toggle"
+  ],
+  "fault_classes": [
+    "disk_stall",
+    "disk_delay",
+    "disk_errno",
+    "crash_drop",
+    "crash_land",
+    "crash_unsynced_prefix",
+    "process_pause",
+    "clock_jump",
+    "clock_skew",
+    "admin_reconfig",
+    "background_save",
+    "background_rewrite",
+    "client_churn",
+    "recovery_io_error"
+  ],
+  "io_threads_choices": [1, 2, 4],
+  "server_conf_overrides": {},
+  "extra_info_sections": [],
+  "extra_command_templates": [],
+  "extra_director_actions": [],
+  "allow_fsync_dir_eio_during_bgrewrite": false,
+  "encoding_churn": true,
+  "enable_activedefrag": false,
+  "hash_field_expiry": false,
+  "scripting_functions": false,
+  "blocking_and_pause": false,
+  "extended_types": true
+}

@@ -256,11 +256,16 @@ pub struct CommandTemplate {
     pub sub_commands: Vec<Vec<ArgExpr>>,
 }
 
+/// Sentinel literal in `TemplateMode::DumpRestore` `sub_commands[1]` replaced at runtime
+/// with the raw RDB payload bytes returned by `sub_commands[0]` (`DUMP`).
+pub const DUMP_PAYLOAD_PLACEHOLDER: &str = "__DUMP_PAYLOAD__";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TemplateMode {
     Single,
     MultiExec,
+    DumpRestore,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

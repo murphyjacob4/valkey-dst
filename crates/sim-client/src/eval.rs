@@ -119,6 +119,15 @@ pub struct EvaluatedMultiExec {
     pub sub_commands: Vec<(Vec<ByteStr>, Option<u16>)>,
 }
 
+/// Result of evaluating a `TemplateMode::DumpRestore` template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluatedDumpRestore {
+    pub dump_argv: Vec<ByteStr>,
+    pub dump_slot: Option<u16>,
+    pub restore_argv: Vec<ByteStr>,
+    pub restore_slot: Option<u16>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotTracker {
     Empty,
@@ -179,6 +188,37 @@ pub fn eval_multi_exec(
     Ok(EvaluatedMultiExec {
         watch_keys,
         sub_commands,
+    })
+}
+
+/// Evaluates a `TemplateMode::DumpRestore` template (`sub_commands[0]` = `DUMP`,
+/// `sub_commands[1]` = `RESTORE ... __DUMP_PAYLOAD__ ...`), sharing key bindings
+/// across both commands.
+pub fn eval_dump_restore(
+    tpl: &CommandTemplate,
+    ctx: &EvalContext<'_>,
+    rng: &mut WorkerRng,
+) -> Result<EvaluatedDumpRestore, String> {
+    if tpl.mode != TemplateMode::DumpRestore {
+        return Err(format!("template `{}` is not DumpRestore", tpl.id));
+    }
+    if tpl.sub_commands.len() != 2 {
+        return Err(format!(
+            "dump_restore template `{}` must have exactly 2 sub_commands",
+            tpl.id
+        ));
+    }
+    let mut bindings = BTreeMap::new();
+    let dump_ctx = EvalContext { sub_idx: 0, ..*ctx };
+    let (dump_argv, dump_slot) = eval_argv(&tpl.sub_commands[0], &dump_ctx, rng, &mut bindings)?;
+    let restore_ctx = EvalContext { sub_idx: 1, ..*ctx };
+    let (restore_argv, restore_slot) =
+        eval_argv(&tpl.sub_commands[1], &restore_ctx, rng, &mut bindings)?;
+    Ok(EvaluatedDumpRestore {
+        dump_argv,
+        dump_slot,
+        restore_argv,
+        restore_slot,
     })
 }
 

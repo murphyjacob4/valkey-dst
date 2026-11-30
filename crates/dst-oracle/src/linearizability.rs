@@ -9,11 +9,13 @@
 
 use crate::clock::ClockModel;
 use crate::durability::{is_aof_wait_rewrite_eu, ExecutionUnit, NodeTimeline};
+use crate::kv_model::bitmap::bitfield_is_pure_read;
 use crate::kv_model::hash::{hgetex_has_persist, hgetex_is_pure_read, hsetex_has_expiry};
 use crate::kv_model::script::{
     check_function_write_reply, check_mutating_script_reply, check_script_cmd_reply,
     identify_catalog_script, is_mutating_function_subcmd, CatalogScript,
 };
+use crate::kv_model::sort::sort_is_pure_read;
 use crate::kv_model::stream::{
     check_xread_blocking_dollar_reply, extract_xread_keys, xread_is_blocking_dollar,
     xread_reply_entries_present,
@@ -1037,6 +1039,7 @@ pub fn solve_linearizability(
                             &timeline.cluster_configs,
                             &timeline.units,
                             nodes,
+                            &run.client_ops,
                             eu,
                             sub,
                             &rolling,
@@ -2767,6 +2770,8 @@ fn sub_matches_trace_record(
         "BZPOPMIN" => rec_cmd == "ZPOPMIN",
         "BZPOPMAX" => rec_cmd == "ZPOPMAX",
         "BZMPOP" => matches!(rec_cmd.as_str(), "ZPOPMIN" | "ZPOPMAX"),
+        "GEOADD" => matches!(rec_cmd.as_str(), "ZADD" | "GEOADD"),
+        "RESTORE" => matches!(rec_cmd.as_str(), "RESTORE" | "DEL" | "UNLINK"),
         "SPOP" => rec_cmd == "SREM",
         "XREADGROUP" => matches!(rec_cmd.as_str(), "XCLAIM" | "XGROUP" | "XREADGROUP"),
         _ => rec_cmd == sub_cmd,
@@ -2826,6 +2831,7 @@ fn check_internal_sub_op_corroboration(
     cluster_configs: &[crate::durability::ClusterConfigRecord],
     node_units: &[ExecutionUnit],
     all_nodes: &BTreeMap<String, NodeTimeline>,
+    client_ops: &[ClientHistoryRecord],
     eu: &ExecutionUnit,
     sub: &crate::durability::MutateSubOp,
     prev_state: &KvState,
@@ -3054,6 +3060,129 @@ fn check_internal_sub_op_corroboration(
             }
             all_ok
         }
+        "PFCOUNT" => {
+            // Single-key `PFCOUNT` (`src/hyperloglog.c:1805`, `CMD_READONLY | CMD_MAY_REPLICATE`)
+            // warms the 8-byte cached cardinality header in an existing valid `HYLL` String key and
+            // propagates `PFCOUNT <key>`. Because `PFCOUNT` carries `CMD_READONLY`, `src/dst_trace.c`
+            // tags its standalone (and `EVAL_RO`/`FCALL_RO`) propagation as `cause: "internal"`.
+            if sub.argv.len() != 2 {
+                violations.push(LinearizabilityViolation {
+                    invariant: "Linearizable",
+                    node_id: Some(node_id.to_owned()),
+                    op_id: None,
+                    eu_id: Some(eu.id.clone()),
+                    message: format!(
+                        "uncorroborated cause=internal PFCOUNT with arity {} (expected 2) at seq={}",
+                        sub.argv.len(),
+                        sub.seq
+                    ),
+                    evidence: serde_json::json!({
+                        "eu_id": eu.id,
+                        "seq": sub.seq,
+                        "argc": sub.argv.len(),
+                    }),
+                });
+                return false;
+            }
+            let key_arg = &sub.argv[1];
+            let valid_hll = matches!(
+                prev_state.get(sub.db, key_arg.as_bytes()),
+                Some(KvEntry {
+                    value: KvValue::String(bytes),
+                    ..
+                }) if crate::kv_model::hll::decode_registers(bytes).is_some()
+            );
+            if !valid_hll {
+                violations.push(LinearizabilityViolation {
+                    invariant: "Linearizable",
+                    node_id: Some(node_id.to_owned()),
+                    op_id: None,
+                    eu_id: Some(eu.id.clone()),
+                    message: format!(
+                        "uncorroborated cause=internal PFCOUNT on missing/non-HLL key {:?} at seq={}",
+                        key_arg, sub.seq
+                    ),
+                    evidence: serde_json::json!({
+                        "eu_id": eu.id,
+                        "seq": sub.seq,
+                        "db": sub.db,
+                        "key": key_arg,
+                    }),
+                });
+                return false;
+            }
+            let corroborated_by_client = client_ops.iter().any(|op| {
+                if op.target_node != node_id || op.outcome == ClientOutcome::Failed {
+                    return false;
+                }
+                if op.invoke_us > eu.t_us {
+                    return false;
+                }
+                if op.outcome != ClientOutcome::Unknown
+                    && op.complete_us.is_some_and(|c| eu.t_us > c)
+                {
+                    return false;
+                }
+                let Some(op_cmd) = cmd_to_upper(op.cmd.as_bytes()) else {
+                    return false;
+                };
+                if op_cmd == "PFCOUNT" {
+                    return op.db == sub.db
+                        && op.args.len() == 1
+                        && op.args[0].as_bytes() == key_arg.as_bytes();
+                }
+                if is_script_cmd(&op_cmd) {
+                    return op.db == sub.db;
+                }
+                if op_cmd == "MULTI" {
+                    let mut cur_db = op.db;
+                    if let Some(subs) = op.sub_ops.as_deref() {
+                        for sc in subs {
+                            let Some(sc_cmd) = cmd_to_upper(sc.cmd.as_bytes()) else {
+                                continue;
+                            };
+                            if sc_cmd == "SELECT" {
+                                if let Some(d) = sc
+                                    .args
+                                    .first()
+                                    .and_then(|a| parse_valkey_i64(a.as_bytes()))
+                                    .and_then(|v| u32::try_from(v).ok())
+                                {
+                                    cur_db = d;
+                                }
+                            } else if sc_cmd == "PFCOUNT"
+                                && cur_db == sub.db
+                                && sc.args.len() == 1
+                                && sc.args[0].as_bytes() == key_arg.as_bytes()
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            });
+            if !corroborated_by_client {
+                violations.push(LinearizabilityViolation {
+                    invariant: "Linearizable",
+                    node_id: Some(node_id.to_owned()),
+                    op_id: None,
+                    eu_id: Some(eu.id.clone()),
+                    message: format!(
+                        "uncorroborated cause=internal PFCOUNT on key {:?} at seq={} (no overlapping PFCOUNT/script client op)",
+                        key_arg, sub.seq
+                    ),
+                    evidence: serde_json::json!({
+                        "eu_id": eu.id,
+                        "seq": sub.seq,
+                        "db": sub.db,
+                        "key": key_arg,
+                        "t_us": eu.t_us,
+                    }),
+                });
+            }
+            false
+        }
         _ => {
             violations.push(LinearizabilityViolation {
                 invariant: "Linearizable",
@@ -3161,6 +3290,17 @@ fn is_pure_read_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
     if cmd_upper == "HGETEX" {
         return hgetex_is_pure_read(args);
     }
+    if cmd_upper == "BITFIELD" {
+        return bitfield_is_pure_read(args);
+    }
+    if cmd_upper == "SORT" {
+        return sort_is_pure_read(args);
+    }
+    if cmd_upper == "PFCOUNT" {
+        // Multi-key `PFCOUNT` never propagates; single-key `PFCOUNT` may propagate a cache-update
+        // EU (`src/hyperloglog.c:1805`) and is handled via `is_potentially_noop_write_reply`.
+        return args.len() > 1;
+    }
     if matches!(cmd_upper, "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO") {
         return true;
     }
@@ -3176,6 +3316,10 @@ fn is_pure_read_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
             | "STRLEN"
             | "GETRANGE"
             | "SUBSTR"
+            | "GETBIT"
+            | "BITCOUNT"
+            | "BITPOS"
+            | "BITFIELD_RO"
             | "TYPE"
             | "TTL"
             | "PTTL"
@@ -3187,6 +3331,7 @@ fn is_pure_read_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
             | "KEYS"
             | "SCAN"
             | "DUMP"
+            | "SORT_RO"
             | "LLEN"
             | "LRANGE"
             | "LINDEX"
@@ -3233,6 +3378,10 @@ fn is_pure_read_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
             | "ZINTER"
             | "ZDIFF"
             | "ZSCAN"
+            | "GEODIST"
+            | "GEOPOS"
+            | "GEOHASH"
+            | "GEOSEARCH"
             | "XLEN"
             | "XRANGE"
             | "XREVRANGE"
@@ -3263,8 +3412,15 @@ fn is_potentially_noop_write_reply(cmd_upper: &str, args: &[ByteStr], reply: &Re
         | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "LPUSHX" | "RPUSHX"
         | "LREM" | "LINSERT" | "HSET" | "HSETNX" | "HDEL" | "SADD" | "SREM" | "SMOVE"
         | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" | "ZADD" | "ZREM" | "ZREMRANGEBYRANK"
-        | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XDEL" | "XTRIM" | "XACK" => {
+        | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XDEL" | "XTRIM" | "XACK" | "BITOP"
+        | "GEOADD" | "GEOSEARCHSTORE" | "PFADD" | "SORT" => {
             reply.as_int() == Some(0) || reply.is_nil()
+        }
+        "SETBIT" => matches!(reply.as_int(), Some(0 | 1)),
+        "BITFIELD" => matches!(reply, RespValue::Array { .. }),
+        "PFCOUNT" => reply.as_int().is_some(),
+        "RESTORE" => {
+            matches!(reply, RespValue::Status { val } if val.as_bytes().eq_ignore_ascii_case(b"OK"))
         }
         "SETRANGE" => args.get(2).is_some_and(ByteStr::is_empty) && reply.as_int().is_some(),
         "GETDEL" | "GETEX" | "LPOP" | "RPOP" | "LMOVE" | "RPOPLPUSH" | "SPOP" | "XADD"
@@ -4742,6 +4898,175 @@ mod tests {
             sol_everysec.violations.is_empty(),
             "legitimate un-fsynced everysec drop must not false-positive: {:?}",
             sol_everysec.violations
+        );
+    }
+
+    #[test]
+    fn cause_internal_pfcount_corroboration_positive_and_negative_cases() {
+        // 1. Valid cause=internal single-key PFCOUNT on an existing HYLL key corroborated by an
+        // overlapping PFCOUNT client op MUST pass with 0 violations.
+        let mut run_ok = mk_run(None);
+        run_ok.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                mk_trace_mutate(
+                    2,
+                    100,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    &["PFADD", "hll:1", "a", "b"],
+                ),
+                mk_trace_mutate(
+                    3,
+                    200,
+                    0,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    &["PFCOUNT", "hll:1"],
+                ),
+            ],
+        );
+        run_ok.client_ops = vec![
+            mk_op(
+                1,
+                "c1",
+                1,
+                "PFADD",
+                &["hll:1", "a", "b"],
+                ClientOutcome::Ok,
+                Some(RespValue::Int { val: 1 }),
+                90,
+                Some(110),
+            ),
+            mk_op(
+                2,
+                "c2",
+                1,
+                "PFCOUNT",
+                &["hll:1"],
+                ClientOutcome::Ok,
+                Some(RespValue::Int { val: 2 }),
+                190,
+                Some(210),
+            ),
+        ];
+        let sol_ok = run_solver(&run_ok);
+        assert!(
+            sol_ok.violations.is_empty(),
+            "corroborated cause=internal PFCOUNT must pass: {:?}",
+            sol_ok.violations
+        );
+
+        // 2. Phantom cause=internal PFCOUNT with NO overlapping client PFCOUNT op MUST fail.
+        let mut run_phantom = run_ok.clone();
+        run_phantom.client_ops.pop();
+        let sol_phantom = run_solver(&run_phantom);
+        assert!(
+            sol_phantom.violations.iter().any(|v| v
+                .message
+                .contains("no overlapping PFCOUNT/script client op")),
+            "phantom cause=internal PFCOUNT must fail: {:?}",
+            sol_phantom.violations
+        );
+
+        // 3. cause=internal PFCOUNT on a non-HLL String key MUST fail even with a client op.
+        let mut run_non_hll = mk_run(None);
+        run_non_hll.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                mk_trace_mutate(
+                    2,
+                    100,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    &["SET", "plain:1", "not-an-hll"],
+                ),
+                mk_trace_mutate(
+                    3,
+                    200,
+                    0,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    &["PFCOUNT", "plain:1"],
+                ),
+            ],
+        );
+        run_non_hll.client_ops = vec![
+            mk_op(
+                1,
+                "c1",
+                1,
+                "SET",
+                &["plain:1", "not-an-hll"],
+                ClientOutcome::Ok,
+                Some(ok_status()),
+                90,
+                Some(110),
+            ),
+            mk_op(
+                2,
+                "c2",
+                1,
+                "PFCOUNT",
+                &["plain:1"],
+                ClientOutcome::Unknown,
+                None,
+                190,
+                None,
+            ),
+        ];
+        let sol_non_hll = run_solver(&run_non_hll);
+        assert!(
+            sol_non_hll
+                .violations
+                .iter()
+                .any(|v| v.message.contains("missing/non-HLL key")),
+            "cause=internal PFCOUNT on non-HLL key must fail: {:?}",
+            sol_non_hll.violations
+        );
+
+        // 4. Multi-key cause=internal PFCOUNT (arity 3) MUST fail.
+        let mut run_multi = run_ok.clone();
+        run_multi.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                mk_trace_mutate(
+                    2,
+                    100,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    &["PFADD", "hll:1", "a", "b"],
+                ),
+                mk_trace_mutate(
+                    3,
+                    200,
+                    0,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    &["PFCOUNT", "hll:1", "hll:2"],
+                ),
+            ],
+        );
+        let sol_multi = run_solver(&run_multi);
+        assert!(
+            sol_multi
+                .violations
+                .iter()
+                .any(|v| v.message.contains("arity 3")),
+            "multi-key cause=internal PFCOUNT must fail: {:?}",
+            sol_multi.violations
         );
     }
 }

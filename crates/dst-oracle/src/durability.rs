@@ -96,6 +96,18 @@ pub fn is_aof_wait_rewrite_eu(eu: &ExecutionUnit) -> bool {
         .is_some_and(|a| normalize_rel_path(&a.file).ends_with("temp-appendonly.aof.incr"))
 }
 
+/// Returns `true` iff every sub-op in `eu` is a read-only `PFCOUNT` cache-warming propagation
+/// (`src/hyperloglog.c:1805`), which updates only the 8-byte cached cardinality header without
+/// modifying any HLL registers.
+pub fn is_readonly_pfcount_eu(eu: &ExecutionUnit) -> bool {
+    !eu.records.is_empty()
+        && eu.records.iter().all(|r| {
+            r.argv
+                .first()
+                .is_some_and(|a| a.as_bytes().eq_ignore_ascii_case(b"PFCOUNT"))
+        })
+}
+
 /// Lifecycle boot incarnation metadata and reconstructed starting `KvState`.
 #[derive(Debug, Clone)]
 pub struct BootRecord {

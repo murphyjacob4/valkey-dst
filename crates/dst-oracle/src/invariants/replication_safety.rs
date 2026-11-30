@@ -99,6 +99,9 @@ pub(crate) fn hashes_converged_at(a: &HashModel, b: &HashModel, max_wall_ms: i64
 
 pub(crate) fn kv_values_converged(a: &KvValue, b: &KvValue) -> bool {
     match (a, b) {
+        (KvValue::String(sa), KvValue::String(sb)) => {
+            crate::kv_model::hll::hll_bytes_equivalent(sa, sb)
+        }
         (KvValue::Stream(sa), KvValue::Stream(sb)) => streams_converged(sa, sb),
         _ => a == b,
     }
@@ -106,6 +109,9 @@ pub(crate) fn kv_values_converged(a: &KvValue, b: &KvValue) -> bool {
 
 pub(crate) fn kv_values_converged_at(a: &KvValue, b: &KvValue, max_wall_ms: i64) -> bool {
     match (a, b) {
+        (KvValue::String(sa), KvValue::String(sb)) => {
+            crate::kv_model::hll::hll_bytes_equivalent(sa, sb)
+        }
         (KvValue::Stream(sa), KvValue::Stream(sb)) => streams_converged(sa, sb),
         (KvValue::Hash(ha), KvValue::Hash(hb)) => hashes_converged_at(ha, hb, max_wall_ms),
         _ => a == b,
@@ -951,6 +957,7 @@ struct WaitBarrier {
     primary_node: String,
     write_eu_id: ExecutionUnitId,
     wait_op_id: u64,
+    wait_invoke_us: u64,
     wait_comp_us: u64,
     replid: Option<String>,
     offset: Option<i64>,
@@ -1038,7 +1045,10 @@ impl Invariant for ReplicationReadMonotonicity {
         let mut writes_by_key: BTreeMap<(DbId, Vec<u8>), Vec<ReplKeyWrite>> = BTreeMap::new();
         for (node_id, tl) in ctx.nodes {
             for eu in &tl.units {
-                if eu.cause != MutateCause::Client || eu.touched_keys.is_empty() {
+                if eu.cause != MutateCause::Client
+                    || eu.touched_keys.is_empty()
+                    || crate::durability::is_readonly_pfcount_eu(eu)
+                {
                     continue;
                 }
                 let state_after = tl.state_after(&eu.id);
@@ -1398,7 +1408,7 @@ impl Invariant for ReplicationReadMonotonicity {
                         if b.primary_node == r.node_id || b.wait_comp_us >= r.invoke_us {
                             continue;
                         }
-                        if !barrier_covers_replica(ctx, b, &r.node_id, total_other_nodes) {
+                        if !barrier_covers_replica(ctx, b, r_tl, total_other_nodes) {
                             continue;
                         }
                         if replica_truncated_after_barrier(ctx, r_tl, b, r.complete_us) {
@@ -1869,6 +1879,7 @@ fn collect_wait_barriers(ctx: &CheckContext<'_>) -> Vec<WaitBarrier> {
                 primary_node: node_id.to_owned(),
                 write_eu_id: eu_id,
                 wait_op_id: op.op_id,
+                wait_invoke_us: op.invoke_us,
                 wait_comp_us: comp_us,
                 replid,
                 offset,
@@ -1894,7 +1905,7 @@ fn parse_waitaof_reply(reply: &RespValue) -> Option<(i64, i64)> {
 fn barrier_covers_replica(
     ctx: &CheckContext<'_>,
     b: &WaitBarrier,
-    replica_node: &str,
+    r_tl: &NodeTimeline,
     total_other_nodes: usize,
 ) -> bool {
     if total_other_nodes > 0 && b.got_replicas >= total_other_nodes {
@@ -1905,10 +1916,16 @@ fn barrier_covers_replica(
     };
     if b.is_waitaof {
         ctx.lineage
-            .is_offset_durable_on(replica_node, rid, off, b.wait_comp_us)
+            .is_offset_durable_on(&r_tl.node_id, rid, off, b.wait_comp_us)
     } else {
+        // Check ONLY `r_tl`'s active boot/epoch at `wait_comp_us` (or durable on-disk offset) so a
+        // dead pre-crash boot of a lagging replica cannot falsely claim coverage of a partial
+        // `WAIT` satisfied by another replica.
         ctx.lineage
-            .is_offset_in_memory_on(replica_node, rid, off, b.wait_comp_us)
+            .is_offset_in_memory_in_active_boot_on(r_tl, rid, off, b.wait_comp_us)
+            || ctx
+                .lineage
+                .is_offset_durable_on(&r_tl.node_id, rid, off, b.wait_comp_us)
     }
 }
 
@@ -1919,15 +1936,15 @@ fn replica_truncated_after_barrier(
     read_complete_us: u64,
 ) -> bool {
     // 1. Check whether `r_tl` ran a legitimate divergent FULLRESYNC onto a non-ancestor primary
-    //    lineage at any point in `(wait_comp_us, read_complete_us]` (including while an in-flight
-    //    or pipelined read straddled the FULLRESYNC). Illegal same-replid offset regressions are
-    //    explicitly NOT treated as legitimate truncations.
+    //    lineage at any point in `(wait_invoke_us, read_complete_us]` (including mid-WAIT or while
+    //    an in-flight/pipelined read straddled the FULLRESYNC). Illegal same-replid offset
+    //    regressions are explicitly NOT treated as legitimate truncations.
     if let (Some(rid), Some(off)) = (b.replid.as_deref(), b.offset) {
         let had_divergent_resync = r_tl.repl_syncs.iter().any(|rs| {
             let same_replid_regression =
                 rs.primary_replid == rid && rs.primary_initial_offset < off;
             rs.full_sync
-                && rs.t_us > b.wait_comp_us
+                && rs.t_us > b.wait_invoke_us
                 && rs.t_us <= read_complete_us
                 && !same_replid_regression
                 && !ctx
@@ -1940,8 +1957,9 @@ fn replica_truncated_after_barrier(
     }
 
     // 2. For in-memory `WAIT` (when the replica did NOT also have the offset durable on disk),
-    //    a replica crash/reboot in `(wait_comp_us, read_complete_us]` can legitimately drop
-    //    un-fsynced in-memory writes before the replica finishes resyncing.
+    //    a replica crash/reboot in `(wait_invoke_us, read_complete_us]` (including a mid-WAIT
+    //    crash right after acking `WAIT`) can legitimately drop un-fsynced in-memory writes before
+    //    the replica finishes resyncing.
     let durable_on_replica = match (b.replid.as_deref(), b.offset) {
         (Some(rid), Some(off)) => {
             b.is_waitaof
@@ -1955,7 +1973,7 @@ fn replica_truncated_after_barrier(
         let replica_rebooted = r_tl
             .boots
             .iter()
-            .any(|boot| boot.t_us > b.wait_comp_us && boot.t_us <= read_complete_us);
+            .any(|boot| boot.t_us > b.wait_invoke_us && boot.t_us <= read_complete_us);
         if replica_rebooted {
             return true;
         }

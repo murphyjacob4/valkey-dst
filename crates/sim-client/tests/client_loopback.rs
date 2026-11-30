@@ -2231,6 +2231,26 @@ fn pick_ephemeral_port() -> u16 {
     listener.local_addr().expect("local_addr").port()
 }
 
+fn try_send_raw_resp(stream: &mut TcpStream, args: &[&str]) -> Option<RespValue> {
+    let mut wire = Vec::new();
+    let argv: Vec<ByteStr> = args.iter().map(|&s| ByteStr::from(s)).collect();
+    sim_client::resp::encode_command_bytes(&argv, &mut wire);
+    stream.write_all(&wire).ok()?;
+    stream.flush().ok()?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        if let Some((val, _)) = RespDecoder::try_decode(&buf).ok()? {
+            return Some(val);
+        }
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
 fn send_raw_resp(stream: &mut TcpStream, args: &[&str]) -> RespValue {
     let mut wire = Vec::new();
     let argv: Vec<ByteStr> = args.iter().map(|&s| ByteStr::from(s)).collect();
@@ -2500,8 +2520,8 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
     loop {
         if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-            let pong = send_raw_resp(&mut s, &["PING"]);
-            if matches!(pong, RespValue::Status { ref val } if val.as_bytes() == b"PONG") {
+            let pong = try_send_raw_resp(&mut s, &["PING"]);
+            if matches!(pong, Some(RespValue::Status { ref val }) if val.as_bytes() == b"PONG") {
                 break;
             }
         }
@@ -3127,4 +3147,460 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
         send_raw_resp(&mut check_conn, &["LLEN", "ldisc:0"]),
         RespValue::Int { val: 1 }
     );
+}
+
+#[test]
+fn live_valkey_dump_restore_all_types_and_wire_seq() {
+    let Some(valkey_bin) = locate_live_valkey_server() else {
+        return;
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let out_dir = tmp.path().join("out");
+    let ctl_dir = tmp.path().join("ctl");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(&ctl_dir).unwrap();
+    let trace_path = tmp.path().join("node_trace.jsonl");
+    let port = pick_ephemeral_port();
+
+    let child = Command::new(&valkey_bin)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--dir",
+            data_dir.to_str().unwrap(),
+            "--save",
+            "",
+            "--appendonly",
+            "no",
+            "--loglevel",
+            "warning",
+        ])
+        .env(ENV_NODE_ID, "n1")
+        .env(ENV_BOOT_ID, "1")
+        .env(ENV_TRACE_FILE, &trace_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn live valkey-server");
+    let _guard = ChildGuard(Some(child));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let pong = try_send_raw_resp(&mut s, &["PING"]);
+            if matches!(pong, Some(RespValue::Status { ref val }) if val.as_bytes() == b"PONG") {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live valkey-server failed to start"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut setup = TcpStream::connect(("127.0.0.1", port)).expect("connect setup");
+    let _ = setup.set_read_timeout(Some(Duration::from_secs(2)));
+    assert_eq!(
+        send_raw_resp(&mut setup, &["SET", "src_str:0", "hello_dump"]),
+        RespValue::Status {
+            val: ByteStr::from("OK")
+        }
+    );
+    assert_eq!(
+        send_raw_resp(&mut setup, &["HSET", "src_hash:0", "f1", "v1", "f2", "v2"]),
+        RespValue::Int { val: 2 }
+    );
+    assert_eq!(
+        send_raw_resp(
+            &mut setup,
+            &["HPEXPIRE", "src_hash:0", "60000", "FIELDS", "1", "f2"]
+        ),
+        RespValue::Array {
+            elements: vec![RespValue::Int { val: 1 }]
+        }
+    );
+    assert_eq!(
+        send_raw_resp(&mut setup, &["RPUSH", "src_list:0", "a", "b", "c"]),
+        RespValue::Int { val: 3 }
+    );
+    assert_eq!(
+        send_raw_resp(
+            &mut setup,
+            &["ZADD", "src_zset:0", "1.5", "m1", "2.5", "m2"]
+        ),
+        RespValue::Int { val: 2 }
+    );
+    assert_eq!(
+        send_raw_resp(&mut setup, &["XADD", "src_stream:0", "1-0", "k", "v"]),
+        RespValue::Bulk {
+            val: ByteStr::from("1-0")
+        }
+    );
+    assert_eq!(
+        send_raw_resp(&mut setup, &["XGROUP", "CREATE", "src_stream:0", "g1", "0"]),
+        RespValue::Status {
+            val: ByteStr::from("OK")
+        }
+    );
+    assert_eq!(
+        send_raw_resp(&mut setup, &["PFADD", "src_hll:0", "e0", "e1", "e2", "e3"]),
+        RespValue::Int { val: 1 }
+    );
+    assert_eq!(
+        send_raw_resp(&mut setup, &["SET", "dst_busy:0", "occupied"]),
+        RespValue::Status {
+            val: ByteStr::from("OK")
+        }
+    );
+    drop(setup);
+
+    let cases: [(&str, &str, &str, KeyDataType, bool); 8] = [
+        ("str", "src_str:", "dst_str:", KeyDataType::String, true),
+        ("hash", "src_hash:", "dst_hash:", KeyDataType::Hash, true),
+        ("list", "src_list:", "dst_list:", KeyDataType::List, true),
+        ("zset", "src_zset:", "dst_zset:", KeyDataType::ZSet, true),
+        (
+            "stream",
+            "src_stream:",
+            "dst_stream:",
+            KeyDataType::Stream,
+            true,
+        ),
+        ("hll", "src_hll:", "dst_hll:", KeyDataType::String, true),
+        (
+            "absent",
+            "src_absent:",
+            "dst_absent:",
+            KeyDataType::String,
+            true,
+        ),
+        ("busy", "src_str:", "dst_busy:", KeyDataType::String, false),
+    ];
+
+    let mut keyspaces = Vec::new();
+    let mut templates = Vec::new();
+    let mut pools = Vec::new();
+    for (tag, src_pfx, dst_pfx, dtype, replace) in cases {
+        let src_ks = format!("ks_src_{tag}");
+        let dst_ks = format!("ks_dst_{tag}");
+        keyspaces.push(KeyspaceSpec {
+            id: src_ks.clone(),
+            prefix: src_pfx.into(),
+            count: 1,
+            data_type: dtype,
+            slot_spec: KeySlotSpec::Untagged,
+            hot_key_bias_pct: 0,
+        });
+        keyspaces.push(KeyspaceSpec {
+            id: dst_ks.clone(),
+            prefix: dst_pfx.into(),
+            count: 1,
+            data_type: KeyDataType::Any,
+            slot_spec: KeySlotSpec::Untagged,
+            hot_key_bias_pct: 0,
+        });
+        let mut restore_args = vec![
+            ArgExpr::Lit {
+                val: "RESTORE".into(),
+            },
+            ArgExpr::Key {
+                keyspace: dst_ks,
+                bind: None,
+                same_slot_as: None,
+                distinct_from: None,
+            },
+            ArgExpr::Lit { val: "0".into() },
+            ArgExpr::Lit {
+                val: dst_schema::DUMP_PAYLOAD_PLACEHOLDER.into(),
+            },
+        ];
+        if replace {
+            restore_args.push(ArgExpr::Lit {
+                val: "REPLACE".into(),
+            });
+        }
+        let tpl_id = format!("dr_{tag}");
+        templates.push(CommandTemplate {
+            id: tpl_id.clone(),
+            mode: TemplateMode::DumpRestore,
+            mutates_state_hint: true,
+            pipeline_eligible: false,
+            argv: Vec::new(),
+            watch_keys: Vec::new(),
+            sub_commands: vec![
+                vec![
+                    ArgExpr::Lit { val: "DUMP".into() },
+                    ArgExpr::Key {
+                        keyspace: src_ks,
+                        bind: None,
+                        same_slot_as: None,
+                        distinct_from: None,
+                    },
+                ],
+                restore_args,
+            ],
+        });
+        pools.push(WorkerPoolSpec {
+            pool_id: format!("pool_{tag}"),
+            count: 1,
+            target: WorkerTargetPolicy::FixedNode {
+                node_id: "n1".into(),
+            },
+            protocol: RespProtocolVersion::Resp2,
+            tracking: ClientTrackingMode::Off,
+            dbs: vec![0],
+            db_switch_prob_pct: 0,
+            pacing_us: RangeU64 {
+                min: 30_000,
+                max: 30_000,
+            },
+            pipeline: PipelineSpec {
+                prob_pct: 0,
+                min_depth: 2,
+                max_depth: 2,
+            },
+            abrupt_disconnect: AbruptDisconnectSpec {
+                prob_pct: 0,
+                mechanism: DisconnectMechanism::CloseFin,
+                delay_after_send_us: RangeU64 { min: 100, max: 200 },
+            },
+            op_timeout_ms: Some(1500),
+            weights: vec![TemplateWeight {
+                template_id: tpl_id,
+                weight: 10,
+            }],
+        });
+    }
+
+    let wl = WorkloadSpec {
+        schema_version: SCHEMA_VERSION_V1,
+        seed: 505,
+        suite: "m5_dump_restore_loopback".into(),
+        timing: WorkloadTiming {
+            start_ms: 50,
+            fault_start_ms: 100,
+            fault_stop_ms: 450,
+            stop_time_ms: 700,
+            drain_lead_ms: 120,
+            op_timeout_ms: 1500,
+            no_quiesce: false,
+        },
+        nodes: vec![ClientNodeEndpoint {
+            node_id: "n1".into(),
+            ip: "127.0.0.1".into(),
+            port,
+            role_hint: NodeRoleHint::Primary,
+        }],
+        bootstrap: BootstrapSpec {
+            ready_timeout_ms: 2000,
+            wait_repl_connected: false,
+            wait_cluster_ok: false,
+            init_commands: Vec::new(),
+        },
+        preload: PreloadSpec {
+            enabled: false,
+            target_node: "n1".into(),
+            db: 0,
+            key_prefix: "p:".into(),
+            key_count: 0,
+            hash_tag_mode: PreloadHashTagMode::None,
+            value_bytes: 16,
+            stop_on_oom: false,
+            trigger_bgrewriteaof_min_bytes: None,
+        },
+        redirect_policy: RedirectPolicy {
+            mode: RedirectMode::None,
+            max_hops: 0,
+            update_slot_table_on_moved: false,
+            send_readonly_on_replica: false,
+        },
+        preexec_error_rules: PreExecErrorRules::default_v1(),
+        keyspaces,
+        value_generators: BTreeMap::new(),
+        command_templates: templates,
+        worker_pools: pools,
+        observer_pools: Vec::new(),
+        explicit_worker_ops: None,
+    };
+    dst_schema::validate_workload(&wl).expect("valid M5 dump_restore loopback workload");
+    let wl_path = out_dir.join("workload.json");
+    fs::write(&wl_path, serde_json::to_string_pretty(&wl).unwrap()).unwrap();
+
+    let status = Command::new(env!("CARGO_BIN_EXE_sim_client"))
+        .args([
+            "--workload",
+            wl_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--ctl-dir",
+            ctl_dir.to_str().unwrap(),
+            "--simdisk-ctrl",
+            "none",
+        ])
+        .status()
+        .expect("run sim_client");
+    assert!(status.success(), "sim_client failed: {status}");
+
+    let hist: Vec<ClientHistoryRecord> = read_jsonl(&out_dir.join("client_history.jsonl"));
+    // Verify absent key emitted DUMP -> Nil and zero RESTORE ops.
+    assert!(hist.iter().any(|r| r.cmd == "DUMP"
+        && r.args[0] == "src_absent:0"
+        && r.reply == Some(RespValue::Nil)));
+    assert!(!hist
+        .iter()
+        .any(|r| r.cmd == "RESTORE" && r.args[0] == "dst_absent:0"));
+
+    // Verify busy key emitted RESTORE without REPLACE -> -BUSYKEY semantic error.
+    assert!(hist.iter().any(|r| {
+        r.cmd == "RESTORE"
+            && r.args[0] == "dst_busy:0"
+            && r.outcome == ClientOutcome::Ok
+            && matches!(&r.reply, Some(RespValue::Error { code, .. }) if code == "BUSYKEY")
+    }));
+
+    // Verify every successful RESTORE immediately followed a DUMP on the same connection
+    // with wire_seq == dump_wire_seq + 1 and exact node_trace attribution.
+    let mut traced_restore: BTreeSet<(String, u64)> = BTreeSet::new();
+    let node_trace: Vec<NodeTraceRecord> = read_jsonl(&trace_path);
+    for rec in &node_trace {
+        if let NodeTracePayload::Mutate(m) = &rec.payload {
+            if m.cause == MutateCause::Client
+                && m.argv
+                    .first()
+                    .is_some_and(|c| c.to_lossy_string().eq_ignore_ascii_case("RESTORE"))
+            {
+                if let (Some(cid), Some(ws)) = (&m.conn_id, m.wire_seq) {
+                    traced_restore.insert((cid.clone(), ws));
+                }
+            }
+        }
+    }
+
+    for dst_key in [
+        "dst_str:0",
+        "dst_hash:0",
+        "dst_list:0",
+        "dst_zset:0",
+        "dst_stream:0",
+        "dst_hll:0",
+    ] {
+        let rest_op = hist
+            .iter()
+            .find(|r| {
+                r.cmd == "RESTORE"
+                    && r.args[0] == dst_key
+                    && r.reply
+                        == Some(RespValue::Status {
+                            val: ByteStr::from("OK"),
+                        })
+            })
+            .unwrap_or_else(|| panic!("missing OK RESTORE for {dst_key}: {hist:?}"));
+        let r_wseq = rest_op.wire_seq.expect("restore wire_seq");
+        assert!(
+            hist.iter().any(|d| d.cmd == "DUMP"
+                && d.conn_id == rest_op.conn_id
+                && d.wire_seq == Some(r_wseq - 1)
+                && matches!(&d.reply, Some(RespValue::Bulk { val }) if val == &rest_op.args[2])),
+            "RESTORE for {dst_key} must carry exact DUMP Bulk bytes at wire_seq-1"
+        );
+        assert!(
+            traced_restore.contains(&(rest_op.conn_id.clone(), r_wseq)),
+            "missing node_trace match for RESTORE {dst_key} ({}, wire_seq={r_wseq})",
+            rest_op.conn_id
+        );
+    }
+
+    // Verify restored state in live Valkey across all 6 data types + untouched busy key!
+    let mut check = TcpStream::connect(("127.0.0.1", port)).expect("connect verify");
+    let _ = check.set_read_timeout(Some(Duration::from_secs(2)));
+    assert_eq!(
+        send_raw_resp(&mut check, &["GET", "dst_str:0"]),
+        RespValue::Bulk {
+            val: ByteStr::from("hello_dump")
+        }
+    );
+    assert_eq!(
+        send_raw_resp(&mut check, &["HGET", "dst_hash:0", "f1"]),
+        RespValue::Bulk {
+            val: ByteStr::from("v1")
+        }
+    );
+    assert_eq!(
+        send_raw_resp(&mut check, &["HGET", "dst_hash:0", "f2"]),
+        RespValue::Bulk {
+            val: ByteStr::from("v2")
+        }
+    );
+    match send_raw_resp(&mut check, &["HPTTL", "dst_hash:0", "FIELDS", "1", "f2"]) {
+        RespValue::Array { elements } => match elements.first() {
+            Some(RespValue::Int { val }) if *val > 0 => {}
+            other => panic!("expected positive HPTTL for restored hash field f2, got {other:?}"),
+        },
+        other => panic!("unexpected HPTTL reply: {other:?}"),
+    }
+    assert_eq!(
+        send_raw_resp(&mut check, &["LRANGE", "dst_list:0", "0", "-1"]),
+        RespValue::Array {
+            elements: vec![
+                RespValue::Bulk {
+                    val: ByteStr::from("a")
+                },
+                RespValue::Bulk {
+                    val: ByteStr::from("b")
+                },
+                RespValue::Bulk {
+                    val: ByteStr::from("c")
+                },
+            ]
+        }
+    );
+    assert_eq!(
+        send_raw_resp(
+            &mut check,
+            &["ZRANGE", "dst_zset:0", "0", "-1", "WITHSCORES"]
+        ),
+        RespValue::Array {
+            elements: vec![
+                RespValue::Bulk {
+                    val: ByteStr::from("m1")
+                },
+                RespValue::Bulk {
+                    val: ByteStr::from("1.5")
+                },
+                RespValue::Bulk {
+                    val: ByteStr::from("m2")
+                },
+                RespValue::Bulk {
+                    val: ByteStr::from("2.5")
+                },
+            ]
+        }
+    );
+    assert_eq!(
+        send_raw_resp(&mut check, &["XLEN", "dst_stream:0"]),
+        RespValue::Int { val: 1 }
+    );
+    let xinfo = send_raw_resp(&mut check, &["XINFO", "GROUPS", "dst_stream:0"]);
+    assert!(
+        format!("{xinfo:?}").contains("g1"),
+        "expected restored stream consumer group g1, got {xinfo:?}"
+    );
+    assert_eq!(
+        send_raw_resp(&mut check, &["PFCOUNT", "dst_hll:0"]),
+        RespValue::Int { val: 4 }
+    );
+    assert_eq!(
+        send_raw_resp(&mut check, &["GET", "dst_busy:0"]),
+        RespValue::Bulk {
+            val: ByteStr::from("occupied")
+        }
+    );
+    drop(check);
 }

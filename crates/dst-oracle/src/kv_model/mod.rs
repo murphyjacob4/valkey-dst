@@ -7,11 +7,16 @@
 //! Multi-DB + hash-slot 6-type Valkey state machine (`KvState`), propagated command
 //! replay, exact numeric TTL/reply verification, and key-access extraction.
 
+pub mod bitmap;
+pub mod dump_restore;
 pub mod expiry;
+pub mod geo;
 pub mod hash;
+pub mod hll;
 pub mod list;
 pub mod script;
 pub mod set;
+pub mod sort;
 pub mod stream;
 pub mod string;
 pub mod zset;
@@ -799,6 +804,12 @@ pub fn apply_propagated_argv(
         | "MSETNX" | "MSETEX" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
         | "APPEND" | "SETRANGE" => string::apply_propagated(state, db, &cmd_upper, args, wall_ms),
 
+        // Bitmap & Bitfield commands.
+        "SETBIT" | "BITOP" | "BITFIELD" => bitmap::apply_propagated(state, db, &cmd_upper, args),
+
+        // HyperLogLog commands (including single-key cache-updating `PFCOUNT`).
+        "PFADD" | "PFMERGE" | "PFCOUNT" => hll::apply_propagated(state, db, &cmd_upper, args),
+
         // List commands.
         "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LMOVE" | "RPOPLPUSH"
         | "LSET" | "LREM" | "LTRIM" | "LINSERT" => {
@@ -822,10 +833,17 @@ pub fn apply_propagated_argv(
             zset::apply_propagated(state, db, &cmd_upper, args)
         }
 
+        // Geo commands (backed by `KvValue::ZSet`).
+        "GEOADD" | "GEOSEARCHSTORE" => geo::apply_propagated(state, db, &cmd_upper, args),
+
         // Stream commands.
         "XADD" | "XDEL" | "XTRIM" | "XGROUP" | "XCLAIM" | "XREADGROUP" | "XACK" | "XSETID" => {
             stream::apply_propagated(state, db, &cmd_upper, args, wall_ms)
         }
+
+        // SORT ... STORE and RESTORE.
+        "SORT" => sort::apply_propagated(state, db, args),
+        "RESTORE" => dump_restore::apply_propagated(state, db, args, wall_ms),
 
         // Cluster administrative commands (handle `CLUSTER FLUSHSLOT <slot> [ASYNC|SYNC]`).
         "CLUSTER" => {
@@ -879,20 +897,21 @@ pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
 
     match cmd_upper.as_str() {
         // Single-key reads (key at args[0]).
-        "GET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "TYPE" | "TTL" | "PTTL" | "EXPIRETIME"
-        | "PEXPIRETIME" | "DUMP" | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "HGET" | "HMGET"
-        | "HGETALL" | "HLEN" | "HEXISTS" | "HKEYS" | "HVALS" | "HSTRLEN" | "HRANDFIELD"
-        | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" | "SISMEMBER"
-        | "SMISMEMBER" | "SCARD" | "SMEMBERS" | "SRANDMEMBER" | "SSCAN" | "ZSCORE" | "ZMSCORE"
-        | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE"
-        | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX"
-        | "ZRANDMEMBER" | "ZSCAN" | "XLEN" | "XRANGE" | "XREVRANGE" | "XPENDING" => args
+        "GET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "GETBIT" | "BITCOUNT" | "BITPOS"
+        | "BITFIELD_RO" | "TYPE" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "DUMP"
+        | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "HGET" | "HMGET" | "HGETALL" | "HLEN"
+        | "HEXISTS" | "HKEYS" | "HVALS" | "HSTRLEN" | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL"
+        | "HEXPIRETIME" | "HPEXPIRETIME" | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SMEMBERS"
+        | "SRANDMEMBER" | "SSCAN" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT"
+        | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE"
+        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZRANDMEMBER" | "ZSCAN" | "GEODIST" | "GEOPOS"
+        | "GEOHASH" | "GEOSEARCH" | "XLEN" | "XRANGE" | "XREVRANGE" | "XPENDING" => args
             .first()
             .map(|k| KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()]))
             .unwrap_or(KeyAccess::Keyless),
 
         // Multi-key reads (all args are keys).
-        "MGET" | "EXISTS" | "TOUCH" | "SUNION" | "SINTER" | "SDIFF" => {
+        "MGET" | "EXISTS" | "TOUCH" | "SUNION" | "SINTER" | "SDIFF" | "PFCOUNT" => {
             KeyAccess::ReadKeys(args.iter().map(|k| k.as_bytes().to_vec()).collect())
         }
 
@@ -930,17 +949,35 @@ pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
 
         // Single-key writes (key at args[0]).
         "SET" | "SETNX" | "SETEX" | "PSETEX" | "GETSET" | "GETDEL" | "INCR" | "DECR" | "INCRBY"
-        | "DECRBY" | "INCRBYFLOAT" | "APPEND" | "SETRANGE" | "EXPIRE" | "PEXPIRE" | "EXPIREAT"
-        | "PEXPIREAT" | "PERSIST" | "RESTORE" | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX"
-        | "LPOP" | "RPOP" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "HSET" | "HMSET" | "HSETNX"
-        | "HSETEX" | "HDEL" | "HGETDEL" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
-        | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "SADD" | "SREM" | "SPOP" | "ZADD" | "ZREM"
-        | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
-        | "ZREMRANGEBYLEX" | "XADD" | "XDEL" | "XTRIM" | "XACK" | "XCLAIM" | "XAUTOCLAIM"
-        | "XSETID" => args
+        | "DECRBY" | "INCRBYFLOAT" | "APPEND" | "SETRANGE" | "SETBIT" | "PFADD" | "EXPIRE"
+        | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "RESTORE" | "LPUSH" | "RPUSH"
+        | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LSET" | "LREM" | "LTRIM" | "LINSERT"
+        | "HSET" | "HMSET" | "HSETNX" | "HSETEX" | "HDEL" | "HGETDEL" | "HEXPIRE" | "HPEXPIRE"
+        | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "SADD"
+        | "SREM" | "SPOP" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX"
+        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "GEOADD" | "XADD"
+        | "XDEL" | "XTRIM" | "XACK" | "XCLAIM" | "XAUTOCLAIM" | "XSETID" => args
             .first()
             .map(|k| KeyAccess::WriteKeys(vec![k.as_bytes().to_vec()]))
             .unwrap_or(KeyAccess::Keyless),
+
+        "BITFIELD" => match args.first() {
+            Some(k) if bitmap::bitfield_is_pure_read(args) => {
+                KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()])
+            }
+            Some(k) => KeyAccess::WriteKeys(vec![k.as_bytes().to_vec()]),
+            None => KeyAccess::Keyless,
+        },
+
+        "BITOP" => {
+            if args.len() >= 3 {
+                KeyAccess::WriteKeys(args[1..].iter().map(|k| k.as_bytes().to_vec()).collect())
+            } else {
+                KeyAccess::Keyless
+            }
+        }
+
+        "SORT" | "SORT_RO" => sort::extract_sort_keys(&cmd_upper, args),
 
         "GETEX" => match args.first() {
             Some(k) if args.len() == 1 => KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()]),
@@ -957,7 +994,7 @@ pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
         },
 
         // Two-key writes (args[0], args[1]).
-        "RENAME" | "RENAMENX" | "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "SMOVE" => {
+        "RENAME" | "RENAMENX" | "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "SMOVE" | "GEOSEARCHSTORE" => {
             if args.len() >= 2 {
                 KeyAccess::WriteKeys(vec![
                     args[0].as_bytes().to_vec(),
@@ -1010,7 +1047,7 @@ pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
         }
 
         // Multi-key writes (all args are keys).
-        "DEL" | "UNLINK" | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" => {
+        "DEL" | "UNLINK" | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" | "PFMERGE" => {
             KeyAccess::WriteKeys(args.iter().map(|k| k.as_bytes().to_vec()).collect())
         }
 
@@ -1132,9 +1169,13 @@ fn wrongtype_target_keys<'a>(
             }
         }
         "GET" | "GETDEL" | "GETEX" | "GETSET" | "APPEND" | "STRLEN" | "GETRANGE" | "SUBSTR"
-        | "SETRANGE" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" => {
+        | "SETRANGE" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" | "SETBIT"
+        | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITFIELD" | "BITFIELD_RO" => {
             args.first().map(|k| ("string", vec![k.as_bytes()]))
         }
+        "BITOP" => args
+            .get(2..)
+            .map(|srcs| ("string", srcs.iter().map(ByteStr::as_bytes).collect())),
         "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LLEN" | "LRANGE"
         | "LINDEX" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "LPOS" => {
             args.first().map(|k| ("list", vec![k.as_bytes()]))
@@ -1202,9 +1243,9 @@ fn wrongtype_target_keys<'a>(
         "ZADD" | "ZREM" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK"
         | "ZREVRANK" | "ZINCRBY" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
         | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZPOPMIN" | "ZPOPMAX"
-        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" => {
-            args.first().map(|k| ("zset", vec![k.as_bytes()]))
-        }
+        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "GEOADD" | "GEODIST"
+        | "GEOPOS" | "GEOHASH" | "GEOSEARCH" => args.first().map(|k| ("zset", vec![k.as_bytes()])),
+        "GEOSEARCHSTORE" => args.get(1).map(|k| ("zset", vec![k.as_bytes()])),
         "BZPOPMIN" | "BZPOPMAX" => {
             if args.len() >= 2 {
                 Some((
@@ -1257,6 +1298,24 @@ fn check_semantic_error(
     wall_range_ms: (i64, i64),
 ) -> ReplyMatch {
     if code == "WRONGTYPE" {
+        if matches!(cmd_upper, "PFADD" | "PFCOUNT" | "PFMERGE") {
+            return if hll::is_valid_wrongtype(state, db, cmd_upper, args, wall_range_ms) {
+                ReplyMatch::Match
+            } else {
+                ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: -WRONGTYPE, but all target keys are absent or valid HLLs"
+                ))
+            };
+        }
+        if matches!(cmd_upper, "SORT" | "SORT_RO") {
+            return if sort::is_valid_wrongtype(state, db, args, wall_range_ms) {
+                ReplyMatch::Match
+            } else {
+                ReplyMatch::Mismatch(format!(
+                    "{cmd_upper}: -WRONGTYPE, but target key is absent or list/set/zset"
+                ))
+            };
+        }
         let Some((expected_ty, keys)) = wrongtype_target_keys(cmd_upper, args) else {
             return ReplyMatch::Mismatch(format!(
                 "{cmd_upper}: -WRONGTYPE is never valid for this command"
@@ -1291,6 +1350,30 @@ fn check_semantic_error(
         } else {
             ReplyMatch::Mismatch(format!(
                 "{cmd_upper}: -{code} does not match stream/group state"
+            ))
+        };
+    }
+
+    if code == "BUSYKEY" {
+        return if cmd_upper == "RESTORE"
+            && dump_restore::is_valid_busykey(state, db, args, wall_range_ms)
+        {
+            ReplyMatch::Match
+        } else {
+            ReplyMatch::Mismatch(format!(
+                "{cmd_upper}: -BUSYKEY does not match target key state"
+            ))
+        };
+    }
+
+    if code == "INVALIDOBJ" {
+        return if matches!(cmd_upper, "PFADD" | "PFCOUNT" | "PFMERGE")
+            && hll::is_valid_invalidobj(state, db, cmd_upper, args, wall_range_ms)
+        {
+            ReplyMatch::Match
+        } else {
+            ReplyMatch::Mismatch(format!(
+                "{cmd_upper}: -INVALIDOBJ does not match HLL key state"
             ))
         };
     }
@@ -1353,6 +1436,15 @@ fn check_semantic_error(
             }
             "SET" | "SETEX" | "PSETEX" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
             | "SETRANGE" => string::is_valid_err(state, db, cmd_upper, args, wall_range_ms),
+            "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITOP" | "BITFIELD" | "BITFIELD_RO" => {
+                bitmap::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
+            }
+            "GEOADD" | "GEODIST" | "GEOPOS" | "GEOHASH" | "GEOSEARCH" | "GEOSEARCHSTORE" => {
+                geo::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
+            }
+            "SORT" | "SORT_RO" => sort::is_valid_err(state, db, cmd_upper, args, wall_range_ms),
+            "RESTORE" => dump_restore::is_valid_restore_err(args, wall_range_ms),
+            "DUMP" => args.len() != 1,
             "LSET" | "LPOP" | "RPOP" | "BLPOP" | "BRPOP" | "BLMOVE" | "LREM" | "LTRIM"
             | "LRANGE" | "LINDEX" => list::is_valid_err(state, db, cmd_upper, args, wall_range_ms),
             "HINCRBY" | "HINCRBYFLOAT" | "HSETEX" | "HGETEX" | "HGETDEL" | "HEXPIRE"
@@ -1685,6 +1777,14 @@ pub fn check_read_reply(
             string::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
 
+        // Bitmap & Bitfield reads.
+        "GETBIT" | "BITCOUNT" | "BITPOS" | "BITFIELD_RO" | "BITFIELD" => {
+            bitmap::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
+        }
+
+        // HyperLogLog reads.
+        "PFCOUNT" => hll::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms),
+
         // List reads.
         "LLEN" | "LRANGE" | "LINDEX" => {
             list::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
@@ -1710,10 +1810,21 @@ pub fn check_read_reply(
             zset::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
 
+        // Geo reads.
+        "GEODIST" | "GEOPOS" | "GEOHASH" | "GEOSEARCH" => {
+            geo::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
+        }
+
         // Stream reads.
         "XLEN" | "XRANGE" | "XREVRANGE" | "XREAD" | "XPENDING" => {
             stream::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
+
+        // SORT / SORT_RO & DUMP reads.
+        "SORT" | "SORT_RO" => {
+            sort::check_read_reply(state, db, &cmd_upper, args, reply, wall_range_ms)
+        }
+        "DUMP" => dump_restore::check_dump_reply(state, db, args, reply, wall_range_ms),
 
         _ => ReplyMatch::Mismatch(format!("unsupported read command {cmd_upper}")),
     }
@@ -1790,6 +1901,35 @@ pub fn check_write_reply(
             reply,
             wall_range_ms,
         ),
+        "SETBIT" | "BITOP" | "BITFIELD" => bitmap::check_write_reply(
+            prev_state,
+            next_state,
+            db,
+            &cmd_upper,
+            args,
+            reply,
+            wall_range_ms,
+        ),
+        "PFADD" | "PFMERGE" | "PFCOUNT" => hll::check_write_reply(
+            prev_state,
+            next_state,
+            db,
+            &cmd_upper,
+            args,
+            reply,
+            wall_range_ms,
+        ),
+        "GEOADD" | "GEOSEARCHSTORE" => geo::check_write_reply(
+            prev_state,
+            next_state,
+            db,
+            &cmd_upper,
+            args,
+            reply,
+            wall_range_ms,
+        ),
+        "SORT" => sort::check_write_reply(prev_state, next_state, db, args, reply, wall_range_ms),
+        "RESTORE" => dump_restore::check_restore_write_reply(reply),
         "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "BLPOP" | "BRPOP" | "LMOVE"
         | "BLMOVE" | "RPOPLPUSH" | "LSET" | "LREM" | "LTRIM" | "LINSERT" => {
             list::check_write_reply(
@@ -1967,6 +2107,17 @@ pub fn is_valid_noop_write_reply(
         "SET" | "SETNX" | "MSETNX" | "MSETEX" | "GETDEL" | "GETEX" | "SETRANGE" => {
             string::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
+        "SETBIT" | "BITOP" | "BITFIELD" => {
+            bitmap::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
+        }
+        "PFADD" | "PFCOUNT" => {
+            hll::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
+        }
+        "GEOADD" | "GEOSEARCHSTORE" => {
+            geo::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
+        }
+        "SORT" => sort::is_valid_noop(state, db, args, reply, wall_range_ms),
+        "RESTORE" => dump_restore::is_valid_restore_noop(state, db, args, reply, wall_range_ms),
         "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "BLPOP" | "BRPOP" | "LMOVE" | "BLMOVE"
         | "RPOPLPUSH" | "LREM" | "LTRIM" | "LINSERT" => {
             list::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)

@@ -513,7 +513,11 @@ pub(crate) fn check_get_entry(
         return ReplyMatch::Mismatch(format!("{cmd}: got {bulk:?}, but key is absent/expired"));
     }
     match &entry.unwrap().value {
-        KvValue::String(expected) if expected.as_slice() == bulk.as_bytes() => ReplyMatch::Match,
+        KvValue::String(expected)
+            if super::hll::hll_bytes_equivalent(expected.as_slice(), bulk.as_bytes()) =>
+        {
+            ReplyMatch::Match
+        }
         KvValue::String(expected) => ReplyMatch::Mismatch(format!(
             "{cmd}: value mismatch (got {:?}, expected {:?})",
             bulk,

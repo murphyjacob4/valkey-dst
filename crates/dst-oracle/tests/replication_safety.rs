@@ -4857,3 +4857,582 @@ fn replication_replica_convergence_catches_missing_stale_and_extra_function_libr
         );
     }
 }
+
+#[test]
+fn replication_read_monotonicity_ignores_pre_wait_and_mid_wait_crashed_replica_boots() {
+    // 1. Positive (exact M5 seed_1022 pattern): 3-node replication (`n1` primary, `n2` + `n3`
+    //    replicas). `n2` applies write `v2` in `boot_id=1`, crashes & reboots into `boot_id=2`
+    //    WITHOUT un-fsynced `v2` (still holding `v1`), BEFORE `WAIT 1 250 -> 1` runs (satisfied
+    //    by `n3`). A subsequent read on `n2` returning `v1` is legitimate and MUST pass!
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+                ("n3", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    4_500_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        // `n2` applies `v1` and `v2` in boot 1, crashes before `WAIT 1`, reboots into boot 2
+        // empty (not yet resynced with `n1`), then resyncs later at 7_162_000us.
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    4_502_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+                boot_rec("n2", 2, 1, 5_172_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 2, 2, 7_162_000, REPLID_1, 60, true),
+            ],
+        );
+        // `n3` is alive and holds `v2` in boot 1, legitimately satisfying `WAIT 1 250 -> 1`.
+        write_jsonl(
+            &dir.path().join("traces/n3/node_trace.jsonl"),
+            &[
+                boot_rec("n3", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n3", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n3",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n3",
+                    1,
+                    4,
+                    4_505_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_005_000,
+                    &["SET", "k:0", "v1"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    4_495_000,
+                    4_505_000,
+                    &["SET", "k:0", "v2"],
+                    status_ok(),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    0,
+                    5_427_000,
+                    5_438_000,
+                    &["WAIT", "1", "250"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    4,
+                    "n2",
+                    "c2",
+                    1,
+                    0,
+                    5_820_000,
+                    5_825_000,
+                    &["GET", "k:0"],
+                    RespValue::Nil,
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 60),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    60,
+                ),
+                info_sample(
+                    3,
+                    "n3",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    60,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        let mono_viols: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| v.invariant == "ReplicationReadMonotonicity")
+            .collect();
+        assert!(
+            mono_viols.is_empty(),
+            "pre-WAIT crashed replica boot must not bind partial WAIT satisfied by n3: {mono_viols:?}"
+        );
+    }
+
+    // 2. Positive (mid-WAIT crash/reboot): `WAIT 2 250 -> 2` covers all replicas during
+    //    `[5_000_000, 5_500_000]`, and `n2` acks in-memory then crashes & reboots at `5_200_000`
+    //    (inside `(wait_invoke_us, wait_comp_us]`) without un-fsynced `v2`. Reading `v1` on `n2`
+    //    before resync MUST pass!
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+                ("n3", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    4_500_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    4_502_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+                // Mid-WAIT reboot inside (wait_invoke_us=5_000_000, wait_comp_us=5_500_000].
+                boot_rec("n2", 2, 1, 5_200_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 2, 2, 7_000_000, REPLID_1, 60, true),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n3/node_trace.jsonl"),
+            &[
+                boot_rec("n3", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n3", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n3",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n3",
+                    1,
+                    4,
+                    4_505_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_005_000,
+                    &["SET", "k:0", "v1"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    4_495_000,
+                    4_505_000,
+                    &["SET", "k:0", "v2"],
+                    status_ok(),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    0,
+                    5_000_000,
+                    5_500_000,
+                    &["WAIT", "2", "250"],
+                    resp_int(2),
+                ),
+                ok_op(
+                    4,
+                    "n2",
+                    "c2",
+                    1,
+                    0,
+                    5_820_000,
+                    5_825_000,
+                    &["GET", "k:0"],
+                    RespValue::Nil,
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 60),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    60,
+                ),
+                info_sample(
+                    3,
+                    "n3",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    60,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        let mono_viols: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| v.invariant == "ReplicationReadMonotonicity")
+            .collect();
+        assert!(
+            mono_viols.is_empty(),
+            "mid-WAIT crashed replica boot must exempt non-durable WAIT: {mono_viols:?}"
+        );
+    }
+
+    // 3. Negative control: when `n2` did NOT crash (same active `boot_id=1` holds `v2` at
+    //    `wait_comp_us`) and `WAIT 1 250 -> 1` completes, a stale read of `v1` on `n2` MUST
+    //    still fail `ReplicationReadMonotonicity`!
+    {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+                ("n3", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    4_500_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    4_502_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v2"],
+                    Some((REPLID_1, 60)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n3/node_trace.jsonl"),
+            &[
+                boot_rec("n3", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n3", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n3",
+                    1,
+                    3,
+                    1_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "k:0", "v1"],
+                    Some((REPLID_1, 30)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    990_000,
+                    1_005_000,
+                    &["SET", "k:0", "v1"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    4_495_000,
+                    4_505_000,
+                    &["SET", "k:0", "v2"],
+                    status_ok(),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    0,
+                    5_427_000,
+                    5_438_000,
+                    &["WAIT", "1", "250"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    4,
+                    "n2",
+                    "c2",
+                    1,
+                    0,
+                    5_820_000,
+                    5_825_000,
+                    &["GET", "k:0"],
+                    bulk("v1"),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("node_samples.jsonl"),
+            &[
+                info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 60),
+                info_sample(
+                    2,
+                    "n2",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    60,
+                ),
+                info_sample(
+                    3,
+                    "n3",
+                    8_500_000,
+                    "slave",
+                    Some(("11.0.0.1", 6379, "up")),
+                    REPLID_1,
+                    30,
+                ),
+            ],
+        );
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "ReplicationReadMonotonicity"),
+            "active-boot WAIT-synced replica returning stale read must still fail: {:?}",
+            report.violations
+        );
+    }
+}

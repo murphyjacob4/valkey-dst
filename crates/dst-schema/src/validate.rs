@@ -448,6 +448,80 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                     }
                 }
             }
+            TemplateMode::DumpRestore => {
+                if !tpl.argv.is_empty() || !tpl.watch_keys.is_empty() {
+                    return err(
+                        ValidationErrorKind::InvalidTemplateConfig,
+                        format!(
+                            "dump_restore template `{}` must not set top-level argv or watch_keys",
+                            tpl.id
+                        ),
+                    );
+                }
+                if tpl.pipeline_eligible {
+                    return err(
+                        ValidationErrorKind::InvalidTemplateConfig,
+                        format!(
+                            "dump_restore template `{}` cannot be pipeline_eligible",
+                            tpl.id
+                        ),
+                    );
+                }
+                if tpl.sub_commands.len() != 2 {
+                    return err(
+                        ValidationErrorKind::InvalidTemplateConfig,
+                        format!(
+                            "dump_restore template `{}` must have exactly 2 sub_commands (DUMP, RESTORE)",
+                            tpl.id
+                        ),
+                    );
+                }
+                let dump_cmd = &tpl.sub_commands[0];
+                let restore_cmd = &tpl.sub_commands[1];
+                let is_dump = matches!(
+                    dump_cmd.first(),
+                    Some(ArgExpr::Lit { val }) if val.eq_ignore_ascii_case("DUMP")
+                );
+                if dump_cmd.len() != 2 || !is_dump {
+                    return err(
+                        ValidationErrorKind::InvalidTemplateConfig,
+                        format!(
+                            "dump_restore template `{}` sub_commands[0] must be [\"DUMP\", <key>]",
+                            tpl.id
+                        ),
+                    );
+                }
+                let is_restore = matches!(
+                    restore_cmd.first(),
+                    Some(ArgExpr::Lit { val }) if val.eq_ignore_ascii_case("RESTORE")
+                );
+                let has_placeholder = matches!(
+                    restore_cmd.get(3),
+                    Some(ArgExpr::Lit { val }) if val == crate::workload::DUMP_PAYLOAD_PLACEHOLDER
+                );
+                if restore_cmd.len() < 4 || !is_restore || !has_placeholder {
+                    return err(
+                        ValidationErrorKind::InvalidTemplateConfig,
+                        format!(
+                            "dump_restore template `{}` sub_commands[1] must be [\"RESTORE\", <key>, <ttl>, \"{}\", ...]",
+                            tpl.id,
+                            crate::workload::DUMP_PAYLOAD_PLACEHOLDER
+                        ),
+                    );
+                }
+                for sub in &tpl.sub_commands {
+                    for expr in sub {
+                        validate_arg_expr(
+                            expr,
+                            &tpl.id,
+                            &keyspaces,
+                            &w.value_generators,
+                            &mut bound_keys,
+                            &mut uses_other_db,
+                        )?;
+                    }
+                }
+            }
         }
 
         templates.insert(tpl.id.as_str(), (tpl, uses_other_db));

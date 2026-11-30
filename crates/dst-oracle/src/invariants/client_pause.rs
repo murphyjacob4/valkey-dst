@@ -23,8 +23,10 @@
 
 use crate::clock::ClockModel;
 use crate::invariants::cluster_safety::boot_id_at;
+use crate::kv_model::bitmap::bitfield_is_pure_read;
 use crate::kv_model::hash::hgetex_is_pure_read;
 use crate::kv_model::script::{identify_catalog_script, CatalogScript};
+use crate::kv_model::sort::sort_is_pure_read;
 use crate::kv_model::{parse_blocking_timeout_secs, parse_valkey_i64};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{ByteStr, ClientOutcome, DirectorEventKind, FaultAction, MutateCause, RespValue};
@@ -415,14 +417,16 @@ fn check_pause_write_enforcement(
             {
                 continue;
             }
+            let is_readonly_pfcount_eu = crate::durability::is_readonly_pfcount_eu(eu);
             if let Some(win) = windows.iter().find(|w| {
-                w.is_active_at(
-                    ctx.clock,
-                    node_id,
-                    eu.t_us,
-                    Some(eu.id.boot_id),
-                    Some(eu.wall_ms),
-                )
+                !(is_readonly_pfcount_eu && w.mode == PauseMode::Write)
+                    && w.is_active_at(
+                        ctx.clock,
+                        node_id,
+                        eu.t_us,
+                        Some(eu.id.boot_id),
+                        Some(eu.wall_ms),
+                    )
             }) {
                 let first_cmd = eu
                     .records
@@ -479,6 +483,12 @@ fn is_checked_pause_all_read_op(
     if cmd_upper == "HGETEX" {
         return hgetex_is_pure_read(&op.args);
     }
+    if cmd_upper == "BITFIELD" {
+        return bitfield_is_pure_read(&op.args);
+    }
+    if cmd_upper == "SORT" {
+        return sort_is_pure_read(&op.args);
+    }
     if matches!(cmd_upper, "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO") {
         return true;
     }
@@ -494,6 +504,10 @@ fn is_checked_pause_all_read_op(
             | "STRLEN"
             | "GETRANGE"
             | "SUBSTR"
+            | "GETBIT"
+            | "BITCOUNT"
+            | "BITPOS"
+            | "BITFIELD_RO"
             | "TYPE"
             | "TTL"
             | "PTTL"
@@ -505,6 +519,8 @@ fn is_checked_pause_all_read_op(
             | "KEYS"
             | "SCAN"
             | "DUMP"
+            | "SORT_RO"
+            | "PFCOUNT"
             | "LLEN"
             | "LRANGE"
             | "LINDEX"
@@ -551,6 +567,10 @@ fn is_checked_pause_all_read_op(
             | "ZINTER"
             | "ZDIFF"
             | "ZSCAN"
+            | "GEODIST"
+            | "GEOPOS"
+            | "GEOHASH"
+            | "GEOSEARCH"
             | "XLEN"
             | "XRANGE"
             | "XREVRANGE"

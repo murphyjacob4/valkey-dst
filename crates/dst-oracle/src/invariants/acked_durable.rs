@@ -15,7 +15,8 @@
 //!   `FLUSHDB` runs on `cur_db`, or `FLUSHALL` runs.
 
 use crate::durability::{
-    is_aof_wait_rewrite_eu, DurableSnapshot, ExecutionUnit, MutateSubOp, NodeTimeline,
+    is_aof_wait_rewrite_eu, is_readonly_pfcount_eu, DurableSnapshot, ExecutionUnit, MutateSubOp,
+    NodeTimeline,
 };
 use crate::kv_model::{parse_valkey_i64, DbId, ExecutionUnitId, KvValue};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
@@ -61,7 +62,7 @@ impl Invariant for AckedDurable {
             let Some(eu) = timeline.unit(&eu_id) else {
                 continue;
             };
-            if !eu.appendonly_on || eu.appendfsync_mode != "always" {
+            if !eu.appendonly_on || eu.appendfsync_mode != "always" || is_readonly_pfcount_eu(eu) {
                 continue;
             }
 

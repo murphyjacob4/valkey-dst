@@ -11,7 +11,9 @@ use crate::conn::{
 };
 use crate::crc16::{compute_cmd_slot, key_hash_slot, HashTagTable};
 use crate::director::{DirectorEnv, SimDirector};
-use crate::eval::{eval_argv, eval_multi_exec, format_preload_key, EvalContext, WorkerRng};
+use crate::eval::{
+    eval_argv, eval_dump_restore, eval_multi_exec, format_preload_key, EvalContext, WorkerRng,
+};
 use crate::monitor::parse_monitor_line;
 use dst_schema::{
     ByteStr, ClientDirectiveSpec, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
@@ -19,7 +21,7 @@ use dst_schema::{
     KeySlotSpec, NodeRoleHint, NodeSampleRecord, ObserverPoolSpec, PubSubSubKind, RedirectMode,
     RespProtocolVersion, RespValue, SideEffectKind, SideEffectRecord, SimDiskCtrlCmd,
     SimDiskCtrlResp, SimDiskEventRecord, SubOpRecord, TemplateMode, TrackingInvalidationMode,
-    WorkerTargetPolicy, WorkloadSpec, SCHEMA_VERSION_V1,
+    WorkerTargetPolicy, WorkloadSpec, DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -832,6 +834,15 @@ enum WorkerKind {
     },
 }
 
+struct PendingDumpRestore {
+    dump_op_id: u64,
+    target_node_idx: usize,
+    db: u32,
+    restore_argv: Vec<ByteStr>,
+    restore_slot: Option<u16>,
+    abrupt_delay: Option<u64>,
+}
+
 struct WorkerState {
     worker_id: u32,
     tracking: ClientTrackingMode,
@@ -839,6 +850,7 @@ struct WorkerState {
     op_timeout_us: u64,
     node_conns: Vec<ConnQueue>,
     pending_retries: VecDeque<RetryOp>,
+    pending_dump_restore: Option<PendingDumpRestore>,
     kind: WorkerKind,
 }
 
@@ -1519,6 +1531,7 @@ impl Engine {
                         op_timeout_us: wl.timing.op_timeout_ms.max(1).saturating_mul(1_000),
                         node_conns,
                         pending_retries: VecDeque::new(),
+                        pending_dump_restore: None,
                         kind: WorkerKind::Explicit {
                             target_node_idx,
                             steps: s.steps.clone(),
@@ -1560,6 +1573,7 @@ impl Engine {
                         .saturating_mul(1_000),
                     node_conns,
                     pending_retries: VecDeque::new(),
+                    pending_dump_restore: None,
                     kind: WorkerKind::Generative {
                         pool_idx,
                         rng: WorkerRng::new(wl.seed, wid),
@@ -2009,8 +2023,41 @@ impl Engine {
                     if let Some(retry) =
                         maybe_build_redirect(&comp, &self.wl, &self.nodes, &mut self.slot_owner)
                     {
+                        if let Some(pdr) = self.workers[w_idx].pending_dump_restore.as_mut() {
+                            if pdr.dump_op_id == comp.op.op_id {
+                                pdr.target_node_idx = retry.target_node_idx;
+                            }
+                        }
                         self.workers[w_idx].node_conns[retry.target_node_idx].touched = true;
                         self.workers[w_idx].pending_retries.push_back(retry);
+                    } else if self.workers[w_idx]
+                        .pending_dump_restore
+                        .as_ref()
+                        .is_some_and(|pdr| pdr.dump_op_id == comp.op.op_id)
+                    {
+                        if let Some(mut pdr) = self.workers[w_idx].pending_dump_restore.take() {
+                            if tick_us < self.drain_start_us {
+                                if let RespValue::Bulk { val } = &comp.reply {
+                                    if !val.as_bytes().is_empty() {
+                                        for arg in &mut pdr.restore_argv {
+                                            if arg.as_bytes() == DUMP_PAYLOAD_PLACEHOLDER.as_bytes()
+                                            {
+                                                *arg = val.clone();
+                                            }
+                                        }
+                                        self.workers[w_idx].desired_db = pdr.db;
+                                        let _ = self.submit_single(
+                                            w_idx,
+                                            n_idx,
+                                            pdr.restore_slot,
+                                            &pdr.restore_argv,
+                                            tick_us,
+                                            pdr.abrupt_delay,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2023,6 +2070,13 @@ impl Engine {
     }
 
     fn close_worker_conn(&mut self, w_idx: usize, n_idx: usize, disc_us: u64, reason: &str) {
+        if self.workers[w_idx]
+            .pending_dump_restore
+            .as_ref()
+            .is_some_and(|pdr| pdr.target_node_idx == n_idx)
+        {
+            self.workers[w_idx].pending_dump_restore = None;
+        }
         self.workers[w_idx].node_conns[n_idx].close_and_drain(
             disc_us,
             RECONNECT_BACKOFF_US,
@@ -3482,6 +3536,7 @@ impl Engine {
             if now_us >= self.drain_start_us
                 || self.workers[w_idx].has_in_flight()
                 || !self.workers[w_idx].pending_retries.is_empty()
+                || self.workers[w_idx].pending_dump_restore.is_some()
             {
                 continue;
             }
@@ -3799,6 +3854,35 @@ impl Engine {
                         abrupt_delay,
                     )
                 }
+                TemplateMode::DumpRestore => {
+                    let ev = eval_dump_restore(tpl, &ctx, &mut rng)?;
+                    let Some(n_idx) =
+                        self.pick_target_node(w_idx, pool_idx, ev.dump_slot, &mut rng)
+                    else {
+                        return Ok(());
+                    };
+                    self.workers[w_idx].desired_db = desired_db;
+                    if let Some(dump_op_id) = self.submit_single_with_op_id(
+                        w_idx,
+                        n_idx,
+                        ev.dump_slot,
+                        &ev.dump_argv,
+                        now_us,
+                        None,
+                    ) {
+                        self.workers[w_idx].pending_dump_restore = Some(PendingDumpRestore {
+                            dump_op_id,
+                            target_node_idx: n_idx,
+                            db: desired_db,
+                            restore_argv: ev.restore_argv,
+                            restore_slot: ev.restore_slot,
+                            abrupt_delay,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                }
             };
             if !submitted {
                 return Ok(());
@@ -3836,7 +3920,7 @@ impl Engine {
         Ok(())
     }
 
-    fn submit_single(
+    fn submit_single_with_op_id(
         &mut self,
         w_idx: usize,
         n_idx: usize,
@@ -3844,10 +3928,10 @@ impl Engine {
         argv: &[ByteStr],
         now_us: u64,
         abrupt_delay: Option<u64>,
-    ) -> bool {
+    ) -> Option<u64> {
         self.workers[w_idx].node_conns[n_idx].touched = true;
         if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
-            return false;
+            return None;
         }
         let op_id = self.alloc_op_id();
         let meta = OpMeta {
@@ -3865,7 +3949,20 @@ impl Engine {
         nc.ensure_db(meta.db);
         nc.queue_single(meta, argv);
         self.flush_and_arm_abrupt(w_idx, n_idx, now_us, abrupt_delay);
-        true
+        Some(op_id)
+    }
+
+    fn submit_single(
+        &mut self,
+        w_idx: usize,
+        n_idx: usize,
+        slot: Option<u16>,
+        argv: &[ByteStr],
+        now_us: u64,
+        abrupt_delay: Option<u64>,
+    ) -> bool {
+        self.submit_single_with_op_id(w_idx, n_idx, slot, argv, now_us, abrupt_delay)
+            .is_some()
     }
 
     #[allow(clippy::too_many_arguments)]

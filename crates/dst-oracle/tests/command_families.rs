@@ -5807,3 +5807,2118 @@ fn m3_script_and_function_linearizability_replies_partial_err_and_monitor_corrob
         );
     }
 }
+
+/// Starts a fresh Unix-socket `valkey-server` for live M5 oracle cross-checks.
+fn start_live_crosscheck_server(
+    bins: &SnapshotVerifierBins,
+    extra_args: &[&str],
+) -> (TempDir, LiveChildGuard, LiveRespClient) {
+    let tmp = Builder::new().prefix("m5-xcheck-").tempdir().unwrap();
+    let sock = tmp.path().join("valkey.sock");
+    let mut cmd = Command::new(&bins.valkey_server);
+    cmd.arg("--port")
+        .arg("0")
+        .arg("--unixsocket")
+        .arg(&sock)
+        .arg("--unixsocketperm")
+        .arg("700")
+        .arg("--dir")
+        .arg(tmp.path())
+        .arg("--save")
+        .arg("")
+        .arg("--appendonly")
+        .arg("no")
+        .arg("--loglevel")
+        .arg("warning");
+    for a in extra_args {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn live valkey-server");
+    let client = LiveRespClient::connect_with_retry(&sock, &mut child);
+    (tmp, LiveChildGuard(Some(child)), client)
+}
+
+fn to_bs_vec(parts: &[&[u8]]) -> Vec<ByteStr> {
+    parts.iter().map(|p| ByteStr::from(*p)).collect()
+}
+
+fn live_run_write(
+    cli: &mut LiveRespClient,
+    state: &mut dst_oracle::kv_model::KvState,
+    argv: &[&[u8]],
+    wall_ms: i64,
+    wr: (i64, i64),
+) -> RespValue {
+    let reply = cli.cmd(argv).expect("live write");
+    let bs_argv = to_bs_vec(argv);
+    let prev = state.clone();
+    let mut next = state.clone();
+    if let RespValue::Error { .. } = &reply {
+        assert!(
+            dst_oracle::kv_model::is_valid_noop_write_reply(
+                &prev,
+                0,
+                bs_argv[0].as_bytes(),
+                &bs_argv[1..],
+                &reply,
+                wr,
+            ),
+            "write error mismatch for {argv:?}: reply={reply:?}"
+        );
+        return reply;
+    }
+    dst_oracle::kv_model::apply_propagated_argv(&mut next, 0, &bs_argv, wall_ms, &[])
+        .expect("model apply write");
+    let matches_write = dst_oracle::kv_model::check_write_reply(
+        &prev,
+        &next,
+        0,
+        bs_argv[0].as_bytes(),
+        &bs_argv[1..],
+        &reply,
+        wr,
+    )
+    .is_match();
+    let matches_noop = dst_oracle::kv_model::is_valid_noop_write_reply(
+        &prev,
+        0,
+        bs_argv[0].as_bytes(),
+        &bs_argv[1..],
+        &reply,
+        wr,
+    );
+    assert!(
+        matches_write || matches_noop,
+        "write reply mismatch for {argv:?}: reply={reply:?}"
+    );
+    *state = next;
+    reply
+}
+
+fn live_run_read(
+    cli: &mut LiveRespClient,
+    state: &dst_oracle::kv_model::KvState,
+    argv: &[&[u8]],
+    wr: (i64, i64),
+) -> RespValue {
+    let reply = cli.cmd(argv).expect("live read");
+    let bs_argv = to_bs_vec(argv);
+    let m = dst_oracle::kv_model::check_read_reply(
+        state,
+        0,
+        bs_argv[0].as_bytes(),
+        &bs_argv[1..],
+        &reply,
+        wr,
+    );
+    assert!(
+        m.is_match(),
+        "read reply mismatch for {argv:?}: reply={reply:?}, result={m:?}"
+    );
+    reply
+}
+
+fn live_apply_both(
+    cli: &mut LiveRespClient,
+    state: &mut dst_oracle::kv_model::KvState,
+    db: u32,
+    argv: &[&[u8]],
+    wall_ms: i64,
+) -> RespValue {
+    if db != 0 {
+        cli.cmd(&[b"SELECT", db.to_string().as_bytes()]).unwrap();
+    }
+    let reply = cli.cmd(argv).expect("live cmd");
+    if db != 0 {
+        cli.cmd(&[b"SELECT", b"0"]).unwrap();
+    }
+    let bs_argv = to_bs_vec(argv);
+    if !matches!(reply, RespValue::Error { .. }) {
+        dst_oracle::kv_model::apply_propagated_argv(state, db, &bs_argv, wall_ms, &[])
+            .expect("model apply");
+    }
+    reply
+}
+
+#[test]
+fn m5_live_bitmap_and_bitfield_crosscheck() {
+    let Some(bins) = locate_live_bins() else {
+        return;
+    };
+    let (_tmp, _guard, mut cli) = start_live_crosscheck_server(&bins, &[]);
+    let mut state = dst_oracle::kv_model::KvState::new(16);
+    let wall_ms = SHADOW_EPOCH_MS + 1_000;
+    let wr = (wall_ms - 5, wall_ms + 5);
+
+    // Absent key reads.
+    live_run_read(&mut cli, &state, &[b"GETBIT", b"bm:absent", b"7"], wr);
+    live_run_read(&mut cli, &state, &[b"BITCOUNT", b"bm:absent"], wr);
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITCOUNT", b"bm:absent", b"0", b"10", b"BIT"],
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"BITPOS", b"bm:absent", b"0"], wr);
+    live_run_read(&mut cli, &state, &[b"BITPOS", b"bm:absent", b"1"], wr);
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITFIELD_RO", b"bm:absent", b"GET", b"u8", b"0"],
+        wr,
+    );
+
+    // SETBIT growth, bit flips, and idempotent no-op.
+    assert_eq!(
+        live_run_write(
+            &mut cli,
+            &mut state,
+            &[b"SETBIT", b"bm:1", b"0", b"1"],
+            wall_ms,
+            wr
+        ),
+        resp_int(0)
+    );
+    assert_eq!(
+        live_run_write(
+            &mut cli,
+            &mut state,
+            &[b"SETBIT", b"bm:1", b"0", b"1"],
+            wall_ms,
+            wr
+        ),
+        resp_int(1)
+    ); // no-op returning 1!
+    assert_eq!(
+        live_run_write(
+            &mut cli,
+            &mut state,
+            &[b"SETBIT", b"bm:1", b"7", b"1"],
+            wall_ms,
+            wr
+        ),
+        resp_int(0)
+    );
+    assert_eq!(
+        live_run_write(
+            &mut cli,
+            &mut state,
+            &[b"SETBIT", b"bm:1", b"13", b"1"],
+            wall_ms,
+            wr
+        ),
+        resp_int(0)
+    );
+    assert_eq!(
+        live_run_write(
+            &mut cli,
+            &mut state,
+            &[b"SETBIT", b"bm:1", b"20", b"0"],
+            wall_ms,
+            wr
+        ),
+        resp_int(0)
+    );
+    live_run_read(&mut cli, &state, &[b"GET", b"bm:1"], wr);
+    live_run_read(&mut cli, &state, &[b"GETBIT", b"bm:1", b"0"], wr);
+    live_run_read(&mut cli, &state, &[b"GETBIT", b"bm:1", b"1"], wr);
+    live_run_read(&mut cli, &state, &[b"GETBIT", b"bm:1", b"13"], wr);
+    live_run_read(&mut cli, &state, &[b"GETBIT", b"bm:1", b"999"], wr);
+
+    // BITCOUNT variants (plain, start-only, byte start/end, negative, BIT unit).
+    live_run_read(&mut cli, &state, &[b"BITCOUNT", b"bm:1"], wr);
+    live_run_read(&mut cli, &state, &[b"BITCOUNT", b"bm:1", b"1"], wr);
+    live_run_read(&mut cli, &state, &[b"BITCOUNT", b"bm:1", b"0", b"1"], wr);
+    live_run_read(&mut cli, &state, &[b"BITCOUNT", b"bm:1", b"-2", b"-1"], wr);
+    live_run_read(&mut cli, &state, &[b"BITCOUNT", b"bm:1", b"-1", b"-2"], wr);
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITCOUNT", b"bm:1", b"0", b"13", b"BIT"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITCOUNT", b"bm:1", b"1", b"12", b"BIT"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITCOUNT", b"bm:1", b"-16", b"-1", b"BIT"],
+        wr,
+    );
+
+    // BITPOS edge cases: all-1s unbounded vs bounded, BIT mode, empty string.
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"SET", b"bm:ones", &[0xff, 0xff]],
+        wall_ms,
+        wr,
+    );
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"SET", b"bm:empty", b""],
+        wall_ms,
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"BITPOS", b"bm:ones", b"0"], wr);
+    live_run_read(&mut cli, &state, &[b"BITPOS", b"bm:ones", b"0", b"1"], wr);
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITPOS", b"bm:ones", b"0", b"0", b"1"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITPOS", b"bm:ones", b"0", b"0", b"15", b"BIT"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITPOS", b"bm:ones", b"1", b"5", b"10", b"BIT"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITPOS", b"bm:1", b"1", b"1", b"12", b"BIT"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITPOS", b"bm:1", b"0", b"0", b"7", b"BIT"],
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"BITPOS", b"bm:empty", b"0"], wr);
+    live_run_read(&mut cli, &state, &[b"BITPOS", b"bm:empty", b"1"], wr);
+
+    // BITOP AND/OR/XOR/NOT + empty-result delete + no-op on absent dest.
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"SET", b"bm:a", &[0b1100_1010, 0b1010_0001]],
+        wall_ms,
+        wr,
+    );
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"SET", b"bm:b", &[0b1010_1100]],
+        wall_ms,
+        wr,
+    );
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"BITOP", b"AND", b"bm:and", b"bm:a", b"bm:b"],
+        wall_ms,
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"GET", b"bm:and"], wr);
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"BITOP", b"OR", b"bm:or", b"bm:a", b"bm:b"],
+        wall_ms,
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"GET", b"bm:or"], wr);
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"BITOP", b"XOR", b"bm:xor", b"bm:a", b"bm:b"],
+        wall_ms,
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"GET", b"bm:xor"], wr);
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"BITOP", b"NOT", b"bm:not", b"bm:a"],
+        wall_ms,
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"GET", b"bm:not"], wr);
+    // Empty result deletes existing dest; second time is a no-op returning 0.
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"BITOP", b"OR", b"bm:not", b"bm:absent1", b"bm:absent2"],
+        wall_ms,
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"GET", b"bm:not"], wr);
+    assert_eq!(
+        live_run_write(
+            &mut cli,
+            &mut state,
+            &[b"BITOP", b"OR", b"bm:not", b"bm:absent1"],
+            wall_ms,
+            wr,
+        ),
+        resp_int(0)
+    );
+
+    // BITFIELD: WRAP, SAT, FAIL, signed i8/i16/i64, unsigned u4/u8/u63, #idx offsets, BITFIELD_RO.
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[
+            b"BITFIELD",
+            b"bf:1",
+            b"SET",
+            b"u8",
+            b"#0",
+            b"250",
+            b"INCRBY",
+            b"u8",
+            b"#0",
+            b"10",
+            b"OVERFLOW",
+            b"SAT",
+            b"INCRBY",
+            b"u8",
+            b"#0",
+            b"500",
+            b"OVERFLOW",
+            b"FAIL",
+            b"INCRBY",
+            b"u8",
+            b"#0",
+            b"1",
+            b"OVERFLOW",
+            b"WRAP",
+            b"SET",
+            b"i8",
+            b"#1",
+            b"-120",
+            b"INCRBY",
+            b"i8",
+            b"#1",
+            b"-20",
+            b"OVERFLOW",
+            b"SAT",
+            b"INCRBY",
+            b"i8",
+            b"#1",
+            b"500",
+            b"OVERFLOW",
+            b"FAIL",
+            b"SET",
+            b"u4",
+            b"16",
+            b"99",
+            b"SET",
+            b"i64",
+            b"24",
+            b"-9223372036854775808",
+            b"OVERFLOW",
+            b"WRAP",
+            b"INCRBY",
+            b"i64",
+            b"24",
+            b"-1",
+            b"GET",
+            b"i64",
+            b"24",
+        ],
+        wall_ms,
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"GET", b"bf:1"], wr);
+    live_run_read(
+        &mut cli,
+        &state,
+        &[
+            b"BITFIELD_RO",
+            b"bf:1",
+            b"GET",
+            b"u8",
+            b"#0",
+            b"GET",
+            b"i8",
+            b"#1",
+            b"GET",
+            b"u4",
+            b"16",
+            b"GET",
+            b"i64",
+            b"24",
+        ],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITFIELD", b"bf:1", b"GET", b"u8", b"#0"],
+        wr,
+    );
+    // All-FAIL on existing key is a no-op returning [Nil].
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[
+            b"BITFIELD",
+            b"bf:1",
+            b"OVERFLOW",
+            b"FAIL",
+            b"INCRBY",
+            b"u8",
+            b"#0",
+            b"1",
+        ],
+        wall_ms,
+        wr,
+    );
+    // Semantic errors: WRONGTYPE + ERR.
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"LPUSH", b"bm:list", b"x"],
+        wall_ms,
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"GETBIT", b"bm:list", b"0"], wr);
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"SETBIT", b"bm:list", b"0", b"1"],
+        wall_ms,
+        wr,
+    );
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"BITOP", b"AND", b"bm:dst", b"bm:list"],
+        wall_ms,
+        wr,
+    );
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"SETBIT", b"bm:1", b"-1", b"1"],
+        wall_ms,
+        wr,
+    );
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"BITFIELD", b"bf:1", b"GET", b"u64", b"0"],
+        wall_ms,
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"BITFIELD_RO", b"bf:1", b"SET", b"u8", b"0", b"1"],
+        wr,
+    );
+
+    // Negative check: wrong BITCOUNT reply must mismatch.
+    assert!(!dst_oracle::kv_model::check_read_reply(
+        &state,
+        0,
+        b"BITCOUNT",
+        &[bs("bm:1")],
+        &resp_int(99),
+        wr,
+    )
+    .is_match());
+    cli.shutdown_nosave();
+}
+
+#[test]
+fn m5_live_geo_crosscheck() {
+    let Some(bins) = locate_live_bins() else {
+        return;
+    };
+    let (_tmp, _guard, mut cli) = start_live_crosscheck_server(&bins, &[]);
+    let mut state = dst_oracle::kv_model::KvState::new(16);
+    let wall_ms = SHADOW_EPOCH_MS + 2_000;
+    let wr = (wall_ms - 5, wall_ms + 5);
+
+    // GEOADD across hemispheres + NX/XX/CH.
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[
+            b"GEOADD",
+            b"geo:cities",
+            b"13.361389",
+            b"38.115556",
+            b"Palermo",
+            b"15.087269",
+            b"37.502669",
+            b"Catania",
+            b"-122.4194",
+            b"37.7749",
+            b"SF",
+            b"-73.935242",
+            b"40.73061",
+            b"NYC",
+            b"151.2093",
+            b"-33.8688",
+            b"Sydney",
+        ],
+        wall_ms,
+        wr,
+    );
+    // Exact 52-bit ZSet score parity against live ZRANGE WITHSCORES!
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"ZRANGE", b"geo:cities", b"0", b"-1", b"WITHSCORES"],
+        wr,
+    );
+
+    // NX no-op, XX update with CH, and invalid coord -ERR.
+    assert_eq!(
+        live_run_write(
+            &mut cli,
+            &mut state,
+            &[
+                b"GEOADD",
+                b"geo:cities",
+                b"NX",
+                b"14.0",
+                b"38.0",
+                b"Palermo",
+            ],
+            wall_ms,
+            wr,
+        ),
+        resp_int(0)
+    );
+    assert_eq!(
+        live_run_write(
+            &mut cli,
+            &mut state,
+            &[
+                b"GEOADD",
+                b"geo:cities",
+                b"XX",
+                b"CH",
+                b"13.5",
+                b"38.2",
+                b"Palermo",
+                b"0.0",
+                b"0.0",
+                b"Missing",
+            ],
+            wall_ms,
+            wr,
+        ),
+        resp_int(1)
+    );
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[b"GEOADD", b"geo:cities", b"200.0", b"10.0", b"BadLon"],
+        wall_ms,
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"ZRANGE", b"geo:cities", b"0", b"-1", b"WITHSCORES"],
+        wr,
+    );
+
+    // GEODIST, GEOPOS, GEOHASH.
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"GEODIST", b"geo:cities", b"Palermo", b"Catania"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"GEODIST", b"geo:cities", b"Palermo", b"Catania", b"km"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"GEODIST", b"geo:cities", b"SF", b"NYC", b"mi"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"GEODIST", b"geo:cities", b"SF", b"Sydney", b"ft"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"GEODIST", b"geo:cities", b"SF", b"Missing"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[
+            b"GEOPOS",
+            b"geo:cities",
+            b"Palermo",
+            b"Missing",
+            b"Sydney",
+            b"SF",
+        ],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[
+            b"GEOHASH",
+            b"geo:cities",
+            b"Palermo",
+            b"Catania",
+            b"Missing",
+            b"Sydney",
+        ],
+        wr,
+    );
+
+    // GEOSEARCH: FROMMEMBER/FROMLONLAT, BYRADIUS/BYBOX, ASC/DESC, COUNT [ANY], WITH*.
+    live_run_read(
+        &mut cli,
+        &state,
+        &[
+            b"GEOSEARCH",
+            b"geo:cities",
+            b"FROMLONLAT",
+            b"15",
+            b"37",
+            b"BYRADIUS",
+            b"300",
+            b"km",
+            b"ASC",
+            b"WITHDIST",
+            b"WITHHASH",
+            b"WITHCOORD",
+        ],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[
+            b"GEOSEARCH",
+            b"geo:cities",
+            b"FROMMEMBER",
+            b"Palermo",
+            b"BYBOX",
+            b"500",
+            b"500",
+            b"km",
+            b"DESC",
+            b"COUNT",
+            b"1",
+            b"WITHDIST",
+        ],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[
+            b"GEOSEARCH",
+            b"geo:cities",
+            b"FROMLONLAT",
+            b"15",
+            b"37",
+            b"BYRADIUS",
+            b"500",
+            b"km",
+            b"COUNT",
+            b"1",
+            b"ANY",
+        ],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[
+            b"GEOSEARCH",
+            b"geo:cities",
+            b"FROMMEMBER",
+            b"NoSuchMember",
+            b"BYRADIUS",
+            b"100",
+            b"km",
+        ],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[
+            b"GEOSEARCH",
+            b"geo:absent",
+            b"FROMMEMBER",
+            b"Palermo",
+            b"BYRADIUS",
+            b"100",
+            b"km",
+        ],
+        wr,
+    );
+
+    // GEOSEARCHSTORE: plain + STOREDIST + empty result delete!
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[
+            b"GEOSEARCHSTORE",
+            b"geo:store_hash",
+            b"geo:cities",
+            b"FROMLONLAT",
+            b"15",
+            b"37",
+            b"BYRADIUS",
+            b"400",
+            b"km",
+            b"ASC",
+        ],
+        wall_ms,
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"ZRANGE", b"geo:store_hash", b"0", b"-1", b"WITHSCORES"],
+        wr,
+    );
+
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[
+            b"GEOSEARCHSTORE",
+            b"geo:store_dist",
+            b"geo:cities",
+            b"FROMLONLAT",
+            b"15",
+            b"37",
+            b"BYRADIUS",
+            b"400",
+            b"km",
+            b"ASC",
+            b"STOREDIST",
+        ],
+        wall_ms,
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"ZRANGE", b"geo:store_dist", b"0", b"-1", b"WITHSCORES"],
+        wr,
+    );
+    // Multi-way exact distance ties under `GEOSEARCHSTORE ... COUNT k` (proves Valkey `pqsort`
+    // parity when 12 members collide on a 3x3 SF grid, mirroring M5 generator templates).
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[
+            b"GEOADD",
+            b"geo:ties",
+            b"-122.4194",
+            b"37.7749",
+            b"m0",
+            b"-122.4194",
+            b"37.7749",
+            b"m1",
+            b"-122.4194",
+            b"37.7749",
+            b"m2",
+            b"-122.4194",
+            b"37.7749",
+            b"m3",
+            b"-122.4000",
+            b"37.7850",
+            b"m4",
+            b"-122.4000",
+            b"37.7850",
+            b"m5",
+            b"-122.4000",
+            b"37.7850",
+            b"m6",
+            b"-122.4000",
+            b"37.7850",
+            b"m7",
+            b"-122.4100",
+            b"37.7800",
+            b"m8",
+            b"-122.4100",
+            b"37.7800",
+            b"m9",
+            b"-122.4100",
+            b"37.7800",
+            b"m10",
+            b"-122.4100",
+            b"37.7800",
+            b"m11",
+        ],
+        wall_ms,
+        wr,
+    );
+    for (dst, args) in [
+        (
+            b"geo:tie_asc".as_slice(),
+            &[
+                b"GEOSEARCHSTORE".as_slice(),
+                b"geo:tie_asc",
+                b"geo:ties",
+                b"FROMLONLAT",
+                b"-122.4194",
+                b"37.7749",
+                b"BYRADIUS",
+                b"50",
+                b"km",
+                b"ASC",
+                b"COUNT",
+                b"2",
+            ][..],
+        ),
+        (
+            b"geo:tie_desc".as_slice(),
+            &[
+                b"GEOSEARCHSTORE".as_slice(),
+                b"geo:tie_desc",
+                b"geo:ties",
+                b"FROMLONLAT",
+                b"-122.4194",
+                b"37.7749",
+                b"BYRADIUS",
+                b"50",
+                b"km",
+                b"DESC",
+                b"COUNT",
+                b"5",
+            ][..],
+        ),
+        (
+            b"geo:tie_dist".as_slice(),
+            &[
+                b"GEOSEARCHSTORE".as_slice(),
+                b"geo:tie_dist",
+                b"geo:ties",
+                b"FROMMEMBER",
+                b"m8",
+                b"BYBOX",
+                b"100",
+                b"100",
+                b"km",
+                b"ASC",
+                b"COUNT",
+                b"6",
+                b"STOREDIST",
+            ][..],
+        ),
+    ] {
+        live_run_write(&mut cli, &mut state, args, wall_ms, wr);
+        live_run_read(
+            &mut cli,
+            &state,
+            &[b"ZRANGE", dst, b"0", b"-1", b"WITHSCORES"],
+            wr,
+        );
+    }
+    // Empty result deletes existing dest; second empty store is a no-op returning 0.
+    live_run_write(
+        &mut cli,
+        &mut state,
+        &[
+            b"GEOSEARCHSTORE",
+            b"geo:store_dist",
+            b"geo:cities",
+            b"FROMLONLAT",
+            b"0",
+            b"0",
+            b"BYRADIUS",
+            b"1",
+            b"m",
+        ],
+        wall_ms,
+        wr,
+    );
+    live_run_read(&mut cli, &state, &[b"ZCARD", b"geo:store_dist"], wr);
+    assert_eq!(
+        live_run_write(
+            &mut cli,
+            &mut state,
+            &[
+                b"GEOSEARCHSTORE",
+                b"geo:store_dist",
+                b"geo:cities",
+                b"FROMLONLAT",
+                b"0",
+                b"0",
+                b"BYRADIUS",
+                b"1",
+                b"m",
+            ],
+            wall_ms,
+            wr,
+        ),
+        resp_int(0)
+    );
+
+    cli.shutdown_nosave();
+}
+
+#[test]
+fn m5_live_hll_sparse_dense_and_snapshot_diff_crosscheck() {
+    // Verify CRC64-Jones standard test vector first.
+    assert_eq!(
+        dst_oracle::kv_model::dump_restore::crc64_jones(b"123456789"),
+        0xe9c6_d914_c4b8_d9ca
+    );
+
+    let Some(bins) = locate_live_bins() else {
+        return;
+    };
+    // Low sparse threshold (128 bytes) forces sparse -> dense promotion mid-test.
+    let (_tmp, _guard, mut cli) =
+        start_live_crosscheck_server(&bins, &["--hll-sparse-max-bytes", "128"]);
+    let mut state = dst_oracle::kv_model::KvState::new(16);
+    let wall_ms = SHADOW_EPOCH_MS + 3_000;
+    let wr = (wall_ms - 5, wall_ms + 5);
+
+    // Sparse HLL (`hll:sparse`), promoted dense HLL (`hll:dense`), and merged HLL (`hll:merged`).
+    for (i, n) in [(0usize, 1usize), (1, 5), (6, 20), (26, 80), (106, 250)] {
+        let mut argv_owned: Vec<Vec<u8>> = vec![b"PFADD".to_vec(), b"hll:dense".to_vec()];
+        for k in i..n {
+            argv_owned.push(format!("elem:{k}").into_bytes());
+        }
+        let argv_refs: Vec<&[u8]> = argv_owned.iter().map(Vec::as_slice).collect();
+        let reply = cli.cmd(&argv_refs).unwrap();
+        let bs_argv = to_bs_vec(&argv_refs);
+        let prev = state.clone();
+        dst_oracle::kv_model::apply_propagated_argv(&mut state, 0, &bs_argv, wall_ms, &[]).unwrap();
+        assert!(
+            dst_oracle::kv_model::check_write_reply(
+                &prev,
+                &state,
+                0,
+                b"PFADD",
+                &bs_argv[1..],
+                &reply,
+                wr,
+            )
+            .is_match(),
+            "PFADD reply mismatch at n={n}: reply={reply:?}"
+        );
+
+        // Exact PFCOUNT match at every step (both sparse and dense!).
+        let count_reply = cli.cmd(&[b"PFCOUNT", b"hll:dense"]).unwrap();
+        assert!(
+            dst_oracle::kv_model::check_read_reply(
+                &state,
+                0,
+                b"PFCOUNT",
+                &[bs("hll:dense")],
+                &count_reply,
+                wr,
+            )
+            .is_match(),
+            "PFCOUNT mismatch at n={n}: got={count_reply:?}"
+        );
+    }
+
+    // Duplicate PFADD returns 0 (valid no-op).
+    let dup_reply = cli
+        .cmd(&[b"PFADD", b"hll:dense", b"elem:0", b"elem:1"])
+        .unwrap();
+    assert_eq!(dup_reply, resp_int(0));
+    assert!(dst_oracle::kv_model::is_valid_noop_write_reply(
+        &state,
+        0,
+        b"PFADD",
+        &[bs("hll:dense"), bs("elem:0"), bs("elem:1")],
+        &dup_reply,
+        wr,
+    ));
+
+    // Create a second small sparse HLL and verify sparse HYLL bytes decode identically!
+    let sparse_argv: &[&[u8]] = &[b"PFADD", b"hll:sparse", b"alpha", b"beta", b"gamma"];
+    let r = cli.cmd(sparse_argv).unwrap();
+    assert_eq!(r, resp_int(1));
+    dst_oracle::kv_model::apply_propagated_argv(
+        &mut state,
+        0,
+        &to_bs_vec(sparse_argv),
+        wall_ms,
+        &[],
+    )
+    .unwrap();
+    let sparse_raw = cli.cmd(&[b"GET", b"hll:sparse"]).unwrap();
+    let sparse_bytes = sparse_raw.as_bulk().unwrap().as_bytes().to_vec();
+    assert_eq!(&sparse_bytes[0..4], b"HYLL");
+    assert_eq!(sparse_bytes[4], 1, "expected sparse HLL encoding");
+    // Our model stores canonical dense HYLL; verify `hll_bytes_equivalent` and `diff_observed_vs_expected`!
+    let model_bytes = match &state.get(0, b"hll:sparse").unwrap().value {
+        dst_oracle::kv_model::KvValue::String(b) => b.clone(),
+        other => panic!("expected String, got {other:?}"),
+    };
+    assert_eq!(model_bytes[4], 0, "expected model dense HLL encoding");
+    assert!(dst_oracle::kv_model::hll::hll_bytes_equivalent(
+        &sparse_bytes,
+        &model_bytes
+    ));
+    assert_eq!(
+        dst_oracle::kv_model::hll::hll_register_diff_count(&sparse_bytes, &model_bytes),
+        Some(0)
+    );
+
+    // Snapshot diff: sparse observed HYLL vs dense expected HYLL must have 0 diffs;
+    // corrupting 1 register must report exact HLL register mismatch!
+    let mut obs_clean = dst_oracle::snapshot_verifier::ObservedSnapshot {
+        dbs: BTreeMap::new(),
+        functions: BTreeMap::new(),
+        nodes_conf: None,
+        issues: Vec::new(),
+    };
+    obs_clean.dbs.entry(0).or_default().insert(
+        b"hll:sparse".to_vec(),
+        dst_oracle::snapshot_verifier::ObservedEntry {
+            value: dst_oracle::snapshot_verifier::ObservedValue::String(sparse_bytes.clone()),
+            expire_at_ms: None,
+        },
+    );
+    let mut exp_only_sparse = dst_oracle::kv_model::KvState::new(16);
+    exp_only_sparse.set_entry(
+        0,
+        b"hll:sparse".to_vec(),
+        state.get(0, b"hll:sparse").unwrap().clone(),
+    );
+    let clean_diffs = dst_oracle::diff_observed_vs_expected(&obs_clean, &exp_only_sparse);
+    assert!(
+        clean_diffs.is_empty(),
+        "sparse vs dense equivalent HLL must produce 0 snapshot diffs, got: {clean_diffs:?}"
+    );
+
+    let mut bad_regs = dst_oracle::kv_model::hll::decode_registers(&sparse_bytes).unwrap();
+    bad_regs[42] ^= 1;
+    let bad_dense = dst_oracle::kv_model::hll::encode_dense(&bad_regs);
+    let mut obs_bad = dst_oracle::snapshot_verifier::ObservedSnapshot {
+        dbs: BTreeMap::new(),
+        functions: BTreeMap::new(),
+        nodes_conf: None,
+        issues: Vec::new(),
+    };
+    obs_bad.dbs.entry(0).or_default().insert(
+        b"hll:sparse".to_vec(),
+        dst_oracle::snapshot_verifier::ObservedEntry {
+            value: dst_oracle::snapshot_verifier::ObservedValue::String(bad_dense),
+            expire_at_ms: None,
+        },
+    );
+    let bad_diffs = dst_oracle::diff_observed_vs_expected(&obs_bad, &exp_only_sparse);
+    assert_eq!(bad_diffs.len(), 1);
+    assert!(
+        bad_diffs[0].message.contains("1/16384 registers differ"),
+        "unexpected HLL diff message: {}",
+        bad_diffs[0].message
+    );
+
+    // Multi-key PFCOUNT + PFMERGE.
+    let multi_c = cli
+        .cmd(&[b"PFCOUNT", b"hll:dense", b"hll:sparse", b"hll:missing"])
+        .unwrap();
+    assert!(dst_oracle::kv_model::check_read_reply(
+        &state,
+        0,
+        b"PFCOUNT",
+        &[bs("hll:dense"), bs("hll:sparse"), bs("hll:missing")],
+        &multi_c,
+        wr,
+    )
+    .is_match());
+
+    let merge_argv: &[&[u8]] = &[b"PFMERGE", b"hll:merged", b"hll:dense", b"hll:sparse"];
+    let merge_r = cli.cmd(merge_argv).unwrap();
+    let prev = state.clone();
+    dst_oracle::kv_model::apply_propagated_argv(
+        &mut state,
+        0,
+        &to_bs_vec(merge_argv),
+        wall_ms,
+        &[],
+    )
+    .unwrap();
+    assert!(dst_oracle::kv_model::check_write_reply(
+        &prev,
+        &state,
+        0,
+        b"PFMERGE",
+        &to_bs_vec(&merge_argv[1..]),
+        &merge_r,
+        wr,
+    )
+    .is_match());
+    let merged_c = cli.cmd(&[b"PFCOUNT", b"hll:merged"]).unwrap();
+    assert_eq!(merged_c, multi_c);
+    assert!(dst_oracle::kv_model::check_read_reply(
+        &state,
+        0,
+        b"PFCOUNT",
+        &[bs("hll:merged")],
+        &merged_c,
+        wr,
+    )
+    .is_match());
+
+    // WRONGTYPE on plain String key (not HYLL).
+    cli.cmd(&[b"SET", b"plain:str", b"not_an_hll"]).unwrap();
+    dst_oracle::kv_model::apply_propagated_argv(
+        &mut state,
+        0,
+        &to_bs_vec(&[b"SET", b"plain:str", b"not_an_hll"]),
+        wall_ms,
+        &[],
+    )
+    .unwrap();
+    let wt_r = cli.cmd(&[b"PFCOUNT", b"plain:str"]).unwrap();
+    assert!(dst_oracle::kv_model::check_read_reply(
+        &state,
+        0,
+        b"PFCOUNT",
+        &[bs("plain:str")],
+        &wt_r,
+        wr,
+    )
+    .is_match());
+
+    cli.shutdown_nosave();
+}
+
+#[test]
+fn m5_live_sort_copy_and_dump_restore_all_6_types_crosscheck() {
+    let Some(bins) = locate_live_bins() else {
+        return;
+    };
+    let (_tmp, _guard, mut cli) = start_live_crosscheck_server(&bins, &[]);
+    let mut state = dst_oracle::kv_model::KvState::new(16);
+    let wall_ms = SHADOW_EPOCH_MS + 4_000;
+    let wr = (wall_ms - 5, wall_ms + 5);
+
+    // --- 1. SORT & SORT_RO on List, Set, ZSet ---
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"RPUSH", b"num:list", b"10", b"2", b"30", b"-5", b"2"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"SADD", b"alpha:set", b"pear", b"apple", b"banana"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"SADD", b"by:set", b"pear", b"apple", b"banana", b"ghost"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"ZADD", b"num:zset", b"1", b"20", b"2", b"3", b"3", b"100"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"SET", b"w:apple", b"30"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"SET", b"w:banana", b"10"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"SET", b"w:pear", b"20"],
+        wall_ms,
+    );
+
+    for sort_cmd in [
+        &[b"SORT".as_slice(), b"num:list", b"ASC"][..],
+        &[b"SORT_RO", b"num:list", b"DESC", b"LIMIT", b"1", b"3"],
+        &[b"SORT", b"num:list", b"ALPHA", b"ASC"],
+        &[b"SORT_RO", b"alpha:set", b"ALPHA", b"DESC"],
+        &[
+            b"SORT",
+            b"alpha:set",
+            b"BY",
+            b"w:*",
+            b"GET",
+            b"#",
+            b"GET",
+            b"w:*",
+        ],
+        &[
+            b"SORT_RO", b"by:set", b"BY", b"w:*", b"ALPHA", b"ASC", b"LIMIT", b"0", b"3", b"GET",
+            b"#", b"GET", b"w:*",
+        ],
+        &[
+            b"SORT_RO", b"by:set", b"BY", b"w:*", b"ALPHA", b"DESC", b"LIMIT", b"2", b"2", b"GET",
+            b"#",
+        ],
+        &[b"SORT_RO", b"num:zset", b"DESC", b"LIMIT", b"0", b"2"],
+        &[b"SORT_RO", b"absent:list", b"ASC"],
+        &[b"SORT", b"alpha:set"], // non-numeric -> -ERR
+        &[b"SORT", b"w:apple"],   // string -> -WRONGTYPE
+    ] {
+        live_run_read(&mut cli, &state, sort_cmd, wr);
+    }
+
+    // SORT ... STORE (numeric + ALPHA binary memcmp with "-5"!).
+    for store_cmd in [
+        &[
+            b"SORT".as_slice(),
+            b"num:list",
+            b"DESC",
+            b"LIMIT",
+            b"0",
+            b"3",
+            b"STORE",
+            b"sorted:dst",
+        ][..],
+        &[
+            b"SORT",
+            b"num:list",
+            b"ALPHA",
+            b"ASC",
+            b"STORE",
+            b"sorted:alpha_dst",
+        ],
+    ] {
+        let prev = state.clone();
+        let sr = live_apply_both(&mut cli, &mut state, 0, store_cmd, wall_ms);
+        assert!(dst_oracle::kv_model::check_write_reply(
+            &prev,
+            &state,
+            0,
+            b"SORT",
+            &to_bs_vec(&store_cmd[1..]),
+            &sr,
+            wr,
+        )
+        .is_match());
+    }
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"LRANGE", b"sorted:dst", b"0", b"-1"],
+        wr,
+    );
+    live_run_read(
+        &mut cli,
+        &state,
+        &[b"LRANGE", b"sorted:alpha_dst", b"0", b"-1"],
+        wr,
+    );
+
+    // --- 2. COPY preserving Hash Field TTLs + cross-DB COPY + REPLACE ---
+    let future_abs_ms = 2_000_000_000_000i64;
+    let future_str = future_abs_ms.to_string();
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"HSET", b"h:ttl", b"f1", b"v1", b"f2", b"v2"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[
+            b"HPEXPIREAT",
+            b"h:ttl",
+            future_str.as_bytes(),
+            b"FIELDS",
+            b"1",
+            b"f1",
+        ],
+        wall_ms,
+    );
+    let copy_r = live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"COPY", b"h:ttl", b"h:copied", b"DB", b"2", b"REPLACE"],
+        wall_ms,
+    );
+    assert_eq!(copy_r, resp_int(1));
+    cli.cmd(&[b"SELECT", b"2"]).unwrap();
+    let hpt = cli
+        .cmd(&[b"HPEXPIRETIME", b"h:copied", b"FIELDS", b"2", b"f1", b"f2"])
+        .unwrap();
+    cli.cmd(&[b"SELECT", b"0"]).unwrap();
+    assert!(dst_oracle::kv_model::check_read_reply(
+        &state,
+        2,
+        b"HPEXPIRETIME",
+        &[bs("h:copied"), bs("FIELDS"), bs("2"), bs("f1"), bs("f2")],
+        &hpt,
+        wr,
+    )
+    .is_match());
+
+    // --- 3. DUMP & RESTORE across ALL 6 core data types + HLL + Geo + Bitmap + Hash2 + Stream3 ---
+    let big_lzf = "abcdef0123456789".repeat(20);
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"SET", b"dr:str", big_lzf.as_bytes()],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"SETBIT", b"dr:bm", b"31", b"1"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"PFADD", b"dr:hll", b"a", b"b", b"c", b"d"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"RPUSH", b"dr:list", b"one", b"42", b"-100000", b"two"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"SADD", b"dr:intset", b"1", b"-500", b"999999"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"SADD", b"dr:setlp", b"red", b"green", b"blue"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[
+            b"GEOADD",
+            b"dr:geo",
+            b"13.361389",
+            b"38.115556",
+            b"Palermo",
+            b"15.087269",
+            b"37.502669",
+            b"Catania",
+        ],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"HSET", b"dr:hashplain", b"k1", b"v1", b"k2", b"123"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"XADD", b"dr:stream", b"1000-0", b"f", b"v1", b"g", b"v2"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"XADD", b"dr:stream", b"1000-1", b"f", b"v3", b"g", b"v4"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"XADD", b"dr:stream", b"1000-2", b"other", b"v5"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"XDEL", b"dr:stream", b"1000-1"],
+        wall_ms,
+    );
+    live_apply_both(
+        &mut cli,
+        &mut state,
+        0,
+        &[b"XGROUP", b"CREATE", b"dr:stream", b"grp1", b"0"],
+        wall_ms,
+    );
+    // Execute live XREADGROUP to create real PEL entry, then mirror exact propagation in model.
+    cli.cmd(&[
+        b"XREADGROUP",
+        b"GROUP",
+        b"grp1",
+        b"cons1",
+        b"COUNT",
+        b"1",
+        b"STREAMS",
+        b"dr:stream",
+        b">",
+    ])
+    .unwrap();
+    dst_oracle::kv_model::apply_propagated_argv(
+        &mut state,
+        0,
+        &to_bs_vec(&[
+            b"XCLAIM",
+            b"dr:stream",
+            b"grp1",
+            b"cons1",
+            b"0",
+            b"1000-0",
+            b"TIME",
+            b"1000",
+            b"RETRYCOUNT",
+            b"1",
+            b"FORCE",
+            b"JUSTID",
+            b"LASTID",
+            b"1000-0",
+        ]),
+        wall_ms,
+        &[],
+    )
+    .unwrap();
+    dst_oracle::kv_model::apply_propagated_argv(
+        &mut state,
+        0,
+        &to_bs_vec(&[
+            b"XGROUP",
+            b"SETID",
+            b"dr:stream",
+            b"grp1",
+            b"1000-0",
+            b"ENTRIESREAD",
+            b"1",
+        ]),
+        wall_ms,
+        &[],
+    )
+    .unwrap();
+
+    let all_keys: &[&[u8]] = &[
+        b"dr:str",
+        b"dr:bm",
+        b"dr:hll",
+        b"dr:list",
+        b"dr:intset",
+        b"dr:setlp",
+        b"dr:geo",
+        b"dr:hashplain",
+        b"h:ttl",
+        b"dr:stream",
+    ];
+
+    // Absent key DUMP returns Nil.
+    live_run_read(&mut cli, &state, &[b"DUMP", b"dr:missing"], wr);
+
+    for &src_key in all_keys {
+        let dump_reply = live_run_read(&mut cli, &state, &[b"DUMP", src_key], wr);
+        let payload = dump_reply.as_bulk().unwrap().as_bytes().to_vec();
+
+        // RESTORE into a fresh key with ABSTTL.
+        let mut dst_key = b"restored:".to_vec();
+        dst_key.extend_from_slice(src_key);
+        let restore_args: Vec<&[u8]> = vec![
+            b"RESTORE",
+            &dst_key,
+            future_str.as_bytes(),
+            &payload,
+            b"ABSTTL",
+        ];
+        let r_ok = live_apply_both(&mut cli, &mut state, 0, &restore_args, wall_ms);
+        assert!(dst_oracle::kv_model::check_write_reply(
+            &state,
+            &state,
+            0,
+            b"RESTORE",
+            &to_bs_vec(&restore_args[1..]),
+            &r_ok,
+            wr,
+        )
+        .is_match());
+
+        // RESTORE without REPLACE on existing key -> -BUSYKEY!
+        let busy_r = cli.cmd(&restore_args).unwrap();
+        assert!(
+            matches!(busy_r, RespValue::Error { ref code, .. } if code == "BUSYKEY"),
+            "expected -BUSYKEY, got {busy_r:?}"
+        );
+        assert!(dst_oracle::kv_model::is_valid_noop_write_reply(
+            &state,
+            0,
+            b"RESTORE",
+            &to_bs_vec(&restore_args[1..]),
+            &busy_r,
+            wr,
+        ));
+
+        // RESTORE with REPLACE succeeds!
+        let replace_args: Vec<&[u8]> = vec![b"RESTORE", &dst_key, b"0", &payload, b"REPLACE"];
+        let rep_r = live_apply_both(&mut cli, &mut state, 0, &replace_args, wall_ms);
+        assert_eq!(rep_r, status_ok());
+
+        // Verify restored key via live DUMP against our replayed `state`!
+        live_run_read(&mut cli, &state, &[b"DUMP", &dst_key], wr);
+    }
+
+    // Corrupted CRC64 payload -> -ERR on live server AND rejected by our oracle!
+    let mut bad_payload = cli
+        .cmd(&[b"DUMP", b"dr:str"])
+        .unwrap()
+        .as_bulk()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let last_idx = bad_payload.len() - 1;
+    bad_payload[last_idx] ^= 0x55;
+    let bad_r = cli
+        .cmd(&[b"RESTORE", b"dr:corrupt", b"0", &bad_payload])
+        .unwrap();
+    assert!(dst_oracle::kv_model::is_valid_noop_write_reply(
+        &state,
+        0,
+        b"RESTORE",
+        &to_bs_vec(&[b"dr:corrupt", b"0", &bad_payload]),
+        &bad_r,
+        wr,
+    ));
+    // And if a server returned that corrupted DUMP payload to a client, DUMP check MUST reject it!
+    assert!(!dst_oracle::kv_model::check_read_reply(
+        &state,
+        0,
+        b"DUMP",
+        &[bs("dr:str")],
+        &RespValue::Bulk {
+            val: ByteStr::new(bad_payload),
+        },
+        wr,
+    )
+    .is_match());
+
+    cli.shutdown_nosave();
+}
+
+#[test]
+fn m5_end_to_end_check_run_dir_positive_and_negative_controls() {
+    let no_snap_cfg = OracleConfig {
+        verify_snapshots: false,
+        ..OracleConfig::default()
+    };
+
+    // Build a genuine Valkey RDB DUMP payload for String("hello") (`rdb_type=0`, `len=5`, `"hello"`,
+    // `rdbver=81 LE`, `crc64_jones LE`).
+    let mut valid_dump = vec![0u8, 5u8];
+    valid_dump.extend_from_slice(b"hello");
+    valid_dump.extend_from_slice(&81u16.to_le_bytes());
+    let crc = dst_oracle::kv_model::dump_restore::crc64_jones(&valid_dump);
+    valid_dump.extend_from_slice(&crc.to_le_bytes());
+    let valid_dump_bs = ByteStr::new(valid_dump);
+
+    let geo_bits = dst_oracle::kv_model::geo::geohash_encode_wgs84_52(13.361389, 38.115556)
+        .unwrap()
+        .to_string();
+
+    // 1. Positive end-to-end run:
+    //    - `GEOADD` client op matched to rewritten `ZADD` EU (+ MONITOR!)
+    //    - `PFADD` + cache-warm single-key `PFCOUNT` EU + warm unpropagated `PFCOUNT`
+    //    - `SETBIT` (mutating + idempotent no-op returning 1) + `BITFIELD` (mutating + all-FAIL no-op)
+    //    - `SORT` (read-only + `STORE`)
+    //    - `DUMP` -> `RESTORE` (normal + `-BUSYKEY` + already-expired `ABSTTL` no-op)
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+
+        // GEOADD rewritten to ZADD in node_trace, while MONITOR sees GEOADD!
+        let geo_zadd_argv: [&str; 4] = ["ZADD", "geo:1", &geo_bits, "Palermo"];
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "GEOADD",
+            &["geo:1", "13.361389", "38.115556", "Palermo"],
+            Some(&geo_zadd_argv),
+            resp_int(1),
+            200_000,
+            205_000,
+            210_000,
+            None,
+        );
+        b.push_monitor(
+            "n1",
+            204_000,
+            0,
+            &["GEOADD", "geo:1", "13.361389", "38.115556", "Palermo"],
+        );
+
+        // PFADD + cache-updating PFCOUNT EU + warm unpropagated PFCOUNT.
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "PFADD",
+            &["hll:1", "a", "b"],
+            None,
+            resp_int(1),
+            300_000,
+            305_000,
+            310_000,
+            None,
+        );
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "PFCOUNT",
+            &["hll:1"],
+            None,
+            resp_int(2),
+            320_000,
+            325_000,
+            330_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "PFCOUNT",
+            &["hll:1"],
+            ClientOutcome::Ok,
+            Some(resp_int(2)),
+            None,
+            340_000,
+            Some(350_000),
+        );
+
+        // SETBIT mutating (0->1) + idempotent no-op (1->1) + MONITOR!
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "SETBIT",
+            &["bm:1", "3", "1"],
+            None,
+            resp_int(0),
+            400_000,
+            405_000,
+            410_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "SETBIT",
+            &["bm:1", "3", "1"],
+            ClientOutcome::Ok,
+            Some(resp_int(1)),
+            None,
+            420_000,
+            Some(430_000),
+        );
+        b.push_monitor("n1", 425_000, 0, &["SETBIT", "bm:1", "3", "1"]);
+
+        // BITFIELD mutating + all-FAIL no-op.
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "BITFIELD",
+            &["bf:1", "SET", "u8", "0", "255"],
+            None,
+            resp_array(vec![resp_int(0)]),
+            450_000,
+            455_000,
+            460_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "BITFIELD",
+            &["bf:1", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "1"],
+            ClientOutcome::Ok,
+            Some(resp_array(vec![RespValue::Nil])),
+            None,
+            470_000,
+            Some(480_000),
+        );
+
+        // RPUSH + SORT read-only + SORT STORE.
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "RPUSH",
+            &["l:1", "3", "1", "2"],
+            None,
+            resp_int(3),
+            500_000,
+            505_000,
+            510_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "SORT",
+            &["l:1", "ASC"],
+            ClientOutcome::Ok,
+            Some(resp_array(vec![bulk("1"), bulk("2"), bulk("3")])),
+            None,
+            520_000,
+            Some(530_000),
+        );
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "SORT",
+            &["l:1", "DESC", "STORE", "l:sorted"],
+            None,
+            resp_int(3),
+            540_000,
+            545_000,
+            550_000,
+            None,
+        );
+
+        // SET + DUMP + RESTORE + -BUSYKEY + already-expired ABSTTL no-op.
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "SET",
+            &["src:1", "hello"],
+            None,
+            status_ok(),
+            600_000,
+            605_000,
+            610_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "DUMP",
+            &["src:1"],
+            ClientOutcome::Ok,
+            Some(RespValue::Bulk {
+                val: valid_dump_bs.clone(),
+            }),
+            None,
+            620_000,
+            Some(630_000),
+        );
+        // Push binary RESTORE manually (since payload is raw binary).
+        let op_id = b.next_op_id;
+        b.next_op_id += 1;
+        let wire_seq = b.alloc_wire_seq("c1");
+        let node_seq = b.alloc_node_seq("n1", 1);
+        b.client_ops.push(ClientHistoryRecord {
+            op_id,
+            attempt: 1,
+            worker_id: 0,
+            pipe_id: None,
+            conn_id: "c1".into(),
+            wire_seq: Some(wire_seq),
+            slot: None,
+            target_node: "n1".into(),
+            db: 0,
+            cmd: bs("RESTORE"),
+            args: vec![bs("dst:1"), bs("0"), valid_dump_bs.clone()],
+            sub_ops: None,
+            invoke_us: 640_000,
+            complete_us: Some(650_000),
+            disconnect_us: None,
+            outcome: ClientOutcome::Ok,
+            reply: Some(status_ok()),
+            error: None,
+        });
+        b.node_traces
+            .entry("n1".into())
+            .or_default()
+            .push(NodeTraceRecord {
+                node_id: "n1".into(),
+                boot_id: 1,
+                seq: node_seq,
+                t_us: 645_000,
+                wall_ms: SHADOW_EPOCH_MS + 645,
+                payload: NodeTracePayload::Mutate(MutateRecord {
+                    tx_index: 0,
+                    cause: MutateCause::Client,
+                    conn_id: Some("c1".into()),
+                    wire_seq: Some(wire_seq),
+                    db: 0,
+                    slot: -1,
+                    argv: vec![bs("RESTORE"), bs("dst:1"), bs("0"), valid_dump_bs.clone()],
+                    aof: None,
+                    repl: None,
+                    migration_job: None,
+                }),
+            });
+        // Read restored key via GET!
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "GET",
+            &["dst:1"],
+            ClientOutcome::Ok,
+            Some(bulk("hello")),
+            None,
+            660_000,
+            Some(670_000),
+        );
+        // -BUSYKEY when restoring onto existing dst:1 without REPLACE.
+        let busy_op_id = b.next_op_id;
+        b.next_op_id += 1;
+        let busy_ws = b.alloc_wire_seq("c1");
+        b.client_ops.push(ClientHistoryRecord {
+            op_id: busy_op_id,
+            attempt: 1,
+            worker_id: 0,
+            pipe_id: None,
+            conn_id: "c1".into(),
+            wire_seq: Some(busy_ws),
+            slot: None,
+            target_node: "n1".into(),
+            db: 0,
+            cmd: bs("RESTORE"),
+            args: vec![bs("dst:1"), bs("0"), valid_dump_bs.clone()],
+            sub_ops: None,
+            invoke_us: 680_000,
+            complete_us: Some(690_000),
+            disconnect_us: None,
+            outcome: ClientOutcome::Ok,
+            reply: Some(resp_err("BUSYKEY", "Target key name already exists.")),
+            error: None,
+        });
+        // Already-expired ABSTTL on absent key -> +OK no-op!
+        let exp_op_id = b.next_op_id;
+        b.next_op_id += 1;
+        let exp_ws = b.alloc_wire_seq("c1");
+        b.client_ops.push(ClientHistoryRecord {
+            op_id: exp_op_id,
+            attempt: 1,
+            worker_id: 0,
+            pipe_id: None,
+            conn_id: "c1".into(),
+            wire_seq: Some(exp_ws),
+            slot: None,
+            target_node: "n1".into(),
+            db: 0,
+            cmd: bs("RESTORE"),
+            args: vec![
+                bs("dst:expired"),
+                bs("1000"),
+                valid_dump_bs.clone(),
+                bs("ABSTTL"),
+            ],
+            sub_ops: None,
+            invoke_us: 700_000,
+            complete_us: Some(710_000),
+            disconnect_us: None,
+            outcome: ClientOutcome::Ok,
+            reply: Some(status_ok()),
+            error: None,
+        });
+
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report.ok,
+            "M5 positive end-to-end run must pass all invariants, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 2. Negative control A: Off-by-1 PFCOUNT reply must fail `Linearizable`!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "PFADD",
+            &["hll:1", "a", "b"],
+            None,
+            resp_int(1),
+            200_000,
+            205_000,
+            210_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "PFCOUNT",
+            &["hll:1"],
+            ClientOutcome::Ok,
+            Some(resp_int(3)), // wrong! exact is 2
+            None,
+            220_000,
+            Some(230_000),
+        );
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "Linearizable"),
+            "off-by-1 PFCOUNT must fail Linearizable, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 3. Negative control B: RESTORE returning `-BUSYKEY` on an ABSENT key must fail `Linearizable`!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        let op_id = b.next_op_id;
+        b.next_op_id += 1;
+        let ws = b.alloc_wire_seq("c1");
+        b.client_ops.push(ClientHistoryRecord {
+            op_id,
+            attempt: 1,
+            worker_id: 0,
+            pipe_id: None,
+            conn_id: "c1".into(),
+            wire_seq: Some(ws),
+            slot: None,
+            target_node: "n1".into(),
+            db: 0,
+            cmd: bs("RESTORE"),
+            args: vec![bs("absent:dst"), bs("0"), valid_dump_bs],
+            sub_ops: None,
+            invoke_us: 200_000,
+            complete_us: Some(210_000),
+            disconnect_us: None,
+            outcome: ClientOutcome::Ok,
+            reply: Some(resp_err("BUSYKEY", "Target key name already exists.")),
+            error: None,
+        });
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "Linearizable"),
+            "spurious -BUSYKEY on absent key must fail Linearizable, got: {:?}",
+            report.violations
+        );
+    }
+
+    // 4. Negative control C: Wrong SORT order reply must fail `Linearizable`!
+    {
+        let mut b = SyntheticRunBuilder::new(false, "everysec");
+        b.push_boot("n1", 1, 100_000, BootMode::Empty, TraceAofState::Off, None);
+        b.push_write_op(
+            "n1",
+            1,
+            "c1",
+            0,
+            "RPUSH",
+            &["l:1", "3", "1", "2"],
+            None,
+            resp_int(3),
+            200_000,
+            205_000,
+            210_000,
+            None,
+        );
+        b.push_unpinned_op(
+            "n1",
+            "c1",
+            0,
+            "SORT",
+            &["l:1", "ASC"],
+            ClientOutcome::Ok,
+            Some(resp_array(vec![bulk("3"), bulk("2"), bulk("1")])),
+            None,
+            220_000,
+            Some(230_000),
+        );
+        let dir = b.write_to_disk();
+        let report = check_run_dir(&dir, &no_snap_cfg, &PluginRegistry::new()).unwrap();
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "Linearizable"),
+            "reversed SORT ASC reply must fail Linearizable, got: {:?}",
+            report.violations
+        );
+    }
+}

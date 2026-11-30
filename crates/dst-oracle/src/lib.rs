@@ -539,19 +539,30 @@ fn diff_value(
 ) {
     match (obs, exp) {
         (ObservedValue::String(o), KvValue::String(e)) => {
-            if o != e {
-                diffs.push(SnapshotStateDiff {
-                    db,
-                    key: Some(key.clone()),
-                    kind: "value_mismatch",
-                    message: format!(
+            if !kv_model::hll::hll_bytes_equivalent(o, e) {
+                let hll_reg_diffs = kv_model::hll::hll_register_diff_count(o, e);
+                let message = match hll_reg_diffs {
+                    Some(n) => format!(
+                        "HLL key {:?} register mismatch ({n}/16384 registers differ; observed_len={}, expected_len={})",
+                        key.to_lossy_string(),
+                        o.len(),
+                        e.len()
+                    ),
+                    None => format!(
                         "string key {:?} value mismatch (observed_len={}, expected_len={})",
                         key.to_lossy_string(),
                         o.len(),
                         e.len()
                     ),
+                };
+                diffs.push(SnapshotStateDiff {
+                    db,
+                    key: Some(key.clone()),
+                    kind: "value_mismatch",
+                    message,
                     evidence: serde_json::json!({
-                        "type": "string",
+                        "type": if hll_reg_diffs.is_some() { "hll" } else { "string" },
+                        "hll_register_diffs": hll_reg_diffs,
                         "observed": ByteStr::from(o.as_slice()),
                         "expected": ByteStr::from(e.as_slice()),
                     }),
@@ -708,22 +719,43 @@ fn diff_value(
                     e.len()
                 ));
             } else {
-                for (idx, ((obs_m, obs_s), (exp_s, exp_m))) in
-                    o.iter().zip(e.ordered().iter()).enumerate()
-                {
+                let mut prev: Option<(OrderedF64, &[u8])> = None;
+                for (idx, (obs_m, obs_s)) in o.iter().enumerate() {
                     let Some(obs_ord) = OrderedF64::new(*obs_s) else {
                         mismatch_reason = Some(format!("zset[{idx}] has NaN score"));
                         break;
                     };
-                    if obs_m != exp_m || obs_ord != *exp_s {
-                        mismatch_reason = Some(format!(
-                            "zset[{idx}] observed=({:?}, {}) != expected=({:?}, {})",
-                            ByteStr::from(obs_m.as_slice()).to_lossy_string(),
-                            obs_ord,
-                            ByteStr::from(exp_m.as_slice()).to_lossy_string(),
-                            exp_s
-                        ));
-                        break;
+                    if let Some((ps, pm)) = prev {
+                        if (obs_ord, obs_m.as_slice()) <= (ps, pm) {
+                            mismatch_reason = Some(format!(
+                                "zset[{idx}] out of sorted order: ({:?}, {}) <= ({:?}, {})",
+                                ByteStr::from(obs_m.as_slice()).to_lossy_string(),
+                                obs_ord,
+                                ByteStr::from(pm).to_lossy_string(),
+                                ps
+                            ));
+                            break;
+                        }
+                    }
+                    prev = Some((obs_ord, obs_m.as_slice()));
+                    match e.score(obs_m) {
+                        None => {
+                            mismatch_reason = Some(format!(
+                                "zset[{idx}] unexpected member {:?}",
+                                ByteStr::from(obs_m.as_slice()).to_lossy_string()
+                            ));
+                            break;
+                        }
+                        Some(exp_s) if !kv_model::floats_approx_eq(obs_ord.get(), exp_s.get()) => {
+                            mismatch_reason = Some(format!(
+                                "zset[{idx}] member {:?} observed score {} != expected {}",
+                                ByteStr::from(obs_m.as_slice()).to_lossy_string(),
+                                obs_ord,
+                                exp_s
+                            ));
+                            break;
+                        }
+                        Some(_) => {}
                     }
                 }
             }

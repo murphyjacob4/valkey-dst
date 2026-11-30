@@ -162,6 +162,14 @@ pub struct FeatureWorkloadProfile {
     /// `Invalid object type: 242`) as well as pre-PR-#5365 Stock Bug 1 (`src/bgiteration.c:1514`).
     #[serde(default)]
     pub allow_forkless_socket_close_assert_bug: bool,
+    /// Opt-in flag allowing all-`FAIL` `BITFIELD ... OVERFLOW FAIL` commands without a
+    /// guaranteed-succeeding write sub-op, which hits upstream Valkey 9.2.0 Bug #16
+    /// (`src/bitops.c:1303,1416`: `lookupStringForBitCommand()` creates an absent key via
+    /// `dbAdd()` or zero-extends a shorter key via `sdsgrowzero()` before ops run, then
+    /// `if (changes)` skips `signalModifiedKey()`, `notifyKeyspaceEvent()`, and `server.dirty`
+    /// when every write sub-op hits `BFOVERFLOW_FAIL`).
+    #[serde(default)]
+    pub allow_bitfield_overflow_fail_unpropagated_bug: bool,
     /// Forces encoding-transition stress mode (low listpack/intset/quicklist thresholds,
     /// all four collection types active, and grow/shrink encoding-churn templates). When
     /// `false`, non-smoke profiles still sample encoding-churn mode on a subset of seeds.
@@ -191,6 +199,15 @@ pub struct FeatureWorkloadProfile {
     /// `Stream` keyspaces active.
     #[serde(default)]
     pub blocking_and_pause: bool,
+    /// Enables extended single-shard data types and serialization commands: Bitmaps/Bitfields
+    /// (`SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`, `BITFIELD`, `BITFIELD_RO`), Geo
+    /// (`GEOADD`, `GEODIST`, `GEOPOS`, `GEOHASH`, `GEOSEARCH`, `GEOSEARCHSTORE`), HyperLogLog
+    /// (`PFADD`, `PFCOUNT`, `PFMERGE` with lowered `hll-sparse-max-bytes` on a subset of seeds),
+    /// stateful `DUMP`/`RESTORE` across all data types (`TemplateMode::DumpRestore`), and
+    /// `SORT`/`SORT_RO`/`COPY`, always keeping all six base data types active alongside
+    /// dedicated `ks_bitmap`, `ks_hll`, `ks_geo`, `ks_restore`, and `ks_num` keyspaces.
+    #[serde(default)]
+    pub extended_types: bool,
 }
 
 /// Self-contained curated regression or negative-control bundle stored under `suites/`.
@@ -238,6 +255,8 @@ pub struct SwarmCoverageDims {
     pub scripting_functions: bool,
     #[serde(default)]
     pub blocking_and_pause: bool,
+    #[serde(default)]
+    pub extended_types: bool,
 }
 
 /// Options controlling [`generate_run`].

@@ -30,7 +30,7 @@ use dst_schema::{
     PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy,
     ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec, SometimesAssertion,
     TemplateMode, TemplateWeight, TopologyMode, TopologySpec, ValueGenSpec, WorkerPoolSpec,
-    WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, SCHEMA_VERSION_V1,
+    WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
 };
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -341,6 +341,7 @@ struct TopoChoice {
     hash_field_expiry: bool,
     scripting_functions: bool,
     blocking_and_pause: bool,
+    extended_types: bool,
     valkey_config: BTreeMap<String, Vec<String>>,
 }
 
@@ -574,6 +575,13 @@ fn build_topology_choice(
         cfg.insert("active-defrag-cycle-max".to_owned(), vec!["75".to_owned()]);
     }
 
+    // M5: Lower `hll-sparse-max-bytes` on 60% of extended_types seeds so HyperLogLog keys
+    // frequently cross the sparse <-> dense encoding boundary while the remaining 40% retain
+    // sparse HYLL payloads across RDB/AOF/crash/replication.
+    if opts.profile.extended_types && rng_pct(rng, 60) {
+        cfg.insert("hll-sparse-max-bytes".to_owned(), vec!["128".to_owned()]);
+    }
+
     let mut chained_replication = false;
     let node_count = if matches!(
         opts.profile.topology_mode,
@@ -737,6 +745,7 @@ fn build_topology_choice(
         hash_field_expiry: opts.profile.hash_field_expiry,
         scripting_functions: opts.profile.scripting_functions,
         blocking_and_pause: opts.profile.blocking_and_pause,
+        extended_types: opts.profile.extended_types,
         valkey_config: cfg,
     })
 }
@@ -2762,6 +2771,22 @@ fn single_tpl(
     }
 }
 
+fn dump_restore_tpl(
+    id: &str,
+    dump_argv: Vec<ArgExpr>,
+    restore_argv: Vec<ArgExpr>,
+) -> CommandTemplate {
+    CommandTemplate {
+        id: id.to_owned(),
+        mode: TemplateMode::DumpRestore,
+        mutates_state_hint: true,
+        pipeline_eligible: false,
+        argv: Vec::new(),
+        watch_keys: Vec::new(),
+        sub_commands: vec![dump_argv, restore_argv],
+    }
+}
+
 fn build_workload_spec(
     opts: &GenOptions,
     topo: &TopoChoice,
@@ -2778,15 +2803,18 @@ fn build_workload_spec(
     let is_dedicated_hash_expiry = topo.hash_field_expiry
         && !topo.activedefrag
         && !topo.scripting_functions
-        && !topo.blocking_and_pause;
+        && !topo.blocking_and_pause
+        && !topo.extended_types;
     let is_dedicated_scripting = topo.scripting_functions
         && !topo.hash_field_expiry
         && !topo.activedefrag
-        && !topo.blocking_and_pause;
+        && !topo.blocking_and_pause
+        && !topo.extended_types;
     let is_dedicated_blocking_and_pause = topo.blocking_and_pause
         && !topo.hash_field_expiry
         && !topo.scripting_functions
-        && !topo.activedefrag;
+        && !topo.activedefrag
+        && !topo.extended_types;
     let mut active_types: Vec<KeyDataType> = vec![KeyDataType::String];
     if is_dedicated_hash_expiry {
         active_types.push(KeyDataType::Hash);
@@ -2805,7 +2833,9 @@ fn build_workload_spec(
         rng_shuffle(rng, &mut extra_types);
         let extra_cnt = rng_range_u64(rng, 0, 2) as usize;
         active_types.extend(extra_types.into_iter().take(extra_cnt));
-        if topo.blocking_and_pause && !active_types.contains(&KeyDataType::Stream) {
+        if (topo.blocking_and_pause || topo.extended_types)
+            && !active_types.contains(&KeyDataType::Stream)
+        {
             active_types.push(KeyDataType::Stream);
         }
     } else {
@@ -2837,6 +2867,19 @@ fn build_workload_spec(
         }
         if topo.blocking_and_pause {
             for ty in [KeyDataType::List, KeyDataType::ZSet, KeyDataType::Stream] {
+                if !active_types.contains(&ty) {
+                    active_types.push(ty);
+                }
+            }
+        }
+        if topo.extended_types {
+            for ty in [
+                KeyDataType::List,
+                KeyDataType::Hash,
+                KeyDataType::Set,
+                KeyDataType::ZSet,
+                KeyDataType::Stream,
+            ] {
                 if !active_types.contains(&ty) {
                     active_types.push(ty);
                 }
@@ -2930,6 +2973,48 @@ fn build_workload_spec(
             prefix: "st:".to_owned(),
             count,
             hot_key_bias_pct: rng_range_u64(rng, 15, 35) as u8,
+            slot_spec: default_slot_spec.clone(),
+        });
+    }
+    if topo.extended_types {
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_bitmap".to_owned(),
+            data_type: KeyDataType::String,
+            prefix: "bm:".to_owned(),
+            count: rng_range_u64(rng, 3, 6) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 25, 45) as u8,
+            slot_spec: default_slot_spec.clone(),
+        });
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_hll".to_owned(),
+            data_type: KeyDataType::String,
+            prefix: "hll:".to_owned(),
+            count: rng_range_u64(rng, 3, 6) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 25, 45) as u8,
+            slot_spec: default_slot_spec.clone(),
+        });
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_geo".to_owned(),
+            data_type: KeyDataType::ZSet,
+            prefix: "geo:".to_owned(),
+            count: rng_range_u64(rng, 2, 5) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 30, 50) as u8,
+            slot_spec: default_slot_spec.clone(),
+        });
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_restore".to_owned(),
+            data_type: KeyDataType::Any,
+            prefix: "rst:".to_owned(),
+            count: rng_range_u64(rng, 4, 8) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 25, 45) as u8,
+            slot_spec: default_slot_spec.clone(),
+        });
+        keyspaces.push(KeyspaceSpec {
+            id: "ks_num".to_owned(),
+            data_type: KeyDataType::List,
+            prefix: "num:".to_owned(),
+            count: rng_range_u64(rng, 2, 4) as u32,
+            hot_key_bias_pct: rng_range_u64(rng, 30, 50) as u8,
             slot_spec: default_slot_spec,
         });
     }
@@ -2999,6 +3084,7 @@ fn build_workload_spec(
         || topo.activedefrag
         || topo.hash_field_expiry
         || topo.scripting_functions
+        || topo.extended_types
     {
         // <= 12 bytes stays below hash/zset-max-listpack-value (16) so collections grow inside
         // listpack (and HASH_LISTPACK_EX) before crossing entry-count or big-value thresholds.
@@ -3010,7 +3096,7 @@ fn build_workload_spec(
             },
         );
     }
-    if topo.encoding_churn || topo.activedefrag {
+    if topo.encoding_churn || topo.activedefrag || topo.extended_types {
         // 8 distinct integers spanning int16, int32, and int64 encodings to exercise intset
         // creation, intsetUpgradeAndAdd, and intset -> listpack/hashtable conversion (> 4 entries).
         value_generators.insert(
@@ -3209,6 +3295,251 @@ fn build_workload_spec(
             "v_stream_consumer".to_owned(),
             ValueGenSpec::EnumSet {
                 values: vec!["c1".to_owned(), "c2".to_owned()],
+            },
+        );
+    }
+    if topo.extended_types {
+        // M5: Bitmaps & Bitfields value generators.
+        value_generators.insert(
+            "v_bit_offset".to_owned(),
+            ValueGenSpec::IntRange { min: 0, max: 511 },
+        );
+        value_generators.insert(
+            "v_bit_val".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["0".to_owned(), "1".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_bit_byte_start".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "0".to_owned(),
+                    "1".to_owned(),
+                    "2".to_owned(),
+                    "-4".to_owned(),
+                    "-1".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_bit_byte_end".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "3".to_owned(),
+                    "8".to_owned(),
+                    "32".to_owned(),
+                    "-1".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_bit_bit_start".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "0".to_owned(),
+                    "8".to_owned(),
+                    "16".to_owned(),
+                    "-32".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_bit_bit_end".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "31".to_owned(),
+                    "63".to_owned(),
+                    "127".to_owned(),
+                    "-1".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_bitop_kind".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["AND".to_owned(), "OR".to_owned(), "XOR".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_bf_type".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "u4".to_owned(),
+                    "u8".to_owned(),
+                    "i8".to_owned(),
+                    "u16".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_bf_offset".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "#0".to_owned(),
+                    "#1".to_owned(),
+                    "#2".to_owned(),
+                    "#3".to_owned(),
+                    "0".to_owned(),
+                    "4".to_owned(),
+                    "8".to_owned(),
+                    "16".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_bf_set_val".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "-15".to_owned(),
+                    "-1".to_owned(),
+                    "0".to_owned(),
+                    "5".to_owned(),
+                    "15".to_owned(),
+                    "16".to_owned(),
+                    "127".to_owned(),
+                    "128".to_owned(),
+                    "255".to_owned(),
+                    "300".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_bf_incr_val".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "-20".to_owned(),
+                    "-5".to_owned(),
+                    "-1".to_owned(),
+                    "1".to_owned(),
+                    "5".to_owned(),
+                    "16".to_owned(),
+                    "130".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_bf_overflow_safe".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["WRAP".to_owned(), "SAT".to_owned()],
+            },
+        );
+
+        // M5: Geo value generators (all combinations lie strictly within WGS84 Mercator bounds).
+        value_generators.insert(
+            "v_geo_sf_lon".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "-122.4194".to_owned(),
+                    "-122.4000".to_owned(),
+                    "-122.4100".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_geo_sf_lat".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "37.7749".to_owned(),
+                    "37.7850".to_owned(),
+                    "37.7800".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_geo_lon".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "-122.4194".to_owned(),
+                    "-122.4000".to_owned(),
+                    "139.6917".to_owned(),
+                    "2.3522".to_owned(),
+                    "-0.1276".to_owned(),
+                    "0.0".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_geo_lat".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec![
+                    "37.7749".to_owned(),
+                    "37.7850".to_owned(),
+                    "35.6895".to_owned(),
+                    "48.8566".to_owned(),
+                    "51.5072".to_owned(),
+                    "0.0".to_owned(),
+                ],
+            },
+        );
+        value_generators.insert(
+            "v_geo_unit".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["m".to_owned(), "km".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_geo_order".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["ASC".to_owned(), "DESC".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_geo_cond".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["NX".to_owned(), "XX".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_geo_radius".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["5".to_owned(), "50".to_owned(), "5000".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_geo_box".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["10".to_owned(), "100".to_owned(), "5000".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_geo_count".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["2".to_owned(), "4".to_owned(), "8".to_owned()],
+            },
+        );
+
+        // M5: HyperLogLog value generators.
+        value_generators.insert(
+            "v_hll_elem".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: (0..32).map(|i| format!("e{i}")).collect(),
+            },
+        );
+
+        // M5: DUMP/RESTORE & SORT/SORT_RO value generators.
+        value_generators.insert(
+            "v_restore_ttl".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["0".to_owned(), "5000".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_sort_order".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["ASC".to_owned(), "DESC".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_sort_offset".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["0".to_owned(), "1".to_owned()],
+            },
+        );
+        value_generators.insert(
+            "v_sort_count".to_owned(),
+            ValueGenSpec::EnumSet {
+                values: vec!["3".to_owned(), "6".to_owned()],
             },
         );
     }
@@ -5542,6 +5873,980 @@ fn build_workload_spec(
         );
     }
 
+    // M5: Extended data types (Bitmaps/Bitfields, Geo, HyperLogLog), stateful DUMP/RESTORE
+    // across all data types, and SORT/SORT_RO/COPY.
+    if topo.extended_types {
+        // --- Bitmaps & Bitfields ---
+        add_tpl(
+            single_tpl(
+                "bm_setbit",
+                true,
+                true,
+                vec![
+                    lit("SETBIT"),
+                    key_expr("ks_bitmap"),
+                    val_expr("v_bit_offset"),
+                    val_expr("v_bit_val"),
+                ],
+            ),
+            14,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_getbit",
+                false,
+                true,
+                vec![
+                    lit("GETBIT"),
+                    key_expr("ks_bitmap"),
+                    val_expr("v_bit_offset"),
+                ],
+            ),
+            4,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_bitcount_plain",
+                false,
+                true,
+                vec![lit("BITCOUNT"), key_expr("ks_bitmap")],
+            ),
+            2,
+            8,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_bitcount_byte",
+                false,
+                true,
+                vec![
+                    lit("BITCOUNT"),
+                    key_expr("ks_bitmap"),
+                    val_expr("v_bit_byte_start"),
+                    val_expr("v_bit_byte_end"),
+                ],
+            ),
+            2,
+            8,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_bitcount_bit",
+                false,
+                true,
+                vec![
+                    lit("BITCOUNT"),
+                    key_expr("ks_bitmap"),
+                    val_expr("v_bit_bit_start"),
+                    val_expr("v_bit_bit_end"),
+                    lit("BIT"),
+                ],
+            ),
+            2,
+            8,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_bitpos_plain",
+                false,
+                true,
+                vec![lit("BITPOS"), key_expr("ks_bitmap"), val_expr("v_bit_val")],
+            ),
+            2,
+            8,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_bitpos_range",
+                false,
+                true,
+                vec![
+                    lit("BITPOS"),
+                    key_expr("ks_bitmap"),
+                    val_expr("v_bit_val"),
+                    val_expr("v_bit_byte_start"),
+                    val_expr("v_bit_byte_end"),
+                ],
+            ),
+            2,
+            8,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_bitpos_bit",
+                false,
+                true,
+                vec![
+                    lit("BITPOS"),
+                    key_expr("ks_bitmap"),
+                    val_expr("v_bit_val"),
+                    val_expr("v_bit_bit_start"),
+                    val_expr("v_bit_bit_end"),
+                    lit("BIT"),
+                ],
+            ),
+            2,
+            6,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_bitop_bin",
+                true,
+                true,
+                vec![
+                    lit("BITOP"),
+                    val_expr("v_bitop_kind"),
+                    key_bind("ks_bitmap", "dst"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_bitmap", "dst")
+                    } else {
+                        key_distinct("ks_bitmap", "dst")
+                    },
+                    if is_cluster {
+                        key_same_slot("ks_bitmap", "dst")
+                    } else {
+                        key_expr("ks_bitmap")
+                    },
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_bitop_not",
+                true,
+                true,
+                vec![
+                    lit("BITOP"),
+                    lit("NOT"),
+                    key_bind("ks_bitmap", "dst"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_bitmap", "dst")
+                    } else {
+                        key_distinct("ks_bitmap", "dst")
+                    },
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "bm_bitfield_write",
+                true,
+                true,
+                vec![
+                    lit("BITFIELD"),
+                    key_expr("ks_bitmap"),
+                    lit("OVERFLOW"),
+                    val_expr("v_bf_overflow_safe"),
+                    lit("SET"),
+                    val_expr("v_bf_type"),
+                    val_expr("v_bf_offset"),
+                    val_expr("v_bf_set_val"),
+                    lit("INCRBY"),
+                    val_expr("v_bf_type"),
+                    val_expr("v_bf_offset"),
+                    val_expr("v_bf_incr_val"),
+                    lit("GET"),
+                    val_expr("v_bf_type"),
+                    val_expr("v_bf_offset"),
+                ],
+            ),
+            8,
+            0,
+        );
+        // Exercise `OVERFLOW FAIL` with a leading guaranteed-mutating `OVERFLOW WRAP INCRBY u4 0 1`
+        // (`oldval != newval`, so `changes >= 1` always) to avoid upstream Valkey 9.2.0 Bug #16
+        // (`src/bitops.c:1303,1416`: all-FAIL `BITFIELD` creates/extends key without propagating).
+        add_tpl(
+            single_tpl(
+                "bm_bitfield_overflow_fail",
+                true,
+                true,
+                vec![
+                    lit("BITFIELD"),
+                    key_expr("ks_bitmap"),
+                    lit("OVERFLOW"),
+                    lit("WRAP"),
+                    lit("INCRBY"),
+                    lit("u4"),
+                    lit("0"),
+                    lit("1"),
+                    lit("OVERFLOW"),
+                    lit("FAIL"),
+                    lit("SET"),
+                    val_expr("v_bf_type"),
+                    val_expr("v_bf_offset"),
+                    val_expr("v_bf_set_val"),
+                    lit("INCRBY"),
+                    val_expr("v_bf_type"),
+                    val_expr("v_bf_offset"),
+                    val_expr("v_bf_incr_val"),
+                    lit("GET"),
+                    val_expr("v_bf_type"),
+                    val_expr("v_bf_offset"),
+                ],
+            ),
+            4,
+            0,
+        );
+        if opts.profile.allow_bitfield_overflow_fail_unpropagated_bug {
+            add_tpl(
+                single_tpl(
+                    "bm_bitfield_overflow_fail_all",
+                    true,
+                    true,
+                    vec![
+                        lit("BITFIELD"),
+                        key_expr("ks_bitmap"),
+                        lit("OVERFLOW"),
+                        lit("FAIL"),
+                        lit("SET"),
+                        val_expr("v_bf_type"),
+                        val_expr("v_bf_offset"),
+                        val_expr("v_bf_set_val"),
+                        lit("INCRBY"),
+                        val_expr("v_bf_type"),
+                        val_expr("v_bf_offset"),
+                        val_expr("v_bf_incr_val"),
+                        lit("GET"),
+                        val_expr("v_bf_type"),
+                        val_expr("v_bf_offset"),
+                    ],
+                ),
+                4,
+                0,
+            );
+        }
+        add_tpl(
+            single_tpl(
+                "bm_bitfield_ro",
+                false,
+                true,
+                vec![
+                    lit("BITFIELD_RO"),
+                    key_expr("ks_bitmap"),
+                    lit("GET"),
+                    val_expr("v_bf_type"),
+                    val_expr("v_bf_offset"),
+                    lit("GET"),
+                    val_expr("v_bf_type"),
+                    val_expr("v_bf_offset"),
+                ],
+            ),
+            3,
+            10,
+        );
+
+        // --- Geo ---
+        add_tpl(
+            single_tpl(
+                "geo_add_sf",
+                true,
+                true,
+                vec![
+                    lit("GEOADD"),
+                    key_expr("ks_geo"),
+                    val_expr("v_geo_sf_lon"),
+                    val_expr("v_geo_sf_lat"),
+                    val_expr("v_member"),
+                    val_expr("v_geo_sf_lon"),
+                    val_expr("v_geo_sf_lat"),
+                    val_expr("v_member"),
+                ],
+            ),
+            12,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "geo_add_global",
+                true,
+                true,
+                vec![
+                    lit("GEOADD"),
+                    key_expr("ks_geo"),
+                    val_expr("v_geo_lon"),
+                    val_expr("v_geo_lat"),
+                    val_expr("v_member"),
+                ],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "geo_add_cond_ch",
+                true,
+                true,
+                vec![
+                    lit("GEOADD"),
+                    key_expr("ks_geo"),
+                    val_expr("v_geo_cond"),
+                    lit("CH"),
+                    val_expr("v_geo_lon"),
+                    val_expr("v_geo_lat"),
+                    val_expr("v_member"),
+                ],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "geo_dist",
+                false,
+                true,
+                vec![
+                    lit("GEODIST"),
+                    key_expr("ks_geo"),
+                    val_expr("v_member"),
+                    val_expr("v_member"),
+                    val_expr("v_geo_unit"),
+                ],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "geo_pos",
+                false,
+                true,
+                vec![
+                    lit("GEOPOS"),
+                    key_expr("ks_geo"),
+                    val_expr("v_member"),
+                    val_expr("v_member"),
+                ],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "geo_hash",
+                false,
+                true,
+                vec![
+                    lit("GEOHASH"),
+                    key_expr("ks_geo"),
+                    val_expr("v_member"),
+                    val_expr("v_member"),
+                ],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "geo_search_member_radius",
+                false,
+                true,
+                vec![
+                    lit("GEOSEARCH"),
+                    key_expr("ks_geo"),
+                    lit("FROMMEMBER"),
+                    val_expr("v_member"),
+                    lit("BYRADIUS"),
+                    val_expr("v_geo_radius"),
+                    val_expr("v_geo_unit"),
+                    val_expr("v_geo_order"),
+                    lit("COUNT"),
+                    val_expr("v_geo_count"),
+                    lit("WITHDIST"),
+                    lit("WITHHASH"),
+                ],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "geo_search_lonlat_box",
+                false,
+                true,
+                vec![
+                    lit("GEOSEARCH"),
+                    key_expr("ks_geo"),
+                    lit("FROMLONLAT"),
+                    val_expr("v_geo_sf_lon"),
+                    val_expr("v_geo_sf_lat"),
+                    lit("BYBOX"),
+                    val_expr("v_geo_box"),
+                    val_expr("v_geo_box"),
+                    val_expr("v_geo_unit"),
+                    val_expr("v_geo_order"),
+                    lit("COUNT"),
+                    val_expr("v_geo_count"),
+                    lit("WITHCOORD"),
+                    lit("WITHDIST"),
+                ],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "geo_searchstore_plain",
+                true,
+                true,
+                vec![
+                    lit("GEOSEARCHSTORE"),
+                    key_bind("ks_geo", "dst"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_geo", "dst")
+                    } else {
+                        key_distinct("ks_geo", "dst")
+                    },
+                    lit("FROMLONLAT"),
+                    val_expr("v_geo_sf_lon"),
+                    val_expr("v_geo_sf_lat"),
+                    lit("BYRADIUS"),
+                    val_expr("v_geo_radius"),
+                    lit("km"),
+                    val_expr("v_geo_order"),
+                    lit("COUNT"),
+                    val_expr("v_geo_count"),
+                ],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "geo_searchstore_dist",
+                true,
+                true,
+                vec![
+                    lit("GEOSEARCHSTORE"),
+                    key_bind("ks_restore", "dst"),
+                    if is_cluster {
+                        key_same_slot("ks_geo", "dst")
+                    } else {
+                        key_expr("ks_geo")
+                    },
+                    lit("FROMMEMBER"),
+                    val_expr("v_member"),
+                    lit("BYBOX"),
+                    val_expr("v_geo_box"),
+                    val_expr("v_geo_box"),
+                    lit("km"),
+                    val_expr("v_geo_order"),
+                    lit("COUNT"),
+                    val_expr("v_geo_count"),
+                    lit("STOREDIST"),
+                ],
+            ),
+            8,
+            0,
+        );
+
+        // --- HyperLogLog ---
+        add_tpl(
+            single_tpl(
+                "hll_pfadd_enum",
+                true,
+                true,
+                vec![
+                    lit("PFADD"),
+                    key_expr("ks_hll"),
+                    val_expr("v_hll_elem"),
+                    val_expr("v_hll_elem"),
+                    val_expr("v_hll_elem"),
+                ],
+            ),
+            14,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "hll_pfadd_tiny",
+                true,
+                true,
+                vec![
+                    lit("PFADD"),
+                    key_expr("ks_hll"),
+                    val_expr("v_tiny"),
+                    val_expr("v_hll_elem"),
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "hll_pfcount_single",
+                false,
+                true,
+                vec![lit("PFCOUNT"), key_expr("ks_hll")],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "hll_pfcount_multi",
+                false,
+                true,
+                vec![
+                    lit("PFCOUNT"),
+                    key_bind("ks_hll", "k1"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_hll", "k1")
+                    } else {
+                        key_distinct("ks_hll", "k1")
+                    },
+                ],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "hll_pfmerge",
+                true,
+                true,
+                vec![
+                    lit("PFMERGE"),
+                    key_bind("ks_hll", "dst"),
+                    if is_cluster {
+                        key_distinct_same_slot("ks_hll", "dst")
+                    } else {
+                        key_distinct("ks_hll", "dst")
+                    },
+                    if is_cluster {
+                        key_same_slot("ks_hll", "dst")
+                    } else {
+                        key_expr("ks_hll")
+                    },
+                ],
+            ),
+            10,
+            0,
+        );
+
+        // Ensure `ks_hash` carries volatile hash field TTLs for DUMP/RESTORE and COPY even
+        // when `hash_field_expiry` is not separately enabled.
+        if !topo.hash_field_expiry {
+            add_tpl(
+                single_tpl(
+                    "ext_hash_hsetex_px",
+                    true,
+                    true,
+                    vec![
+                        lit("HSETEX"),
+                        key_expr("ks_hash"),
+                        lit("PX"),
+                        lit("120000"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        ArgExpr::Field {
+                            prefix: "f:".to_owned(),
+                            count: 8,
+                        },
+                        val_expr("v_tiny"),
+                    ],
+                ),
+                8,
+                0,
+            );
+            add_tpl(
+                single_tpl(
+                    "ext_hash_hpexpire",
+                    true,
+                    true,
+                    vec![
+                        lit("HPEXPIRE"),
+                        key_expr("ks_hash"),
+                        lit("5000"),
+                        lit("FIELDS"),
+                        lit("1"),
+                        ArgExpr::Field {
+                            prefix: "f:".to_owned(),
+                            count: 8,
+                        },
+                    ],
+                ),
+                6,
+                0,
+            );
+        }
+
+        // --- Stateful DUMP / RESTORE across all 8 source keyspaces ---
+        let restore_dst = |is_cluster: bool| -> ArgExpr {
+            if is_cluster {
+                key_same_slot("ks_restore", "src")
+            } else {
+                key_expr("ks_restore")
+            }
+        };
+        let absttl_ms = (SHADOW_EPOCH_MS + 120_000).to_string(); // 946684920000
+
+        add_tpl(
+            dump_restore_tpl(
+                "dr_str_replace",
+                vec![lit("DUMP"), key_bind("ks_str", "src")],
+                vec![
+                    lit("RESTORE"),
+                    restore_dst(is_cluster),
+                    val_expr("v_restore_ttl"),
+                    lit(DUMP_PAYLOAD_PLACEHOLDER),
+                    lit("REPLACE"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            dump_restore_tpl(
+                "dr_str_noreplace",
+                vec![lit("DUMP"), key_bind("ks_str", "src")],
+                vec![
+                    lit("RESTORE"),
+                    restore_dst(is_cluster),
+                    lit("0"),
+                    lit(DUMP_PAYLOAD_PLACEHOLDER),
+                ],
+            ),
+            5,
+            0,
+        );
+        add_tpl(
+            dump_restore_tpl(
+                "dr_hash_absttl",
+                vec![lit("DUMP"), key_bind("ks_hash", "src")],
+                vec![
+                    lit("RESTORE"),
+                    restore_dst(is_cluster),
+                    lit(&absttl_ms),
+                    lit(DUMP_PAYLOAD_PLACEHOLDER),
+                    lit("REPLACE"),
+                    lit("ABSTTL"),
+                ],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            dump_restore_tpl(
+                "dr_list_relttl",
+                vec![lit("DUMP"), key_bind("ks_list", "src")],
+                vec![
+                    lit("RESTORE"),
+                    restore_dst(is_cluster),
+                    lit("5000"),
+                    lit(DUMP_PAYLOAD_PLACEHOLDER),
+                    lit("REPLACE"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            dump_restore_tpl(
+                "dr_set_replace",
+                vec![lit("DUMP"), key_bind("ks_set", "src")],
+                vec![
+                    lit("RESTORE"),
+                    restore_dst(is_cluster),
+                    lit("0"),
+                    lit(DUMP_PAYLOAD_PLACEHOLDER),
+                    lit("REPLACE"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            dump_restore_tpl(
+                "dr_zset_absttl",
+                vec![lit("DUMP"), key_bind("ks_zset", "src")],
+                vec![
+                    lit("RESTORE"),
+                    restore_dst(is_cluster),
+                    lit(&absttl_ms),
+                    lit(DUMP_PAYLOAD_PLACEHOLDER),
+                    lit("REPLACE"),
+                    lit("ABSTTL"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            dump_restore_tpl(
+                "dr_stream_replace",
+                vec![lit("DUMP"), key_bind("ks_stream", "src")],
+                vec![
+                    lit("RESTORE"),
+                    restore_dst(is_cluster),
+                    lit("0"),
+                    lit(DUMP_PAYLOAD_PLACEHOLDER),
+                    lit("REPLACE"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            dump_restore_tpl(
+                "dr_hll_replace",
+                vec![lit("DUMP"), key_bind("ks_hll", "src")],
+                vec![
+                    lit("RESTORE"),
+                    restore_dst(is_cluster),
+                    val_expr("v_restore_ttl"),
+                    lit(DUMP_PAYLOAD_PLACEHOLDER),
+                    lit("REPLACE"),
+                ],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            dump_restore_tpl(
+                "dr_geo_replace",
+                vec![lit("DUMP"), key_bind("ks_geo", "src")],
+                vec![
+                    lit("RESTORE"),
+                    restore_dst(is_cluster),
+                    lit("0"),
+                    lit(DUMP_PAYLOAD_PLACEHOLDER),
+                    lit("REPLACE"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "dr_restore_type",
+                false,
+                true,
+                vec![lit("TYPE"), key_expr("ks_restore")],
+            ),
+            2,
+            8,
+        );
+        add_tpl(
+            single_tpl(
+                "dr_restore_pttl",
+                false,
+                true,
+                vec![lit("PTTL"), key_expr("ks_restore")],
+            ),
+            2,
+            6,
+        );
+
+        // --- SORT, SORT_RO, COPY ---
+        add_tpl(
+            single_tpl(
+                "num_list_rpush",
+                true,
+                true,
+                vec![
+                    lit("RPUSH"),
+                    key_expr("ks_num"),
+                    val_expr("v_int_member"),
+                    val_expr("v_int_member"),
+                ],
+            ),
+            10,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "num_list_ltrim",
+                true,
+                true,
+                vec![lit("LTRIM"), key_expr("ks_num"), lit("0"), lit("15")],
+            ),
+            4,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "sort_num",
+                false,
+                true,
+                vec![
+                    lit("SORT"),
+                    key_expr("ks_num"),
+                    val_expr("v_sort_order"),
+                    lit("LIMIT"),
+                    val_expr("v_sort_offset"),
+                    val_expr("v_sort_count"),
+                ],
+            ),
+            4,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "sort_ro_num",
+                false,
+                true,
+                vec![
+                    lit("SORT_RO"),
+                    key_expr("ks_num"),
+                    val_expr("v_sort_order"),
+                    lit("LIMIT"),
+                    val_expr("v_sort_offset"),
+                    val_expr("v_sort_count"),
+                ],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "sort_num_store",
+                true,
+                true,
+                vec![
+                    lit("SORT"),
+                    key_bind("ks_num", "src"),
+                    val_expr("v_sort_order"),
+                    lit("LIMIT"),
+                    val_expr("v_sort_offset"),
+                    val_expr("v_sort_count"),
+                    lit("STORE"),
+                    restore_dst(is_cluster),
+                ],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "sort_list_alpha_store",
+                true,
+                true,
+                vec![
+                    lit("SORT"),
+                    key_bind("ks_list", "src"),
+                    lit("ALPHA"),
+                    val_expr("v_sort_order"),
+                    lit("LIMIT"),
+                    val_expr("v_sort_offset"),
+                    val_expr("v_sort_count"),
+                    lit("STORE"),
+                    restore_dst(is_cluster),
+                ],
+            ),
+            8,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "sort_ro_list_alpha",
+                false,
+                true,
+                vec![
+                    lit("SORT_RO"),
+                    key_expr("ks_list"),
+                    lit("ALPHA"),
+                    val_expr("v_sort_order"),
+                    lit("LIMIT"),
+                    val_expr("v_sort_offset"),
+                    val_expr("v_sort_count"),
+                ],
+            ),
+            3,
+            8,
+        );
+        add_tpl(
+            single_tpl(
+                "sort_ro_set_alpha",
+                false,
+                true,
+                vec![
+                    lit("SORT_RO"),
+                    key_expr("ks_set"),
+                    lit("ALPHA"),
+                    val_expr("v_sort_order"),
+                    lit("LIMIT"),
+                    val_expr("v_sort_offset"),
+                    val_expr("v_sort_count"),
+                ],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "sort_ro_zset_alpha",
+                false,
+                true,
+                vec![
+                    lit("SORT_RO"),
+                    key_expr("ks_zset"),
+                    lit("ALPHA"),
+                    val_expr("v_sort_order"),
+                    lit("LIMIT"),
+                    val_expr("v_sort_offset"),
+                    val_expr("v_sort_count"),
+                ],
+            ),
+            3,
+            10,
+        );
+        add_tpl(
+            single_tpl(
+                "copy_hash_replace",
+                true,
+                true,
+                vec![
+                    lit("COPY"),
+                    key_bind("ks_hash", "src"),
+                    restore_dst(is_cluster),
+                    lit("REPLACE"),
+                ],
+            ),
+            6,
+            0,
+        );
+        add_tpl(
+            single_tpl(
+                "copy_same_db_noreplace",
+                true,
+                true,
+                vec![
+                    lit("COPY"),
+                    key_bind("ks_bitmap", "src"),
+                    restore_dst(is_cluster),
+                ],
+            ),
+            5,
+            0,
+        );
+        if !is_cluster {
+            add_tpl(
+                single_tpl(
+                    "copy_other_db_replace",
+                    true,
+                    true,
+                    vec![
+                        lit("COPY"),
+                        key_bind("ks_zset", "src"),
+                        key_expr("ks_restore"),
+                        lit("DB"),
+                        ArgExpr::OtherDb,
+                        lit("REPLACE"),
+                    ],
+                ),
+                6,
+                0,
+            );
+        }
+    }
+
     // Series 2: optional WAIT / WAITAOF replication quorum templates on primary writer pools.
     if opts.profile.enable_wait_commands {
         add_tpl(
@@ -6364,6 +7669,7 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
         hash_field_expiry: topo.hash_field_expiry,
         scripting_functions: topo.scripting_functions,
         blocking_and_pause: topo.blocking_and_pause,
+        extended_types: topo.extended_types,
     };
 
     Ok(GeneratedRun {

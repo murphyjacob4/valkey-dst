@@ -522,7 +522,8 @@ fn are_continuously_disconnected(
 }
 
 fn is_kv_mutation_eu(eu: &ExecutionUnit) -> bool {
-    !eu.touched_keys.is_empty() || !eu.touched_all_in_db.is_empty() || eu.touched_all_dbs
+    !crate::durability::is_readonly_pfcount_eu(eu)
+        && (!eu.touched_keys.is_empty() || !eu.touched_all_in_db.is_empty() || eu.touched_all_dbs)
 }
 
 fn find_outcome_nodes_conf<'a>(
@@ -950,7 +951,10 @@ impl Invariant for NoSplitBrainWrites {
             let Some(eu) = tl.unit(&eu_id) else {
                 continue;
             };
-            if eu.cause != MutateCause::Client || eu.touched_keys.is_empty() {
+            if eu.cause != MutateCause::Client
+                || eu.touched_keys.is_empty()
+                || crate::durability::is_readonly_pfcount_eu(eu)
+            {
                 continue;
             }
             let config_epoch = config_epoch_at_eu(tl, eu);
@@ -1389,7 +1393,10 @@ impl Invariant for CrossFailoverDurability {
             let Some(eu) = src_tl.unit(&eu_id) else {
                 continue;
             };
-            if eu.cause != MutateCause::Client || eu.touched_keys.is_empty() {
+            if eu.cause != MutateCause::Client
+                || eu.touched_keys.is_empty()
+                || crate::durability::is_readonly_pfcount_eu(eu)
+            {
                 continue;
             }
             let comp_us = op.complete_us.unwrap_or(eu.t_us);
@@ -1607,7 +1614,10 @@ impl Invariant for ClusterReadMonotonicity {
         let mut writes_by_key: BTreeMap<Vec<u8>, Vec<ClientKeyWrite>> = BTreeMap::new();
         for (node_id, tl) in ctx.nodes {
             for eu in &tl.units {
-                if eu.cause != MutateCause::Client || eu.touched_keys.is_empty() {
+                if eu.cause != MutateCause::Client
+                    || eu.touched_keys.is_empty()
+                    || crate::durability::is_readonly_pfcount_eu(eu)
+                {
                     continue;
                 }
                 let state_after = tl.state_after(&eu.id);

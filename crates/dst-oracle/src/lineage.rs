@@ -787,6 +787,54 @@ impl ReplicationLineageDag {
         false
     }
 
+    /// Returns `true` iff `tl` is currently alive in its active boot at `at_us` AND an active
+    /// (un-ended) epoch of that boot holds `(replid, offset)` in memory at `at_us`.
+    ///
+    /// Unlike [`Self::is_offset_in_memory_on`], this never matches dead pre-crash boots or
+    /// superseded pre-`FULLRESYNC` epochs — used by `ReplicationReadMonotonicity` so an earlier
+    /// crashed boot of a lagging replica cannot falsely bind a later partial `WAIT` satisfied by a
+    /// different replica.
+    pub fn is_offset_in_memory_in_active_boot_on(
+        &self,
+        tl: &NodeTimeline,
+        replid: &str,
+        offset: i64,
+        at_us: u64,
+    ) -> bool {
+        let Some(active_boot) = tl.boots.iter().rev().find(|b| b.t_us <= at_us) else {
+            return false;
+        };
+        if active_boot.end_t_us.is_some_and(|end| end < at_us) {
+            return false;
+        }
+        if offset <= 0 {
+            return true;
+        }
+        let Some(epochs) = self.node_epochs.get(&tl.node_id) else {
+            return false;
+        };
+        for ep in epochs {
+            if ep.boot_id != active_boot.boot_id
+                || ep.start_t_us > at_us
+                || ep.end_t_us.is_some_and(|end| end < at_us)
+            {
+                continue;
+            }
+            let max_off = ep
+                .units
+                .iter()
+                .filter(|u| u.t_us <= at_us)
+                .map(|u| u.end_off)
+                .max()
+                .unwrap_or(ep.base_offset)
+                .max(ep.base_offset);
+            if self.is_ancestor(replid, offset, &ep.replid, max_off) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Counts all nodes other than `primary_node` that have reached `(replid, offset)` in
     /// memory by `at_us`.
     pub fn count_replicas_in_memory_at(

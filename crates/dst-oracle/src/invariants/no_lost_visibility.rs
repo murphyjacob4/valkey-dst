@@ -14,11 +14,15 @@
 //!   `EXEC`, and arbitrary-arity `MGET`), `KeyspaceNotify`, and `TrackingInvalidation` frame
 //!   against executed `ExecutionUnit`s and non-`Failed` client operations.
 
-use crate::durability::{is_aof_wait_rewrite_eu, ExecutionUnit, NodeTimeline};
+use crate::durability::{
+    is_aof_wait_rewrite_eu, is_readonly_pfcount_eu, ExecutionUnit, NodeTimeline,
+};
+use crate::kv_model::bitmap::{bitfield_is_plausible_unknown_noop, bitfield_is_pure_read};
 use crate::kv_model::hash::{
     hgetex_has_persist, hgetex_is_pure_read, hsetex_has_expiry,
     is_plausible_unknown_noop as hash_is_plausible_unknown_noop,
 };
+use crate::kv_model::sort::sort_is_pure_read;
 use crate::kv_model::{is_valid_noop_write_reply, DbId, ExecutionUnitId, KvState};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
@@ -133,6 +137,9 @@ fn check_observed_read_survival(ctx: &CheckContext<'_>, out: &mut ViolationSink)
             let Some(src_eu) = timeline.unit(src_eu_id) else {
                 continue;
             };
+            if is_readonly_pfcount_eu(src_eu) {
+                continue;
+            }
             let must_survive = (src_eu.appendonly_on
                 && src_eu.appendfsync_mode == "always"
                 && !is_aof_wait_rewrite_eu(src_eu))
@@ -1746,18 +1753,21 @@ fn argv_eq(a: &[ByteStr], b: &[ByteStr]) -> bool {
 
 fn is_pure_read_command(cmd_upper: &str, args: &[ByteStr]) -> bool {
     match cmd_upper {
-        "GET" | "MGET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "EXISTS" | "TYPE" | "TTL" | "PTTL"
-        | "EXPIRETIME" | "PEXPIRETIME" | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "HGET"
+        "GET" | "MGET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "GETBIT" | "BITCOUNT" | "BITPOS"
+        | "BITFIELD_RO" | "EXISTS" | "TYPE" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME"
+        | "DUMP" | "SORT_RO" | "PFCOUNT" | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "HGET"
         | "HMGET" | "HGETALL" | "HLEN" | "HEXISTS" | "HSTRLEN" | "HKEYS" | "HVALS"
         | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" | "SCARD"
         | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS" | "SUNION" | "SINTER" | "SDIFF"
         | "SRANDMEMBER" | "ZCARD" | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK"
         | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE"
-        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "XLEN" | "XRANGE" | "XREVRANGE" | "XREAD"
-        | "XPENDING" | "XINFO" | "KEYS" | "SCAN" | "RANDOMKEY" | "DBSIZE" | "EVAL_RO"
-        | "EVALSHA_RO" | "FCALL_RO" => true,
+        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "GEODIST" | "GEOPOS" | "GEOHASH" | "GEOSEARCH"
+        | "XLEN" | "XRANGE" | "XREVRANGE" | "XREAD" | "XPENDING" | "XINFO" | "KEYS" | "SCAN"
+        | "RANDOMKEY" | "DBSIZE" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => true,
         "GETEX" => args.len() == 1,
         "HGETEX" => hgetex_is_pure_read(args),
+        "BITFIELD" => bitfield_is_pure_read(args),
+        "SORT" => sort_is_pure_read(args),
         "EVAL" | "EVALSHA" | "FCALL" => {
             crate::kv_model::script::identify_catalog_script(cmd_upper, args)
                 .is_some_and(crate::kv_model::script::CatalogScript::is_read_only)
@@ -1769,8 +1779,19 @@ fn is_pure_read_command(cmd_upper: &str, args: &[ByteStr]) -> bool {
 }
 
 fn is_ok_status_noop_cmd(cmd_upper: &str, reply: &RespValue) -> bool {
-    matches!(cmd_upper, "LTRIM" | "FLUSHDB" | "FLUSHALL" | "SWAPDB")
-        && matches!(reply, RespValue::Status { val } if val.as_bytes().eq_ignore_ascii_case(b"OK"))
+    matches!(
+        cmd_upper,
+        "LTRIM" | "FLUSHDB" | "FLUSHALL" | "SWAPDB" | "RESTORE"
+    ) && matches!(reply, RespValue::Status { val } if val.as_bytes().eq_ignore_ascii_case(b"OK"))
+}
+
+fn is_non_mutating_extended_reply(cmd_upper: &str, reply: &RespValue) -> bool {
+    match cmd_upper {
+        "SETBIT" => matches!(reply.as_int(), Some(0 | 1)),
+        "BITFIELD" => matches!(reply, RespValue::Array { .. }),
+        "PFCOUNT" => reply.as_int().is_some(),
+        _ => false,
+    }
 }
 
 fn is_non_mutating_hash_expiry_reply(cmd_upper: &str, args: &[ByteStr], reply: &RespValue) -> bool {
@@ -1843,6 +1864,7 @@ fn is_valid_non_mutating_ok_op(
                         RespValue::Int { val: 0 } | RespValue::Nil | RespValue::Error { .. }
                     ) || is_ok_status_noop_cmd(cmd_upper, r)
                         || is_non_mutating_hash_expiry_reply(cmd_upper, sub_args, r)
+                        || is_non_mutating_extended_reply(cmd_upper, r)
                 });
             }
             if cmd_upper == "EXEC" {
@@ -1858,6 +1880,7 @@ fn is_valid_non_mutating_ok_op(
                         )
                         || is_ok_status_noop_cmd(&sub_cmd, r)
                         || is_non_mutating_hash_expiry_reply(&sub_cmd, &sub.args, r)
+                        || is_non_mutating_extended_reply(&sub_cmd, r)
                 });
             }
         }
@@ -1870,6 +1893,7 @@ fn is_valid_non_mutating_ok_op(
     ) || matches!(reply, RespValue::Array { elements } if elements.is_empty())
         || is_ok_status_noop_cmd(cmd_upper, reply)
         || is_non_mutating_hash_expiry_reply(cmd_upper, &op.args, reply)
+        || is_non_mutating_extended_reply(cmd_upper, reply)
 }
 
 fn is_plausible_unknown_noop_write(
@@ -1894,9 +1918,24 @@ fn is_plausible_unknown_noop_write(
             "DEL" | "UNLINK" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST"
             | "SETNX" | "MSETNX" | "COPY" | "MOVE" | "LPUSHX" | "RPUSHX" | "LREM" | "HSETNX"
             | "HDEL" | "SADD" | "SREM" | "SMOVE" | "ZADD" | "ZREM" | "ZREMRANGEBYRANK"
-            | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XDEL" | "XTRIM" | "XACK" => {
+            | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XDEL" | "XTRIM" | "XACK" | "BITOP"
+            | "GEOADD" | "GEOSEARCHSTORE" | "PFADD" | "SORT" => {
                 vec![RespValue::Int { val: 0 }]
             }
+            "SETBIT" => vec![RespValue::Int { val: 0 }, RespValue::Int { val: 1 }],
+            "RESTORE" => vec![
+                RespValue::Status {
+                    val: ByteStr::from("OK"),
+                },
+                RespValue::Error {
+                    code: "BUSYKEY".to_owned(),
+                    val: ByteStr::from("BUSYKEY"),
+                },
+            ],
+            "PFMERGE" => vec![RespValue::Error {
+                code: "INVALIDOBJ".to_owned(),
+                val: ByteStr::from("INVALIDOBJ"),
+            }],
             "HSETEX" => {
                 let mut v = vec![RespValue::Int { val: 0 }];
                 if hsetex_has_expiry(&op.args) {
@@ -2000,6 +2039,11 @@ fn is_plausible_unknown_noop_write(
     for st in candidate_states {
         if is_hash_array_noop_cmd
             && hash_is_plausible_unknown_noop(st, op.db, cmd_upper, &op.args, wall_range)
+        {
+            return true;
+        }
+        if cmd_upper == "BITFIELD"
+            && bitfield_is_plausible_unknown_noop(st, op.db, &op.args, wall_range)
         {
             return true;
         }

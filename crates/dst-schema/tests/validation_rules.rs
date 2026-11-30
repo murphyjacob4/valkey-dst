@@ -993,6 +993,80 @@ fn worker_pool_op_timeout_ms_validation_and_serde() {
     assert_workload_err(&w, ValidationErrorKind::InvalidWorkerPoolConfig);
 }
 
+#[test]
+fn dump_restore_template_mode_validation_and_serde() {
+    let mut w = base_workload();
+    let ks_id = w.keyspaces[0].id.clone();
+    let valid_tpl = CommandTemplate {
+        id: "dr_str".into(),
+        mode: TemplateMode::DumpRestore,
+        mutates_state_hint: true,
+        pipeline_eligible: false,
+        argv: Vec::new(),
+        watch_keys: Vec::new(),
+        sub_commands: vec![
+            vec![
+                ArgExpr::Lit { val: "DUMP".into() },
+                ArgExpr::Key {
+                    keyspace: ks_id.clone(),
+                    bind: Some("src".into()),
+                    same_slot_as: None,
+                    distinct_from: None,
+                },
+            ],
+            vec![
+                ArgExpr::Lit {
+                    val: "RESTORE".into(),
+                },
+                ArgExpr::Key {
+                    keyspace: ks_id,
+                    bind: None,
+                    same_slot_as: None,
+                    distinct_from: Some("src".into()),
+                },
+                ArgExpr::Lit { val: "0".into() },
+                ArgExpr::Lit {
+                    val: dst_schema::DUMP_PAYLOAD_PLACEHOLDER.into(),
+                },
+                ArgExpr::Lit {
+                    val: "REPLACE".into(),
+                },
+            ],
+        ],
+    };
+    w.command_templates.push(valid_tpl.clone());
+    w.worker_pools[0].weights.push(TemplateWeight {
+        template_id: "dr_str".into(),
+        weight: 10,
+    });
+    validate_workload(&w).expect("valid DumpRestore template must validate");
+    let json = serde_json::to_string(&w).expect("serialize");
+    assert!(json.contains("\"mode\":\"dump_restore\""));
+    let roundtrip: WorkloadSpec = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(roundtrip, w);
+
+    // pipeline_eligible rejected
+    let idx = w.command_templates.len() - 1;
+    w.command_templates[idx].pipeline_eligible = true;
+    assert_workload_err(&w, ValidationErrorKind::InvalidTemplateConfig);
+    w.command_templates[idx] = valid_tpl.clone();
+
+    // non-empty argv rejected
+    w.command_templates[idx].argv = vec![ArgExpr::Lit { val: "PING".into() }];
+    assert_workload_err(&w, ValidationErrorKind::InvalidTemplateConfig);
+    w.command_templates[idx] = valid_tpl.clone();
+
+    // wrong sub_commands length rejected
+    w.command_templates[idx].sub_commands.pop();
+    assert_workload_err(&w, ValidationErrorKind::InvalidTemplateConfig);
+    w.command_templates[idx] = valid_tpl.clone();
+
+    // missing __DUMP_PAYLOAD__ placeholder rejected
+    w.command_templates[idx].sub_commands[1][3] = ArgExpr::Lit { val: "raw".into() };
+    assert_workload_err(&w, ValidationErrorKind::InvalidTemplateConfig);
+    w.command_templates[idx] = valid_tpl;
+}
+
 proptest! {
     #[test]
     fn prop_valid_pairs_roundtrip_and_validate(

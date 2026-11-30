@@ -42,12 +42,14 @@ fn identical_seed_produces_byte_identical_json() {
         "hash_expiry",
         "scripting_functions",
         "blocking_and_pause",
+        "extended_types",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
         "replication_hash_expiry",
         "replication_scripting_functions",
         "replication_blocking_and_pause",
+        "replication_extended_types",
     ] {
         let profile = builtin_profile(profile_name).expect("builtin profile");
         let opts = GenOptions {
@@ -440,12 +442,14 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         "hash_expiry",
         "scripting_functions",
         "blocking_and_pause",
+        "extended_types",
         "replication_async",
         "replication_waitaof",
         "replication_engine_stress",
         "replication_hash_expiry",
         "replication_scripting_functions",
         "replication_blocking_and_pause",
+        "replication_extended_types",
     ] {
         assert!(
             loaded_profiles.contains(required),
@@ -456,8 +460,8 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     // 2. Regressions.
     let regression_files = json_files_in(&root.join("regressions"));
     assert!(
-        regression_files.len() >= 12,
-        "expected >= 12 regression bundles, found {}",
+        regression_files.len() >= 13,
+        "expected >= 13 regression bundles, found {}",
         regression_files.len()
     );
     let mut loaded_regressions: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -3402,6 +3406,392 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
         report_repl.uncovered_pairs,
         Vec::<String>::new(),
         "replication_blocking_and_pause uncovered pairs: {:?}",
+        report_repl.uncovered_pairs
+    );
+}
+
+#[test]
+fn m5_extended_types_and_replication_profiles_and_matrix() {
+    // 1. JSON files match builtin_profile() field-for-field.
+    let standalone_prof =
+        load_profile_from_file(&suites_root().join("profiles/extended_types.json"))
+            .expect("load extended_types.json");
+    assert_eq!(
+        standalone_prof,
+        builtin_profile("extended_types").expect("builtin extended_types")
+    );
+    assert!(standalone_prof.extended_types);
+    assert!(standalone_prof.encoding_churn);
+
+    let repl_prof =
+        load_profile_from_file(&suites_root().join("profiles/replication_extended_types.json"))
+            .expect("load replication_extended_types.json");
+    assert_eq!(
+        repl_prof,
+        builtin_profile("replication_extended_types").expect("builtin replication_extended_types")
+    );
+    assert!(repl_prof.extended_types);
+    assert!(repl_prof.encoding_churn);
+    assert!(repl_prof.enable_wait_commands);
+
+    let required_cmds: BTreeSet<&str> = BTreeSet::from([
+        "SETBIT",
+        "GETBIT",
+        "BITCOUNT",
+        "BITPOS",
+        "BITOP",
+        "BITFIELD",
+        "BITFIELD_RO",
+        "GEOADD",
+        "GEODIST",
+        "GEOPOS",
+        "GEOHASH",
+        "GEOSEARCH",
+        "GEOSEARCHSTORE",
+        "PFADD",
+        "PFCOUNT",
+        "PFMERGE",
+        "DUMP",
+        "RESTORE",
+        "SORT",
+        "SORT_RO",
+        "COPY",
+        "HSETEX",
+        "HPEXPIRE",
+    ]);
+    let required_reader_cmds: BTreeSet<&str> = BTreeSet::from([
+        "GETBIT",
+        "BITCOUNT",
+        "BITPOS",
+        "BITFIELD_RO",
+        "PFCOUNT",
+        "GEODIST",
+        "GEOPOS",
+        "GEOHASH",
+        "GEOSEARCH",
+        "SORT_RO",
+    ]);
+    let required_dump_sources: BTreeSet<&str> = BTreeSet::from([
+        "ks_str",
+        "ks_hash",
+        "ks_list",
+        "ks_set",
+        "ks_zset",
+        "ks_stream",
+        "ks_hll",
+        "ks_geo",
+    ]);
+
+    // 2. Inspect generated workloads for both Standalone and Replication profiles.
+    for prof_name in ["extended_types", "replication_extended_types"] {
+        let prof = builtin_profile(prof_name).unwrap();
+        let is_repl = prof_name == "replication_extended_types";
+        let run = generate_run(&GenOptions {
+            seed: 55,
+            profile: prof,
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate M5 run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair M5");
+        assert!(run.coverage.extended_types);
+        assert!(run.coverage.encoding_churn);
+
+        let ks_ids: BTreeSet<&str> = run
+            .workload
+            .keyspaces
+            .iter()
+            .map(|k| k.id.as_str())
+            .collect();
+        for ks in [
+            "ks_str",
+            "ks_hash",
+            "ks_list",
+            "ks_set",
+            "ks_zset",
+            "ks_stream",
+            "ks_bitmap",
+            "ks_hll",
+            "ks_geo",
+            "ks_restore",
+            "ks_num",
+        ] {
+            assert!(ks_ids.contains(ks), "{prof_name} missing keyspace {ks}");
+        }
+
+        let mut seen_cmds: BTreeSet<String> = BTreeSet::new();
+        let mut dump_sources: BTreeSet<String> = BTreeSet::new();
+        let mut saw_absttl = false;
+        let mut saw_relttl_5000 = false;
+        let mut saw_replace = false;
+        let mut saw_noreplace = false;
+
+        for tpl in &run.workload.command_templates {
+            match tpl.mode {
+                TemplateMode::Single => {
+                    if let Some(ArgExpr::Lit { val }) = tpl.argv.first() {
+                        seen_cmds.insert(val.to_ascii_uppercase());
+                    }
+                }
+                TemplateMode::DumpRestore => {
+                    assert!(!tpl.pipeline_eligible, "{} must not be pipelined", tpl.id);
+                    assert_eq!(tpl.sub_commands.len(), 2);
+                    if let Some(ArgExpr::Lit { val }) = tpl.sub_commands[0].first() {
+                        seen_cmds.insert(val.to_ascii_uppercase());
+                    }
+                    if let Some(ArgExpr::Key { keyspace, .. }) = tpl.sub_commands[0].get(1) {
+                        dump_sources.insert(keyspace.clone());
+                    }
+                    let rest = &tpl.sub_commands[1];
+                    if let Some(ArgExpr::Lit { val }) = rest.first() {
+                        seen_cmds.insert(val.to_ascii_uppercase());
+                    }
+                    assert!(matches!(
+                        rest.get(1),
+                        Some(ArgExpr::Key { keyspace, .. }) if keyspace == "ks_restore"
+                    ));
+                    assert!(matches!(
+                        rest.get(3),
+                        Some(ArgExpr::Lit { val }) if val == dst_schema::DUMP_PAYLOAD_PLACEHOLDER
+                    ));
+                    let lits: Vec<&str> = rest
+                        .iter()
+                        .filter_map(|e| match e {
+                            ArgExpr::Lit { val } => Some(val.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    if lits.contains(&"ABSTTL") && lits.contains(&"946684920000") {
+                        saw_absttl = true;
+                    }
+                    if lits.contains(&"5000") {
+                        saw_relttl_5000 = true;
+                    }
+                    if lits.contains(&"REPLACE") {
+                        saw_replace = true;
+                    } else {
+                        saw_noreplace = true;
+                    }
+                }
+                TemplateMode::MultiExec => {}
+            }
+        }
+
+        for req in &required_cmds {
+            assert!(
+                seen_cmds.contains(*req),
+                "{prof_name} missing command {req}; seen={seen_cmds:?}"
+            );
+        }
+        for src in &required_dump_sources {
+            assert!(
+                dump_sources.contains(*src),
+                "{prof_name} missing DumpRestore source keyspace {src}; seen={dump_sources:?}"
+            );
+        }
+        assert!(
+            saw_absttl && saw_relttl_5000 && saw_replace && saw_noreplace,
+            "{prof_name} missing DumpRestore TTL/REPLACE variants"
+        );
+
+        // Verify all 10 read-only M5 commands are wired into pool_readers (and pool_replica_readers).
+        let tpl_cmd_by_id: std::collections::BTreeMap<&str, String> = run
+            .workload
+            .command_templates
+            .iter()
+            .filter_map(|t| match t.argv.first() {
+                Some(ArgExpr::Lit { val }) => Some((t.id.as_str(), val.to_ascii_uppercase())),
+                _ => None,
+            })
+            .collect();
+        let check_reader_pool = |pool_id: &str| {
+            let pool = run
+                .workload
+                .worker_pools
+                .iter()
+                .find(|p| p.pool_id == pool_id)
+                .unwrap_or_else(|| panic!("{prof_name} missing pool {pool_id}"));
+            let pool_cmds: BTreeSet<String> = pool
+                .weights
+                .iter()
+                .filter(|w| w.weight > 0)
+                .filter_map(|w| tpl_cmd_by_id.get(w.template_id.as_str()).cloned())
+                .collect();
+            for rc in &required_reader_cmds {
+                assert!(
+                    pool_cmds.contains(*rc),
+                    "{prof_name} pool `{pool_id}` missing read command {rc}; cmds={pool_cmds:?}"
+                );
+            }
+        };
+        check_reader_pool("pool_readers");
+        if is_repl {
+            check_reader_pool("pool_replica_readers");
+        }
+
+        // Verify Bug #16 guard: default extended_types profiles emit safe
+        // `bm_bitfield_overflow_fail` (with guaranteed-mutating `OVERFLOW WRAP INCRBY u4 0 1`)
+        // and omit `bm_bitfield_overflow_fail_all`.
+        let bf_fail = run
+            .workload
+            .command_templates
+            .iter()
+            .find(|t| t.id == "bm_bitfield_overflow_fail")
+            .expect("missing bm_bitfield_overflow_fail");
+        let bf_lits: Vec<&str> = bf_fail
+            .argv
+            .iter()
+            .filter_map(|e| match e {
+                ArgExpr::Lit { val } => Some(val.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            bf_lits.starts_with(&[
+                "BITFIELD", "OVERFLOW", "WRAP", "INCRBY", "u4", "0", "1", "OVERFLOW", "FAIL"
+            ]),
+            "bm_bitfield_overflow_fail must lead with guaranteed-mutating WRAP INCRBY: {bf_lits:?}"
+        );
+        assert!(
+            !run.workload
+                .command_templates
+                .iter()
+                .any(|t| t.id == "bm_bitfield_overflow_fail_all"),
+            "{prof_name} must not emit all-FAIL template when Bug #16 guard is off"
+        );
+    }
+
+    // Verify opt-in `allow_bitfield_overflow_fail_unpropagated_bug: true` emits all-FAIL template.
+    let mut bug16_prof = standalone_prof.clone();
+    bug16_prof.allow_bitfield_overflow_fail_unpropagated_bug = true;
+    let bug16_run = generate_run(&GenOptions {
+        seed: 55,
+        profile: bug16_prof,
+        io_threads_override: None,
+        duration_ms_override: None,
+    })
+    .expect("generate opt-in Bug #16 run");
+    validate_pair(&bug16_run.workload, &bug16_run.schedule).expect("validate_pair opt-in Bug #16");
+    assert!(bug16_run
+        .workload
+        .command_templates
+        .iter()
+        .any(|t| t.id == "bm_bitfield_overflow_fail_all"));
+
+    // 3. Untouched baseline profiles must remain free of extended_types features.
+    for base_name in ["smoke", "persistence_single"] {
+        let run = generate_run(&GenOptions {
+            seed: 17,
+            profile: builtin_profile(base_name).unwrap(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate baseline run");
+        assert!(!run.coverage.extended_types);
+        assert!(run
+            .workload
+            .command_templates
+            .iter()
+            .all(|t| t.mode != TemplateMode::DumpRestore));
+        assert!(run.workload.keyspaces.iter().all(|k| !matches!(
+            k.id.as_str(),
+            "ks_bitmap" | "ks_hll" | "ks_geo" | "ks_restore" | "ks_num"
+        )));
+    }
+
+    // 4. Sweep standalone extended_types across 250 seeds + pairwise matrix.
+    let mut saw_hll_128 = false;
+    let mut saw_hll_default = false;
+    let mut saw_forkless = false;
+    let mut saw_bgsave = false;
+    let mut saw_bgrewrite = false;
+    let mut saw_clock = false;
+    for seed in 1u64..=250 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: standalone_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("extended_types seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair extended_types");
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        if cfg.get("hll-sparse-max-bytes") == Some(&vec!["128".to_owned()]) {
+            saw_hll_128 = true;
+        } else {
+            saw_hll_default = true;
+        }
+        if cfg.get("forkless-policy") == Some(&vec!["prefer-forkless".to_owned()]) {
+            saw_forkless = true;
+        }
+        if run.coverage.bg_op == "bgsave" {
+            saw_bgsave = true;
+        }
+        if run.coverage.bg_op == "bgrewriteaof" {
+            saw_bgrewrite = true;
+        }
+        if run
+            .coverage
+            .active_fault_classes
+            .iter()
+            .any(|fc| matches!(fc, FaultClass::ClockJump | FaultClass::ClockSkew))
+        {
+            saw_clock = true;
+        }
+    }
+    assert!(
+        saw_hll_128 && saw_hll_default,
+        "expected mixed hll-sparse-max-bytes"
+    );
+    assert!(saw_forkless && saw_bgsave && saw_bgrewrite && saw_clock);
+
+    let report_standalone =
+        compute_pairwise_matrix(&standalone_prof, &(1..=250).collect::<Vec<_>>())
+            .expect("extended_types pairwise matrix");
+    assert_eq!(
+        report_standalone.uncovered_pairs,
+        Vec::<String>::new(),
+        "extended_types uncovered pairs: {:?}",
+        report_standalone.uncovered_pairs
+    );
+
+    // 5. Sweep replication_extended_types across 300 seeds + pairwise matrix.
+    let mut saw_2node = false;
+    let mut saw_3node_star = false;
+    let mut saw_3node_chained = false;
+    let mut saw_role_promotion = false;
+    for seed in 1u64..=300 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_extended_types seed={seed} failed: {e}"));
+        validate_pair(&run.workload, &run.schedule)
+            .expect("validate_pair replication_extended_types");
+        if run
+            .coverage
+            .active_fault_classes
+            .contains(&FaultClass::RolePromotion)
+        {
+            saw_role_promotion = true;
+        }
+        match run.schedule.topology.nodes.len() {
+            2 => saw_2node = true,
+            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 => saw_3node_star = true,
+            other => panic!("unexpected node count {other}"),
+        }
+    }
+    assert!(saw_2node && saw_3node_star && saw_3node_chained && saw_role_promotion);
+
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+        .expect("replication_extended_types pairwise matrix");
+    assert_eq!(
+        report_repl.uncovered_pairs,
+        Vec::<String>::new(),
+        "replication_extended_types uncovered pairs: {:?}",
         report_repl.uncovered_pairs
     );
 }

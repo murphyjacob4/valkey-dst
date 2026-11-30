@@ -10,8 +10,8 @@
 
 use super::expiry::{is_plausibly_alive, is_plausibly_expired};
 use super::{
-    parse_blocking_timeout_secs, parse_valkey_i64, resp_as_ordered_f64, DbId, KvEntry, KvState,
-    KvValue, ModelError, OrderedF64, ReplyMatch,
+    floats_approx_eq, parse_blocking_timeout_secs, parse_valkey_i64, resp_as_ordered_f64, DbId,
+    KvEntry, KvState, KvValue, ModelError, OrderedF64, ReplyMatch,
 };
 use dst_schema::{ByteStr, RespValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -528,7 +528,8 @@ fn check_scored_pairs_reply(
             };
             if pair.len() != 2
                 || pair[0].as_bulk().map(ByteStr::as_bytes) != Some(exp_m)
-                || resp_as_ordered_f64(&pair[1]) != Some(exp_s)
+                || !resp_as_ordered_f64(&pair[1])
+                    .is_some_and(|got| floats_approx_eq(got.get(), exp_s.get()))
             {
                 return ReplyMatch::Mismatch(format!(
                     "{cmd}[{i}]: pair mismatch (got {pair:?}, expected ({:?}, {}))",
@@ -551,7 +552,8 @@ fn check_scored_pairs_reply(
     }
     for (i, (chunk, &(exp_m, exp_s))) in elements.chunks_exact(2).zip(expected.iter()).enumerate() {
         if chunk[0].as_bulk().map(ByteStr::as_bytes) != Some(exp_m)
-            || resp_as_ordered_f64(&chunk[1]) != Some(exp_s)
+            || !resp_as_ordered_f64(&chunk[1])
+                .is_some_and(|got| floats_approx_eq(got.get(), exp_s.get()))
         {
             return ReplyMatch::Mismatch(format!(
                 "{cmd}[{i}]: pair mismatch (got ({:?}, {:?}), expected ({:?}, {}))",
@@ -791,7 +793,7 @@ pub fn check_read_reply(
             }
             match &entry.unwrap().value {
                 KvValue::ZSet(z) => match z.score(member) {
-                    Some(exp) if exp == got => ReplyMatch::Match,
+                    Some(exp) if floats_approx_eq(got.get(), exp.get()) => ReplyMatch::Match,
                     Some(exp) => ReplyMatch::Mismatch(format!(
                         "ZSCORE: got {}, expected {}",
                         got.get(),
@@ -828,7 +830,9 @@ pub fn check_read_reply(
                     for (i, (m, elem)) in args[1..].iter().zip(elements.iter()).enumerate() {
                         match (z.score(m.as_bytes()), elem.is_nil()) {
                             (None, true) => {}
-                            (Some(exp), false) if resp_as_ordered_f64(elem) == Some(exp) => {}
+                            (Some(exp), false)
+                                if resp_as_ordered_f64(elem)
+                                    .is_some_and(|got| floats_approx_eq(got.get(), exp.get())) => {}
                             (exp, _) => {
                                 return ReplyMatch::Mismatch(format!(
                                     "ZMSCORE[{i}]: got {elem:?}, expected {exp:?}"
@@ -1291,7 +1295,8 @@ pub fn check_write_reply(
             };
             if pair.len() != 2
                 || pair[0].as_bulk().map(ByteStr::as_bytes) != Some(exp_m)
-                || resp_as_ordered_f64(&pair[1]) != Some(exp_s)
+                || !resp_as_ordered_f64(&pair[1])
+                    .is_some_and(|got| floats_approx_eq(got.get(), exp_s.get()))
             {
                 return ReplyMatch::Mismatch(format!(
                     "BZMPOP[{i}]: pair mismatch (got {pair:?}, expected ({:?}, {}))",
