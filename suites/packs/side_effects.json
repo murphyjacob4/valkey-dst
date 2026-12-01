@@ -1,0 +1,405 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/side_effects",
+  "abstract": true,
+  "description": "Deterministic PubSub/SSubscribe and Standard/Bcast/OptIn/NoLoop TrackingProbe observers across all nodes paired with monotonic PUBLISH/SPUBLISH and short-TTL tracking mutations.",
+  "keyspaces": [
+    {
+      "id": "ks_hash",
+      "data_type": "hash",
+      "prefix": "h:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 10
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 40
+      },
+      "activation": "required",
+      "tags": [
+        "collection"
+      ]
+    }
+  ],
+  "value_generators": {
+    "v_ps_channel": {
+      "kind": "enum_set",
+      "values": [
+        "ch:0",
+        "ch:1",
+        "ch:2"
+      ]
+    },
+    "v_sps_channel": {
+      "kind": "enum_set",
+      "values": [
+        "sch:0",
+        "sch:1"
+      ]
+    },
+    "v_se_px_ms": {
+      "kind": "int_range",
+      "min": 300,
+      "max": 1500
+    },
+    "v_se_sec": {
+      "kind": "int_range",
+      "min": 1,
+      "max": 3
+    }
+  },
+  "command_templates": [
+    {
+      "id": "ps_publish",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "PUBLISH"
+        },
+        {
+          "kind": "val",
+          "gen": "v_ps_channel"
+        },
+        {
+          "kind": "seq",
+          "prefix": "ps"
+        }
+      ],
+      "weights": {
+        "writer": 14
+      }
+    },
+    {
+      "id": "ps_spublish",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SPUBLISH"
+        },
+        {
+          "kind": "val",
+          "gen": "v_sps_channel"
+        },
+        {
+          "kind": "seq",
+          "prefix": "sps"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "se_str_set_px",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        },
+        {
+          "kind": "lit",
+          "val": "PX"
+        },
+        {
+          "kind": "val",
+          "gen": "v_se_px_ms"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "se_hash_hsetex_px",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HSETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "PX"
+        },
+        {
+          "kind": "val",
+          "gen": "v_se_px_ms"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "when": {
+        "forbid_packs": [
+          "packs/hash_expiry"
+        ]
+      },
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "se_hash_hexpire",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HEXPIRE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_se_sec"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "when": {
+        "forbid_packs": [
+          "packs/hash_expiry"
+        ]
+      },
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "se_swapdb",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SWAPDB"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        }
+      ],
+      "when": {
+        "topology_in": [
+          "standalone",
+          "replication"
+        ],
+        "require_known_bugs": [
+          "bug17_swapdb_tracking_stale_cache"
+        ]
+      },
+      "weights": {
+        "writer": 3
+      }
+    }
+  ],
+  "weight_adjustments": [
+    {
+      "id": "se_boost_flush",
+      "match_tags": [
+        "flush"
+      ],
+      "bucket": "writer",
+      "op": {
+        "set": 3
+      }
+    }
+  ],
+  "observer_pools_mode": "replace",
+  "observer_pools": [
+    {
+      "kind": "info_sampler",
+      "observer_id": "obs_info",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "interval_ms": 100,
+      "sections": [
+        "server",
+        "persistence",
+        "replication",
+        "stats"
+      ],
+      "prob_pct": 100
+    },
+    {
+      "kind": "monitor",
+      "observer_id": "obs_monitor",
+      "target": {
+        "kind": "primary"
+      },
+      "prob_pct": 65
+    },
+    {
+      "kind": "pub_sub",
+      "observer_id": "obs_pubsub_m6",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "protocol": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "resp3",
+            "weight": 50
+          },
+          {
+            "value": "resp2",
+            "weight": 50
+          }
+        ]
+      },
+      "patterns": [
+        "__keyspace@*__:*",
+        "ch:*"
+      ],
+      "channels": [
+        "ch:0",
+        "ch:1"
+      ],
+      "sharded_channels": [
+        "sch:0",
+        "sch:1"
+      ],
+      "prob_pct": 100
+    },
+    {
+      "kind": "tracking_probe",
+      "observer_id": "obs_trk_std",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "mode": "standard",
+      "arm_interval_ms": 250,
+      "probe_keyspaces": [
+        "ks_str",
+        "ks_hash"
+      ],
+      "prob_pct": 100
+    },
+    {
+      "kind": "tracking_probe",
+      "observer_id": "obs_trk_bcast",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "mode": "bcast",
+      "arm_interval_ms": 0,
+      "prefixes": [
+        "s:",
+        "h:"
+      ],
+      "noloop": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": true,
+            "weight": 50
+          },
+          {
+            "value": false,
+            "weight": 50
+          }
+        ]
+      },
+      "prob_pct": 100
+    },
+    {
+      "kind": "tracking_probe",
+      "observer_id": "obs_trk_optin",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "mode": "standard",
+      "arm_interval_ms": 300,
+      "probe_keyspaces": [
+        "ks_str",
+        "ks_hash"
+      ],
+      "noloop": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": true,
+            "weight": 50
+          },
+          {
+            "value": false,
+            "weight": 50
+          }
+        ]
+      },
+      "optin": true,
+      "prob_pct": 100
+    },
+    {
+      "kind": "scan_pttl_reader",
+      "observer_id": "obs_scan_pttl",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "interval_ms": 500,
+      "count_hint": 16,
+      "prob_pct": 55
+    }
+  ]
+}

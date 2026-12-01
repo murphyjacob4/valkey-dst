@@ -1,0 +1,2946 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/base_common",
+  "abstract": true,
+  "description": "Shared core Valkey config axes, 6-type keyspaces, value generators, core command templates, default worker pools, and default observers.",
+  "persistence": {
+    "modes": [
+      "aof_always",
+      "aof_everysec",
+      "rdb_only",
+      "hybrid_aof_rdb",
+      "dynamic_toggle"
+    ],
+    "io_threads_choices": [
+      1,
+      2,
+      4
+    ],
+    "preload_prob_pct": 75
+  },
+  "config_axes": [
+    {
+      "id": "aof_rewrite_incremental_fsync",
+      "prob_pct": 100,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 50,
+          "conf": {
+            "aof-rewrite-incremental-fsync": [
+              "yes"
+            ]
+          }
+        },
+        {
+          "id": "no",
+          "weight": 50,
+          "conf": {
+            "aof-rewrite-incremental-fsync": [
+              "no"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "rdb_save_incremental_fsync",
+      "prob_pct": 100,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 50,
+          "conf": {
+            "rdb-save-incremental-fsync": [
+              "yes"
+            ]
+          }
+        },
+        {
+          "id": "no",
+          "weight": 50,
+          "conf": {
+            "rdb-save-incremental-fsync": [
+              "no"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "aof_timestamp",
+      "when": {
+        "appendonly": true
+      },
+      "skip_if_conf_overridden": [
+        "aof-timestamp-enabled"
+      ],
+      "prob_pct": 100,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 45,
+          "conf": {
+            "aof-timestamp-enabled": [
+              "yes"
+            ]
+          }
+        },
+        {
+          "id": "no",
+          "weight": 55,
+          "conf": {
+            "aof-timestamp-enabled": [
+              "no"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "encoding_churn",
+      "prob_pct": 25,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 1,
+          "conf": {
+            "hash-max-listpack-entries": [
+              "4"
+            ],
+            "hash-max-listpack-value": [
+              "16"
+            ],
+            "list-max-listpack-size": [
+              "2"
+            ],
+            "list-compress-depth": [
+              "1"
+            ],
+            "set-max-intset-entries": [
+              "4"
+            ],
+            "set-max-listpack-entries": [
+              "4"
+            ],
+            "set-max-listpack-value": [
+              "16"
+            ],
+            "zset-max-listpack-entries": [
+              "4"
+            ],
+            "zset-max-listpack-value": [
+              "16"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lazyfree_mode",
+      "skip_if_conf_overridden": [
+        "lazyfree-lazy-eviction",
+        "lazyfree-lazy-expire",
+        "lazyfree-lazy-server-del",
+        "replica-lazy-flush",
+        "lazyfree-lazy-user-del",
+        "lazyfree-lazy-user-flush"
+      ],
+      "prob_pct": 100,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "all_off",
+          "weight": 25,
+          "conf": {
+            "lazyfree-lazy-eviction": [
+              "no"
+            ],
+            "lazyfree-lazy-expire": [
+              "no"
+            ],
+            "lazyfree-lazy-server-del": [
+              "no"
+            ],
+            "replica-lazy-flush": [
+              "no"
+            ],
+            "lazyfree-lazy-user-del": [
+              "no"
+            ],
+            "lazyfree-lazy-user-flush": [
+              "no"
+            ]
+          }
+        },
+        {
+          "id": "all",
+          "weight": 25,
+          "conf": {
+            "lazyfree-lazy-eviction": [
+              "yes"
+            ],
+            "lazyfree-lazy-expire": [
+              "yes"
+            ],
+            "lazyfree-lazy-server-del": [
+              "yes"
+            ],
+            "replica-lazy-flush": [
+              "yes"
+            ],
+            "lazyfree-lazy-user-del": [
+              "yes"
+            ],
+            "lazyfree-lazy-user-flush": [
+              "yes"
+            ]
+          }
+        },
+        {
+          "id": "mixed",
+          "weight": 50,
+          "conf_sampled": {
+            "lazyfree-lazy-eviction": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "yes",
+                  "weight": 50
+                },
+                {
+                  "value": "no",
+                  "weight": 50
+                }
+              ]
+            },
+            "lazyfree-lazy-expire": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "yes",
+                  "weight": 50
+                },
+                {
+                  "value": "no",
+                  "weight": 50
+                }
+              ]
+            },
+            "lazyfree-lazy-server-del": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "yes",
+                  "weight": 50
+                },
+                {
+                  "value": "no",
+                  "weight": 50
+                }
+              ]
+            },
+            "replica-lazy-flush": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "yes",
+                  "weight": 50
+                },
+                {
+                  "value": "no",
+                  "weight": 50
+                }
+              ]
+            },
+            "lazyfree-lazy-user-del": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "yes",
+                  "weight": 50
+                },
+                {
+                  "value": "no",
+                  "weight": 50
+                }
+              ]
+            },
+            "lazyfree-lazy-user-flush": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "yes",
+                  "weight": 50
+                },
+                {
+                  "value": "no",
+                  "weight": 50
+                }
+              ]
+            }
+          },
+          "ensure_non_uniform": true
+        }
+      ]
+    },
+    {
+      "id": "standalone_forkless",
+      "when": {
+        "topology_in": [
+          "standalone"
+        ],
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "prob_pct": 20,
+      "variants": [
+        {
+          "id": "prefer_forkless",
+          "weight": 1,
+          "conf": {
+            "forkless-infrastructure-enabled": [
+              "yes"
+            ],
+            "forkless-policy": [
+              "prefer-forkless"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "keyspace_selection": {
+    "optional_count": {
+      "sample": "range",
+      "min": 2,
+      "max": 6
+    },
+    "overrides": [
+      {
+        "id": "encoding_churn_collections",
+        "match_tags": [
+          "collection"
+        ],
+        "when": {
+          "require_axes": [
+            "encoding_churn=yes"
+          ]
+        },
+        "count": {
+          "sample": "range",
+          "min": 2,
+          "max": 4
+        },
+        "hot_key_bias_pct": {
+          "sample": "range",
+          "min": 35,
+          "max": 60
+        },
+        "force_required": true
+      }
+    ]
+  },
+  "keyspaces": [
+    {
+      "id": "ks_str",
+      "data_type": "string",
+      "prefix": "s:",
+      "count": {
+        "sample": "range",
+        "min": 8,
+        "max": 20
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 20,
+        "max": 45
+      },
+      "activation": "required"
+    },
+    {
+      "id": "ks_cnt",
+      "data_type": "int_counter",
+      "prefix": "c:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 12
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 20,
+        "max": 45
+      },
+      "activation": "optional"
+    },
+    {
+      "id": "ks_list",
+      "data_type": "list",
+      "prefix": "l:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 10
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 40
+      },
+      "activation": "optional",
+      "tags": [
+        "collection"
+      ]
+    },
+    {
+      "id": "ks_hash",
+      "data_type": "hash",
+      "prefix": "h:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 10
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 40
+      },
+      "activation": "optional",
+      "tags": [
+        "collection"
+      ]
+    },
+    {
+      "id": "ks_set",
+      "data_type": "set",
+      "prefix": "set:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 10
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 40
+      },
+      "activation": "optional",
+      "tags": [
+        "collection"
+      ]
+    },
+    {
+      "id": "ks_zset",
+      "data_type": "z_set",
+      "prefix": "z:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 10
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 40
+      },
+      "activation": "optional",
+      "tags": [
+        "collection"
+      ]
+    },
+    {
+      "id": "ks_stream",
+      "data_type": "stream",
+      "prefix": "st:",
+      "count": {
+        "sample": "range",
+        "min": 2,
+        "max": 6
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 35
+      },
+      "activation": "optional"
+    }
+  ],
+  "value_generators": {
+    "v_small": {
+      "kind": "tagged_ascii",
+      "min_bytes": 16,
+      "max_bytes": 48
+    },
+    "v_medium": {
+      "kind": "tagged_ascii",
+      "min_bytes": 48,
+      "max_bytes": 192
+    },
+    "v_int": {
+      "kind": "int_range",
+      "min": -25,
+      "max": 25
+    },
+    "v_score": {
+      "kind": "fixed_decimal",
+      "min_scaled": -5000,
+      "max_scaled": 5000,
+      "scale": 2
+    },
+    "v_zincr": {
+      "kind": "enum_set",
+      "values": [
+        "-2.5",
+        "-1.25",
+        "-0.5",
+        "0.25",
+        "0.5",
+        "1.25",
+        "2.5"
+      ]
+    },
+    "v_member": {
+      "kind": "enum_set",
+      "values": [
+        "m0",
+        "m1",
+        "m2",
+        "m3",
+        "m4",
+        "m5",
+        "m6",
+        "m7"
+      ]
+    },
+    "v_list_elem": {
+      "kind": "enum_set",
+      "values": [
+        "e0",
+        "e1",
+        "e2",
+        "e3",
+        "e4",
+        "e5"
+      ]
+    },
+    "v_stream_val": {
+      "kind": "tagged_ascii",
+      "min_bytes": 12,
+      "max_bytes": 32
+    },
+    "v_tiny": {
+      "kind": "tagged_ascii",
+      "min_bytes": 4,
+      "max_bytes": 12
+    },
+    "v_int_member": {
+      "kind": "enum_set",
+      "values": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "40000",
+        "-40000",
+        "5000000000",
+        "-5000000000"
+      ]
+    },
+    "v_compressible": {
+      "kind": "enum_set",
+      "values": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1",
+        "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc2",
+        "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd3"
+      ]
+    },
+    "v_large": {
+      "kind": "tagged_ascii",
+      "min_bytes": 256,
+      "max_bytes": 1024
+    }
+  },
+  "command_templates": [
+    {
+      "id": "str_set",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 24
+      }
+    },
+    {
+      "id": "str_set_px",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_medium"
+        },
+        {
+          "kind": "lit",
+          "val": "PX"
+        },
+        {
+          "kind": "int",
+          "min": 1500,
+          "max": 5000
+        }
+      ],
+      "weights": {
+        "writer": 14
+      }
+    },
+    {
+      "id": "str_set_nx",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        },
+        {
+          "kind": "lit",
+          "val": "NX"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "str_set_get",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        },
+        {
+          "kind": "lit",
+          "val": "GET"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "str_mset",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "MSET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "m1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        },
+        {
+          "kind": "pair_list",
+          "first": {
+            "kind": "key",
+            "keyspace": "ks_str",
+            "same_slot_as": "m1"
+          },
+          "second": {
+            "kind": "val",
+            "gen": "v_small"
+          },
+          "min_pairs": 1,
+          "max_pairs": 2
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "str_get",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "GET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ],
+      "weights": {
+        "writer": 12,
+        "reader": 28
+      }
+    },
+    {
+      "id": "str_mget",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "MGET"
+        },
+        {
+          "kind": "key_list",
+          "keyspace": "ks_str",
+          "min_count": 2,
+          "max_count": 4,
+          "same_slot": true
+        }
+      ],
+      "weights": {
+        "writer": 6,
+        "reader": 16
+      }
+    },
+    {
+      "id": "str_strlen",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "STRLEN"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ],
+      "weights": {
+        "writer": 3,
+        "reader": 6
+      }
+    },
+    {
+      "id": "str_del",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "DEL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "str_unlink",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "UNLINK"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "str_rename",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "RENAME"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "src"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "same_slot_as": "src",
+          "distinct_from": "src"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "str_copy_same_slot",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "COPY"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "src"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "same_slot_as": "src",
+          "distinct_from": "src"
+        },
+        {
+          "kind": "lit",
+          "val": "REPLACE"
+        }
+      ],
+      "when": {
+        "topology_in": [
+          "cluster"
+        ]
+      },
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "str_copy_other_db",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "COPY"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "src"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "distinct_from": "src"
+        },
+        {
+          "kind": "lit",
+          "val": "DB"
+        },
+        {
+          "kind": "other_db"
+        },
+        {
+          "kind": "lit",
+          "val": "REPLACE"
+        }
+      ],
+      "when": {
+        "topology_in": [
+          "standalone",
+          "replication"
+        ]
+      },
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "ttl_pexpire",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "PEXPIRE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "int",
+          "min": 1200,
+          "max": 4500
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "ttl_pttl",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "PTTL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ],
+      "weights": {
+        "writer": 5,
+        "reader": 14
+      }
+    },
+    {
+      "id": "ttl_persist",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "PERSIST"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ],
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "ttl_exists",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EXISTS"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ],
+      "weights": {
+        "writer": 3,
+        "reader": 8
+      }
+    },
+    {
+      "id": "tx_multi_set_get",
+      "mode": "multi_exec",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "sub_commands": [
+        [
+          {
+            "kind": "lit",
+            "val": "SET"
+          },
+          {
+            "kind": "key",
+            "keyspace": "ks_str",
+            "bind": "k1"
+          },
+          {
+            "kind": "val",
+            "gen": "v_small"
+          }
+        ],
+        [
+          {
+            "kind": "lit",
+            "val": "SET"
+          },
+          {
+            "kind": "key",
+            "keyspace": "ks_str",
+            "same_slot_as": "k1",
+            "distinct_from": "k1"
+          },
+          {
+            "kind": "val",
+            "gen": "v_small"
+          }
+        ],
+        [
+          {
+            "kind": "lit",
+            "val": "GET"
+          },
+          {
+            "kind": "key",
+            "keyspace": "ks_str",
+            "same_slot_as": "k1"
+          }
+        ]
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "tx_watch_multi_set",
+      "mode": "multi_exec",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "watch_keys": [
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "wk"
+        }
+      ],
+      "sub_commands": [
+        [
+          {
+            "kind": "lit",
+            "val": "SET"
+          },
+          {
+            "kind": "key",
+            "keyspace": "ks_str",
+            "same_slot_as": "wk",
+            "distinct_from": "wk"
+          },
+          {
+            "kind": "val",
+            "gen": "v_small"
+          }
+        ],
+        [
+          {
+            "kind": "lit",
+            "val": "PEXPIRE"
+          },
+          {
+            "kind": "key",
+            "keyspace": "ks_str",
+            "same_slot_as": "wk"
+          },
+          {
+            "kind": "int",
+            "min": 1500,
+            "max": 4500
+          }
+        ]
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "waitaof_local",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "WAITAOF"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "500"
+        }
+      ],
+      "when": {
+        "persistence_in": [
+          "aof_always"
+        ],
+        "appendonly": true,
+        "appendfsync_in": [
+          "always"
+        ],
+        "may_toggle_fsync_non_always": false
+      },
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "cnt_incr",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "INCR"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_cnt"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "cnt_incrby",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "INCRBY"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_cnt"
+        },
+        {
+          "kind": "val",
+          "gen": "v_int"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "cnt_decr",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "DECR"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_cnt"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "cnt_get",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "GET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_cnt"
+        }
+      ],
+      "weights": {
+        "writer": 6,
+        "reader": 12
+      }
+    },
+    {
+      "id": "list_lpush",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "LPUSH"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        },
+        {
+          "kind": "val",
+          "gen": "v_list_elem"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      },
+      "tags": [
+        "list_producer"
+      ]
+    },
+    {
+      "id": "list_rpush",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "RPUSH"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        },
+        {
+          "kind": "val",
+          "gen": "v_list_elem"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      },
+      "tags": [
+        "list_producer"
+      ]
+    },
+    {
+      "id": "list_lpop",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "LPOP"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        }
+      ],
+      "weights": {
+        "writer": 7
+      }
+    },
+    {
+      "id": "list_ltrim",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "LTRIM"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "15"
+        }
+      ],
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "list_lmove",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "LMOVE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list",
+          "bind": "src"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list",
+          "same_slot_as": "src",
+          "distinct_from": "src"
+        },
+        {
+          "kind": "lit",
+          "val": "RIGHT"
+        },
+        {
+          "kind": "lit",
+          "val": "LEFT"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "list_lrange",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "LRANGE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "10"
+        }
+      ],
+      "weights": {
+        "writer": 5,
+        "reader": 12
+      }
+    },
+    {
+      "id": "list_llen",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "LLEN"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        }
+      ],
+      "weights": {
+        "writer": 3,
+        "reader": 8
+      }
+    },
+    {
+      "id": "hash_hset",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HSET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "pair_list",
+          "first": {
+            "kind": "field",
+            "prefix": "f",
+            "count": 8
+          },
+          "second": {
+            "kind": "val",
+            "gen": "v_small"
+          },
+          "min_pairs": 1,
+          "max_pairs": 3
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "hash_hdel",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HDEL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "hash_hincrby",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HINCRBY"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "field",
+          "prefix": "n",
+          "count": 4
+        },
+        {
+          "kind": "val",
+          "gen": "v_int"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "hash_hget",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 5,
+        "reader": 10
+      }
+    },
+    {
+      "id": "hash_hgetall",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGETALL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        }
+      ],
+      "weights": {
+        "writer": 4,
+        "reader": 10
+      }
+    },
+    {
+      "id": "set_sadd",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        },
+        {
+          "kind": "val",
+          "gen": "v_member"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "set_srem",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SREM"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        },
+        {
+          "kind": "val",
+          "gen": "v_member"
+        }
+      ],
+      "weights": {
+        "writer": 7
+      }
+    },
+    {
+      "id": "set_smove",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SMOVE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set",
+          "bind": "src"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set",
+          "same_slot_as": "src",
+          "distinct_from": "src"
+        },
+        {
+          "kind": "val",
+          "gen": "v_member"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "set_smembers",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SMEMBERS"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        }
+      ],
+      "weights": {
+        "writer": 5,
+        "reader": 12
+      }
+    },
+    {
+      "id": "set_scard",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SCARD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        }
+      ],
+      "weights": {
+        "writer": 3,
+        "reader": 8
+      }
+    },
+    {
+      "id": "zset_zadd",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "pair_list",
+          "first": {
+            "kind": "val",
+            "gen": "v_score"
+          },
+          "second": {
+            "kind": "val",
+            "gen": "v_member"
+          },
+          "min_pairs": 1,
+          "max_pairs": 3
+        }
+      ],
+      "weights": {
+        "writer": 10
+      },
+      "tags": [
+        "zset_producer"
+      ]
+    },
+    {
+      "id": "zset_zincrby",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZINCRBY"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "val",
+          "gen": "v_zincr"
+        },
+        {
+          "kind": "val",
+          "gen": "v_member"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "zset_zrem",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZREM"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "val",
+          "gen": "v_member"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "zset_zpopmin",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZPOPMIN"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "zset_zrange",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZRANGE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "10"
+        },
+        {
+          "kind": "lit",
+          "val": "WITHSCORES"
+        }
+      ],
+      "weights": {
+        "writer": 5,
+        "reader": 12
+      }
+    },
+    {
+      "id": "zset_zscore",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZSCORE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "val",
+          "gen": "v_member"
+        }
+      ],
+      "weights": {
+        "writer": 4,
+        "reader": 8
+      }
+    },
+    {
+      "id": "stream_xadd_notrim",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "*"
+        },
+        {
+          "kind": "lit",
+          "val": "f"
+        },
+        {
+          "kind": "val",
+          "gen": "v_stream_val"
+        }
+      ],
+      "when": {
+        "resp_aof_rewrite_possible": true,
+        "forbid_known_bugs": [
+          "bug4_resp_aof_stream_pel_loss"
+        ]
+      },
+      "weights": {
+        "writer": 10
+      },
+      "tags": [
+        "stream_producer"
+      ]
+    },
+    {
+      "id": "stream_xadd",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "MAXLEN"
+        },
+        {
+          "kind": "lit",
+          "val": "="
+        },
+        {
+          "kind": "lit",
+          "val": "16"
+        },
+        {
+          "kind": "lit",
+          "val": "*"
+        },
+        {
+          "kind": "lit",
+          "val": "f"
+        },
+        {
+          "kind": "val",
+          "gen": "v_stream_val"
+        }
+      ],
+      "when": {
+        "any_of": [
+          {
+            "resp_aof_rewrite_possible": false
+          },
+          {
+            "require_known_bugs": [
+              "bug4_resp_aof_stream_pel_loss"
+            ]
+          }
+        ]
+      },
+      "weights": {
+        "writer": 10
+      },
+      "tags": [
+        "stream_producer"
+      ]
+    },
+    {
+      "id": "stream_xtrim",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XTRIM"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "MAXLEN"
+        },
+        {
+          "kind": "lit",
+          "val": "="
+        },
+        {
+          "kind": "lit",
+          "val": "8"
+        }
+      ],
+      "when": {
+        "any_of": [
+          {
+            "resp_aof_rewrite_possible": false
+          },
+          {
+            "require_known_bugs": [
+              "bug4_resp_aof_stream_pel_loss"
+            ]
+          }
+        ]
+      },
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "stream_xgroup_create",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XGROUP"
+        },
+        {
+          "kind": "lit",
+          "val": "CREATE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "g0"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "MKSTREAM"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "stream_xreadgroup",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XREADGROUP"
+        },
+        {
+          "kind": "lit",
+          "val": "GROUP"
+        },
+        {
+          "kind": "lit",
+          "val": "g0"
+        },
+        {
+          "kind": "lit",
+          "val": "c0"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "lit",
+          "val": "STREAMS"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": ">"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "stream_xrange",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XRANGE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "-"
+        },
+        {
+          "kind": "lit",
+          "val": "+"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "lit",
+          "val": "8"
+        }
+      ],
+      "weights": {
+        "writer": 5,
+        "reader": 10
+      }
+    },
+    {
+      "id": "stream_xlen",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XLEN"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        }
+      ],
+      "weights": {
+        "writer": 3,
+        "reader": 6
+      }
+    },
+    {
+      "id": "stream_xpending",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XPENDING"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "g0"
+        }
+      ],
+      "weights": {
+        "writer": 3,
+        "reader": 6
+      }
+    },
+    {
+      "id": "str_set_large",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_large"
+        }
+      ],
+      "when": {
+        "any_of": [
+          {
+            "require_axes": [
+              "encoding_churn=yes"
+            ]
+          },
+          {
+            "require_axes": [
+              "activedefrag=yes"
+            ]
+          }
+        ]
+      },
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "list_rpush_compress",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "RPUSH"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        },
+        {
+          "kind": "val",
+          "gen": "v_compressible"
+        },
+        {
+          "kind": "val",
+          "gen": "v_compressible"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "list_rpop",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "RPOP"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 7
+      }
+    },
+    {
+      "id": "list_ltrim_shrink",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "LTRIM"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "list_unlink",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "UNLINK"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "hash_hset_tiny",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HSET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "pair_list",
+          "first": {
+            "kind": "field",
+            "prefix": "f",
+            "count": 8
+          },
+          "second": {
+            "kind": "val",
+            "gen": "v_tiny"
+          },
+          "min_pairs": 1,
+          "max_pairs": 3
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 12
+      }
+    },
+    {
+      "id": "hash_hdel_multi",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HDEL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "hash_unlink",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "UNLINK"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "set_sadd_int",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        },
+        {
+          "kind": "val",
+          "gen": "v_int_member"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 12
+      }
+    },
+    {
+      "id": "set_sadd_bigval",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "set_srem_int",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SREM"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        },
+        {
+          "kind": "val",
+          "gen": "v_int_member"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "set_spop",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SPOP"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "set_unlink",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "UNLINK"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "zset_zadd_multi",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "pair_list",
+          "first": {
+            "kind": "val",
+            "gen": "v_score"
+          },
+          "second": {
+            "kind": "val",
+            "gen": "v_member"
+          },
+          "min_pairs": 2,
+          "max_pairs": 4
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "zset_zadd_bigval",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "val",
+          "gen": "v_score"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "zset_zpopmax",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZPOPMAX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "zset_zremrange",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZREMRANGEBYRANK"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "zset_unlink",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "UNLINK"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "encoding_churn=yes"
+        ]
+      },
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "db_flushdb",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FLUSHDB"
+        }
+      ],
+      "when": {
+        "topology_in": [
+          "standalone",
+          "replication"
+        ],
+        "preload_allowed": false,
+        "any_of": [
+          {
+            "require_axes": [
+              "encoding_churn=yes"
+            ]
+          },
+          {
+            "require_packs": [
+              "packs/side_effects"
+            ]
+          }
+        ]
+      },
+      "weights": {
+        "writer": 1
+      },
+      "tags": [
+        "flush"
+      ]
+    }
+  ],
+  "worker_pools": [
+    {
+      "pool_id": "pool_writers_r2",
+      "roles": [
+        "primary_writer",
+        "churn_target"
+      ],
+      "count": {
+        "sample": "range",
+        "min": 2,
+        "max": 3
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": "resp2",
+      "tracking": "off",
+      "db_switch_prob_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 30
+      },
+      "pacing_us": {
+        "min": 15000,
+        "max": 45000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 70,
+        "prob_pct": {
+          "sample": "range",
+          "min": 20,
+          "max": 45
+        },
+        "min_depth": 2,
+        "max_depth": {
+          "sample": "range",
+          "min": 3,
+          "max": 5
+        }
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "when_churn_prob_pct": {
+          "sample": "range",
+          "min": 2,
+          "max": 5
+        },
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 2000
+        }
+      },
+      "weight_buckets": [
+        "writer"
+      ]
+    },
+    {
+      "pool_id": "pool_mixed_r3",
+      "roles": [
+        "primary_writer",
+        "primary_mixed"
+      ],
+      "count": {
+        "sample": "range",
+        "min": 1,
+        "max": 2
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": "resp3",
+      "tracking": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "off",
+            "weight": 1
+          },
+          {
+            "value": "standard",
+            "weight": 1
+          },
+          {
+            "value": "bcast",
+            "weight": 1
+          }
+        ]
+      },
+      "db_switch_prob_pct": {
+        "sample": "range",
+        "min": 10,
+        "max": 25
+      },
+      "pacing_us": {
+        "min": 20000,
+        "max": 55000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": {
+          "sample": "range",
+          "min": 15,
+          "max": 35
+        },
+        "min_depth": 2,
+        "max_depth": 4
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "when_churn_prob_pct": 3,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 1500
+        }
+      },
+      "weight_buckets": [
+        "writer"
+      ]
+    },
+    {
+      "pool_id": "pool_readers",
+      "roles": [
+        "primary_reader"
+      ],
+      "count": 1,
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "resp3",
+            "weight": 50
+          },
+          {
+            "value": "resp2",
+            "weight": 50
+          }
+        ]
+      },
+      "tracking": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "off",
+            "weight": 50
+          },
+          {
+            "value": "standard",
+            "weight": 50
+          }
+        ]
+      },
+      "db_switch_prob_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 25
+      },
+      "pacing_us": {
+        "min": 18000,
+        "max": 42000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 25,
+        "min_depth": 2,
+        "max_depth": 4
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 0
+        }
+      },
+      "weight_buckets": [
+        "reader"
+      ]
+    }
+  ],
+  "observer_pools": [
+    {
+      "kind": "info_sampler",
+      "observer_id": "obs_info",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "interval_ms": 100,
+      "sections": [
+        "server",
+        "persistence",
+        "replication",
+        "stats"
+      ],
+      "prob_pct": 100
+    },
+    {
+      "kind": "monitor",
+      "observer_id": "obs_monitor",
+      "target": {
+        "kind": "primary"
+      },
+      "prob_pct": 65
+    },
+    {
+      "kind": "pub_sub",
+      "observer_id": "obs_pubsub",
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "resp3",
+            "weight": 50
+          },
+          {
+            "value": "resp2",
+            "weight": 50
+          }
+        ]
+      },
+      "patterns": [
+        "__keyspace@*__:*"
+      ],
+      "prob_pct": 65
+    },
+    {
+      "kind": "tracking_probe",
+      "observer_id": "obs_tracking",
+      "target": {
+        "kind": "primary"
+      },
+      "mode": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "standard",
+            "weight": 55
+          },
+          {
+            "value": "bcast",
+            "weight": 45
+          }
+        ]
+      },
+      "arm_interval_ms": 400,
+      "probe_keyspaces": [
+        "ks_str"
+      ],
+      "prob_pct": 55
+    },
+    {
+      "kind": "scan_pttl_reader",
+      "observer_id": "obs_scan_pttl",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "interval_ms": 500,
+      "count_hint": 16,
+      "prob_pct": 55
+    }
+  ]
+}

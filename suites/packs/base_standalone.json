@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/base_standalone",
+  "abstract": true,
+  "description": "Single-node standalone topology and default 14 persistence/crash/disk/clock fault classes.",
+  "extends": [
+    "packs/base_common"
+  ],
+  "topology": {
+    "layouts": [
+      {
+        "kind": "standalone",
+        "weight": 1
+      }
+    ],
+    "timing_preset": "default"
+  },
+  "faults": {
+    "classes": [
+      "disk_stall",
+      "disk_delay",
+      "disk_errno",
+      "crash_drop",
+      "crash_land",
+      "crash_unsynced_prefix",
+      "process_pause",
+      "clock_jump",
+      "clock_skew",
+      "admin_reconfig",
+      "background_save",
+      "background_rewrite",
+      "client_churn",
+      "recovery_io_error"
+    ]
+  }
+}

@@ -1,0 +1,834 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/blocking_and_pause",
+  "abstract": true,
+  "description": "Blocking list/zset/stream commands, dedicated pool_blockers consumer pool with mid-block disconnects, stream consumer group bootstrap, and CLIENT PAUSE director atoms.",
+  "keyspaces": [
+    {
+      "id": "ks_list",
+      "data_type": "list",
+      "prefix": "l:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 10
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 40
+      },
+      "activation": "required",
+      "tags": [
+        "collection"
+      ]
+    },
+    {
+      "id": "ks_zset",
+      "data_type": "z_set",
+      "prefix": "z:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 10
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 40
+      },
+      "activation": "required",
+      "tags": [
+        "collection"
+      ]
+    },
+    {
+      "id": "ks_stream",
+      "data_type": "stream",
+      "prefix": "st:",
+      "count": {
+        "sample": "range",
+        "min": 2,
+        "max": 6
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 35
+      },
+      "activation": "required"
+    }
+  ],
+  "value_generators": {
+    "v_block_sec": {
+      "kind": "enum_set",
+      "values": [
+        "0.3",
+        "0.5",
+        "1"
+      ]
+    },
+    "v_block_sec_short": {
+      "kind": "enum_set",
+      "values": [
+        "0.3",
+        "0.5"
+      ]
+    },
+    "v_block_ms": {
+      "kind": "enum_set",
+      "values": [
+        "300",
+        "500"
+      ]
+    },
+    "v_list_dir": {
+      "kind": "enum_set",
+      "values": [
+        "LEFT",
+        "RIGHT"
+      ]
+    },
+    "v_zset_where": {
+      "kind": "enum_set",
+      "values": [
+        "MIN",
+        "MAX"
+      ]
+    },
+    "v_block_count": {
+      "kind": "enum_set",
+      "values": [
+        "1",
+        "2"
+      ]
+    },
+    "v_xread_id": {
+      "kind": "enum_set",
+      "values": [
+        "$",
+        "0-0"
+      ]
+    },
+    "v_stream_consumer": {
+      "kind": "enum_set",
+      "values": [
+        "c1",
+        "c2"
+      ]
+    }
+  },
+  "command_templates": [
+    {
+      "id": "stream_xgroup_create_g1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XGROUP"
+        },
+        {
+          "kind": "lit",
+          "val": "CREATE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "g1"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "MKSTREAM"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_blpop_1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BLPOP"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_sec"
+        }
+      ],
+      "weights": {
+        "blocker": 10
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_blpop_2",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BLPOP"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list",
+          "same_slot_as": "k1",
+          "distinct_from": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_sec"
+        }
+      ],
+      "weights": {
+        "blocker": 10
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_brpop_1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BRPOP"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_sec"
+        }
+      ],
+      "weights": {
+        "blocker": 10
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_brpop_2",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BRPOP"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list",
+          "same_slot_as": "k1",
+          "distinct_from": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_sec"
+        }
+      ],
+      "weights": {
+        "blocker": 10
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_blmove",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BLMOVE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list",
+          "bind": "src"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list",
+          "same_slot_as": "src",
+          "distinct_from": "src"
+        },
+        {
+          "kind": "val",
+          "gen": "v_list_dir"
+        },
+        {
+          "kind": "val",
+          "gen": "v_list_dir"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_sec_short"
+        }
+      ],
+      "weights": {
+        "blocker": 12
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_bzpopmin_1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BZPOPMIN"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_sec"
+        }
+      ],
+      "weights": {
+        "blocker": 10
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_bzpopmin_2",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BZPOPMIN"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset",
+          "same_slot_as": "k1",
+          "distinct_from": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_sec"
+        }
+      ],
+      "weights": {
+        "blocker": 8
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_bzpopmax_1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BZPOPMAX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_sec"
+        }
+      ],
+      "weights": {
+        "blocker": 10
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_bzpopmax_2",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BZPOPMAX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset",
+          "same_slot_as": "k1",
+          "distinct_from": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_sec"
+        }
+      ],
+      "weights": {
+        "blocker": 8
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_bzmpop_1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BZMPOP"
+        },
+        {
+          "kind": "lit",
+          "val": "0.5"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "val",
+          "gen": "v_zset_where"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_count"
+        }
+      ],
+      "weights": {
+        "blocker": 10
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_bzmpop_2",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "BZMPOP"
+        },
+        {
+          "kind": "lit",
+          "val": "0.5"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset",
+          "same_slot_as": "k1",
+          "distinct_from": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_zset_where"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_count"
+        }
+      ],
+      "weights": {
+        "blocker": 8
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_xread",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XREAD"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_count"
+        },
+        {
+          "kind": "lit",
+          "val": "BLOCK"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_ms"
+        },
+        {
+          "kind": "lit",
+          "val": "STREAMS"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "val",
+          "gen": "v_xread_id"
+        }
+      ],
+      "weights": {
+        "blocker": 12
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_xreadgroup",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XREADGROUP"
+        },
+        {
+          "kind": "lit",
+          "val": "GROUP"
+        },
+        {
+          "kind": "lit",
+          "val": "g1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_stream_consumer"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_count"
+        },
+        {
+          "kind": "lit",
+          "val": "BLOCK"
+        },
+        {
+          "kind": "val",
+          "gen": "v_block_ms"
+        },
+        {
+          "kind": "lit",
+          "val": "STREAMS"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": ">"
+        }
+      ],
+      "weights": {
+        "blocker": 14
+      },
+      "tags": [
+        "blocking"
+      ]
+    }
+  ],
+  "weight_adjustments": [
+    {
+      "id": "blk_boost_list_prod",
+      "match_tags": [
+        "list_producer"
+      ],
+      "bucket": "writer",
+      "op": {
+        "add": 6
+      }
+    },
+    {
+      "id": "blk_boost_zset_prod",
+      "match_tags": [
+        "zset_producer"
+      ],
+      "bucket": "writer",
+      "op": {
+        "add": 8
+      }
+    },
+    {
+      "id": "blk_boost_stream_prod",
+      "match_tags": [
+        "stream_producer"
+      ],
+      "bucket": "writer",
+      "op": {
+        "add": 8
+      }
+    }
+  ],
+  "bootstrap_commands": [
+    {
+      "id": "stream_xgroup_create",
+      "phase": "pre_save",
+      "when": {
+        "topology_in": [
+          "standalone",
+          "replication"
+        ]
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "for_each_key_in": "ks_stream",
+      "argv": [
+        "XGROUP",
+        "CREATE",
+        "{key}",
+        "g1",
+        "0",
+        "MKSTREAM"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "stream_xgroup_wait",
+      "phase": "pre_save",
+      "when": {
+        "topology_in": [
+          "replication"
+        ]
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "argv": [
+        "WAIT",
+        "{direct_replicas}",
+        "2000"
+      ],
+      "reapply_on_run_id_change": false
+    }
+  ],
+  "worker_pools": [
+    {
+      "pool_id": "pool_blockers",
+      "roles": [
+        "blocker"
+      ],
+      "count": {
+        "sample": "range",
+        "min": 2,
+        "max": 4
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "resp3",
+            "weight": 50
+          },
+          {
+            "value": "resp2",
+            "weight": 50
+          }
+        ]
+      },
+      "tracking": "off",
+      "dbs": [
+        0
+      ],
+      "db_switch_prob_pct": 0,
+      "pacing_us": {
+        "min": 15000,
+        "max": 45000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 0,
+        "min_depth": 2,
+        "max_depth": 2
+      },
+      "abrupt_disconnect": {
+        "prob_pct": {
+          "sample": "range",
+          "min": 10,
+          "max": 20
+        },
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 20000,
+          "max": 150000
+        }
+      },
+      "op_timeout_ms": 4000,
+      "weight_buckets": [
+        "blocker"
+      ]
+    }
+  ],
+  "faults": {
+    "director_actions": [
+      {
+        "id": "client_pause_window",
+        "schedule": {
+          "kind": "dedicated_window",
+          "prob_pct": 100,
+          "count": {
+            "sample": "range",
+            "min": 1,
+            "max": 2
+          },
+          "min_gap_ms": 200
+        },
+        "target": {
+          "kind": "primary"
+        },
+        "settle_sensitive": false,
+        "bind_to_current_run_id": false,
+        "vars": {
+          "pause_ms": {
+            "sample": "range",
+            "min": 300,
+            "max": 800
+          },
+          "mode": {
+            "sample": "one_of",
+            "choices": [
+              {
+                "value": "WRITE",
+                "weight": 55
+              },
+              {
+                "value": "ALL",
+                "weight": 45
+              }
+            ],
+            "unique_across_atoms": true
+          }
+        },
+        "pipeline": [
+          [
+            "CLIENT",
+            "PAUSE",
+            "{var:pause_ms}",
+            "{var:mode}"
+          ]
+        ],
+        "undo_after_ms": {
+          "prob_pct": 55,
+          "min_ms": 150,
+          "max_ms": 500,
+          "max_var_minus": [
+            "pause_ms",
+            80
+          ]
+        },
+        "quiesce_undo": [
+          [
+            "CLIENT",
+            "UNPAUSE"
+          ]
+        ]
+      }
+    ]
+  }
+}

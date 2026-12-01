@@ -1,31 +1,20 @@
 {
+  "schema_version": 1,
   "profile_id": "aof_crash",
   "description": "Single-node AOF persistence crash-consistency sweep across always, everysec, and dynamic fsync toggling.",
-  "plugins": [],
-  "persistence_modes": [
-    "aof_always",
-    "aof_everysec",
-    "dynamic_toggle"
+  "extends": [
+    "packs/base_standalone"
   ],
-  "fault_classes": [
-    "disk_stall",
-    "disk_delay",
-    "disk_errno",
-    "crash_drop",
-    "crash_land",
-    "crash_unsynced_prefix",
-    "process_pause",
-    "clock_jump",
-    "clock_skew",
-    "admin_reconfig",
-    "background_rewrite",
-    "client_churn",
-    "recovery_io_error"
-  ],
-  "io_threads_choices": [1, 2, 4],
-  "server_conf_overrides": {},
-  "extra_info_sections": [],
-  "extra_command_templates": [],
-  "extra_director_actions": [],
-  "allow_fsync_dir_eio_during_bgrewrite": false
+  "persistence": {
+    "modes": [
+      "aof_always",
+      "aof_everysec",
+      "dynamic_toggle"
+    ]
+  },
+  "faults": {
+    "exclude_classes": [
+      "background_save"
+    ]
+  }
 }

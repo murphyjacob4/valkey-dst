@@ -1,0 +1,286 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/tls_state_machine",
+  "abstract": true,
+  "description": "TLS/mTLS state-machine hardening: tls-port 6380, static test PEMs, tls-replication on Replication, 6-mode raw-TCP TLS fault attackers, SocketIoFault injection, and hot certificate rotation.",
+  "config_axes": [
+    {
+      "id": "tls_enabled",
+      "skip_if_conf_overridden": [
+        "tls-port"
+      ],
+      "prob_pct": 100,
+      "variants": [
+        {
+          "id": "on",
+          "weight": 1,
+          "conf": {
+            "tls-port": [
+              "6380"
+            ],
+            "tls-cert-file": [
+              "suites/certs/server.crt"
+            ],
+            "tls-key-file": [
+              "suites/certs/server.key"
+            ],
+            "tls-ca-cert-file": [
+              "suites/certs/ca.crt"
+            ]
+          },
+          "conf_sampled": {
+            "tls-auth-clients": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "yes",
+                  "weight": 60
+                },
+                {
+                  "value": "optional",
+                  "weight": 40
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "tls_replication",
+      "when": {
+        "topology_in": [
+          "replication"
+        ],
+        "require_axes": [
+          "tls_enabled=on"
+        ]
+      },
+      "skip_if_conf_overridden": [
+        "tls-replication"
+      ],
+      "prob_pct": 100,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 1,
+          "conf": {
+            "tls-replication": [
+              "yes"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "value_generators": {
+    "v_tls_large": {
+      "kind": "tagged_ascii",
+      "min_bytes": 6144,
+      "max_bytes": 16384
+    }
+  },
+  "command_templates": [
+    {
+      "id": "tls_set_large",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_tls_large"
+        }
+      ],
+      "weights": {
+        "writer": 16
+      }
+    },
+    {
+      "id": "tls_eval_set",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVAL"
+        },
+        {
+          "kind": "lit",
+          "val": "return server.call('SET', KEYS[1], ARGV[1])"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_medium"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    }
+  ],
+  "worker_pool_overlays": [
+    {
+      "id": "tls_writer_disconnect_churn",
+      "match_pool_ids": [
+        "pool_writers_r2"
+      ],
+      "abrupt_disconnect_prob_pct": {
+        "sample": "range",
+        "min": 3,
+        "max": 6
+      }
+    },
+    {
+      "id": "tls_mixed_disconnect_churn",
+      "match_pool_ids": [
+        "pool_mixed_r3"
+      ],
+      "abrupt_disconnect_prob_pct": 3
+    }
+  ],
+  "tls": {
+    "client": {
+      "ca_cert_path": "suites/certs/ca.crt",
+      "client_cert_path": "suites/certs/client.crt",
+      "client_key_path": "suites/certs/client.key"
+    },
+    "fault_pools": [
+      {
+        "pool_id": "pool_tls_faults",
+        "when": {
+          "tls_enabled": true
+        },
+        "count": {
+          "sample": "range",
+          "min": 2,
+          "max": 4
+        },
+        "target": {
+          "kind": "all_nodes"
+        },
+        "pacing_us": {
+          "min": 10000,
+          "max": 30000
+        },
+        "modes": [
+          "immediate_fin",
+          "partial_client_hello_fin",
+          "partial_client_hello_stall",
+          "corrupt_record",
+          "plaintext_on_tls_port",
+          "fatal_alert_mid_handshake"
+        ],
+        "stall_ms": {
+          "min": 30,
+          "max": 150
+        }
+      }
+    ]
+  },
+  "faults": {
+    "add_classes": [
+      "socket_io_fault"
+    ],
+    "target_atom_count": {
+      "sample": "range",
+      "min": 4,
+      "max": 5
+    },
+    "bias_classes": [
+      {
+        "id": "tls_socket_io_fault_bias",
+        "when": {
+          "topology_in": [
+            "standalone"
+          ]
+        },
+        "classes": [
+          "socket_io_fault"
+        ],
+        "prob_pct": 45
+      }
+    ],
+    "director_actions": [
+      {
+        "id": "tls_hot_cert_rotation",
+        "when": {
+          "tls_enabled": true
+        },
+        "schedule": {
+          "kind": "dedicated_window",
+          "prob_pct": 65,
+          "count": 1,
+          "min_gap_ms": 200
+        },
+        "target": {
+          "kind": "primary"
+        },
+        "settle_sensitive": false,
+        "bind_to_current_run_id": false,
+        "vars": {
+          "rot_auth": {
+            "sample": "one_of",
+            "choices": [
+              {
+                "value": "yes",
+                "weight": 50
+              },
+              {
+                "value": "optional",
+                "weight": 50
+              }
+            ]
+          }
+        },
+        "pipelines": [
+          {
+            "weight": 60,
+            "pipeline": [
+              [
+                "CONFIG",
+                "SET",
+                "tls-cert-file",
+                "suites/certs/server2.crt",
+                "tls-key-file",
+                "suites/certs/server2.key"
+              ]
+            ]
+          },
+          {
+            "weight": 40,
+            "pipeline": [
+              [
+                "CONFIG",
+                "SET",
+                "tls-cert-file",
+                "suites/certs/server2.crt",
+                "tls-key-file",
+                "suites/certs/server2.key",
+                "tls-auth-clients",
+                "{var:rot_auth}"
+              ]
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

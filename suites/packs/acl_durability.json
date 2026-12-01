@@ -1,0 +1,1341 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/acl_durability",
+  "abstract": true,
+  "description": "Multi-user ACLs (rw_user, ro_user, key_user), aclfile users.acl crash durability, -NOPERM cross-subsystem enforcement, and users.acl disk fault targets.",
+  "config_axes": [
+    {
+      "id": "aclfile",
+      "skip_if_conf_overridden": [
+        "aclfile"
+      ],
+      "prob_pct": 100,
+      "variants": [
+        {
+          "id": "users_acl",
+          "weight": 1,
+          "conf": {
+            "aclfile": [
+              "users.acl"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "keyspaces": [
+    {
+      "id": "ks_hash",
+      "data_type": "hash",
+      "prefix": "h:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 10
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 40
+      },
+      "activation": "required",
+      "tags": [
+        "collection"
+      ]
+    },
+    {
+      "id": "ks_list",
+      "data_type": "list",
+      "prefix": "l:",
+      "count": {
+        "sample": "range",
+        "min": 4,
+        "max": 10
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 40
+      },
+      "activation": "required",
+      "tags": [
+        "collection"
+      ]
+    }
+  ],
+  "command_templates": [
+    {
+      "id": "acl_setuser_dyn1_ro",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "SETUSER"
+        },
+        {
+          "kind": "lit",
+          "val": "dyn_user"
+        },
+        {
+          "kind": "lit",
+          "val": "reset"
+        },
+        {
+          "kind": "lit",
+          "val": "on"
+        },
+        {
+          "kind": "lit",
+          "val": ">dynpass1"
+        },
+        {
+          "kind": "lit",
+          "val": "~s:*"
+        },
+        {
+          "kind": "lit",
+          "val": "+@read"
+        },
+        {
+          "kind": "lit",
+          "val": "-@write"
+        },
+        {
+          "kind": "lit",
+          "val": "+ping"
+        }
+      ],
+      "weights": {
+        "acl_admin": 14
+      }
+    },
+    {
+      "id": "acl_setuser_dyn1_rw",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "SETUSER"
+        },
+        {
+          "kind": "lit",
+          "val": "dyn_user"
+        },
+        {
+          "kind": "lit",
+          "val": "reset"
+        },
+        {
+          "kind": "lit",
+          "val": "on"
+        },
+        {
+          "kind": "lit",
+          "val": ">dynpass2"
+        },
+        {
+          "kind": "lit",
+          "val": "~s:*"
+        },
+        {
+          "kind": "lit",
+          "val": "~h:*"
+        },
+        {
+          "kind": "lit",
+          "val": "+@read"
+        },
+        {
+          "kind": "lit",
+          "val": "+@write"
+        },
+        {
+          "kind": "lit",
+          "val": "+ping"
+        }
+      ],
+      "weights": {
+        "acl_admin": 12
+      }
+    },
+    {
+      "id": "acl_deluser_dyn1",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "DELUSER"
+        },
+        {
+          "kind": "lit",
+          "val": "dyn_user"
+        }
+      ],
+      "weights": {
+        "acl_admin": 10
+      }
+    },
+    {
+      "id": "acl_setuser_dyn2",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "SETUSER"
+        },
+        {
+          "kind": "lit",
+          "val": "dyn_user2"
+        },
+        {
+          "kind": "lit",
+          "val": "reset"
+        },
+        {
+          "kind": "lit",
+          "val": "on"
+        },
+        {
+          "kind": "lit",
+          "val": ">dynpass3"
+        },
+        {
+          "kind": "lit",
+          "val": "~*"
+        },
+        {
+          "kind": "lit",
+          "val": "+@read"
+        },
+        {
+          "kind": "lit",
+          "val": "-@write"
+        },
+        {
+          "kind": "lit",
+          "val": "+ping"
+        }
+      ],
+      "weights": {
+        "acl_admin": 10
+      }
+    },
+    {
+      "id": "acl_deluser_dyn2",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "DELUSER"
+        },
+        {
+          "kind": "lit",
+          "val": "dyn_user2"
+        }
+      ],
+      "weights": {
+        "acl_admin": 8
+      }
+    },
+    {
+      "id": "acl_ro_revoke_hget",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "SETUSER"
+        },
+        {
+          "kind": "lit",
+          "val": "ro_user"
+        },
+        {
+          "kind": "lit",
+          "val": "reset"
+        },
+        {
+          "kind": "lit",
+          "val": "on"
+        },
+        {
+          "kind": "lit",
+          "val": ">ropass"
+        },
+        {
+          "kind": "lit",
+          "val": "~*"
+        },
+        {
+          "kind": "lit",
+          "val": "&*"
+        },
+        {
+          "kind": "lit",
+          "val": "+@read"
+        },
+        {
+          "kind": "lit",
+          "val": "-@write"
+        },
+        {
+          "kind": "lit",
+          "val": "-hget"
+        },
+        {
+          "kind": "lit",
+          "val": "+@transaction"
+        },
+        {
+          "kind": "lit",
+          "val": "+ping"
+        },
+        {
+          "kind": "lit",
+          "val": "+select"
+        },
+        {
+          "kind": "lit",
+          "val": "+hello"
+        }
+      ],
+      "weights": {
+        "acl_admin": 6
+      }
+    },
+    {
+      "id": "acl_ro_grant_hget",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "SETUSER"
+        },
+        {
+          "kind": "lit",
+          "val": "ro_user"
+        },
+        {
+          "kind": "lit",
+          "val": "reset"
+        },
+        {
+          "kind": "lit",
+          "val": "on"
+        },
+        {
+          "kind": "lit",
+          "val": ">ropass"
+        },
+        {
+          "kind": "lit",
+          "val": "~*"
+        },
+        {
+          "kind": "lit",
+          "val": "&*"
+        },
+        {
+          "kind": "lit",
+          "val": "+@read"
+        },
+        {
+          "kind": "lit",
+          "val": "-@write"
+        },
+        {
+          "kind": "lit",
+          "val": "+@transaction"
+        },
+        {
+          "kind": "lit",
+          "val": "+ping"
+        },
+        {
+          "kind": "lit",
+          "val": "+select"
+        },
+        {
+          "kind": "lit",
+          "val": "+hello"
+        }
+      ],
+      "weights": {
+        "acl_admin": 8
+      }
+    },
+    {
+      "id": "acl_save",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "SAVE"
+        }
+      ],
+      "weights": {
+        "acl_admin": 26
+      }
+    },
+    {
+      "id": "acl_load",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "LOAD"
+        }
+      ],
+      "weights": {
+        "acl_admin": 10
+      }
+    },
+    {
+      "id": "acl_list",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ACL"
+        },
+        {
+          "kind": "lit",
+          "val": "LIST"
+        }
+      ],
+      "weights": {
+        "acl_admin": 6
+      }
+    },
+    {
+      "id": "acl_multi_set_s",
+      "mode": "multi_exec",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "sub_commands": [
+        [
+          {
+            "kind": "lit",
+            "val": "SET"
+          },
+          {
+            "kind": "key",
+            "keyspace": "ks_str"
+          },
+          {
+            "kind": "val",
+            "gen": "v_tiny"
+          }
+        ]
+      ],
+      "weights": {
+        "acl_admin": 8,
+        "acl_ro": 10,
+        "acl_key_scoped": 10
+      }
+    },
+    {
+      "id": "acl_multi_hset_h",
+      "mode": "multi_exec",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "sub_commands": [
+        [
+          {
+            "kind": "lit",
+            "val": "HSET"
+          },
+          {
+            "kind": "key",
+            "keyspace": "ks_hash"
+          },
+          {
+            "kind": "field",
+            "prefix": "f",
+            "count": 6
+          },
+          {
+            "kind": "val",
+            "gen": "v_tiny"
+          }
+        ]
+      ],
+      "weights": {
+        "acl_admin": 6,
+        "acl_key_scoped": 10
+      }
+    },
+    {
+      "id": "acl_eval_set_s",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVAL"
+        },
+        {
+          "kind": "lit",
+          "val": "return server.call('SET', KEYS[1], ARGV[1])"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "weights": {
+        "acl_admin": 8,
+        "acl_ro": 10
+      }
+    },
+    {
+      "id": "acl_eval_hset_h",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVAL"
+        },
+        {
+          "kind": "lit",
+          "val": "return server.call('HSET', KEYS[1], 'f0', ARGV[1])"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "weights": {
+        "acl_key_scoped": 10
+      }
+    },
+    {
+      "id": "acl_fcall_set_s",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FCALL"
+        },
+        {
+          "kind": "lit",
+          "val": "dst_get_set"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "weights": {
+        "acl_admin": 8,
+        "acl_ro": 10
+      }
+    },
+    {
+      "id": "acl_fcall_set_h",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FCALL"
+        },
+        {
+          "kind": "lit",
+          "val": "dst_get_set"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "weights": {
+        "acl_key_scoped": 10
+      }
+    },
+    {
+      "id": "acl_pub_ch",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "PUBLISH"
+        },
+        {
+          "kind": "lit",
+          "val": "ch:0"
+        },
+        {
+          "kind": "seq",
+          "prefix": "aclps"
+        }
+      ],
+      "weights": {
+        "acl_admin": 8,
+        "acl_ro": 8,
+        "acl_key_scoped": 10
+      }
+    },
+    {
+      "id": "acl_pub_denied",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "PUBLISH"
+        },
+        {
+          "kind": "lit",
+          "val": "other:0"
+        },
+        {
+          "kind": "seq",
+          "prefix": "aclps"
+        }
+      ],
+      "weights": {
+        "acl_key_scoped": 10
+      }
+    }
+  ],
+  "weight_adjustments": [
+    {
+      "id": "acl_ro_str_set",
+      "match_ids": [
+        "str_set"
+      ],
+      "bucket": "acl_ro",
+      "op": {
+        "set": 12
+      }
+    },
+    {
+      "id": "acl_ro_hash_hset",
+      "match_ids": [
+        "hash_hset"
+      ],
+      "bucket": "acl_ro",
+      "op": {
+        "set": 10
+      }
+    },
+    {
+      "id": "acl_ro_list_lpush",
+      "match_ids": [
+        "list_lpush"
+      ],
+      "bucket": "acl_ro",
+      "op": {
+        "set": 8
+      }
+    },
+    {
+      "id": "acl_key_str_set",
+      "match_ids": [
+        "str_set"
+      ],
+      "bucket": "acl_key_scoped",
+      "op": {
+        "set": 24
+      }
+    },
+    {
+      "id": "acl_key_str_get",
+      "match_ids": [
+        "str_get"
+      ],
+      "bucket": "acl_key_scoped",
+      "op": {
+        "set": 18
+      }
+    },
+    {
+      "id": "acl_key_str_del",
+      "match_ids": [
+        "str_del"
+      ],
+      "bucket": "acl_key_scoped",
+      "op": {
+        "set": 8
+      }
+    },
+    {
+      "id": "acl_key_hash_hset",
+      "match_ids": [
+        "hash_hset"
+      ],
+      "bucket": "acl_key_scoped",
+      "op": {
+        "set": 12
+      }
+    },
+    {
+      "id": "acl_key_hash_hget",
+      "match_ids": [
+        "hash_hget"
+      ],
+      "bucket": "acl_key_scoped",
+      "op": {
+        "set": 10
+      }
+    },
+    {
+      "id": "acl_key_list_lpush",
+      "match_ids": [
+        "list_lpush"
+      ],
+      "bucket": "acl_key_scoped",
+      "op": {
+        "set": 10
+      }
+    },
+    {
+      "id": "acl_key_list_lrange",
+      "match_ids": [
+        "list_lrange"
+      ],
+      "bucket": "acl_key_scoped",
+      "op": {
+        "set": 8
+      }
+    }
+  ],
+  "bootstrap_commands": [
+    {
+      "id": "load_dstlib",
+      "phase": "pre_save",
+      "target": {
+        "kind": "primary"
+      },
+      "argv": [
+        "FUNCTION",
+        "LOAD",
+        "REPLACE",
+        "$file:scripts/dstlib.lua"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "load_dstlib_wait",
+      "phase": "pre_save",
+      "when": {
+        "topology_in": [
+          "replication"
+        ]
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "argv": [
+        "WAIT",
+        "{direct_replicas}",
+        "2000"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "acl_boot_rw_user",
+      "phase": "pre_save",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "argv": [
+        "ACL",
+        "SETUSER",
+        "rw_user",
+        "on",
+        ">rwpass",
+        "~*",
+        "&*",
+        "+@all"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "acl_boot_ro_user",
+      "phase": "pre_save",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "argv": [
+        "ACL",
+        "SETUSER",
+        "ro_user",
+        "on",
+        ">ropass",
+        "~*",
+        "&*",
+        "+@read",
+        "-@write",
+        "+@transaction",
+        "+ping",
+        "+select",
+        "+hello"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "acl_boot_key_user",
+      "phase": "pre_save",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "argv": [
+        "ACL",
+        "SETUSER",
+        "key_user",
+        "on",
+        ">keypass",
+        "~s:*",
+        "&ch:*",
+        "+@read",
+        "+@write",
+        "+@transaction",
+        "+publish",
+        "-@dangerous",
+        "-@admin",
+        "+ping",
+        "+select",
+        "+hello"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "acl_boot_save",
+      "phase": "pre_save",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "argv": [
+        "ACL",
+        "SAVE"
+      ],
+      "reapply_on_run_id_change": false
+    }
+  ],
+  "worker_pools_mode": "replace",
+  "worker_pools": [
+    {
+      "pool_id": "pool_admin_rw",
+      "roles": [
+        "primary_writer",
+        "acl_admin"
+      ],
+      "count": 1,
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "resp3",
+            "weight": 50
+          },
+          {
+            "value": "resp2",
+            "weight": 50
+          }
+        ]
+      },
+      "tracking": "off",
+      "db_switch_prob_pct": 15,
+      "pacing_us": {
+        "min": 18000,
+        "max": 45000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 0,
+        "min_depth": 2,
+        "max_depth": 2
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 0
+        }
+      },
+      "auth": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": {
+              "username": "rw_user",
+              "password": "rwpass"
+            },
+            "weight": 50
+          },
+          {
+            "value": null,
+            "weight": 50
+          }
+        ]
+      },
+      "weight_buckets": [
+        "writer",
+        "acl_admin"
+      ]
+    },
+    {
+      "pool_id": "pool_rw_r3",
+      "roles": [
+        "primary_writer",
+        "churn_target"
+      ],
+      "count": 1,
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": "resp3",
+      "tracking": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "off",
+            "weight": 1
+          },
+          {
+            "value": "standard",
+            "weight": 1
+          },
+          {
+            "value": "bcast",
+            "weight": 1
+          }
+        ]
+      },
+      "db_switch_prob_pct": 15,
+      "pacing_us": {
+        "min": 20000,
+        "max": 50000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 70,
+        "prob_pct": {
+          "sample": "range",
+          "min": 20,
+          "max": 45
+        },
+        "min_depth": 2,
+        "max_depth": {
+          "sample": "range",
+          "min": 3,
+          "max": 5
+        }
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "when_churn_prob_pct": {
+          "sample": "range",
+          "min": 2,
+          "max": 5
+        },
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 2000
+        }
+      },
+      "auth": {
+        "username": "rw_user",
+        "password": "rwpass"
+      },
+      "weight_buckets": [
+        "writer"
+      ]
+    },
+    {
+      "pool_id": "pool_ro",
+      "roles": [
+        "primary_reader"
+      ],
+      "count": {
+        "sample": "range",
+        "min": 1,
+        "max": 2
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "resp3",
+            "weight": 50
+          },
+          {
+            "value": "resp2",
+            "weight": 50
+          }
+        ]
+      },
+      "tracking": "off",
+      "db_switch_prob_pct": 15,
+      "pacing_us": {
+        "min": 18000,
+        "max": 45000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 20,
+        "min_depth": 2,
+        "max_depth": 3
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "when_churn_prob_pct": 2,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 1500
+        }
+      },
+      "auth": {
+        "username": "ro_user",
+        "password": "ropass"
+      },
+      "weight_buckets": [
+        "reader",
+        "acl_ro"
+      ]
+    },
+    {
+      "pool_id": "pool_key_scoped",
+      "roles": [
+        "acl_key_scoped"
+      ],
+      "count": {
+        "sample": "range",
+        "min": 1,
+        "max": 2
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "resp3",
+            "weight": 50
+          },
+          {
+            "value": "resp2",
+            "weight": 50
+          }
+        ]
+      },
+      "tracking": "off",
+      "db_switch_prob_pct": 15,
+      "pacing_us": {
+        "min": 18000,
+        "max": 45000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 20,
+        "min_depth": 2,
+        "max_depth": 3
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "when_churn_prob_pct": 2,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 1500
+        }
+      },
+      "auth": {
+        "username": "key_user",
+        "password": "keypass"
+      },
+      "weight_buckets": [
+        "acl_key_scoped"
+      ]
+    },
+    {
+      "pool_id": "pool_replica_readers",
+      "roles": [
+        "replica_reader"
+      ],
+      "when": {
+        "topology_in": [
+          "replication"
+        ]
+      },
+      "count": {
+        "sample": "per_replica",
+        "max": 2
+      },
+      "target": {
+        "kind": "replica"
+      },
+      "protocol": "resp2",
+      "tracking": "off",
+      "dbs": [
+        0,
+        1
+      ],
+      "db_switch_prob_pct": 20,
+      "pacing_us": {
+        "min": 20000,
+        "max": 50000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 25,
+        "min_depth": 2,
+        "max_depth": 4
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 0
+        }
+      },
+      "auth": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": {
+              "username": "ro_user",
+              "password": "ropass"
+            },
+            "weight": 50
+          },
+          {
+            "value": null,
+            "weight": 50
+          }
+        ]
+      },
+      "weight_buckets": [
+        "reader"
+      ]
+    }
+  ],
+  "observer_pools": [
+    {
+      "kind": "monitor",
+      "observer_id": "obs_monitor",
+      "target": {
+        "kind": "primary"
+      },
+      "prob_pct": 100
+    }
+  ],
+  "faults": {
+    "disk_fault_targets": [
+      {
+        "id": "acl_disk_stall",
+        "fault_classes": [
+          "disk_stall"
+        ],
+        "prob_pct": 30,
+        "choices": [
+          {
+            "weight": 65,
+            "ops": [
+              "write",
+              "fsync",
+              "fdatasync"
+            ],
+            "path_glob": "users.acl.tmp-*",
+            "holds_sync": true
+          },
+          {
+            "weight": 35,
+            "ops": [
+              "rename"
+            ],
+            "path_glob": "users.acl",
+            "holds_sync": false
+          }
+        ]
+      },
+      {
+        "id": "acl_disk_delay",
+        "fault_classes": [
+          "disk_delay"
+        ],
+        "prob_pct": 30,
+        "choices": [
+          {
+            "weight": 1,
+            "ops": [
+              "write",
+              "fsync",
+              "fdatasync"
+            ],
+            "path_glob": "users.acl.tmp-*"
+          }
+        ]
+      },
+      {
+        "id": "acl_disk_errno",
+        "fault_classes": [
+          "disk_errno"
+        ],
+        "prob_pct": 60,
+        "choices": [
+          {
+            "weight": 25,
+            "ops": [
+              "write"
+            ],
+            "path_glob": "users.acl.tmp-*"
+          },
+          {
+            "weight": 25,
+            "ops": [
+              "fsync",
+              "fdatasync"
+            ],
+            "path_glob": "users.acl.tmp-*"
+          },
+          {
+            "weight": 20,
+            "ops": [
+              "rename"
+            ],
+            "path_glob": "users.acl"
+          },
+          {
+            "weight": 15,
+            "ops": [
+              "open"
+            ],
+            "path_glob": "users.acl.tmp-*"
+          },
+          {
+            "weight": 15,
+            "when": {
+              "any_of": [
+                {
+                  "not": {
+                    "bg_op_in": [
+                      "bgrewriteaof"
+                    ]
+                  }
+                },
+                {
+                  "require_known_bugs": [
+                    "bug2_fsync_dir_eio_bgrewrite"
+                  ]
+                }
+              ]
+            },
+            "ops": [
+              "fsync_dir"
+            ],
+            "path_glob": "*"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,47 +1,14 @@
 {
+  "schema_version": 1,
   "profile_id": "dynamic_tx_lua",
   "description": "Single-node dynamic MULTI/EXEC (with WATCH) and dynamic EVAL/EVAL_RO (--dst_dyn:{pcall|call|ro}) composition sweep across all 100+ commands (base 6 data types, hash field expiry, extended types Bitmaps/Bitfields/Geo/HLL/SORT/COPY, blocking commands under deny_blocking, scripting/functions, PUBLISH/SPUBLISH), encoding churn, BGSAVE/BGREWRITEAOF, crashes, disk faults, and ClockJump/ClockSkew.",
-  "topology_mode": "standalone",
-  "node_count_choices": [],
-  "enable_wait_commands": false,
-  "plugins": [],
-  "persistence_modes": [
-    "aof_always",
-    "aof_everysec",
-    "rdb_only",
-    "hybrid_aof_rdb",
-    "dynamic_toggle"
-  ],
-  "fault_classes": [
-    "disk_stall",
-    "disk_delay",
-    "disk_errno",
-    "crash_drop",
-    "crash_land",
-    "crash_unsynced_prefix",
-    "process_pause",
-    "clock_jump",
-    "clock_skew",
-    "admin_reconfig",
-    "background_save",
-    "background_rewrite",
-    "client_churn",
-    "recovery_io_error"
-  ],
-  "io_threads_choices": [1, 2, 4],
-  "server_conf_overrides": {},
-  "extra_info_sections": [],
-  "extra_command_templates": [],
-  "extra_director_actions": [],
-  "allow_fsync_dir_eio_during_bgrewrite": false,
-  "encoding_churn": true,
-  "enable_activedefrag": false,
-  "hash_field_expiry": true,
-  "scripting_functions": true,
-  "blocking_and_pause": true,
-  "extended_types": true,
-  "side_effects_completeness": false,
-  "acl_durability": false,
-  "tls_state_machine": false,
-  "dynamic_tx_lua": true
+  "extends": [
+    "packs/base_standalone",
+    "packs/encoding_churn",
+    "packs/hash_expiry",
+    "packs/scripting_functions",
+    "packs/blocking_and_pause",
+    "packs/extended_types",
+    "packs/dynamic_tx_lua"
+  ]
 }

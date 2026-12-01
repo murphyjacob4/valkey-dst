@@ -1,0 +1,282 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/base_replication",
+  "abstract": true,
+  "description": "Multi-node replication (star 2/3-node + chained 3-node) topology, replication config axes, replica reader pool, and 16 replication fault classes.",
+  "extends": [
+    "packs/base_common"
+  ],
+  "topology": {
+    "layouts": [
+      {
+        "kind": "replication_star",
+        "nodes": 2,
+        "weight": 50
+      },
+      {
+        "kind": "replication_star",
+        "nodes": 3,
+        "weight": 30
+      },
+      {
+        "kind": "replication_chained",
+        "nodes": 3,
+        "weight": 20
+      }
+    ],
+    "timing_preset": "default"
+  },
+  "persistence": {
+    "modes": [
+      "aof_always",
+      "aof_everysec",
+      "rdb_only",
+      "hybrid_aof_rdb"
+    ]
+  },
+  "config_axes": [
+    {
+      "id": "repl_backlog_size",
+      "prob_pct": 100,
+      "variants": [
+        {
+          "id": "1mb",
+          "weight": 70,
+          "conf": {
+            "repl-backlog-size": [
+              "1mb"
+            ]
+          }
+        },
+        {
+          "id": "64kb",
+          "weight": 30,
+          "conf": {
+            "repl-backlog-size": [
+              "64kb"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "repl_sync_mode",
+      "prob_pct": 100,
+      "variants": [
+        {
+          "id": "disk",
+          "weight": 40,
+          "conf": {
+            "repl-diskless-sync": [
+              "no"
+            ],
+            "repl-diskless-load": [
+              "disabled"
+            ]
+          }
+        },
+        {
+          "id": "diskless",
+          "weight": 40,
+          "conf": {
+            "repl-diskless-sync": [
+              "yes"
+            ]
+          },
+          "conf_sampled": {
+            "repl-diskless-load": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "disabled",
+                  "weight": 60
+                },
+                {
+                  "value": "on-empty-db",
+                  "weight": 40
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "forkless_disk",
+          "weight": 20,
+          "when": {
+            "forbid_known_bugs": [
+              "bug8_forkless_diskless_rdb_opcode_242"
+            ]
+          },
+          "conf": {
+            "forkless-infrastructure-enabled": [
+              "yes"
+            ],
+            "forkless-policy": [
+              "prefer-forkless"
+            ],
+            "repl-diskless-sync": [
+              "no"
+            ],
+            "repl-diskless-load": [
+              "disabled"
+            ]
+          }
+        },
+        {
+          "id": "forkless_bug8_diskless",
+          "weight": 15,
+          "when": {
+            "require_known_bugs": [
+              "bug8_forkless_diskless_rdb_opcode_242"
+            ]
+          },
+          "conf": {
+            "forkless-infrastructure-enabled": [
+              "yes"
+            ],
+            "forkless-policy": [
+              "prefer-forkless"
+            ],
+            "repl-diskless-sync": [
+              "yes"
+            ],
+            "repl-diskless-load": [
+              "disabled"
+            ]
+          }
+        },
+        {
+          "id": "forkless_bug8_disk",
+          "weight": 5,
+          "when": {
+            "require_known_bugs": [
+              "bug8_forkless_diskless_rdb_opcode_242"
+            ]
+          },
+          "conf": {
+            "forkless-infrastructure-enabled": [
+              "yes"
+            ],
+            "forkless-policy": [
+              "prefer-forkless"
+            ],
+            "repl-diskless-sync": [
+              "no"
+            ],
+            "repl-diskless-load": [
+              "disabled"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "min_replicas_to_write",
+      "stage": "post_fault",
+      "when": {
+        "topology_in": [
+          "replication"
+        ],
+        "min_nodes": 2,
+        "forbid_fault_classes": [
+          "role_promotion"
+        ]
+      },
+      "skip_if_conf_overridden": [
+        "min-replicas-to-write",
+        "min-slaves-to-write",
+        "min-replicas-max-lag",
+        "min-slaves-max-lag"
+      ],
+      "prob_pct": 40,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 1,
+          "conf": {
+            "min-replicas-to-write": [
+              "1"
+            ],
+            "min-replicas-max-lag": [
+              "2"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "worker_pools": [
+    {
+      "pool_id": "pool_replica_readers",
+      "roles": [
+        "replica_reader"
+      ],
+      "when": {
+        "topology_in": [
+          "replication"
+        ]
+      },
+      "count": {
+        "sample": "per_replica",
+        "max": 2
+      },
+      "target": {
+        "kind": "replica"
+      },
+      "protocol": "resp2",
+      "tracking": "off",
+      "dbs": [
+        0,
+        1
+      ],
+      "db_switch_prob_pct": 20,
+      "pacing_us": {
+        "min": 20000,
+        "max": 50000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 25,
+        "min_depth": 2,
+        "max_depth": 4
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 0
+        }
+      },
+      "weight_buckets": [
+        "reader"
+      ]
+    }
+  ],
+  "faults": {
+    "classes": [
+      "disk_stall",
+      "disk_delay",
+      "disk_errno",
+      "crash_drop",
+      "crash_land",
+      "crash_unsynced_prefix",
+      "process_pause",
+      "clock_jump",
+      "clock_skew",
+      "background_save",
+      "background_rewrite",
+      "client_churn",
+      "partition_sym",
+      "partition_asym",
+      "force_fullresync",
+      "role_promotion"
+    ],
+    "target_atom_count": {
+      "sample": "range",
+      "min": 4,
+      "max": 5
+    }
+  }
+}

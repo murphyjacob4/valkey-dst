@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/dynamic_tx_lua",
+  "abstract": true,
+  "description": "Dynamic MULTI/EXEC (with optional WATCH) and dynamic EVAL/EVAL_RO composition across all command families, plus Pub/Sub observer and non-blocking deny_blocking composition.",
+  "value_generators": {
+    "v_ps_channel": {
+      "kind": "enum_set",
+      "values": [
+        "ch:0",
+        "ch:1",
+        "ch:2"
+      ]
+    },
+    "v_sps_channel": {
+      "kind": "enum_set",
+      "values": [
+        "sch:0",
+        "sch:1"
+      ]
+    }
+  },
+  "command_templates": [
+    {
+      "id": "ps_publish",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "PUBLISH"
+        },
+        {
+          "kind": "val",
+          "gen": "v_ps_channel"
+        },
+        {
+          "kind": "seq",
+          "prefix": "ps"
+        }
+      ],
+      "when": {
+        "forbid_packs": [
+          "packs/side_effects"
+        ]
+      },
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "ps_spublish",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SPUBLISH"
+        },
+        {
+          "kind": "val",
+          "gen": "v_sps_channel"
+        },
+        {
+          "kind": "seq",
+          "prefix": "sps"
+        }
+      ],
+      "when": {
+        "forbid_packs": [
+          "packs/side_effects"
+        ]
+      },
+      "weights": {
+        "writer": 6
+      }
+    }
+  ],
+  "weight_adjustments": [
+    {
+      "id": "dyn_tx_blocking_writer_mix",
+      "when": {
+        "require_packs": [
+          "packs/blocking_and_pause"
+        ]
+      },
+      "match_ids": [
+        "blk_blpop_1",
+        "blk_brpop_1",
+        "blk_blmove",
+        "blk_bzpopmin_1",
+        "blk_bzpopmax_1",
+        "blk_bzmpop_1",
+        "blk_xread",
+        "blk_xreadgroup"
+      ],
+      "bucket": "writer",
+      "op": {
+        "set": 2
+      }
+    }
+  ],
+  "worker_pool_overlays": [
+    {
+      "id": "dyn_tx_primary_writers",
+      "match_roles": [
+        "primary_writer"
+      ],
+      "dynamic_multi": {
+        "prob_pct": 25,
+        "min_cmds": 2,
+        "max_cmds": 5,
+        "watch_prob_pct": 30,
+        "allow_blocking_cmds": true
+      },
+      "dynamic_eval": {
+        "prob_pct": 25,
+        "min_cmds": 1,
+        "max_cmds": 4,
+        "pcall_prob_pct": 60,
+        "ro_prob_pct": 25,
+        "allow_blocking_cmds": true
+      }
+    },
+    {
+      "id": "dyn_tx_blocking_writer_timeout",
+      "when": {
+        "require_packs": [
+          "packs/blocking_and_pause"
+        ]
+      },
+      "match_roles": [
+        "primary_writer"
+      ],
+      "op_timeout_ms": 4000
+    },
+    {
+      "id": "dyn_tx_primary_readers",
+      "match_roles": [
+        "primary_reader"
+      ],
+      "dynamic_multi": {
+        "prob_pct": 20,
+        "min_cmds": 2,
+        "max_cmds": 4,
+        "watch_prob_pct": 25,
+        "allow_blocking_cmds": false
+      },
+      "dynamic_eval": {
+        "prob_pct": 30,
+        "min_cmds": 2,
+        "max_cmds": 4,
+        "pcall_prob_pct": 100,
+        "ro_prob_pct": 100,
+        "allow_blocking_cmds": false
+      }
+    },
+    {
+      "id": "dyn_tx_replica_readers",
+      "match_roles": [
+        "replica_reader"
+      ],
+      "dynamic_eval": {
+        "prob_pct": 35,
+        "min_cmds": 2,
+        "max_cmds": 4,
+        "pcall_prob_pct": 100,
+        "ro_prob_pct": 100,
+        "allow_blocking_cmds": false
+      }
+    }
+  ],
+  "observer_pools": [
+    {
+      "kind": "pub_sub",
+      "observer_id": "obs_pubsub_l1",
+      "when": {
+        "forbid_packs": [
+          "packs/side_effects"
+        ]
+      },
+      "target": {
+        "kind": "all_nodes"
+      },
+      "protocol": "resp3",
+      "patterns": [
+        "ch:*"
+      ],
+      "channels": [
+        "ch:0",
+        "ch:1"
+      ],
+      "sharded_channels": [
+        "sch:0",
+        "sch:1"
+      ],
+      "prob_pct": 100
+    }
+  ]
+}

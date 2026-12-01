@@ -1,26 +1,156 @@
 {
+  "schema_version": 1,
   "profile_id": "smoke",
   "description": "Compact single-node persistence and crash smoke profile for fast Shadow verification.",
-  "plugins": [],
-  "persistence_modes": [
-    "aof_always",
-    "aof_everysec",
-    "hybrid_aof_rdb"
+  "extends": [
+    "packs/base_standalone"
   ],
-  "fault_classes": [
-    "disk_stall",
-    "disk_delay",
-    "crash_drop",
-    "crash_unsynced_prefix",
-    "process_pause",
-    "clock_jump",
-    "background_rewrite",
-    "client_churn"
+  "topology": {
+    "timing_preset": "smoke"
+  },
+  "persistence": {
+    "modes": [
+      "aof_always",
+      "aof_everysec",
+      "hybrid_aof_rdb"
+    ],
+    "preload_prob_pct": 100
+  },
+  "config_axes": [
+    {
+      "id": "encoding_churn",
+      "enabled": false
+    }
   ],
-  "io_threads_choices": [1, 2, 4],
-  "server_conf_overrides": {},
-  "extra_info_sections": [],
-  "extra_command_templates": [],
-  "extra_director_actions": [],
-  "allow_fsync_dir_eio_during_bgrewrite": false
+  "worker_pools": [
+    {
+      "pool_id": "pool_writers_r2",
+      "roles": [
+        "primary_writer",
+        "churn_target"
+      ],
+      "count": 2,
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": "resp2",
+      "tracking": "off",
+      "db_switch_prob_pct": {
+        "sample": "range",
+        "min": 15,
+        "max": 30
+      },
+      "pacing_us": {
+        "min": 15000,
+        "max": 45000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 70,
+        "prob_pct": {
+          "sample": "range",
+          "min": 20,
+          "max": 45
+        },
+        "min_depth": 2,
+        "max_depth": {
+          "sample": "range",
+          "min": 3,
+          "max": 5
+        }
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "when_churn_prob_pct": {
+          "sample": "range",
+          "min": 2,
+          "max": 5
+        },
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 2000
+        }
+      },
+      "weight_buckets": [
+        "writer"
+      ]
+    },
+    {
+      "pool_id": "pool_mixed_r3",
+      "roles": [
+        "primary_writer",
+        "primary_mixed"
+      ],
+      "count": 1,
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": "resp3",
+      "tracking": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "off",
+            "weight": 1
+          },
+          {
+            "value": "standard",
+            "weight": 1
+          },
+          {
+            "value": "bcast",
+            "weight": 1
+          }
+        ]
+      },
+      "db_switch_prob_pct": {
+        "sample": "range",
+        "min": 10,
+        "max": 25
+      },
+      "pacing_us": {
+        "min": 20000,
+        "max": 55000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": {
+          "sample": "range",
+          "min": 15,
+          "max": 35
+        },
+        "min_depth": 2,
+        "max_depth": 4
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "when_churn_prob_pct": 3,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 1500
+        }
+      },
+      "weight_buckets": [
+        "writer"
+      ]
+    }
+  ],
+  "faults": {
+    "classes": [
+      "disk_stall",
+      "disk_delay",
+      "crash_drop",
+      "crash_unsynced_prefix",
+      "process_pause",
+      "clock_jump",
+      "background_rewrite",
+      "client_churn"
+    ],
+    "target_atom_count": {
+      "sample": "range",
+      "min": 2,
+      "max": 4
+    }
+  }
 }

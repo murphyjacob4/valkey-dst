@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/wait_commands",
+  "abstract": true,
+  "description": "WAIT and WAITAOF replication quorum command templates on primary writer pools.",
+  "command_templates": [
+    {
+      "id": "wait_1",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "WAIT"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "lit",
+          "val": "250"
+        }
+      ],
+      "when": {
+        "min_nodes": 2
+      },
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "wait_2",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "WAIT"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "lit",
+          "val": "250"
+        }
+      ],
+      "when": {
+        "min_nodes": 3
+      },
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "waitaof_both_1",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "WAITAOF"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "lit",
+          "val": "250"
+        }
+      ],
+      "when": {
+        "min_nodes": 2,
+        "appendonly": true,
+        "appendfsync_in": [
+          "always"
+        ],
+        "may_toggle_fsync_non_always": false
+      },
+      "weights": {
+        "writer": 12
+      }
+    },
+    {
+      "id": "waitaof_both_2",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "WAITAOF"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "lit",
+          "val": "250"
+        }
+      ],
+      "when": {
+        "min_nodes": 3,
+        "appendonly": true,
+        "appendfsync_in": [
+          "always"
+        ],
+        "may_toggle_fsync_non_always": false
+      },
+      "weights": {
+        "writer": 8
+      }
+    }
+  ]
+}

@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/encoding_churn",
+  "abstract": true,
+  "description": "Forces low listpack/intset/quicklist encoding thresholds and tight collection keyspaces to drive continuous encoding transitions.",
+  "config_axes": [
+    {
+      "id": "encoding_churn",
+      "prob_pct": 100,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 1,
+          "conf": {
+            "hash-max-listpack-entries": [
+              "4"
+            ],
+            "hash-max-listpack-value": [
+              "16"
+            ],
+            "list-max-listpack-size": [
+              "2"
+            ],
+            "list-compress-depth": [
+              "1"
+            ],
+            "set-max-intset-entries": [
+              "4"
+            ],
+            "set-max-listpack-entries": [
+              "4"
+            ],
+            "set-max-listpack-value": [
+              "16"
+            ],
+            "zset-max-listpack-entries": [
+              "4"
+            ],
+            "zset-max-listpack-value": [
+              "16"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "aof_timestamp",
+      "when": {
+        "appendonly": true
+      },
+      "skip_if_conf_overridden": [
+        "aof-timestamp-enabled"
+      ],
+      "prob_pct": 100,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 50,
+          "conf": {
+            "aof-timestamp-enabled": [
+              "yes"
+            ]
+          }
+        },
+        {
+          "id": "no",
+          "weight": 50,
+          "conf": {
+            "aof-timestamp-enabled": [
+              "no"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "keyspace_selection": {
+    "overrides": [
+      {
+        "id": "encoding_churn_collections",
+        "match_tags": [
+          "collection"
+        ],
+        "when": {
+          "require_axes": [
+            "encoding_churn=yes"
+          ]
+        },
+        "count": {
+          "sample": "range",
+          "min": 2,
+          "max": 4
+        },
+        "hot_key_bias_pct": {
+          "sample": "range",
+          "min": 35,
+          "max": 60
+        },
+        "force_required": false
+      }
+    ]
+  }
+}

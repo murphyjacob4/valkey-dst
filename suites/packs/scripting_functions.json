@@ -1,0 +1,1033 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/scripting_functions",
+  "abstract": true,
+  "description": "Lua scripting (EVAL/EVALSHA/EVAL_RO/EVALSHA_RO/SCRIPT LOAD/FLUSH) and Valkey Functions (FUNCTION LOAD/DELETE/FLUSH, FCALL/FCALL_RO) using $file:scripts/*.lua.",
+  "config_axes": [
+    {
+      "id": "function_flush_churn",
+      "when": {
+        "topology_in": [
+          "standalone"
+        ]
+      },
+      "prob_pct": 25,
+      "variants": [
+        {
+          "id": "on",
+          "weight": 1,
+          "conf": {}
+        }
+      ]
+    }
+  ],
+  "keyspaces": [
+    {
+      "id": "ks_hash",
+      "data_type": "hash",
+      "prefix": "h:",
+      "count": {
+        "sample": "range",
+        "min": 2,
+        "max": 4
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 35,
+        "max": 60
+      },
+      "activation": "required",
+      "tags": [
+        "collection"
+      ]
+    },
+    {
+      "id": "ks_list",
+      "data_type": "list",
+      "prefix": "l:",
+      "count": {
+        "sample": "range",
+        "min": 2,
+        "max": 4
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 35,
+        "max": 60
+      },
+      "activation": "required",
+      "tags": [
+        "collection"
+      ]
+    }
+  ],
+  "value_generators": {
+    "v_cas_val": {
+      "kind": "enum_set",
+      "values": [
+        "cas0",
+        "cas1",
+        "cas2",
+        "cas3"
+      ]
+    },
+    "v_lua_prefix": {
+      "kind": "enum_set",
+      "values": [
+        "p",
+        "v",
+        "longprefix_exceeds16_"
+      ]
+    },
+    "v_flush_mode": {
+      "kind": "enum_set",
+      "values": [
+        "SYNC",
+        "ASYNC"
+      ]
+    }
+  },
+  "command_templates": [
+    {
+      "id": "fn_fcall_get_set",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FCALL"
+        },
+        {
+          "kind": "lit",
+          "val": "dst_get_set"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 14
+      }
+    },
+    {
+      "id": "fn_fcall_ro_get2",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FCALL_RO"
+        },
+        {
+          "kind": "lit",
+          "val": "dst_ro_get2"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "same_slot_as": "k1",
+          "distinct_from": "k1"
+        }
+      ],
+      "weights": {
+        "writer": 8,
+        "reader": 18
+      }
+    },
+    {
+      "id": "fn_fcall_multi_rmw",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FCALL"
+        },
+        {
+          "kind": "lit",
+          "val": "dst_multi_rmw"
+        },
+        {
+          "kind": "lit",
+          "val": "3"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash",
+          "same_slot_as": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list",
+          "same_slot_as": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "weights": {
+        "writer": 12
+      }
+    },
+    {
+      "id": "fn_fcall_partial_err_str",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FCALL"
+        },
+        {
+          "kind": "lit",
+          "val": "dst_partial_err"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "same_slot_as": "k1",
+          "distinct_from": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "fn_fcall_partial_err_wrongtype",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FCALL"
+        },
+        {
+          "kind": "lit",
+          "val": "dst_partial_err"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash",
+          "same_slot_as": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "fn_load_dsttmp_v1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FUNCTION"
+        },
+        {
+          "kind": "lit",
+          "val": "LOAD"
+        },
+        {
+          "kind": "lit",
+          "val": "REPLACE"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/dsttmp_v1.lua"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "fn_load_dsttmp_v2",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FUNCTION"
+        },
+        {
+          "kind": "lit",
+          "val": "LOAD"
+        },
+        {
+          "kind": "lit",
+          "val": "REPLACE"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/dsttmp_v2.lua"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      }
+    },
+    {
+      "id": "fn_load_dsttmp_v1_noreplace",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FUNCTION"
+        },
+        {
+          "kind": "lit",
+          "val": "LOAD"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/dsttmp_v1.lua"
+        }
+      ],
+      "weights": {
+        "writer": 3
+      }
+    },
+    {
+      "id": "fn_delete_dsttmp",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FUNCTION"
+        },
+        {
+          "kind": "lit",
+          "val": "DELETE"
+        },
+        {
+          "kind": "lit",
+          "val": "dsttmp"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "fn_fcall_ro_tmp_read",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FCALL_RO"
+        },
+        {
+          "kind": "lit",
+          "val": "dst_tmp_read"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        }
+      ],
+      "weights": {
+        "writer": 8,
+        "reader": 14
+      }
+    },
+    {
+      "id": "fn_flush",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FUNCTION"
+        },
+        {
+          "kind": "lit",
+          "val": "FLUSH"
+        },
+        {
+          "kind": "val",
+          "gen": "v_flush_mode"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "function_flush_churn=on"
+        ]
+      },
+      "weights": {
+        "writer": 1
+      }
+    },
+    {
+      "id": "fn_load_dstlib_replace",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "FUNCTION"
+        },
+        {
+          "kind": "lit",
+          "val": "LOAD"
+        },
+        {
+          "kind": "lit",
+          "val": "REPLACE"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/dstlib.lua"
+        }
+      ],
+      "when": {
+        "require_axes": [
+          "function_flush_churn=on"
+        ]
+      },
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "lua_eval_cas",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVAL"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/eval_cas.lua"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_cas_val"
+        },
+        {
+          "kind": "val",
+          "gen": "v_cas_val"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "lua_evalsha_cas",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVALSHA"
+        },
+        {
+          "kind": "lit",
+          "val": "912cd46104d75637129fec2999e59375c3243f66"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "val",
+          "gen": "v_cas_val"
+        },
+        {
+          "kind": "val",
+          "gen": "v_cas_val"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "lua_eval_encode_loop",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVAL"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/eval_encode_loop.lua"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "int",
+          "min": 1,
+          "max": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_lua_prefix"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "lua_evalsha_encode_loop",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVALSHA"
+        },
+        {
+          "kind": "lit",
+          "val": "6323bc3c680a9185b3cb475cd0d7ef1fa1c3e2a5"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "int",
+          "min": 1,
+          "max": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_lua_prefix"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "lua_eval_ro_read",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVAL_RO"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/eval_ro_read.lua"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash",
+          "same_slot_as": "k1"
+        }
+      ],
+      "weights": {
+        "writer": 8,
+        "reader": 16
+      }
+    },
+    {
+      "id": "lua_evalsha_ro_read",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVALSHA_RO"
+        },
+        {
+          "kind": "lit",
+          "val": "e7734d67e2c36722ea2f59b9e0a7880a7cad3cb4"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash",
+          "same_slot_as": "k1"
+        }
+      ],
+      "weights": {
+        "writer": 8,
+        "reader": 16
+      }
+    },
+    {
+      "id": "lua_eval_partial_err_str",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVAL"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/eval_partial_err.lua"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "same_slot_as": "k1",
+          "distinct_from": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "lua_eval_partial_err_wrongtype",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVAL"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/eval_partial_err.lua"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash",
+          "same_slot_as": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "lua_evalsha_partial_err_str",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVALSHA"
+        },
+        {
+          "kind": "lit",
+          "val": "4c3b6869248b4e653cd103ba22e920c903c41f47"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "same_slot_as": "k1",
+          "distinct_from": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 5
+      }
+    },
+    {
+      "id": "lua_evalsha_partial_err_wrongtype",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "EVALSHA"
+        },
+        {
+          "kind": "lit",
+          "val": "4c3b6869248b4e653cd103ba22e920c903c41f47"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str",
+          "bind": "k1"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash",
+          "same_slot_as": "k1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "lua_script_load_cas",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SCRIPT"
+        },
+        {
+          "kind": "lit",
+          "val": "LOAD"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/eval_cas.lua"
+        }
+      ],
+      "weights": {
+        "writer": 2
+      }
+    },
+    {
+      "id": "lua_script_load_encode",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SCRIPT"
+        },
+        {
+          "kind": "lit",
+          "val": "LOAD"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/eval_encode_loop.lua"
+        }
+      ],
+      "weights": {
+        "writer": 2
+      }
+    },
+    {
+      "id": "lua_script_load_ro",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SCRIPT"
+        },
+        {
+          "kind": "lit",
+          "val": "LOAD"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/eval_ro_read.lua"
+        }
+      ],
+      "weights": {
+        "writer": 2
+      }
+    },
+    {
+      "id": "lua_script_load_partial",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SCRIPT"
+        },
+        {
+          "kind": "lit",
+          "val": "LOAD"
+        },
+        {
+          "kind": "lit",
+          "val": "$file:scripts/eval_partial_err.lua"
+        }
+      ],
+      "weights": {
+        "writer": 2
+      }
+    },
+    {
+      "id": "lua_script_flush",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SCRIPT"
+        },
+        {
+          "kind": "lit",
+          "val": "FLUSH"
+        },
+        {
+          "kind": "val",
+          "gen": "v_flush_mode"
+        }
+      ],
+      "weights": {
+        "writer": 2
+      }
+    }
+  ],
+  "bootstrap_commands": [
+    {
+      "id": "load_dstlib",
+      "phase": "pre_save",
+      "target": {
+        "kind": "primary"
+      },
+      "argv": [
+        "FUNCTION",
+        "LOAD",
+        "REPLACE",
+        "$file:scripts/dstlib.lua"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "load_dstlib_wait",
+      "phase": "pre_save",
+      "when": {
+        "topology_in": [
+          "replication"
+        ]
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "argv": [
+        "WAIT",
+        "{direct_replicas}",
+        "2000"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "script_load_cas",
+      "phase": "pre_save",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "argv": [
+        "SCRIPT",
+        "LOAD",
+        "$file:scripts/eval_cas.lua"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "script_load_encode_loop",
+      "phase": "pre_save",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "argv": [
+        "SCRIPT",
+        "LOAD",
+        "$file:scripts/eval_encode_loop.lua"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "script_load_ro_read",
+      "phase": "pre_save",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "argv": [
+        "SCRIPT",
+        "LOAD",
+        "$file:scripts/eval_ro_read.lua"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "script_load_partial_err",
+      "phase": "pre_save",
+      "target": {
+        "kind": "all_nodes"
+      },
+      "argv": [
+        "SCRIPT",
+        "LOAD",
+        "$file:scripts/eval_partial_err.lua"
+      ],
+      "reapply_on_run_id_change": false
+    }
+  ]
+}

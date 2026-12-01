@@ -1,42 +1,36 @@
 {
+  "schema_version": 1,
   "profile_id": "replication_hash_expiry",
   "description": "Multi-node (2- and 3-node, including chained P -> R1 -> R2) Valkey 9.x hash field expiration replication sweep verifying all 12 commands, active/lazy field-expiry propagation, HASH_LISTPACK_EX <-> hashtable churn, ClockJump/ClockSkew, FULLRESYNC, failover, and multi-DB replica convergence.",
-  "topology_mode": "replication",
-  "node_count_choices": [2, 3],
-  "enable_wait_commands": true,
-  "plugins": [],
-  "persistence_modes": [
-    "aof_always",
-    "aof_everysec",
-    "rdb_only",
-    "hybrid_aof_rdb"
+  "extends": [
+    "packs/base_replication",
+    "packs/wait_commands",
+    "packs/encoding_churn",
+    "packs/hash_expiry"
   ],
-  "fault_classes": [
-    "disk_stall",
-    "disk_delay",
-    "disk_errno",
-    "crash_drop",
-    "crash_land",
-    "crash_unsynced_prefix",
-    "process_pause",
-    "clock_jump",
-    "clock_skew",
-    "background_save",
-    "background_rewrite",
-    "client_churn",
-    "partition_sym",
-    "partition_asym",
-    "force_fullresync",
-    "role_promotion"
-  ],
-  "io_threads_choices": [1, 2, 4],
-  "server_conf_overrides": {},
-  "extra_info_sections": [],
-  "extra_command_templates": [],
-  "extra_director_actions": [],
-  "allow_fsync_dir_eio_during_bgrewrite": false,
-  "allow_forkless_socket_close_assert_bug": false,
-  "encoding_churn": true,
-  "enable_activedefrag": false,
-  "hash_field_expiry": true
+  "keyspace_selection": {
+    "optional_count": 0
+  },
+  "weight_adjustments": [
+    {
+      "id": "ded_hash_expiry_writer_2x",
+      "match_tags": [
+        "hash_expiry"
+      ],
+      "bucket": "writer",
+      "op": {
+        "mul_pct": 200
+      }
+    },
+    {
+      "id": "ded_hash_expiry_reader_2x",
+      "match_tags": [
+        "hash_expiry"
+      ],
+      "bucket": "reader",
+      "op": {
+        "mul_pct": 200
+      }
+    }
+  ]
 }

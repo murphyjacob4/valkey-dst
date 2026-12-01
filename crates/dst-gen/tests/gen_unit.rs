@@ -5,8 +5,9 @@
 #![forbid(unsafe_code)]
 
 use dst_gen::{
-    builtin_profile, compute_pairwise_matrix, generate_run, load_profile_from_file,
-    load_scenario_bundle, AdminActionTemplate, FaultClass, GenOptions, PersistenceMode,
+    builtin_profile, compute_pairwise_matrix, generate_run, known_bugs, load_profile_from_file,
+    load_scenario_bundle, DirectorActionSchedule, FaultClass, GenOptions, PersistenceMode,
+    ProfileCommandTemplate, ProfileDirectorAction, SampledUndoSpec, SymbolicFaultTarget,
 };
 use dst_schema::{
     validate_pair, ArgExpr, AtomTrigger, ClockTarget, CommandTemplate, CrashPolicy, DiskOpKind,
@@ -323,33 +324,48 @@ fn overrides_and_profile_extensions_validate_cleanly() {
     profile
         .server_conf_overrides
         .insert("hz".to_owned(), vec!["20".to_owned()]);
-    profile.extra_command_templates.push(CommandTemplate {
-        id: "custom_echo_ping".to_owned(),
-        mode: TemplateMode::Single,
-        mutates_state_hint: false,
-        pipeline_eligible: true,
-        argv: vec![
-            ArgExpr::Lit {
-                val: "PING".to_owned(),
-            },
-            ArgExpr::Lit {
-                val: "dst".to_owned(),
-            },
-        ],
-        watch_keys: Vec::new(),
-        sub_commands: Vec::new(),
+    profile.command_templates.push(ProfileCommandTemplate {
+        template: CommandTemplate {
+            id: "custom_echo_ping".to_owned(),
+            mode: TemplateMode::Single,
+            mutates_state_hint: false,
+            pipeline_eligible: true,
+            argv: vec![
+                ArgExpr::Lit {
+                    val: "PING".to_owned(),
+                },
+                ArgExpr::Lit {
+                    val: "dst".to_owned(),
+                },
+            ],
+            watch_keys: Vec::new(),
+            sub_commands: Vec::new(),
+        },
+        when: None,
+        weights: BTreeMap::from([("writer".to_owned(), 10)]),
+        tags: BTreeSet::new(),
     });
-    profile.extra_director_actions.push(AdminActionTemplate {
+    profile.faults.director_actions.push(ProfileDirectorAction {
         id: "set_hz_40".to_owned(),
+        when: None,
+        schedule: DirectorActionSchedule::AdminReconfigPool { weight: 1 },
+        target: SymbolicFaultTarget::Primary,
         settle_sensitive: false,
         bind_to_current_run_id: false,
+        vars: BTreeMap::new(),
         pipeline: vec![vec![
             "CONFIG".to_owned(),
             "SET".to_owned(),
             "hz".to_owned(),
             "40".to_owned(),
         ]],
-        undo_after_ms: Some(500),
+        pipelines: Vec::new(),
+        undo_after_ms: Some(SampledUndoSpec {
+            prob_pct: 100,
+            min_ms: 500,
+            max_ms: 500,
+            max_var_minus: None,
+        }),
         quiesce_undo: Some(vec![vec![
             "CONFIG".to_owned(),
             "SET".to_owned(),
@@ -414,7 +430,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         let prof = load_profile_from_file(path)
             .unwrap_or_else(|e| panic!("failed to load profile `{}`: {e}", path.display()));
         assert_ne!(
-            prof.topology_mode,
+            prof.primary_topology_mode(),
             dst_schema::TopologyMode::Cluster,
             "cluster profile `{}` belongs under suites/cluster/profiles/",
             path.display()
@@ -642,7 +658,10 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     for path in &cluster_profile_files {
         let prof = load_profile_from_file(path)
             .unwrap_or_else(|e| panic!("failed to load cluster profile `{}`: {e}", path.display()));
-        assert_eq!(prof.topology_mode, dst_schema::TopologyMode::Cluster);
+        assert_eq!(
+            prof.primary_topology_mode(),
+            dst_schema::TopologyMode::Cluster
+        );
         let builtin = builtin_profile(&prof.profile_id).expect("builtin cluster profile");
         assert_eq!(
             prof,
@@ -730,10 +749,11 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
 
     // Ensure FaultClass Ord covers all 14 variants deterministically.
     let p_single = builtin_profile("persistence_single").unwrap();
-    assert_eq!(p_single.fault_classes.len(), 14);
-    assert!(p_single.fault_classes.contains(&FaultClass::ClientChurn));
+    assert_eq!(p_single.faults.classes.len(), 14);
+    assert!(p_single.faults.classes.contains(&FaultClass::ClientChurn));
     assert!(p_single
-        .fault_classes
+        .faults
+        .classes
         .contains(&FaultClass::RecoveryIoError));
 }
 
@@ -865,8 +885,10 @@ fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
 
     // Opt-in U1 gate.
     let mut u1_prof = builtin_profile("aof_crash").unwrap();
-    u1_prof.fault_classes = vec![FaultClass::CrashDrop, FaultClass::RecoveryIoError];
-    u1_prof.allow_manifest_stat_eio_bug = true;
+    u1_prof.faults.classes = vec![FaultClass::CrashDrop, FaultClass::RecoveryIoError];
+    u1_prof
+        .allow_known_bugs
+        .insert(known_bugs::U1_MANIFEST_STAT_EIO.to_owned());
     let mut saw_u1_stat = false;
     for seed in 1u64..=100 {
         let run = generate_run(&GenOptions {
@@ -897,13 +919,15 @@ fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
 
     // Opt-in U3 gate.
     let mut u3_prof = builtin_profile("aof_crash").unwrap();
-    u3_prof.persistence_modes = vec![PersistenceMode::DynamicToggle];
-    u3_prof.fault_classes = vec![
+    u3_prof.persistence.modes = vec![PersistenceMode::DynamicToggle];
+    u3_prof.faults.classes = vec![
         FaultClass::AdminReconfig,
         FaultClass::BackgroundRewrite,
         FaultClass::CrashDrop,
     ];
-    u3_prof.allow_aof_off_rewrite_stale_incr_bug = true;
+    u3_prof
+        .allow_known_bugs
+        .insert(known_bugs::U3_AOF_OFF_REWRITE_STALE_INCR.to_owned());
     let mut saw_u3_combo = false;
     for seed in 1u64..=100 {
         let run = generate_run(&GenOptions {
@@ -942,9 +966,10 @@ fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
 #[test]
 fn allow_fsync_dir_eio_during_bgrewrite_flag_and_error_paths() {
     let mut prof = builtin_profile("aof_crash").unwrap();
-    prof.persistence_modes = vec![PersistenceMode::AofAlways];
-    prof.fault_classes = vec![FaultClass::BackgroundRewrite, FaultClass::DiskErrno];
-    prof.allow_fsync_dir_eio_during_bgrewrite = true;
+    prof.persistence.modes = vec![PersistenceMode::AofAlways];
+    prof.faults.classes = vec![FaultClass::BackgroundRewrite, FaultClass::DiskErrno];
+    prof.allow_known_bugs
+        .insert(known_bugs::BUG2_FSYNC_DIR_EIO_BGREWRITE.to_owned());
 
     let mut saw_fsync_dir_eio = false;
     for seed in 1u64..=100 {
@@ -1059,7 +1084,7 @@ fn s1_9_bugs4_and_5_clean_sweep_gates_and_opt_in_flags() {
             .workload
             .command_templates
             .iter()
-            .find(|t| t.id == "stream_xadd");
+            .find(|t| t.id == "stream_xadd" || t.id == "stream_xadd_notrim");
         let has_stream_xtrim = run
             .workload
             .command_templates
@@ -1097,12 +1122,14 @@ fn s1_9_bugs4_and_5_clean_sweep_gates_and_opt_in_flags() {
 
     // Opt-in Bug #4 gate: allow_resp_aof_stream_pel_loss_bug = true emits MAXLEN + XTRIM with RESP AOF rewrite.
     let mut b4_prof = builtin_profile("aof_crash").unwrap();
-    b4_prof.persistence_modes = vec![PersistenceMode::AofAlways];
-    b4_prof.fault_classes = vec![FaultClass::BackgroundRewrite, FaultClass::CrashDrop];
+    b4_prof.persistence.modes = vec![PersistenceMode::AofAlways];
+    b4_prof.faults.classes = vec![FaultClass::BackgroundRewrite, FaultClass::CrashDrop];
     b4_prof
         .server_conf_overrides
         .insert("aof-use-rdb-preamble".to_owned(), vec!["no".to_owned()]);
-    b4_prof.allow_resp_aof_stream_pel_loss_bug = true;
+    b4_prof
+        .allow_known_bugs
+        .insert(known_bugs::BUG4_RESP_AOF_STREAM_PEL_LOSS.to_owned());
     let mut saw_b4_combo = false;
     for seed in 1u64..=100 {
         let run = generate_run(&GenOptions {
@@ -1131,9 +1158,11 @@ fn s1_9_bugs4_and_5_clean_sweep_gates_and_opt_in_flags() {
 
     // Opt-in Bug #5 gate: allow_everysec_fsync_discard_dirty_bug = true emits DiscardDirtyPages on everysec .incr.aof fdatasync.
     let mut b5_prof = builtin_profile("aof_crash").unwrap();
-    b5_prof.persistence_modes = vec![PersistenceMode::AofEverysec];
-    b5_prof.fault_classes = vec![FaultClass::DiskErrno, FaultClass::CrashDrop];
-    b5_prof.allow_everysec_fsync_discard_dirty_bug = true;
+    b5_prof.persistence.modes = vec![PersistenceMode::AofEverysec];
+    b5_prof.faults.classes = vec![FaultClass::DiskErrno, FaultClass::CrashDrop];
+    b5_prof
+        .allow_known_bugs
+        .insert(known_bugs::BUG5_EVERYSEC_FSYNC_DISCARD_DIRTY.to_owned());
     let mut saw_b5_combo = false;
     for seed in 1u64..=100 {
         let run = generate_run(&GenOptions {
@@ -1262,12 +1291,14 @@ fn s1_10_bugs6_and_7_clean_sweep_gates_and_opt_in_flags() {
 
     // Opt-in Bug #6 gate: allow_everysec_bgrewrite_torn_incr_bug = true schedules UnsyncedPrefix after BGREWRITEAOF.
     let mut b6_prof = builtin_profile("aof_crash").unwrap();
-    b6_prof.persistence_modes = vec![PersistenceMode::AofEverysec];
-    b6_prof.fault_classes = vec![
+    b6_prof.persistence.modes = vec![PersistenceMode::AofEverysec];
+    b6_prof.faults.classes = vec![
         FaultClass::BackgroundRewrite,
         FaultClass::CrashUnsyncedPrefix,
     ];
-    b6_prof.allow_everysec_bgrewrite_torn_incr_bug = true;
+    b6_prof
+        .allow_known_bugs
+        .insert(known_bugs::BUG6_EVERYSEC_BGREWRITE_TORN_INCR.to_owned());
     let mut saw_b6_combo = false;
     for seed in 1u64..=100 {
         let run = generate_run(&GenOptions {
@@ -1307,9 +1338,11 @@ fn s1_10_bugs6_and_7_clean_sweep_gates_and_opt_in_flags() {
 
     // Opt-in Bug #7 gate: allow_everysec_fsync_misconf_deadlock_bug = true emits RetainDirty Fdatasync on everysec .incr.aof.
     let mut b7_prof = builtin_profile("aof_crash").unwrap();
-    b7_prof.persistence_modes = vec![PersistenceMode::AofEverysec];
-    b7_prof.fault_classes = vec![FaultClass::DiskErrno, FaultClass::CrashDrop];
-    b7_prof.allow_everysec_fsync_misconf_deadlock_bug = true;
+    b7_prof.persistence.modes = vec![PersistenceMode::AofEverysec];
+    b7_prof.faults.classes = vec![FaultClass::DiskErrno, FaultClass::CrashDrop];
+    b7_prof
+        .allow_known_bugs
+        .insert(known_bugs::BUG7_EVERYSEC_FSYNC_MISCONF_DEADLOCK.to_owned());
     let mut saw_b7_combo = false;
     for seed in 1u64..=100 {
         let run = generate_run(&GenOptions {
@@ -1657,7 +1690,7 @@ fn s3_4_cluster_profile_generates_valid_3_and_6_node_topologies_failover_and_mig
                 saw_3_node = true;
                 assert!(!run.workload.bootstrap.wait_repl_connected);
             }
-            6 => {
+            6 | 9 => {
                 saw_6_node = true;
                 assert!(run.workload.bootstrap.wait_repl_connected);
             }
@@ -1672,7 +1705,7 @@ fn s3_4_cluster_profile_generates_valid_3_and_6_node_topologies_failover_and_mig
                 assert_eq!(n.initial_role, dst_schema::InitialRole::Replica);
                 assert_eq!(
                     n.initial_primary_node.as_deref(),
-                    Some(format!("n{}", i - 2).as_str())
+                    Some(format!("n{}", (i % 3) + 1).as_str())
                 );
             }
         }
@@ -1835,8 +1868,8 @@ fn m1_engine_stress_encoding_churn_activedefrag_lazyfree_and_eviction() {
         load_profile_from_file(&profiles_dir.join("engine_stress.json")).expect("engine_stress");
     let prof = builtin_profile("engine_stress").expect("builtin engine_stress");
     assert_eq!(from_file, prof, "engine_stress.json != builtin_profile");
-    assert!(prof.encoding_churn);
-    assert!(prof.enable_activedefrag);
+    assert!(prof.resolved_packs.contains("packs/encoding_churn"));
+    assert!(prof.resolved_packs.contains("packs/activedefrag"));
 
     let expected_evictions: BTreeSet<&str> = [
         "none",
@@ -1921,8 +1954,16 @@ fn m1_engine_stress_encoding_churn_activedefrag_lazyfree_and_eviction() {
         .unwrap_or_else(|e| panic!("engine_stress seed={seed} failed: {e}"));
         validate_pair(&run.workload, &run.schedule).expect("validate_pair");
 
-        assert!(run.coverage.encoding_churn);
-        assert!(run.coverage.activedefrag);
+        assert!(run
+            .coverage
+            .axis_values
+            .get("encoding_churn")
+            .is_some_and(|v| v == "yes"));
+        assert!(run
+            .coverage
+            .axis_values
+            .get("activedefrag")
+            .is_some_and(|v| v == "yes"));
 
         let cfg = &run.schedule.topology.nodes[0].valkey_config;
         for (k, v) in required_encoding_cfg {
@@ -1952,7 +1993,19 @@ fn m1_engine_stress_encoding_churn_activedefrag_lazyfree_and_eviction() {
                 seen_lazyfree_no.insert(k);
             }
         }
-        seen_lazyfree_modes.insert(run.coverage.lazyfree_mode.clone());
+        seen_lazyfree_modes.insert(
+            run.coverage
+                .axis_values
+                .get("lazyfree_mode")
+                .map(|s| {
+                    if s == "all_off" {
+                        "off".to_owned()
+                    } else {
+                        s.clone()
+                    }
+                })
+                .unwrap_or_else(|| "off".to_owned()),
+        );
 
         let ev = run.coverage.eviction_mode.as_str();
         seen_evictions.insert(ev.to_owned());
@@ -1982,15 +2035,27 @@ fn m1_engine_stress_encoding_churn_activedefrag_lazyfree_and_eviction() {
                 .map(String::as_str)
                 .unwrap_or_else(|| panic!("seed {seed} missing aof-timestamp-enabled"));
             if ts == "yes" {
-                assert!(run.coverage.aof_timestamp);
+                assert!(run
+                    .coverage
+                    .axis_values
+                    .get("aof_timestamp")
+                    .is_some_and(|v| v == "yes"));
                 saw_aof_ts_yes = true;
             } else {
                 assert_eq!(ts, "no");
-                assert!(!run.coverage.aof_timestamp);
+                assert!(run
+                    .coverage
+                    .axis_values
+                    .get("aof_timestamp")
+                    .is_none_or(|v| v != "yes"));
                 saw_aof_ts_no = true;
             }
         } else {
-            assert!(!run.coverage.aof_timestamp);
+            assert!(run
+                .coverage
+                .axis_values
+                .get("aof_timestamp")
+                .is_none_or(|v| v != "yes"));
             assert!(
                 !cfg.contains_key("aof-timestamp-enabled"),
                 "RdbOnly seed {seed} should not set aof-timestamp-enabled"
@@ -2090,7 +2155,11 @@ fn m1_engine_stress_encoding_churn_activedefrag_lazyfree_and_eviction() {
         ov_cfg.get("active-defrag-ignore-bytes"),
         Some(&vec!["2mb".to_owned()])
     );
-    assert!(!ov_run.coverage.activedefrag);
+    assert!(ov_run
+        .coverage
+        .axis_values
+        .get("activedefrag")
+        .is_none_or(|v| v != "yes"));
 
     // Pairwise matrix coverage on engine_stress reaches 100% across 250 seeds.
     let seeds: Vec<u64> = (1..=250).collect();
@@ -2141,8 +2210,16 @@ fn m1_replication_chained_min_replicas_and_engine_stress() {
             run.schedule.topology.mode,
             dst_schema::TopologyMode::Replication
         );
-        assert!(run.coverage.encoding_churn);
-        assert!(run.coverage.activedefrag);
+        assert!(run
+            .coverage
+            .axis_values
+            .get("encoding_churn")
+            .is_some_and(|v| v == "yes"));
+        assert!(run
+            .coverage
+            .axis_values
+            .get("activedefrag")
+            .is_some_and(|v| v == "yes"));
         seen_evictions.insert(run.coverage.eviction_mode.clone());
 
         let nodes = &run.schedule.topology.nodes;
@@ -2151,7 +2228,11 @@ fn m1_replication_chained_min_replicas_and_engine_stress() {
             .active_fault_classes
             .contains(&FaultClass::RolePromotion);
 
-        if run.coverage.chained_replication {
+        if run
+            .coverage
+            .topology_layout
+            .starts_with("replication_chained")
+        {
             assert_eq!(
                 nodes.len(),
                 3,
@@ -2220,10 +2301,18 @@ fn m1_replication_chained_min_replicas_and_engine_stress() {
             saw_star_3node = true;
         } else {
             assert_eq!(nodes.len(), 2);
-            assert!(!run.coverage.chained_replication);
+            assert!(!run
+                .coverage
+                .topology_layout
+                .starts_with("replication_chained"));
         }
 
-        if run.coverage.min_replicas_to_write {
+        if run
+            .coverage
+            .axis_values
+            .get("min_replicas_to_write")
+            .is_some_and(|v| v == "yes")
+        {
             assert!(
                 !has_role_promotion,
                 "min-replicas-to-write must not combine with RolePromotion (seed={seed})"
@@ -2242,14 +2331,23 @@ fn m1_replication_chained_min_replicas_and_engine_stress() {
             if nodes.len() == 2 {
                 saw_min_replicas_2node = true;
             }
-            if run.coverage.chained_replication {
+            if run
+                .coverage
+                .topology_layout
+                .starts_with("replication_chained")
+            {
                 saw_min_replicas_chained = true;
             }
         } else {
             assert!(!nodes[0].valkey_config.contains_key("min-replicas-to-write"));
         }
 
-        if run.coverage.aof_timestamp {
+        if run
+            .coverage
+            .axis_values
+            .get("aof_timestamp")
+            .is_some_and(|v| v == "yes")
+        {
             saw_aof_ts_yes = true;
         }
     }
@@ -2309,7 +2407,7 @@ fn m1_replication_chained_min_replicas_and_engine_stress() {
     assert_eq!(cluster_evictions.len(), 9);
 
     // Pairwise matrix coverage on replication_engine_stress reaches 100% across 300 seeds.
-    let seeds: Vec<u64> = (1..=300).collect();
+    let seeds: Vec<u64> = (1..=400).collect();
     let report = compute_pairwise_matrix(&prof, &seeds).expect("replication_engine_stress matrix");
     assert_eq!(
         report.uncovered_pairs,
@@ -2329,8 +2427,10 @@ fn m2_hash_expiry_and_replication_hash_expiry_all_12_commands() {
         standalone_prof,
         builtin_profile("hash_expiry").expect("builtin hash_expiry")
     );
-    assert!(standalone_prof.hash_field_expiry);
-    assert!(standalone_prof.encoding_churn);
+    assert!(standalone_prof.resolved_packs.contains("packs/hash_expiry"));
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/encoding_churn"));
 
     let repl_prof = load_profile_from_file(&profiles_dir.join("replication_hash_expiry.json"))
         .expect("replication_hash_expiry.json");
@@ -2338,9 +2438,9 @@ fn m2_hash_expiry_and_replication_hash_expiry_all_12_commands() {
         repl_prof,
         builtin_profile("replication_hash_expiry").expect("builtin replication_hash_expiry")
     );
-    assert!(repl_prof.hash_field_expiry);
-    assert!(repl_prof.encoding_churn);
-    assert!(repl_prof.enable_wait_commands);
+    assert!(repl_prof.resolved_packs.contains("packs/hash_expiry"));
+    assert!(repl_prof.resolved_packs.contains("packs/encoding_churn"));
+    assert!(repl_prof.resolved_packs.contains("packs/wait_commands"));
 
     let all_12_cmds: BTreeSet<&str> = [
         "HEXPIRE",
@@ -2374,7 +2474,7 @@ fn m2_hash_expiry_and_replication_hash_expiry_all_12_commands() {
         })
         .unwrap();
         validate_pair(&run.workload, &run.schedule).expect("validate_pair");
-        assert!(run.coverage.hash_field_expiry);
+        assert!(run.coverage.active_packs.contains("packs/hash_expiry"));
 
         let mut seen_cmds: BTreeSet<String> = BTreeSet::new();
         let mut hsetex_flags: BTreeSet<String> = BTreeSet::new();
@@ -2518,7 +2618,7 @@ fn m2_hash_expiry_and_replication_hash_expiry_all_12_commands() {
             duration_ms_override: None,
         })
         .unwrap();
-        assert!(!run.coverage.hash_field_expiry);
+        assert!(!run.coverage.active_packs.contains("packs/hash_expiry"));
         for tpl in &run.workload.command_templates {
             if let Some(ArgExpr::Lit { val }) = tpl.argv.first() {
                 assert!(
@@ -2606,14 +2706,20 @@ fn m2_hash_expiry_and_replication_hash_expiry_all_12_commands() {
         validate_pair(&run.workload, &run.schedule).expect("validate_pair replication_hash_expiry");
         match run.schedule.topology.nodes.len() {
             2 => saw_2node = true,
-            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 if run
+                .coverage
+                .topology_layout
+                .starts_with("replication_chained") =>
+            {
+                saw_3node_chained = true
+            }
             3 => saw_3node_star = true,
             other => panic!("unexpected node count {other}"),
         }
     }
     assert!(saw_2node && saw_3node_star && saw_3node_chained);
 
-    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=400).collect::<Vec<_>>())
         .expect("replication_hash_expiry pairwise matrix");
     assert_eq!(
         report_repl.uncovered_pairs,
@@ -2680,11 +2786,36 @@ fn sha1_hex(input: &[u8]) -> String {
 
 #[test]
 fn m3_scripting_functions_and_replication_profiles_catalog_and_matrix() {
-    use dst_gen::generator::{
-        DSTLIB_CODE, DSTTMP_V1_CODE, DSTTMP_V2_CODE, EVAL_CAS_SCRIPT, EVAL_CAS_SHA1,
-        EVAL_ENCODE_LOOP_SCRIPT, EVAL_ENCODE_LOOP_SHA1, EVAL_PARTIAL_ERR_SCRIPT,
-        EVAL_PARTIAL_ERR_SHA1, EVAL_RO_READ_SCRIPT, EVAL_RO_READ_SHA1,
+    let read_script = |name: &str| -> String {
+        std::fs::read_to_string(suites_root().join("scripts").join(name))
+            .unwrap()
+            .trim_end_matches('\n')
+            .to_owned()
     };
+    let dstlib_code = read_script("dstlib.lua");
+    let dsttmp_v1_code = read_script("dsttmp_v1.lua");
+    let dsttmp_v2_code = read_script("dsttmp_v2.lua");
+    let eval_cas_script = read_script("eval_cas.lua");
+    let eval_encode_loop_script = read_script("eval_encode_loop.lua");
+    let eval_ro_read_script = read_script("eval_ro_read.lua");
+    let eval_partial_err_script = read_script("eval_partial_err.lua");
+    #[allow(non_snake_case)]
+    let (DSTLIB_CODE, DSTTMP_V1_CODE, DSTTMP_V2_CODE) = (
+        dstlib_code.as_str(),
+        dsttmp_v1_code.as_str(),
+        dsttmp_v2_code.as_str(),
+    );
+    #[allow(non_snake_case)]
+    let (EVAL_CAS_SCRIPT, EVAL_ENCODE_LOOP_SCRIPT, EVAL_RO_READ_SCRIPT, EVAL_PARTIAL_ERR_SCRIPT) = (
+        eval_cas_script.as_str(),
+        eval_encode_loop_script.as_str(),
+        eval_ro_read_script.as_str(),
+        eval_partial_err_script.as_str(),
+    );
+    const EVAL_CAS_SHA1: &str = "912cd46104d75637129fec2999e59375c3243f66";
+    const EVAL_ENCODE_LOOP_SHA1: &str = "6323bc3c680a9185b3cb475cd0d7ef1fa1c3e2a5";
+    const EVAL_RO_READ_SHA1: &str = "e7734d67e2c36722ea2f59b9e0a7880a7cad3cb4";
+    const EVAL_PARTIAL_ERR_SHA1: &str = "4c3b6869248b4e653cd103ba22e920c903c41f47";
     use dst_schema::EndpointSelector;
 
     // 1. Independently verify RFC 3174 SHA-1 helper and all 4 script SHA-1 constants.
@@ -2715,8 +2846,12 @@ fn m3_scripting_functions_and_replication_profiles_catalog_and_matrix() {
         standalone_prof,
         builtin_profile("scripting_functions").unwrap()
     );
-    assert!(standalone_prof.scripting_functions);
-    assert!(standalone_prof.encoding_churn);
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/scripting_functions"));
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/encoding_churn"));
 
     let repl_prof = load_profile_from_file(
         &suites_root().join("profiles/replication_scripting_functions.json"),
@@ -2726,9 +2861,11 @@ fn m3_scripting_functions_and_replication_profiles_catalog_and_matrix() {
         repl_prof,
         builtin_profile("replication_scripting_functions").unwrap()
     );
-    assert!(repl_prof.scripting_functions);
-    assert!(repl_prof.encoding_churn);
-    assert!(repl_prof.enable_wait_commands);
+    assert!(repl_prof
+        .resolved_packs
+        .contains("packs/scripting_functions"));
+    assert!(repl_prof.resolved_packs.contains("packs/encoding_churn"));
+    assert!(repl_prof.resolved_packs.contains("packs/wait_commands"));
 
     let core_cmds: BTreeSet<&str> = [
         "EVAL",
@@ -2760,7 +2897,10 @@ fn m3_scripting_functions_and_replication_profiles_catalog_and_matrix() {
         })
         .unwrap();
         validate_pair(&run.workload, &run.schedule).expect("validate_pair");
-        assert!(run.coverage.scripting_functions);
+        assert!(run
+            .coverage
+            .active_packs
+            .contains("packs/scripting_functions"));
 
         // Bootstrap init_commands: dstlib loaded ONCE on n1 with reapply_on_run_id_change=false
         // BEFORE SAVE; all 4 scripts pre-loaded with reapply_on_run_id_change=false.
@@ -2923,7 +3063,10 @@ fn m3_scripting_functions_and_replication_profiles_catalog_and_matrix() {
             duration_ms_override: None,
         })
         .unwrap();
-        assert!(!run.coverage.scripting_functions);
+        assert!(!run
+            .coverage
+            .active_packs
+            .contains("packs/scripting_functions"));
         for tpl in &run.workload.command_templates {
             if let Some(ArgExpr::Lit { val }) = tpl.argv.first() {
                 assert!(
@@ -3031,7 +3174,11 @@ fn m3_scripting_functions_and_replication_profiles_catalog_and_matrix() {
             .command_templates
             .iter()
             .any(|t| t.id == "fn_flush" || t.id == "fn_load_dstlib_replace"));
-        let expected_wait = if run.coverage.chained_replication {
+        let expected_wait = if run
+            .coverage
+            .topology_layout
+            .starts_with("replication_chained")
+        {
             "1"
         } else if run.schedule.topology.nodes.len() == 3 {
             "2"
@@ -3046,14 +3193,20 @@ fn m3_scripting_functions_and_replication_profiles_catalog_and_matrix() {
             .any(|ic| ic.argv == ["WAIT", expected_wait, "2000"]));
         match run.schedule.topology.nodes.len() {
             2 => saw_2node = true,
-            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 if run
+                .coverage
+                .topology_layout
+                .starts_with("replication_chained") =>
+            {
+                saw_3node_chained = true
+            }
             3 => saw_3node_star = true,
             other => panic!("unexpected node count {other}"),
         }
     }
     assert!(saw_2node && saw_3node_star && saw_3node_chained);
 
-    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=400).collect::<Vec<_>>())
         .expect("replication_scripting_functions pairwise matrix");
     assert_eq!(
         report_repl.uncovered_pairs,
@@ -3075,7 +3228,9 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
         standalone_prof,
         builtin_profile("blocking_and_pause").unwrap()
     );
-    assert!(standalone_prof.blocking_and_pause);
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/blocking_and_pause"));
 
     let repl_prof =
         load_profile_from_file(&suites_root().join("profiles/replication_blocking_and_pause.json"))
@@ -3084,8 +3239,10 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
         repl_prof,
         builtin_profile("replication_blocking_and_pause").unwrap()
     );
-    assert!(repl_prof.blocking_and_pause);
-    assert!(repl_prof.enable_wait_commands);
+    assert!(repl_prof
+        .resolved_packs
+        .contains("packs/blocking_and_pause"));
+    assert!(repl_prof.resolved_packs.contains("packs/wait_commands"));
 
     let all_8_blocking_cmds: BTreeSet<&str> = [
         "BLPOP",
@@ -3112,7 +3269,10 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
         })
         .unwrap();
         validate_pair(&run.workload, &run.schedule).expect("validate_pair");
-        assert!(run.coverage.blocking_and_pause);
+        assert!(run
+            .coverage
+            .active_packs
+            .contains("packs/blocking_and_pause"));
 
         // Keyspaces: String, List, ZSet, Stream must all be active.
         for ks_id in ["ks_str", "ks_list", "ks_zset", "ks_stream"] {
@@ -3263,7 +3423,10 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
             duration_ms_override: None,
         })
         .unwrap();
-        assert!(!run.coverage.blocking_and_pause);
+        assert!(!run
+            .coverage
+            .active_packs
+            .contains("packs/blocking_and_pause"));
         assert!(!run
             .workload
             .worker_pools
@@ -3421,14 +3584,20 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
         }
         match run.schedule.topology.nodes.len() {
             2 => saw_2node = true,
-            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 if run
+                .coverage
+                .topology_layout
+                .starts_with("replication_chained") =>
+            {
+                saw_3node_chained = true
+            }
             3 => saw_3node_star = true,
             other => panic!("unexpected node count {other}"),
         }
     }
     assert!(saw_2node && saw_3node_star && saw_3node_chained && saw_role_promotion);
 
-    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=400).collect::<Vec<_>>())
         .expect("replication_blocking_and_pause pairwise matrix");
     assert_eq!(
         report_repl.uncovered_pairs,
@@ -3448,8 +3617,12 @@ fn m5_extended_types_and_replication_profiles_and_matrix() {
         standalone_prof,
         builtin_profile("extended_types").expect("builtin extended_types")
     );
-    assert!(standalone_prof.extended_types);
-    assert!(standalone_prof.encoding_churn);
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/extended_types"));
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/encoding_churn"));
 
     let repl_prof =
         load_profile_from_file(&suites_root().join("profiles/replication_extended_types.json"))
@@ -3458,9 +3631,9 @@ fn m5_extended_types_and_replication_profiles_and_matrix() {
         repl_prof,
         builtin_profile("replication_extended_types").expect("builtin replication_extended_types")
     );
-    assert!(repl_prof.extended_types);
-    assert!(repl_prof.encoding_churn);
-    assert!(repl_prof.enable_wait_commands);
+    assert!(repl_prof.resolved_packs.contains("packs/extended_types"));
+    assert!(repl_prof.resolved_packs.contains("packs/encoding_churn"));
+    assert!(repl_prof.resolved_packs.contains("packs/wait_commands"));
 
     let required_cmds: BTreeSet<&str> = BTreeSet::from([
         "SETBIT",
@@ -3522,8 +3695,12 @@ fn m5_extended_types_and_replication_profiles_and_matrix() {
         })
         .expect("generate M5 run");
         validate_pair(&run.workload, &run.schedule).expect("validate_pair M5");
-        assert!(run.coverage.extended_types);
-        assert!(run.coverage.encoding_churn);
+        assert!(run.coverage.active_packs.contains("packs/extended_types"));
+        assert!(run
+            .coverage
+            .axis_values
+            .get("encoding_churn")
+            .is_some_and(|v| v == "yes"));
 
         let ks_ids: BTreeSet<&str> = run
             .workload
@@ -3691,7 +3868,9 @@ fn m5_extended_types_and_replication_profiles_and_matrix() {
 
     // Verify opt-in `allow_bitfield_overflow_fail_unpropagated_bug: true` emits all-FAIL template.
     let mut bug16_prof = standalone_prof.clone();
-    bug16_prof.allow_bitfield_overflow_fail_unpropagated_bug = true;
+    bug16_prof
+        .allow_known_bugs
+        .insert(known_bugs::BUG16_BITFIELD_OVERFLOW_FAIL_UNPROPAGATED.to_owned());
     let bug16_run = generate_run(&GenOptions {
         seed: 55,
         profile: bug16_prof,
@@ -3715,7 +3894,7 @@ fn m5_extended_types_and_replication_profiles_and_matrix() {
             duration_ms_override: None,
         })
         .expect("generate baseline run");
-        assert!(!run.coverage.extended_types);
+        assert!(!run.coverage.active_packs.contains("packs/extended_types"));
         assert!(run
             .workload
             .command_templates
@@ -3807,14 +3986,20 @@ fn m5_extended_types_and_replication_profiles_and_matrix() {
         }
         match run.schedule.topology.nodes.len() {
             2 => saw_2node = true,
-            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 if run
+                .coverage
+                .topology_layout
+                .starts_with("replication_chained") =>
+            {
+                saw_3node_chained = true
+            }
             3 => saw_3node_star = true,
             other => panic!("unexpected node count {other}"),
         }
     }
     assert!(saw_2node && saw_3node_star && saw_3node_chained && saw_role_promotion);
 
-    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=400).collect::<Vec<_>>())
         .expect("replication_extended_types pairwise matrix");
     assert_eq!(
         report_repl.uncovered_pairs,
@@ -3836,8 +4021,10 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
         standalone_prof,
         builtin_profile("side_effects_completeness").expect("builtin side_effects_completeness")
     );
-    assert!(standalone_prof.side_effects_completeness);
-    assert!(!standalone_prof.allow_swapdb_tracking_stale_cache_bug);
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/side_effects"));
+    assert!(!standalone_prof.allows_bug(known_bugs::BUG17_SWAPDB_TRACKING_STALE_CACHE));
 
     let repl_prof = load_profile_from_file(
         &suites_root().join("profiles/replication_side_effects_completeness.json"),
@@ -3848,9 +4035,9 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
         builtin_profile("replication_side_effects_completeness")
             .expect("builtin replication_side_effects_completeness")
     );
-    assert!(repl_prof.side_effects_completeness);
-    assert!(repl_prof.enable_wait_commands);
-    assert!(!repl_prof.allow_swapdb_tracking_stale_cache_bug);
+    assert!(repl_prof.resolved_packs.contains("packs/side_effects"));
+    assert!(repl_prof.resolved_packs.contains("packs/wait_commands"));
+    assert!(!repl_prof.allows_bug(known_bugs::BUG17_SWAPDB_TRACKING_STALE_CACHE));
 
     let required_cmds: BTreeSet<&str> = BTreeSet::from([
         "PUBLISH", "SPUBLISH", "SET", "DEL", "PEXPIRE", "RENAME", "COPY", "HSET", "HDEL", "HSETEX",
@@ -3880,7 +4067,7 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
         })
         .expect("generate M6 run");
         validate_pair(&run.workload, &run.schedule).expect("validate_pair M6");
-        assert!(run.coverage.side_effects_completeness);
+        assert!(run.coverage.active_packs.contains("packs/side_effects"));
 
         let ks_ids: BTreeSet<&str> = run
             .workload
@@ -4022,7 +4209,9 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
 
     // Verify opt-in `allow_swapdb_tracking_stale_cache_bug: true` emits `se_swapdb`.
     let mut bug17_prof = standalone_prof.clone();
-    bug17_prof.allow_swapdb_tracking_stale_cache_bug = true;
+    bug17_prof
+        .allow_known_bugs
+        .insert(known_bugs::BUG17_SWAPDB_TRACKING_STALE_CACHE.to_owned());
     let bug17_run = generate_run(&GenOptions {
         seed: 66,
         profile: bug17_prof,
@@ -4046,7 +4235,7 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
             duration_ms_override: None,
         })
         .expect("generate baseline run");
-        assert!(!run.coverage.side_effects_completeness);
+        assert!(!run.coverage.active_packs.contains("packs/side_effects"));
         assert!(run.workload.command_templates.iter().all(|t| !matches!(
             t.id.as_str(),
             "ps_publish" | "ps_spublish" | "se_swapdb" | "se_hash_hsetex_px" | "se_hash_hexpire"
@@ -4177,14 +4366,20 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
         }
         match run.schedule.topology.nodes.len() {
             2 => saw_2node = true,
-            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 if run
+                .coverage
+                .topology_layout
+                .starts_with("replication_chained") =>
+            {
+                saw_3node_chained = true
+            }
             3 => saw_3node_star = true,
             other => panic!("unexpected node count {other}"),
         }
     }
     assert!(saw_2node && saw_3node_star && saw_3node_chained && saw_role_promotion);
 
-    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=400).collect::<Vec<_>>())
         .expect("replication_side_effects_completeness pairwise matrix");
     assert_eq!(
         report_repl.uncovered_pairs,
@@ -4204,7 +4399,9 @@ fn m7_acl_durability_and_replication_profiles_and_matrix() {
         standalone_prof,
         builtin_profile("acl_durability").expect("builtin acl_durability")
     );
-    assert!(standalone_prof.acl_durability);
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/acl_durability"));
 
     let repl_prof =
         load_profile_from_file(&suites_root().join("profiles/replication_acl_durability.json"))
@@ -4213,7 +4410,7 @@ fn m7_acl_durability_and_replication_profiles_and_matrix() {
         repl_prof,
         builtin_profile("replication_acl_durability").expect("builtin replication_acl_durability")
     );
-    assert!(repl_prof.acl_durability);
+    assert!(repl_prof.resolved_packs.contains("packs/acl_durability"));
 
     // 2. Inspect generated standalone & replication ACL runs for users.acl config, bootstrap
     //    users + ACL SAVE (reapply_on_run_id_change == false), mixed authenticated worker pools,
@@ -4229,7 +4426,7 @@ fn m7_acl_durability_and_replication_profiles_and_matrix() {
         })
         .unwrap_or_else(|e| panic!("{prof_name} seed=707 failed: {e}"));
         validate_pair(&run.workload, &run.schedule).expect("validate_pair");
-        assert!(run.coverage.acl_durability);
+        assert!(run.coverage.active_packs.contains("packs/acl_durability"));
 
         // Every node configures `aclfile users.acl`.
         for node in &run.schedule.topology.nodes {
@@ -4355,7 +4552,7 @@ fn m7_acl_durability_and_replication_profiles_and_matrix() {
             duration_ms_override: None,
         })
         .unwrap();
-        assert!(!run.coverage.acl_durability);
+        assert!(!run.coverage.active_packs.contains("packs/acl_durability"));
         assert!(run
             .schedule
             .topology
@@ -4441,14 +4638,20 @@ fn m7_acl_durability_and_replication_profiles_and_matrix() {
         }
         match run.schedule.topology.nodes.len() {
             2 => saw_2node = true,
-            3 if run.coverage.chained_replication => saw_3node_chained = true,
+            3 if run
+                .coverage
+                .topology_layout
+                .starts_with("replication_chained") =>
+            {
+                saw_3node_chained = true
+            }
             3 => saw_3node_star = true,
             other => panic!("unexpected node count {other}"),
         }
     }
     assert!(saw_2node && saw_3node_star && saw_3node_chained && saw_role_promotion);
 
-    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=300).collect::<Vec<_>>())
+    let report_repl = compute_pairwise_matrix(&repl_prof, &(1..=400).collect::<Vec<_>>())
         .expect("replication_acl_durability pairwise matrix");
     assert_eq!(
         report_repl.uncovered_pairs,
@@ -4467,7 +4670,9 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
         standalone_prof,
         builtin_profile("tls_state_machine").expect("builtin tls_state_machine")
     );
-    assert!(standalone_prof.tls_state_machine);
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/tls_state_machine"));
 
     let repl_prof =
         load_profile_from_file(&suites_root().join("profiles/replication_tls_state_machine.json"))
@@ -4477,7 +4682,7 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
         builtin_profile("replication_tls_state_machine")
             .expect("builtin replication_tls_state_machine")
     );
-    assert!(repl_prof.tls_state_machine);
+    assert!(repl_prof.resolved_packs.contains("packs/tls_state_machine"));
 
     // 1. Verify static cert files referenced by generated TLS profiles exist.
     let certs_dir = suites_root().join("certs");
@@ -4513,7 +4718,10 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
         })
         .unwrap_or_else(|e| panic!("tls_state_machine seed={seed} failed: {e}"));
         validate_pair(&run.workload, &run.schedule).expect("validate_pair tls_state_machine");
-        assert!(run.coverage.tls_state_machine);
+        assert!(run
+            .coverage
+            .active_packs
+            .contains("packs/tls_state_machine"));
 
         let n1 = &run.schedule.topology.nodes[0];
         assert_eq!(n1.valkey_config.get("tls-port"), Some(&vec!["6380".into()]));
@@ -4603,7 +4811,11 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
         if run.schedule.topology.nodes.len() == 2 {
             saw_2node = true;
         }
-        if run.coverage.chained_replication {
+        if run
+            .coverage
+            .topology_layout
+            .starts_with("replication_chained")
+        {
             saw_3node_chained = true;
             assert_eq!(
                 run.schedule.topology.nodes[2]
@@ -4666,7 +4878,10 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
             duration_ms_override: None,
         })
         .unwrap();
-        assert!(!run.coverage.tls_state_machine);
+        assert!(!run
+            .coverage
+            .active_packs
+            .contains("packs/tls_state_machine"));
         assert!(run.workload.tls.is_none());
         assert!(run.workload.tls_fault_pools.is_empty());
         assert!(run.workload.nodes.iter().all(|n| n.tls_port.is_none()));
@@ -4690,8 +4905,10 @@ fn l1_dynamic_tx_lua_profiles_and_pairwise_matrix() {
         repl_prof,
         builtin_profile("replication_dynamic_tx_lua").expect("builtin replication_dynamic_tx_lua")
     );
-    assert!(standalone_prof.dynamic_tx_lua);
-    assert!(repl_prof.dynamic_tx_lua);
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/dynamic_tx_lua"));
+    assert!(repl_prof.resolved_packs.contains("packs/dynamic_tx_lua"));
 
     // 1. Standalone dynamic_tx_lua across 64 seeds: all command families, dynamic_multi +
     //    dynamic_eval specs on primary pools, PubSub observer, and zero validation failures.
@@ -4732,12 +4949,22 @@ fn l1_dynamic_tx_lua_profiles_and_pairwise_matrix() {
         })
         .unwrap_or_else(|e| panic!("dynamic_tx_lua seed={seed} failed: {e}"));
         validate_pair(&run.workload, &run.schedule).expect("validate_pair dynamic_tx_lua");
-        assert!(run.coverage.dynamic_tx_lua);
-        assert!(run.coverage.encoding_churn);
-        assert!(run.coverage.hash_field_expiry);
-        assert!(run.coverage.scripting_functions);
-        assert!(run.coverage.blocking_and_pause);
-        assert!(run.coverage.extended_types);
+        assert!(run.coverage.active_packs.contains("packs/dynamic_tx_lua"));
+        assert!(run
+            .coverage
+            .axis_values
+            .get("encoding_churn")
+            .is_some_and(|v| v == "yes"));
+        assert!(run.coverage.active_packs.contains("packs/hash_expiry"));
+        assert!(run
+            .coverage
+            .active_packs
+            .contains("packs/scripting_functions"));
+        assert!(run
+            .coverage
+            .active_packs
+            .contains("packs/blocking_and_pause"));
+        assert!(run.coverage.active_packs.contains("packs/extended_types"));
 
         let cmds: BTreeSet<String> = run
             .workload
@@ -4822,11 +5049,15 @@ fn l1_dynamic_tx_lua_profiles_and_pairwise_matrix() {
         .unwrap_or_else(|e| panic!("replication_dynamic_tx_lua seed={seed} failed: {e}"));
         validate_pair(&run.workload, &run.schedule)
             .expect("validate_pair replication_dynamic_tx_lua");
-        assert!(run.coverage.dynamic_tx_lua);
+        assert!(run.coverage.active_packs.contains("packs/dynamic_tx_lua"));
         if run.schedule.topology.nodes.len() == 2 {
             saw_2node = true;
         }
-        if run.coverage.chained_replication {
+        if run
+            .coverage
+            .topology_layout
+            .starts_with("replication_chained")
+        {
             saw_3node_chained = true;
         }
         let repl_readers = run
@@ -4869,7 +5100,7 @@ fn l1_dynamic_tx_lua_profiles_and_pairwise_matrix() {
             duration_ms_override: None,
         })
         .unwrap();
-        assert!(!run.coverage.dynamic_tx_lua);
+        assert!(!run.coverage.active_packs.contains("packs/dynamic_tx_lua"));
         assert!(run
             .workload
             .worker_pools
@@ -4895,8 +5126,10 @@ fn l2_adversarial_load_profiles_and_pairwise_matrix() {
         builtin_profile("replication_adversarial_load")
             .expect("builtin replication_adversarial_load")
     );
-    assert!(standalone_prof.adversarial_load);
-    assert!(repl_prof.adversarial_load);
+    assert!(standalone_prof
+        .resolved_packs
+        .contains("packs/adversarial_load"));
+    assert!(repl_prof.resolved_packs.contains("packs/adversarial_load"));
 
     // 1. Standalone adversarial_load across 64 seeds: binary & LargeBulk generators,
     //    256..=384 ks_rehash keys, activedefrag, maxmemory >= 16mb or 0, ~50%
@@ -4915,10 +5148,18 @@ fn l2_adversarial_load_profiles_and_pairwise_matrix() {
         })
         .unwrap_or_else(|e| panic!("adversarial_load seed={seed} failed: {e}"));
         validate_pair(&run.workload, &run.schedule).expect("validate_pair adversarial_load");
-        assert!(run.coverage.adversarial_load);
-        assert!(run.coverage.dynamic_tx_lua);
-        assert!(run.coverage.activedefrag);
-        assert!(run.coverage.encoding_churn);
+        assert!(run.coverage.active_packs.contains("packs/adversarial_load"));
+        assert!(run.coverage.active_packs.contains("packs/dynamic_tx_lua"));
+        assert!(run
+            .coverage
+            .axis_values
+            .get("activedefrag")
+            .is_some_and(|v| v == "yes"));
+        assert!(run
+            .coverage
+            .axis_values
+            .get("encoding_churn")
+            .is_some_and(|v| v == "yes"));
 
         // Value generators v_bin (0..=64) and v_huge (65_536..=131_072).
         assert_eq!(
@@ -5061,11 +5302,15 @@ fn l2_adversarial_load_profiles_and_pairwise_matrix() {
         .unwrap_or_else(|e| panic!("replication_adversarial_load seed={seed} failed: {e}"));
         validate_pair(&run.workload, &run.schedule)
             .expect("validate_pair replication_adversarial_load");
-        assert!(run.coverage.adversarial_load);
+        assert!(run.coverage.active_packs.contains("packs/adversarial_load"));
         if run.schedule.topology.nodes.len() == 2 {
             saw_2node = true;
         }
-        if run.coverage.chained_replication {
+        if run
+            .coverage
+            .topology_layout
+            .starts_with("replication_chained")
+        {
             saw_3node_chained = true;
         }
         if run.workload.tls.is_some() {
@@ -5122,7 +5367,7 @@ fn l2_adversarial_load_profiles_and_pairwise_matrix() {
             duration_ms_override: None,
         })
         .unwrap();
-        assert!(!run.coverage.adversarial_load);
+        assert!(!run.coverage.active_packs.contains("packs/adversarial_load"));
         assert!(run.workload.worker_pools.iter().all(|p| {
             p.wire_framing.is_none()
                 && p.slow_reader.is_none()

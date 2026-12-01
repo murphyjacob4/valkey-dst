@@ -1,39 +1,8 @@
 {
+  "schema_version": 1,
   "profile_id": "replication_async",
   "description": "Multi-node (2- and 3-node) async replication swarm sweep with isolated per-node simdisk, symmetric/asymmetric TCP partitions, disk/diskless/forkless FULLRESYNC, replica/primary crashes, and coordinated failover.",
-  "topology_mode": "replication",
-  "node_count_choices": [2, 3],
-  "enable_wait_commands": false,
-  "plugins": [],
-  "persistence_modes": [
-    "aof_always",
-    "aof_everysec",
-    "rdb_only",
-    "hybrid_aof_rdb"
-  ],
-  "fault_classes": [
-    "disk_stall",
-    "disk_delay",
-    "disk_errno",
-    "crash_drop",
-    "crash_land",
-    "crash_unsynced_prefix",
-    "process_pause",
-    "clock_jump",
-    "clock_skew",
-    "background_save",
-    "background_rewrite",
-    "client_churn",
-    "partition_sym",
-    "partition_asym",
-    "force_fullresync",
-    "role_promotion"
-  ],
-  "io_threads_choices": [1, 2, 4],
-  "server_conf_overrides": {},
-  "extra_info_sections": [],
-  "extra_command_templates": [],
-  "extra_director_actions": [],
-  "allow_fsync_dir_eio_during_bgrewrite": false,
-  "allow_forkless_socket_close_assert_bug": false
+  "extends": [
+    "packs/base_replication"
+  ]
 }

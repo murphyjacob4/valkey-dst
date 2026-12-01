@@ -85,6 +85,6 @@ VALKEY_DST_REQUIRE_LIVE_BINS=1 VALKEY_BIN_DIR=../valkey/src make test
 
 ## Adding Coverage for a New Valkey Feature
 
-1. **Declare a profile (`suites/profiles/<feature>.json`):** specify `server_conf_overrides`, any extra `INFO` sections, generic command templates, and `"plugins": ["<feature>"]`.
-2. **Add an `Invariant` + `FeaturePlugin` in `crates/dst-oracle/src/`:** query pre-joined `CheckContext` helpers (`matched_eu`, `durable_us`, `read_source_eu`, `node_samples`, `snapshot_outcomes`).
+1. **Declare a composable profile (`suites/profiles/<feature>.json` or any external JSON path):** use `"schema_version": 1` and `"extends": ["packs/base_standalone", ...]` to inherit reusable packs under `suites/packs/` and add `config_axes`, `topology.layouts` (`standalone`, `replication_star`, `replication_chained`, `replication_tree`, `cluster` with `replicas_per_shard` `0..=2`), `keyspaces`, `value_generators`, `command_templates`, `bootstrap_commands` (with `$file:scripts/*.lua`), `worker_pools` / `worker_pool_overlays`, `observer_pools`, `faults.disk_fault_targets` / `faults.director_actions`, and `"plugins": ["<feature>"]` — with zero Rust edits to `dst-gen`.
+2. **Add an `Invariant` + `FeaturePlugin` in `crates/dst-oracle/src/` (only if adding new oracle invariants or unmodeled commands):** query pre-joined `CheckContext` helpers (`matched_eu`, `durable_us`, `read_source_eu`, `node_samples`, `snapshot_outcomes`).
 3. **Add one guardrail test and one negative-control `ScenarioBundle`** under `suites/negative_controls/` verifying the invariant stays silent on valid runs and fires when broken.

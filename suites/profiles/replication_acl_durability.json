@@ -1,47 +1,13 @@
 {
+  "schema_version": 1,
   "profile_id": "replication_acl_durability",
   "description": "Multi-node (2- and 3-node, including chained P -> R1 -> R2) ACL and aclfile crash-durability replication sweep configuring aclfile users.acl on all nodes, bootstrapping rw_user/ro_user/key_user + ACL SAVE across all nodes, exercising dynamic ACL SETUSER/DELUSER/SAVE/LOAD and -NOPERM enforcement alongside WAIT/WAITAOF, FAILOVER TO, FULLRESYNC, partitions, DiskErrno on users.acl, and crashes.",
-  "topology_mode": "replication",
-  "node_count_choices": [2, 3],
-  "enable_wait_commands": true,
-  "plugins": [],
-  "persistence_modes": [
-    "aof_always",
-    "aof_everysec",
-    "rdb_only",
-    "hybrid_aof_rdb"
+  "extends": [
+    "packs/base_replication",
+    "packs/wait_commands",
+    "packs/acl_durability"
   ],
-  "fault_classes": [
-    "disk_stall",
-    "disk_delay",
-    "disk_errno",
-    "crash_drop",
-    "crash_land",
-    "crash_unsynced_prefix",
-    "process_pause",
-    "clock_jump",
-    "clock_skew",
-    "background_save",
-    "background_rewrite",
-    "client_churn",
-    "partition_sym",
-    "partition_asym",
-    "force_fullresync",
-    "role_promotion"
-  ],
-  "io_threads_choices": [1, 2, 4],
-  "server_conf_overrides": {},
-  "extra_info_sections": [],
-  "extra_command_templates": [],
-  "extra_director_actions": [],
-  "allow_fsync_dir_eio_during_bgrewrite": false,
-  "allow_forkless_socket_close_assert_bug": false,
-  "encoding_churn": false,
-  "enable_activedefrag": false,
-  "hash_field_expiry": false,
-  "scripting_functions": false,
-  "blocking_and_pause": false,
-  "extended_types": false,
-  "side_effects_completeness": false,
-  "acl_durability": true
+  "keyspace_selection": {
+    "optional_count": 0
+  }
 }

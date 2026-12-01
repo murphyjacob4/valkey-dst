@@ -1,0 +1,1043 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/adversarial_load",
+  "abstract": true,
+  "description": "Phase L2 adversarial client load: binary-hostile & 64KB-128KB LargeBulk values, 256-384 key dict rehashing, 16-24 worker burst fan-in with 5 traffic phases, fragmented/inline wire framing, slow-reader backpressure + client-output-buffer-limit, stateful SCAN/XPENDING workflows, maxmemory >= 16mb, and 35% probabilistic TLS.",
+  "persistence": {
+    "eviction_maxmemory": "16mb"
+  },
+  "config_axes": [
+    {
+      "id": "client_output_buffer_limit",
+      "skip_if_conf_overridden": [
+        "client-output-buffer-limit"
+      ],
+      "prob_pct": 50,
+      "variants": [
+        {
+          "id": "tight_256kb",
+          "weight": 1,
+          "conf": {
+            "client-output-buffer-limit": [
+              "normal 256kb 128kb 1"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "tls_enabled",
+      "skip_if_conf_overridden": [
+        "tls-port"
+      ],
+      "prob_pct": 35,
+      "variants": [
+        {
+          "id": "on",
+          "weight": 1,
+          "conf": {
+            "tls-port": [
+              "6380"
+            ],
+            "tls-cert-file": [
+              "suites/certs/server.crt"
+            ],
+            "tls-key-file": [
+              "suites/certs/server.key"
+            ],
+            "tls-ca-cert-file": [
+              "suites/certs/ca.crt"
+            ]
+          },
+          "conf_sampled": {
+            "tls-auth-clients": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "yes",
+                  "weight": 60
+                },
+                {
+                  "value": "optional",
+                  "weight": 40
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "tls_replication",
+      "when": {
+        "topology_in": [
+          "replication"
+        ],
+        "require_axes": [
+          "tls_enabled=on"
+        ]
+      },
+      "skip_if_conf_overridden": [
+        "tls-replication"
+      ],
+      "prob_pct": 100,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 1,
+          "conf": {
+            "tls-replication": [
+              "yes"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "keyspaces": [
+    {
+      "id": "ks_rehash",
+      "data_type": "string",
+      "prefix": "rh:",
+      "count": {
+        "sample": "range",
+        "min": 256,
+        "max": 384
+      },
+      "hot_key_bias_pct": 15,
+      "activation": "required"
+    },
+    {
+      "id": "ks_bin",
+      "data_type": "string",
+      "prefix": "bin:",
+      "count": 6,
+      "hot_key_bias_pct": 30,
+      "activation": "required"
+    },
+    {
+      "id": "ks_huge",
+      "data_type": "string",
+      "prefix": "huge:",
+      "count": 4,
+      "hot_key_bias_pct": 50,
+      "activation": "required"
+    }
+  ],
+  "value_generators": {
+    "v_bin": {
+      "kind": "binary",
+      "min_bytes": 0,
+      "max_bytes": 64
+    },
+    "v_huge": {
+      "kind": "large_bulk",
+      "min_bytes": 65536,
+      "max_bytes": 131072
+    }
+  },
+  "command_templates": [
+    {
+      "id": "adv_bin_set",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_bin"
+        },
+        {
+          "kind": "val",
+          "gen": "v_bin"
+        }
+      ],
+      "weights": {
+        "writer": 16,
+        "stateful": 20
+      }
+    },
+    {
+      "id": "adv_bin_get",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "GET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_bin"
+        }
+      ],
+      "weights": {
+        "writer": 8,
+        "reader": 12,
+        "slow_reader": 10
+      }
+    },
+    {
+      "id": "adv_bin_hset",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HSET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_bin"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      }
+    },
+    {
+      "id": "adv_bin_lpush",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "LPUSH"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_list"
+        },
+        {
+          "kind": "val",
+          "gen": "v_bin"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "adv_bin_sadd",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_set"
+        },
+        {
+          "kind": "val",
+          "gen": "v_bin"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "adv_bin_zadd",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "ZADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_zset"
+        },
+        {
+          "kind": "val",
+          "gen": "v_score"
+        },
+        {
+          "kind": "val",
+          "gen": "v_bin"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "adv_bin_xadd",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XADD"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "*"
+        },
+        {
+          "kind": "lit",
+          "val": "f"
+        },
+        {
+          "kind": "val",
+          "gen": "v_bin"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "adv_huge_set",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_huge"
+        },
+        {
+          "kind": "val",
+          "gen": "v_huge"
+        }
+      ],
+      "weights": {
+        "writer": 2,
+        "slow_reader": 15
+      }
+    },
+    {
+      "id": "adv_huge_get",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "GET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_huge"
+        }
+      ],
+      "weights": {
+        "writer": 4,
+        "reader": 6,
+        "slow_reader": 20
+      }
+    },
+    {
+      "id": "adv_huge_mget",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "MGET"
+        },
+        {
+          "kind": "key_list",
+          "keyspace": "ks_huge",
+          "min_count": 4,
+          "max_count": 4,
+          "same_slot": true
+        }
+      ],
+      "weights": {
+        "reader": 6,
+        "slow_reader": 55
+      }
+    },
+    {
+      "id": "adv_rehash_set",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_rehash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 22,
+        "stateful": 20
+      }
+    },
+    {
+      "id": "adv_rehash_get",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "GET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_rehash"
+        }
+      ],
+      "weights": {
+        "writer": 10,
+        "reader": 14
+      }
+    },
+    {
+      "id": "adv_rehash_del",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "DEL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_rehash"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      }
+    },
+    {
+      "id": "adv_xreadgroup_g1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XREADGROUP"
+        },
+        {
+          "kind": "lit",
+          "val": "GROUP"
+        },
+        {
+          "kind": "lit",
+          "val": "g1"
+        },
+        {
+          "kind": "lit",
+          "val": "c1"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "lit",
+          "val": "STREAMS"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": ">"
+        }
+      ],
+      "weights": {
+        "writer": 8,
+        "stateful": 35
+      }
+    }
+  ],
+  "weight_adjustments": [
+    {
+      "id": "adv_stateful_stream_xadd",
+      "match_ids": [
+        "stream_xadd",
+        "stream_xadd_notrim"
+      ],
+      "bucket": "stateful",
+      "op": {
+        "set": 25
+      }
+    }
+  ],
+  "bootstrap_commands": [
+    {
+      "id": "stream_xgroup_create",
+      "phase": "pre_save",
+      "when": {
+        "topology_in": [
+          "standalone",
+          "replication"
+        ]
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "for_each_key_in": "ks_stream",
+      "argv": [
+        "XGROUP",
+        "CREATE",
+        "{key}",
+        "g1",
+        "0",
+        "MKSTREAM"
+      ],
+      "reapply_on_run_id_change": false
+    },
+    {
+      "id": "stream_xgroup_wait",
+      "phase": "pre_save",
+      "when": {
+        "topology_in": [
+          "replication"
+        ]
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "argv": [
+        "WAIT",
+        "{direct_replicas}",
+        "2000"
+      ],
+      "reapply_on_run_id_change": false
+    }
+  ],
+  "worker_pools_mode": "replace",
+  "worker_pools": [
+    {
+      "pool_id": "pool_burst_fanin",
+      "roles": [
+        "primary_writer",
+        "churn_target"
+      ],
+      "count": {
+        "sample": "range",
+        "min": 16,
+        "max": 24
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": "resp2",
+      "tracking": "off",
+      "db_switch_prob_pct": 15,
+      "pacing_us": {
+        "min": 150000,
+        "max": 280000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 70,
+        "prob_pct": {
+          "sample": "range",
+          "min": 20,
+          "max": 45
+        },
+        "min_depth": 2,
+        "max_depth": {
+          "sample": "range",
+          "min": 3,
+          "max": 5
+        }
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "when_churn_prob_pct": {
+          "sample": "range",
+          "min": 2,
+          "max": 5
+        },
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 2000
+        }
+      },
+      "op_timeout_ms": 4000,
+      "wire_framing": {
+        "fragment_prob_pct": 25,
+        "min_chunk_bytes": 1,
+        "max_chunk_bytes": 8,
+        "inter_chunk_delay_us": {
+          "min": 100,
+          "max": 600
+        },
+        "inline_prob_pct": 20
+      },
+      "traffic_phases": [
+        {
+          "start_pct": 0,
+          "end_pct": 20,
+          "pacing_us": {
+            "min": 220000,
+            "max": 380000
+          },
+          "pipeline": {
+            "prob_pct": 15,
+            "min_depth": 2,
+            "max_depth": 4
+          }
+        },
+        {
+          "start_pct": 20,
+          "end_pct": 40,
+          "pacing_us": {
+            "min": 110000,
+            "max": 210000
+          },
+          "pipeline": {
+            "prob_pct": 40,
+            "min_depth": 12,
+            "max_depth": 24
+          }
+        },
+        {
+          "start_pct": 40,
+          "end_pct": 60,
+          "pacing_us": {
+            "min": 450000,
+            "max": 750000
+          },
+          "pipeline": {
+            "prob_pct": 0,
+            "min_depth": 2,
+            "max_depth": 2
+          }
+        },
+        {
+          "start_pct": 60,
+          "end_pct": 80,
+          "pacing_us": {
+            "min": 100000,
+            "max": 190000
+          },
+          "pipeline": {
+            "prob_pct": 45,
+            "min_depth": 12,
+            "max_depth": 20
+          }
+        },
+        {
+          "start_pct": 80,
+          "end_pct": 100,
+          "pacing_us": {
+            "min": 200000,
+            "max": 340000
+          },
+          "pipeline": {
+            "prob_pct": 15,
+            "min_depth": 2,
+            "max_depth": 4
+          }
+        }
+      ],
+      "weight_buckets": [
+        "writer"
+      ]
+    },
+    {
+      "pool_id": "pool_mixed_r3",
+      "roles": [
+        "primary_writer",
+        "primary_mixed"
+      ],
+      "count": 2,
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": "resp3",
+      "tracking": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "off",
+            "weight": 1
+          },
+          {
+            "value": "standard",
+            "weight": 1
+          },
+          {
+            "value": "bcast",
+            "weight": 1
+          }
+        ]
+      },
+      "db_switch_prob_pct": 15,
+      "pacing_us": {
+        "min": 40000,
+        "max": 90000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 30,
+        "min_depth": 2,
+        "max_depth": 6
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "when_churn_prob_pct": 3,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 1500
+        }
+      },
+      "op_timeout_ms": 4000,
+      "wire_framing": {
+        "fragment_prob_pct": 35,
+        "min_chunk_bytes": 1,
+        "max_chunk_bytes": 4,
+        "inter_chunk_delay_us": {
+          "min": 150,
+          "max": 800
+        },
+        "inline_prob_pct": 15
+      },
+      "weight_buckets": [
+        "writer"
+      ]
+    },
+    {
+      "pool_id": "pool_slow_reader",
+      "roles": [
+        "slow_reader"
+      ],
+      "count": 2,
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "resp3",
+            "weight": 50
+          },
+          {
+            "value": "resp2",
+            "weight": 50
+          }
+        ]
+      },
+      "tracking": "off",
+      "dbs": [
+        0
+      ],
+      "db_switch_prob_pct": 0,
+      "pacing_us": {
+        "min": 120000,
+        "max": 260000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 70,
+        "min_depth": 8,
+        "max_depth": 14
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 0
+        }
+      },
+      "op_timeout_ms": 4000,
+      "wire_framing": {
+        "fragment_prob_pct": 20,
+        "min_chunk_bytes": 1,
+        "max_chunk_bytes": 16,
+        "inter_chunk_delay_us": {
+          "min": 100,
+          "max": 500
+        },
+        "inline_prob_pct": 10
+      },
+      "slow_reader": {
+        "pause_prob_pct": 45,
+        "pause_duration_us": {
+          "min": 1100000,
+          "max": 1800000
+        }
+      },
+      "weight_buckets": [
+        "slow_reader"
+      ]
+    },
+    {
+      "pool_id": "pool_stateful",
+      "roles": [
+        "stateful"
+      ],
+      "count": 2,
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": "resp3",
+      "tracking": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "off",
+            "weight": 50
+          },
+          {
+            "value": "standard",
+            "weight": 50
+          }
+        ]
+      },
+      "dbs": [
+        0
+      ],
+      "db_switch_prob_pct": 0,
+      "pacing_us": {
+        "min": 35000,
+        "max": 80000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 0,
+        "min_depth": 2,
+        "max_depth": 2
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 0
+        }
+      },
+      "op_timeout_ms": 4000,
+      "wire_framing": {
+        "fragment_prob_pct": 20,
+        "min_chunk_bytes": 1,
+        "max_chunk_bytes": 8,
+        "inter_chunk_delay_us": {
+          "min": 100,
+          "max": 400
+        },
+        "inline_prob_pct": 10
+      },
+      "stateful_workflow": {
+        "scan_prob_pct": 55,
+        "stream_claim_prob_pct": 35
+      },
+      "weight_buckets": [
+        "stateful"
+      ]
+    },
+    {
+      "pool_id": "pool_blockers",
+      "roles": [
+        "blocker"
+      ],
+      "when": {
+        "require_packs": [
+          "packs/blocking_and_pause"
+        ]
+      },
+      "count": {
+        "sample": "range",
+        "min": 2,
+        "max": 4
+      },
+      "target": {
+        "kind": "primary"
+      },
+      "protocol": {
+        "sample": "one_of",
+        "choices": [
+          {
+            "value": "resp3",
+            "weight": 50
+          },
+          {
+            "value": "resp2",
+            "weight": 50
+          }
+        ]
+      },
+      "tracking": "off",
+      "dbs": [
+        0
+      ],
+      "db_switch_prob_pct": 0,
+      "pacing_us": {
+        "min": 15000,
+        "max": 45000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 0,
+        "min_depth": 2,
+        "max_depth": 2
+      },
+      "abrupt_disconnect": {
+        "prob_pct": {
+          "sample": "range",
+          "min": 10,
+          "max": 20
+        },
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 20000,
+          "max": 150000
+        }
+      },
+      "op_timeout_ms": 4000,
+      "weight_buckets": [
+        "blocker"
+      ]
+    },
+    {
+      "pool_id": "pool_replica_readers",
+      "roles": [
+        "replica_reader"
+      ],
+      "when": {
+        "topology_in": [
+          "replication"
+        ]
+      },
+      "count": {
+        "sample": "per_replica",
+        "max": 2
+      },
+      "target": {
+        "kind": "replica"
+      },
+      "protocol": "resp2",
+      "tracking": "off",
+      "dbs": [
+        0,
+        1
+      ],
+      "db_switch_prob_pct": 20,
+      "pacing_us": {
+        "min": 20000,
+        "max": 50000
+      },
+      "pipeline": {
+        "enabled_prob_pct": 100,
+        "prob_pct": 25,
+        "min_depth": 2,
+        "max_depth": 4
+      },
+      "abrupt_disconnect": {
+        "prob_pct": 0,
+        "mechanism": "close_fin",
+        "delay_after_send_us": {
+          "min": 0,
+          "max": 0
+        }
+      },
+      "op_timeout_ms": 4000,
+      "wire_framing": {
+        "fragment_prob_pct": 25,
+        "min_chunk_bytes": 1,
+        "max_chunk_bytes": 8,
+        "inter_chunk_delay_us": {
+          "min": 100,
+          "max": 500
+        },
+        "inline_prob_pct": 20
+      },
+      "slow_reader": {
+        "pause_prob_pct": 25,
+        "pause_duration_us": {
+          "min": 800000,
+          "max": 1400000
+        }
+      },
+      "weight_buckets": [
+        "reader"
+      ]
+    }
+  ],
+  "worker_pool_overlays": [
+    {
+      "id": "adv_dyn_tx_writer_rate",
+      "when": {
+        "require_packs": [
+          "packs/dynamic_tx_lua"
+        ]
+      },
+      "match_roles": [
+        "primary_writer"
+      ],
+      "dynamic_multi": {
+        "prob_pct": 22,
+        "min_cmds": 2,
+        "max_cmds": 5,
+        "watch_prob_pct": 30,
+        "allow_blocking_cmds": true
+      },
+      "dynamic_eval": {
+        "prob_pct": 22,
+        "min_cmds": 1,
+        "max_cmds": 4,
+        "pcall_prob_pct": 60,
+        "ro_prob_pct": 25,
+        "allow_blocking_cmds": true
+      }
+    }
+  ],
+  "tls": {
+    "client": {
+      "ca_cert_path": "suites/certs/ca.crt",
+      "client_cert_path": "suites/certs/client.crt",
+      "client_key_path": "suites/certs/client.key"
+    },
+    "fault_pools": []
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/activedefrag",
+  "abstract": true,
+  "description": "Enables aggressive activedefrag configuration directives and INFO memory sampling.",
+  "extra_info_sections": [
+    "memory"
+  ],
+  "config_axes": [
+    {
+      "id": "activedefrag",
+      "skip_if_conf_overridden": [
+        "activedefrag"
+      ],
+      "prob_pct": 100,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 1,
+          "conf": {
+            "activedefrag": [
+              "yes"
+            ],
+            "active-defrag-ignore-bytes": [
+              "1mb"
+            ],
+            "active-defrag-threshold-lower": [
+              "5"
+            ],
+            "active-defrag-cycle-min": [
+              "25"
+            ],
+            "active-defrag-cycle-max": [
+              "75"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1263 @@
+{
+  "schema_version": 1,
+  "profile_id": "packs/hash_expiry",
+  "abstract": true,
+  "description": "All 12 Valkey 9.x hash field expiration commands (HEXPIRE/HPEXPIRE/HEXPIREAT/HPEXPIREAT/HPERSIST/HTTL/HPTTL/HEXPIRETIME/HPEXPIRETIME/HSETEX/HGETEX/HGETDEL) with epoch-anchored value generators.",
+  "keyspaces": [
+    {
+      "id": "ks_hash",
+      "data_type": "hash",
+      "prefix": "h:",
+      "count": {
+        "sample": "range",
+        "min": 2,
+        "max": 4
+      },
+      "hot_key_bias_pct": {
+        "sample": "range",
+        "min": 35,
+        "max": 60
+      },
+      "activation": "required",
+      "tags": [
+        "collection"
+      ]
+    }
+  ],
+  "value_generators": {
+    "v_hexpire_sec_short": {
+      "kind": "int_range",
+      "min": 1,
+      "max": 5
+    },
+    "v_hexpire_sec_long": {
+      "kind": "enum_set",
+      "values": [
+        "60",
+        "120",
+        "300"
+      ]
+    },
+    "v_hexpire_ms": {
+      "kind": "int_range",
+      "min": 300,
+      "max": 3500
+    },
+    "v_hexpire_at_sec": {
+      "kind": "enum_set",
+      "values": [
+        "946684700",
+        "946684802",
+        "946684804",
+        "946684806",
+        "946684809",
+        "946684812",
+        "946684920"
+      ]
+    },
+    "v_hexpire_at_ms": {
+      "kind": "enum_set",
+      "values": [
+        "946684700000",
+        "946684802500",
+        "946684804500",
+        "946684807000",
+        "946684810000",
+        "946684813000",
+        "946684920000"
+      ]
+    },
+    "v_hexpire_cond": {
+      "kind": "enum_set",
+      "values": [
+        "NX",
+        "XX",
+        "GT",
+        "LT"
+      ]
+    },
+    "v_hsetex_cond": {
+      "kind": "enum_set",
+      "values": [
+        "FNX",
+        "FXX"
+      ]
+    }
+  },
+  "command_templates": [
+    {
+      "id": "hash_hexpire_1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HEXPIRE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_sec_short"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hexpire_cond",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HEXPIRE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_sec_long"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_cond"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hpexpire_2",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HPEXPIRE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_ms"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 7
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hpexpire_cond",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HPEXPIRE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_ms"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_cond"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 5
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hexpireat",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HEXPIREAT"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_at_sec"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hexpireat_cond",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HEXPIREAT"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_at_sec"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_cond"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 4
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hpexpireat",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HPEXPIREAT"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_at_ms"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hpexpireat_cond",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HPEXPIREAT"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_at_ms"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_cond"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 4
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hpersist",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HPERSIST"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_httl",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HTTL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 4,
+        "reader": 8
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hpttl",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HPTTL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 4,
+        "reader": 8
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hexpiretime",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HEXPIRETIME"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 4,
+        "reader": 8
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hpexpiretime",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HPEXPIRETIME"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 4,
+        "reader": 8
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hsetex_px",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HSETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "PX"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_ms"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "weights": {
+        "writer": 10
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hsetex_ex_cond",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HSETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hsetex_cond"
+        },
+        {
+          "kind": "lit",
+          "val": "EX"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_sec_long"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_small"
+        }
+      ],
+      "weights": {
+        "writer": 7
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hsetex_exat",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HSETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "EXAT"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_at_sec"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hsetex_pxat_cond",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HSETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hsetex_cond"
+        },
+        {
+          "kind": "lit",
+          "val": "PXAT"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_at_ms"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hsetex_keepttl",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HSETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "KEEPTTL"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "val",
+          "gen": "v_tiny"
+        }
+      ],
+      "weights": {
+        "writer": 8
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hgetex_px",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "PX"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_ms"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hgetex_ex",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "EX"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_sec_long"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 5
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hgetex_exat",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "EXAT"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_at_sec"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 5
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hgetex_pxat",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "PXAT"
+        },
+        {
+          "kind": "val",
+          "gen": "v_hexpire_at_ms"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 5
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hgetex_persist",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "PERSIST"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hgetex_ro",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGETEX"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 4
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hgetdel_1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGETDEL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 6
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    },
+    {
+      "id": "hash_hgetdel_2",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "HGETDEL"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_hash"
+        },
+        {
+          "kind": "lit",
+          "val": "FIELDS"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        },
+        {
+          "kind": "field",
+          "prefix": "f",
+          "count": 8
+        }
+      ],
+      "weights": {
+        "writer": 5
+      },
+      "tags": [
+        "hash_expiry"
+      ]
+    }
+  ],
+  "faults": {
+    "bias_classes": [
+      {
+        "id": "hash_expiry_clock_bias",
+        "when": {
+          "topology_in": [
+            "standalone"
+          ],
+          "forbid_packs": [
+            "packs/activedefrag"
+          ]
+        },
+        "classes": [
+          "clock_jump",
+          "clock_skew"
+        ],
+        "prob_pct": 45
+      }
+    ]
+  }
+}
