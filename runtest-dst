@@ -58,9 +58,9 @@ EOF
         ;;
 esac
 
-# Build C preload shims and Rust DST binaries in matching profile so dst-runner finds
-# simdisk_server, sim_client, and dst-oracle alongside itself.
-make -C "$DST_DIR" shims >/dev/null
+# Build C preload shims, generate ephemeral TLS test certs if missing, and build Rust DST
+# binaries in matching profile so dst-runner finds simdisk_server, sim_client, and dst-oracle.
+make -C "$DST_DIR" shims certs >/dev/null
 
 PROFILE="${VALKEY_DST_PROFILE:-release}"
 case "$PROFILE" in

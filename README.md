@@ -34,7 +34,7 @@ PR, or downstream fork) can be targeted via `--valkey-bin-dir` / `VALKEY_BIN_DIR
 ## Prerequisites
 
 - **Fast unit, conformance & oracle tests (no Shadow required):**
-  - C/C++ compiler + `make`, Rust toolchain (`cargo`/`rustc`), and `clang-format-18` (for C format checks).
+  - C/C++ compiler + `make`, Rust toolchain (`cargo`/`rustc`), `openssl` (to auto-generate ephemeral TLS test certs via `scripts/gen-test-certs.sh`), and `clang-format-18` (for C format checks).
   - Build Valkey with DST tracing enabled in a sibling `../valkey` checkout (or any path passed via `VALKEY_BIN_DIR` / `--valkey-bin-dir`). Until the read-only `VALKEY_DST=yes` trace seam lands upstream in `valkey-io/valkey`, apply the temporary patches from [`patches/valkey-9.2/`](patches/valkey-9.2/README.md) first:
     ```sh
     git -C ../valkey am ../valkey-dst/patches/valkey-9.2/*.patch

@@ -4,17 +4,20 @@
 
 CARGO ?= $(shell command -v cargo 2>/dev/null || echo $$HOME/.cargo/bin/cargo)
 
-.PHONY: all build shims test hygiene clean
+.PHONY: all build shims certs test hygiene clean
 
 all: build
 
 shims:
 	$(MAKE) -C c all
 
-build: shims
+certs:
+	./scripts/gen-test-certs.sh
+
+build: shims certs
 	$(CARGO) build --locked --workspace
 
-test: shims
+test: shims certs
 	$(MAKE) hygiene
 	$(MAKE) -C c format-check
 	$(MAKE) -C c run-tests
@@ -24,7 +27,7 @@ test: shims
 
 hygiene:
 	@set -eu; \
-	spdx_files=$$(find . \( -path ./target -o -path ./c/build -o -path ./.git \) -prune -o \
+	spdx_files=$$(find . \( -path ./target -o -path ./c/build -o -path ./suites/certs -o -path ./.git \) -prune -o \
 		-type f \( -name '*.rs' -o -name '*.c' -o -name '*.h' -o -name '*.sh' \
 		-o -name 'Makefile' -o -name 'Cargo.toml' -o -name '.gitignore' -o -name 'runtest-dst' \) -print); \
 	for f in $$spdx_files; do \
@@ -33,7 +36,7 @@ hygiene:
 			exit 1; \
 		fi; \
 	done; \
-	scan_files=$$(find . \( -path ./target -o -path ./c/build -o -path ./.git \) -prune -o -type f -print); \
+	scan_files=$$(find . \( -path ./target -o -path ./c/build -o -path ./suites/certs -o -path ./.git \) -prune -o -type f -print); \
 	bad_re='([/]home/[A-Za-z0-9_.-]+/|[/]Users/[A-Za-z0-9_.-]+/|[/]usr/local/[A-Za-z0-9_.-]+/home/|[a]bsl::|[p]icire|(^|[[:space:]])([T]AG|[C]ONV)=[A-Za-z0-9_-]+)'; \
 	for f in $$scan_files; do \
 		if grep -nE "$$bad_re" "$$f" >&2; then \
@@ -45,3 +48,4 @@ hygiene:
 clean:
 	$(CARGO) clean
 	$(MAKE) -C c clean
+	rm -rf suites/certs
