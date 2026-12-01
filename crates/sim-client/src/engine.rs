@@ -25,9 +25,9 @@ use crate::tls_faults::TlsFaultRunner;
 use dst_schema::{
     ArgExpr, ByteStr, ClientDirectiveSpec, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
     ClientTrackingMode, DirectorTraceRecord, EndpointSelector, ExplicitOpStep, FaultSchedule,
-    KeyDataType, KeySlotSpec, NodeRoleHint, NodeSampleRecord, ObserverPoolSpec, PubSubSubKind,
-    RedirectMode, RespProtocolVersion, RespValue, SideEffectKind, SideEffectRecord, SimDiskCtrlCmd,
-    SimDiskCtrlResp, SimDiskEventRecord, SlowReaderSpec, SubOpRecord, TemplateMode,
+    KeyDataType, KeySlotSpec, NodeRoleHint, NodeSampleRecord, ObserverPoolSpec, PreExecErrorRules,
+    PubSubSubKind, RedirectMode, RespProtocolVersion, RespValue, SideEffectKind, SideEffectRecord,
+    SimDiskCtrlCmd, SimDiskCtrlResp, SimDiskEventRecord, SlowReaderSpec, SubOpRecord, TemplateMode,
     TrackingInvalidationMode, WireFramingSpec, WorkerTargetPolicy, WorkloadSpec,
     DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
 };
@@ -817,6 +817,34 @@ impl ConnQueue {
     }
 }
 
+fn classify_error_reply(
+    cmd: &[u8],
+    code: &str,
+    val: &ByteStr,
+    rules: &PreExecErrorRules,
+) -> (ClientOutcome, Option<String>) {
+    let is_script = is_script_command(cmd);
+    // Valkey formats mid-script errors from `server.call()` with `" script: on @..."`
+    // (`src/modules/lua/script_lua.c:2151`) or `"ACL failure in script: "` (`:766`).
+    // Unlike pre-exec rejections before the script starts, earlier commands inside the
+    // same compat-mode script may already have executed and propagated (e.g. `PUBLISH`
+    // before `XADD -> -NOREPLICAS`), so classify as `Unknown("script_runtime_err")`.
+    let is_mid_script_error = is_script
+        && val.as_str().is_some_and(|s| {
+            s.contains(" script: on ")
+                || s.contains("@user_script")
+                || s.contains("@user_function")
+                || s.contains("ACL failure in script:")
+        });
+    if !is_mid_script_error && rules.is_preexec_rejection(cmd, code) {
+        (ClientOutcome::Failed, Some(format!("preexec:{code}")))
+    } else if is_script {
+        (ClientOutcome::Unknown, Some("script_runtime_err".into()))
+    } else {
+        (ClientOutcome::Ok, None)
+    }
+}
+
 fn emit_completed_op(
     op: &PendingOp,
     reply: &RespValue,
@@ -830,17 +858,8 @@ fn emit_completed_op(
         PendingOpKind::MultiExec { sub_ops, .. } => Some(sub_ops.clone()),
     };
     let (outcome, error) = match reply {
-        RespValue::Error { code, .. } => {
-            if wl
-                .preexec_error_rules
-                .is_preexec_rejection(op.cmd.as_bytes(), code)
-            {
-                (ClientOutcome::Failed, Some(format!("preexec:{code}")))
-            } else if is_script_command(op.cmd.as_bytes()) {
-                (ClientOutcome::Unknown, Some("script_runtime_err".into()))
-            } else {
-                (ClientOutcome::Ok, None)
-            }
+        RespValue::Error { code, val } => {
+            classify_error_reply(op.cmd.as_bytes(), code, val, &wl.preexec_error_rules)
         }
         RespValue::Nil if is_multi => (ClientOutcome::Failed, Some("watch_aborted".into())),
         _ => (ClientOutcome::Ok, None),
@@ -1464,6 +1483,48 @@ impl DirectorEnv for HostEnv<'_> {
         TraceWriters::write_line(&mut self.writers.director_trace, rec);
         let _ = self.writers.director_trace.flush();
     }
+
+    fn persist_node_replicaof(
+        &mut self,
+        node_id: &str,
+        replicaof: Option<(&str, u16)>,
+    ) -> Result<(), String> {
+        let Some(work_root) = self.ctl_dir.parent() else {
+            return Err("ctl_dir has no parent work_root".into());
+        };
+        let conf_path = work_root.join("conf").join(format!("{node_id}.conf"));
+        update_conf_replicaof(&conf_path, replicaof)
+    }
+}
+
+/// Rewrites `replicaof` / `slaveof` directives in `conf_path` atomically (mode `0644`).
+fn update_conf_replicaof(conf_path: &Path, replicaof: Option<(&str, u16)>) -> Result<(), String> {
+    let existing = fs::read_to_string(conf_path)
+        .map_err(|e| format!("read `{}`: {e}", conf_path.display()))?;
+    let mut out = String::with_capacity(existing.len() + 64);
+    for line in existing.lines() {
+        let first_tok = line.split_whitespace().next().unwrap_or("");
+        if first_tok.eq_ignore_ascii_case("replicaof") || first_tok.eq_ignore_ascii_case("slaveof")
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if let Some((ip, port)) = replicaof {
+        out.push_str(&format!("replicaof {ip} {port}\n"));
+    }
+    let tmp_path = conf_path.with_extension("conf.tmp");
+    fs::write(&tmp_path, out.as_bytes())
+        .map_err(|e| format!("write `{}`: {e}", tmp_path.display()))?;
+    fs::rename(&tmp_path, conf_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "rename `{}` -> `{}`: {e}",
+            tmp_path.display(),
+            conf_path.display()
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -5889,5 +5950,66 @@ mod tests {
         assert_eq!(table[8191], Some(0));
         assert_eq!(table[8192], Some(1));
         assert_eq!(table[16383], Some(1));
+    }
+
+    #[test]
+    fn mid_script_noreplicas_classifies_as_unknown_while_preexec_stays_failed() {
+        let rules = PreExecErrorRules::default_v1();
+        // Mid-script error (carries Lua stack location) -> Unknown("script_runtime_err").
+        let (out_mid, err_mid) = classify_error_reply(
+            b"EVAL",
+            "NOREPLICAS",
+            &ByteStr::from(
+                "NOREPLICAS Not enough good replicas to write. script: on @user_script:4.",
+            ),
+            &rules,
+        );
+        assert_eq!(out_mid, ClientOutcome::Unknown);
+        assert_eq!(err_mid.as_deref(), Some("script_runtime_err"));
+
+        // Pre-exec EVAL rejection (no Lua stack location) -> Failed("preexec:NOREPLICAS").
+        let (out_pre, err_pre) = classify_error_reply(
+            b"EVAL",
+            "NOREPLICAS",
+            &ByteStr::from("NOREPLICAS Not enough good replicas to write."),
+            &rules,
+        );
+        assert_eq!(out_pre, ClientOutcome::Failed);
+        assert_eq!(err_pre.as_deref(), Some("preexec:NOREPLICAS"));
+
+        // MULTI rejection -> Failed("preexec:NOREPLICAS").
+        let (out_multi, err_multi) = classify_error_reply(
+            b"MULTI",
+            "NOREPLICAS",
+            &ByteStr::from("NOREPLICAS Not enough good replicas to write."),
+            &rules,
+        );
+        assert_eq!(out_multi, ClientOutcome::Failed);
+        assert_eq!(err_multi.as_deref(), Some("preexec:NOREPLICAS"));
+    }
+
+    #[test]
+    fn update_conf_replicaof_updates_and_strips_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("n1.conf");
+        fs::write(
+            &conf,
+            "port 6379\ndir /tmp/work/data/n1\nreplicaof 11.0.0.1 6380\nappendonly yes\n",
+        )
+        .unwrap();
+
+        // Demote to new primary -> replaces old replicaof while preserving dir and other directives.
+        update_conf_replicaof(&conf, Some(("11.0.0.3", 6380))).unwrap();
+        let updated = fs::read_to_string(&conf).unwrap();
+        assert!(updated.contains("dir /tmp/work/data/n1\n"));
+        assert!(updated.contains("appendonly yes\n"));
+        assert!(!updated.contains("replicaof 11.0.0.1 6380"));
+        assert!(updated.contains("replicaof 11.0.0.3 6380\n"));
+
+        // Promote to primary -> removes replicaof completely.
+        update_conf_replicaof(&conf, None).unwrap();
+        let promoted = fs::read_to_string(&conf).unwrap();
+        assert!(promoted.contains("dir /tmp/work/data/n1\n"));
+        assert!(!promoted.contains("replicaof "));
     }
 }

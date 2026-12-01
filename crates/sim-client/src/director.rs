@@ -17,7 +17,7 @@ use dst_schema::{
     FaultNodeRef, FaultSchedule, InitialRole, LifecycleTransition, LinkDirection,
     PartitionDropMode, PartitionEndpoint, PartitionLinkRule, PortFilter, ReleaseOrder,
     ServerNodeSpec, SimDiskCtrlCmd, SimDiskCtrlResp, SimDiskEventRecord, SimDiskFaultRule,
-    SimDiskOp, SimDiskPhase, SCHEMA_VERSION_V1,
+    SimDiskOp, SimDiskPhase, TopologyMode, SCHEMA_VERSION_V1,
 };
 use std::collections::BTreeMap;
 
@@ -36,6 +36,16 @@ pub trait DirectorEnv {
     ) -> Result<(), String>;
     fn emit_client_directive(&mut self, dir: &ClientDirectiveSpec);
     fn write_trace(&mut self, rec: &DirectorTraceRecord);
+    /// Synchronously updates the `replicaof` directive in `node_id`'s `valkey.conf` so a
+    /// post-failover crash/restart boots directly into its new role without calling `CONFIG
+    /// REWRITE` (which under Shadow v3.3.0 suffers from unimplemented `umask(2)` -> `fchmod(0004)`).
+    fn persist_node_replicaof(
+        &mut self,
+        _node_id: &str,
+        _replicaof: Option<(&str, u16)>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Iterative glob matcher (`*` matches 0+ chars, `?` matches 1 char).
@@ -97,15 +107,26 @@ struct AtomRuntime {
 #[derive(Debug, Clone, Default)]
 struct NodeState {
     observed_role: Option<InitialRole>,
+    persisted_role: Option<InitialRole>,
     last_run_id: Option<String>,
     last_reachable: Option<bool>,
     prev_info_fields: BTreeMap<String, String>,
+    maintenance_in_flight: bool,
+    rebooted_needs_reconcile: bool,
+    last_reconciled_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PendingAdmin {
     atom_idx: usize,
     is_undo: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MaintenanceAdmin {
+    node_id: String,
+    persisted_role_on_ok: InitialRole,
+    was_reconcile: bool,
 }
 
 /// Pure reactive fault-schedule executor.
@@ -116,6 +137,9 @@ pub struct SimDirector {
     nodes: BTreeMap<String, NodeState>,
     active_disk_rules: BTreeMap<String, Vec<SimDiskFaultRule>>,
     pending_admins: BTreeMap<u32, PendingAdmin>,
+    maintenance_admins: BTreeMap<u32, MaintenanceAdmin>,
+    expected_primary: Option<String>,
+    failover_ever_fired: bool,
     next_admin_req_id: u32,
     next_trace_seq: u64,
     armed_emitted: bool,
@@ -138,11 +162,29 @@ impl SimDirector {
                 return Err(format!("duplicate fault atom id {}", atom.id));
             }
         }
+        let expected_primary = (schedule.topology.mode == TopologyMode::Replication)
+            .then(|| {
+                schedule
+                    .topology
+                    .nodes
+                    .iter()
+                    .find(|n| n.initial_role == InitialRole::Primary)
+                    .map(|n| n.node_id.clone())
+            })
+            .flatten();
         let nodes = schedule
             .topology
             .nodes
             .iter()
-            .map(|n| (n.node_id.clone(), NodeState::default()))
+            .map(|n| {
+                (
+                    n.node_id.clone(),
+                    NodeState {
+                        persisted_role: Some(n.initial_role),
+                        ..NodeState::default()
+                    },
+                )
+            })
             .collect();
         let atom_count = schedule.atoms.len();
         Ok(Self {
@@ -152,6 +194,9 @@ impl SimDirector {
             nodes,
             active_disk_rules: BTreeMap::new(),
             pending_admins: BTreeMap::new(),
+            maintenance_admins: BTreeMap::new(),
+            expected_primary,
+            failover_ever_fired: false,
             next_admin_req_id: 1,
             next_trace_seq: 1,
             armed_emitted: false,
@@ -320,9 +365,11 @@ impl SimDirector {
         self.arm_all(env);
         let (now_us, now_ms) = (env.now_us(), env.now_us() / 1000);
 
-        let (prev_fields, lifecycle_edge) = {
+        let (prev_fields, lifecycle_edge, prev_role, prev_run_id, new_role, cur_run_id, rebooted) = {
             let entry = self.nodes.entry(node_id.to_owned()).or_default();
             let prev_reachable = entry.last_reachable;
+            let prev_role = entry.observed_role;
+            let prev_run_id = entry.last_run_id.clone();
             if reachable {
                 match fields.get("role").map(String::as_str) {
                     Some("master" | "primary") => entry.observed_role = Some(InitialRole::Primary),
@@ -334,6 +381,9 @@ impl SimDirector {
                     rebooted = entry.last_run_id.as_deref().is_some_and(|p| p != rid);
                     entry.last_run_id = Some(rid.clone());
                 }
+                if rebooted && self.failover_ever_fired {
+                    entry.rebooted_needs_reconcile = true;
+                }
                 let prev = if rebooted {
                     BTreeMap::new()
                 } else {
@@ -344,14 +394,46 @@ impl SimDirector {
                 let edge = (prev_reachable == Some(false)
                     || (prev_reachable == Some(true) && rebooted))
                     .then_some(LifecycleTransition::Up);
-                (prev, edge)
+                (
+                    prev,
+                    edge,
+                    prev_role,
+                    prev_run_id,
+                    entry.observed_role,
+                    entry.last_run_id.clone(),
+                    rebooted,
+                )
             } else {
                 entry.prev_info_fields.clear();
                 entry.last_reachable = Some(false);
                 let edge = (prev_reachable != Some(false)).then_some(LifecycleTransition::Down);
-                (BTreeMap::new(), edge)
+                (
+                    BTreeMap::new(),
+                    edge,
+                    prev_role,
+                    prev_run_id,
+                    entry.observed_role,
+                    entry.last_run_id.clone(),
+                    false,
+                )
             }
         };
+
+        if reachable
+            && self.schedule.topology.mode == TopologyMode::Replication
+            && self.failover_ever_fired
+        {
+            self.reconcile_replication_role(
+                node_id,
+                prev_role,
+                prev_run_id.as_deref(),
+                new_role,
+                cur_run_id.as_deref(),
+                rebooted,
+                fields,
+                env,
+            );
+        }
 
         if self.quiescing {
             return;
@@ -400,6 +482,22 @@ impl SimDirector {
         ok: bool,
         env: &mut E,
     ) {
+        if let Some(maint) = self.maintenance_admins.remove(&req_id) {
+            if let Some(entry) = self.nodes.get_mut(&maint.node_id) {
+                entry.maintenance_in_flight = false;
+                if ok {
+                    entry.persisted_role = Some(maint.persisted_role_on_ok);
+                    if maint.was_reconcile {
+                        entry.rebooted_needs_reconcile = false;
+                    }
+                } else if maint.was_reconcile {
+                    // Retry reconciliation on the next reachable INFO sample if the admin failed
+                    // transiently (e.g. partition or reconnect race).
+                    entry.last_reconciled_run_id = None;
+                }
+            }
+            return;
+        }
         let Some(pending) = self.pending_admins.remove(&req_id) else {
             return;
         };
@@ -522,6 +620,171 @@ impl SimDirector {
             }
         }
         self.maybe_finish_quiesce(now_us, env);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_replication_role<E: DirectorEnv>(
+        &mut self,
+        node_id: &str,
+        prev_role: Option<InitialRole>,
+        prev_run_id: Option<&str>,
+        new_role: Option<InitialRole>,
+        cur_run_id: Option<&str>,
+        rebooted: bool,
+        fields: &BTreeMap<String, String>,
+        env: &mut E,
+    ) {
+        let Some(role) = new_role else {
+            return;
+        };
+
+        // 1. Track live (same-process) failover role transitions.
+        if !rebooted && prev_run_id.is_some() {
+            if role == InitialRole::Primary && prev_role != Some(InitialRole::Primary) {
+                self.expected_primary = Some(node_id.to_owned());
+            } else if role == InitialRole::Replica && prev_role == Some(InitialRole::Primary) {
+                if let Some(mh) = fields.get("master_host") {
+                    if let Some(peer) = self
+                        .schedule
+                        .topology
+                        .nodes
+                        .iter()
+                        .find(|n| n.ip == *mh && n.node_id != node_id)
+                    {
+                        if self.expected_primary.as_deref() == Some(node_id) {
+                            self.expected_primary = Some(peer.node_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let (in_flight, needs_reconcile, persisted_role, last_reconciled) = {
+            let Some(entry) = self.nodes.get(node_id) else {
+                return;
+            };
+            (
+                entry.maintenance_in_flight,
+                entry.rebooted_needs_reconcile,
+                entry.persisted_role,
+                entry.last_reconciled_run_id.clone(),
+            )
+        };
+        if in_flight {
+            return;
+        }
+
+        // 2. Post-reboot role reconciliation safety net: if a node crashed and restarted before
+        //    `on_info_sample` observed its live failover transition and updated `valkey.conf`,
+        //    restore the post-failover role (`REPLICAOF NO ONE` for the promoted primary, or
+        //    `REPLICAOF <ep_ip> <ep_port>` for a demoted old primary) and persist `valkey.conf`.
+        if needs_reconcile {
+            if let (Some(ep), Some(rid)) = (self.expected_primary.clone(), cur_run_id) {
+                let role_matches_expected = (ep == node_id && role == InitialRole::Primary)
+                    || (ep != node_id && role == InitialRole::Replica);
+                if role_matches_expected {
+                    if let Some(entry) = self.nodes.get_mut(node_id) {
+                        entry.rebooted_needs_reconcile = false;
+                        entry.persisted_role = Some(role);
+                    }
+                    return;
+                }
+                if last_reconciled.as_deref() != Some(rid) {
+                    let (pipeline, target_role, repl_target) = if ep == node_id {
+                        (
+                            vec![vec![
+                                "REPLICAOF".to_owned(),
+                                "NO".to_owned(),
+                                "ONE".to_owned(),
+                            ]],
+                            InitialRole::Primary,
+                            None,
+                        )
+                    } else {
+                        let (Ok(ep_spec), Ok(node_spec)) =
+                            (self.find_node_spec(&ep), self.find_node_spec(node_id))
+                        else {
+                            return;
+                        };
+                        let repl_port = if node_uses_tls_replication(node_spec) {
+                            configured_tls_port(ep_spec).unwrap_or(ep_spec.port)
+                        } else {
+                            ep_spec.port
+                        };
+                        (
+                            vec![vec![
+                                "REPLICAOF".to_owned(),
+                                ep_spec.ip.clone(),
+                                repl_port.to_string(),
+                            ]],
+                            InitialRole::Replica,
+                            Some((ep_spec.ip.clone(), repl_port)),
+                        )
+                    };
+                    let _ = env.persist_node_replicaof(
+                        node_id,
+                        repl_target.as_ref().map(|(ip, p)| (ip.as_str(), *p)),
+                    );
+                    let req_id = self.alloc_admin_req_id();
+                    if env
+                        .dispatch_valkey_admin(req_id, node_id, Some(rid), &pipeline)
+                        .is_ok()
+                    {
+                        if let Some(entry) = self.nodes.get_mut(node_id) {
+                            entry.maintenance_in_flight = true;
+                            entry.last_reconciled_run_id = Some(rid.to_owned());
+                        }
+                        self.maintenance_admins.insert(
+                            req_id,
+                            MaintenanceAdmin {
+                                node_id: node_id.to_owned(),
+                                persisted_role_on_ok: target_role,
+                                was_reconcile: true,
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        // 3. Synchronously persist live post-failover role transitions (`FAILOVER TO` updates
+        //    role in memory only; updating `<work_root>/conf/<node_id>.conf` directly ensures
+        //    any subsequent crash/restart boots cleanly into the new role with zero race window).
+        if !rebooted && persisted_role != Some(role) {
+            let persist_res = match role {
+                InitialRole::Primary => env.persist_node_replicaof(node_id, None),
+                InitialRole::Replica => {
+                    let from_info = fields.get("master_host").and_then(|mh| {
+                        let mp = fields
+                            .get("master_port")
+                            .and_then(|p| p.trim().parse::<u16>().ok())
+                            .filter(|&p| p > 0)?;
+                        Some((mh.clone(), mp))
+                    });
+                    let target = from_info.or_else(|| {
+                        let ep = self.expected_primary.as_deref()?;
+                        let ep_spec = self.find_node_spec(ep).ok()?;
+                        let node_spec = self.find_node_spec(node_id).ok()?;
+                        let repl_port = if node_uses_tls_replication(node_spec) {
+                            configured_tls_port(ep_spec).unwrap_or(ep_spec.port)
+                        } else {
+                            ep_spec.port
+                        };
+                        Some((ep_spec.ip.clone(), repl_port))
+                    });
+                    match target {
+                        Some((ip, port)) => env.persist_node_replicaof(node_id, Some((&ip, port))),
+                        None => return,
+                    }
+                }
+            };
+            if persist_res.is_ok() {
+                if let Some(entry) = self.nodes.get_mut(node_id) {
+                    entry.persisted_role = Some(role);
+                }
+            }
+        }
     }
 
     fn maybe_finish_quiesce<E: DirectorEnv>(&mut self, now_us: u64, env: &mut E) {
@@ -881,6 +1144,14 @@ impl SimDirector {
                         is_undo: false,
                     },
                 );
+                if self.schedule.topology.mode == TopologyMode::Replication
+                    && pipeline.iter().any(|cmd| {
+                        cmd.first()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("FAILOVER"))
+                    })
+                {
+                    self.failover_ever_fired = true;
+                }
                 Ok((Some(node_id), *undo_after_ms))
             }
             FaultAction::ClientDirective { directive } => {
@@ -1326,6 +1597,24 @@ fn partition_target_nodes(link: &PartitionLinkRule) -> Vec<String> {
     out
 }
 
+fn node_uses_tls_replication(spec: &ServerNodeSpec) -> bool {
+    spec.valkey_config.iter().any(|(k, vals)| {
+        k.eq_ignore_ascii_case("tls-replication")
+            && vals
+                .last()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"))
+    })
+}
+
+fn configured_tls_port(spec: &ServerNodeSpec) -> Option<u16> {
+    spec.valkey_config
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("tls-port"))
+        .and_then(|(_, vals)| vals.last())
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+}
+
 fn action_kind_str(action: &FaultAction) -> &'static str {
     match action {
         FaultAction::Crash { .. } => "crash",
@@ -1345,7 +1634,181 @@ fn action_kind_str(action: &FaultAction) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::glob_match;
+    use super::{glob_match, DirectorEnv, SimDirector};
+    use dst_schema::{
+        AtomTrigger, AtomWindow, ClientDirectiveSpec, DirectorTraceRecord, FaultAction, FaultAtom,
+        FaultNodeRef, FaultSchedule, InitialRole, QuiesceEnvelope, ServerNodeSpec, SimDiskCtrlCmd,
+        SimDiskCtrlResp, SimDiskEndpointSpec, TopologyMode, TopologySpec, SCHEMA_VERSION_V1,
+    };
+    use std::collections::BTreeMap;
+
+    type DispatchedAdmin = (u32, String, Option<String>, Vec<Vec<String>>);
+
+    #[derive(Default)]
+    struct MockEnv {
+        now_us: u64,
+        dispatched_admins: Vec<DispatchedAdmin>,
+        persisted_replicaofs: Vec<(String, Option<(String, u16)>)>,
+        fail_persist_replicaof: bool,
+        traces: Vec<DirectorTraceRecord>,
+    }
+
+    impl DirectorEnv for MockEnv {
+        fn now_us(&self) -> u64 {
+            self.now_us
+        }
+        fn simdisk_ctrl_rpc(&mut self, _cmd: &SimDiskCtrlCmd) -> Result<SimDiskCtrlResp, String> {
+            Ok(SimDiskCtrlResp {
+                ok: true,
+                error: None,
+                crash_id: None,
+            })
+        }
+        fn emit_simfaults_cmd(&mut self, _node_id: &str, _line: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn emit_supervisor_cmd(&mut self, _node_id: &str, _line: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn dispatch_valkey_admin(
+            &mut self,
+            req_id: u32,
+            node_id: &str,
+            bound_run_id: Option<&str>,
+            pipeline: &[Vec<String>],
+        ) -> Result<(), String> {
+            self.dispatched_admins.push((
+                req_id,
+                node_id.to_owned(),
+                bound_run_id.map(ToOwned::to_owned),
+                pipeline.to_vec(),
+            ));
+            Ok(())
+        }
+        fn emit_client_directive(&mut self, _dir: &ClientDirectiveSpec) {}
+        fn write_trace(&mut self, rec: &DirectorTraceRecord) {
+            self.traces.push(rec.clone());
+        }
+        fn persist_node_replicaof(
+            &mut self,
+            node_id: &str,
+            replicaof: Option<(&str, u16)>,
+        ) -> Result<(), String> {
+            if self.fail_persist_replicaof {
+                return Err("injected persist failure".into());
+            }
+            self.persisted_replicaofs.push((
+                node_id.to_owned(),
+                replicaof.map(|(ip, port)| (ip.to_owned(), port)),
+            ));
+            Ok(())
+        }
+    }
+
+    fn repl_schedule(tls_repl: bool) -> FaultSchedule {
+        let mut cfg = BTreeMap::new();
+        if tls_repl {
+            cfg.insert("tls-replication".to_owned(), vec!["yes".to_owned()]);
+            cfg.insert("tls-port".to_owned(), vec!["6380".to_owned()]);
+        }
+        let repl_port = if tls_repl { "6380" } else { "6379" };
+        FaultSchedule {
+            schema_version: SCHEMA_VERSION_V1,
+            seed: 1,
+            scenario: "test_failover".to_owned(),
+            topology: TopologySpec {
+                mode: TopologyMode::Replication,
+                switch_latency_us: 1000,
+                simdisk: SimDiskEndpointSpec {
+                    ip: "11.0.0.100".to_owned(),
+                    data_port: 19001,
+                    ctrl_port: 19002,
+                },
+                client_ip: "11.0.0.200".to_owned(),
+                nodes: vec![
+                    ServerNodeSpec {
+                        node_id: "n1".to_owned(),
+                        ip: "11.0.0.1".to_owned(),
+                        port: 6379,
+                        cluster_bus_port: None,
+                        bandwidth_mbps: 1000,
+                        initial_role: InitialRole::Primary,
+                        initial_primary_node: None,
+                        initial_slots: None,
+                        simdisk_enabled: true,
+                        auto_restart_ms: Some(500),
+                        valkey_config: cfg.clone(),
+                    },
+                    ServerNodeSpec {
+                        node_id: "n2".to_owned(),
+                        ip: "11.0.0.2".to_owned(),
+                        port: 6379,
+                        cluster_bus_port: None,
+                        bandwidth_mbps: 1000,
+                        initial_role: InitialRole::Replica,
+                        initial_primary_node: Some("n1".to_owned()),
+                        initial_slots: None,
+                        simdisk_enabled: true,
+                        auto_restart_ms: Some(500),
+                        valkey_config: cfg,
+                    },
+                ],
+            },
+            quiesce: QuiesceEnvelope {
+                fault_start_ms: 1000,
+                fault_stop_ms: 8000,
+                settle_ms: 2000,
+                quiesce_lead_ms: 200,
+                liveness_bound_ms: 2000,
+                liveness_sustain_ms: 500,
+                stop_time_ms: 12000,
+                no_quiesce: false,
+            },
+            expected_violations: Vec::new(),
+            sometimes_assertions: Vec::new(),
+            atoms: vec![FaultAtom {
+                id: 1,
+                rng_seed: 1,
+                trigger: AtomTrigger::Time { at_ms: 2000 },
+                window: AtomWindow {
+                    after_ms: 1000,
+                    until_ms: 5000,
+                    delay_ms: 0,
+                },
+                action: FaultAction::ValkeyAdmin {
+                    target: FaultNodeRef::Node {
+                        node_id: "n1".to_owned(),
+                    },
+                    settle_sensitive: true,
+                    bind_to_current_run_id: false,
+                    pipeline: vec![vec![
+                        "FAILOVER".to_owned(),
+                        "TO".to_owned(),
+                        "11.0.0.2".to_owned(),
+                        repl_port.to_owned(),
+                        "TIMEOUT".to_owned(),
+                        "600".to_owned(),
+                    ]],
+                    undo_after_ms: None,
+                    quiesce_undo: None,
+                },
+            }],
+        }
+    }
+
+    fn info_fields(
+        role: &str,
+        run_id: &str,
+        master_host: Option<&str>,
+    ) -> BTreeMap<String, String> {
+        let mut m = BTreeMap::new();
+        m.insert("role".to_owned(), role.to_owned());
+        m.insert("run_id".to_owned(), run_id.to_owned());
+        if let Some(mh) = master_host {
+            m.insert("master_host".to_owned(), mh.to_owned());
+        }
+        m
+    }
 
     #[test]
     fn glob_match_covers_wildcards_and_literals() {
@@ -1359,5 +1822,164 @@ mod tests {
         assert!(glob_match("dump.rdb", "dump.rdb"));
         assert!(!glob_match("dump.rdb", "dump.rdb.tmp"));
         assert!(glob_match("***", ""));
+    }
+
+    #[test]
+    fn failover_persists_roles_into_node_conf() {
+        let mut env = MockEnv {
+            now_us: 500_000,
+            ..Default::default()
+        };
+        let mut dir = SimDirector::new_with_env(repl_schedule(false), &mut env).unwrap();
+
+        // Initial samples establish run_ids and roles without rewriting valkey.conf.
+        dir.on_info_sample("n1", true, &info_fields("master", "r1", None), &mut env);
+        dir.on_info_sample(
+            "n2",
+            true,
+            &info_fields("slave", "r2", Some("11.0.0.1")),
+            &mut env,
+        );
+        assert!(env.dispatched_admins.is_empty());
+        assert!(env.persisted_replicaofs.is_empty());
+
+        // Fire FAILOVER TO n2 at t=2000ms.
+        env.now_us = 2_000_000;
+        dir.on_tick(&mut env);
+        assert_eq!(env.dispatched_admins.len(), 1);
+        let failover_req = env.dispatched_admins[0].0;
+        dir.on_admin_done(failover_req, true, true, &mut env);
+        env.dispatched_admins.clear();
+
+        // Both nodes flip role on same run_id -> conf files updated synchronously, zero admin RPCs.
+        env.now_us = 2_100_000;
+        let mut n1_fields = info_fields("slave", "r1", Some("11.0.0.2"));
+        n1_fields.insert("master_port".to_owned(), "6379".to_owned());
+        dir.on_info_sample("n1", true, &n1_fields, &mut env);
+        dir.on_info_sample("n2", true, &info_fields("master", "r2", None), &mut env);
+        assert!(env.dispatched_admins.is_empty());
+        assert_eq!(
+            env.persisted_replicaofs,
+            vec![
+                ("n1".to_owned(), Some(("11.0.0.2".to_owned(), 6379))),
+                ("n2".to_owned(), None),
+            ]
+        );
+        env.persisted_replicaofs.clear();
+
+        // Subsequent identical samples must NOT re-write valkey.conf.
+        dir.on_info_sample("n1", true, &n1_fields, &mut env);
+        dir.on_info_sample("n2", true, &info_fields("master", "r2", None), &mut env);
+        assert!(env.persisted_replicaofs.is_empty());
+    }
+
+    #[test]
+    fn promoted_primary_rebooting_with_stale_replicaof_is_reconciled() {
+        let mut env = MockEnv {
+            now_us: 500_000,
+            fail_persist_replicaof: true,
+            ..Default::default()
+        };
+        let mut dir = SimDirector::new_with_env(repl_schedule(false), &mut env).unwrap();
+        dir.on_info_sample("n1", true, &info_fields("master", "r1", None), &mut env);
+        dir.on_info_sample(
+            "n2",
+            true,
+            &info_fields("slave", "r2", Some("11.0.0.1")),
+            &mut env,
+        );
+
+        env.now_us = 2_000_000;
+        dir.on_tick(&mut env);
+        let failover_req = env.dispatched_admins[0].0;
+        dir.on_admin_done(failover_req, true, true, &mut env);
+        env.dispatched_admins.clear();
+
+        // n2 flips to master, suppose conf persist failed before n2 crashed.
+        env.now_us = 2_100_000;
+        dir.on_info_sample("n2", true, &info_fields("master", "r2", None), &mut env);
+        env.fail_persist_replicaof = false;
+
+        // n2 reboots with new run_id `r2_boot2` and stale `role=slave` from old n2.conf.
+        env.now_us = 3_000_000;
+        dir.on_info_sample("n2", false, &BTreeMap::new(), &mut env);
+        env.now_us = 3_600_000;
+        dir.on_info_sample(
+            "n2",
+            true,
+            &info_fields("slave", "r2_boot2", Some("11.0.0.1")),
+            &mut env,
+        );
+        assert_eq!(env.dispatched_admins.len(), 1);
+        assert_eq!(env.dispatched_admins[0].1, "n2");
+        assert_eq!(env.dispatched_admins[0].2.as_deref(), Some("r2_boot2"));
+        assert_eq!(
+            env.dispatched_admins[0].3,
+            vec![vec![
+                "REPLICAOF".to_owned(),
+                "NO".to_owned(),
+                "ONE".to_owned()
+            ]]
+        );
+        assert_eq!(env.persisted_replicaofs, vec![("n2".to_owned(), None)]);
+    }
+
+    #[test]
+    fn demoted_primary_rebooting_with_stale_master_uses_tls_repl_port() {
+        let mut env = MockEnv {
+            now_us: 500_000,
+            fail_persist_replicaof: true,
+            ..Default::default()
+        };
+        let mut dir = SimDirector::new_with_env(repl_schedule(true), &mut env).unwrap();
+        dir.on_info_sample("n1", true, &info_fields("master", "r1", None), &mut env);
+        dir.on_info_sample(
+            "n2",
+            true,
+            &info_fields("slave", "r2", Some("11.0.0.1")),
+            &mut env,
+        );
+
+        env.now_us = 2_000_000;
+        dir.on_tick(&mut env);
+        let failover_req = env.dispatched_admins[0].0;
+        dir.on_admin_done(failover_req, true, true, &mut env);
+        env.dispatched_admins.clear();
+
+        // n1 demotes to slave of n2, suppose conf persist failed before n1 crashed.
+        env.now_us = 2_100_000;
+        dir.on_info_sample(
+            "n1",
+            true,
+            &info_fields("slave", "r1", Some("11.0.0.2")),
+            &mut env,
+        );
+        env.fail_persist_replicaof = false;
+
+        // n1 reboots with stale `role=master` -> must receive `REPLICAOF 11.0.0.2 6380` + persist conf.
+        env.now_us = 3_000_000;
+        dir.on_info_sample("n1", false, &BTreeMap::new(), &mut env);
+        env.now_us = 3_600_000;
+        dir.on_info_sample(
+            "n1",
+            true,
+            &info_fields("master", "r1_boot2", None),
+            &mut env,
+        );
+        assert_eq!(env.dispatched_admins.len(), 1);
+        assert_eq!(env.dispatched_admins[0].1, "n1");
+        assert_eq!(env.dispatched_admins[0].2.as_deref(), Some("r1_boot2"));
+        assert_eq!(
+            env.dispatched_admins[0].3,
+            vec![vec![
+                "REPLICAOF".to_owned(),
+                "11.0.0.2".to_owned(),
+                "6380".to_owned(),
+            ]]
+        );
+        assert_eq!(
+            env.persisted_replicaofs,
+            vec![("n1".to_owned(), Some(("11.0.0.2".to_owned(), 6380)))]
+        );
     }
 }

@@ -48,6 +48,12 @@ type TrackingCursor = BTreeMap<Vec<u8>, usize>;
 /// Per-observer active `WATCH` state tracked by `client_addr`: `(boot_id, watch_recv_us, keys)`.
 type MonitorWatchMap = BTreeMap<String, (Option<u32>, u64, Vec<Vec<u8>>)>;
 
+/// Per-observer `client_addr -> (boot_id, conn_id, saw_auth)` learned from `CLIENT SETNAME dst:<id>`.
+type MonitorAddrConnMap = BTreeMap<String, (Option<u32>, String, bool)>;
+
+/// Per-observer active `MULTI` transaction tracked by `client_addr`: `(boot_id, matched_op_idx)`.
+type MonitorActiveMultiMap = BTreeMap<String, (Option<u32>, Option<usize>)>;
+
 /// Active outer `EVAL*`/`FCALL*` execution tracked per `(node_id, observer_id)` so immediately
 /// following `[db lua]` `MONITOR` frames emitted by inner `server.call()` calls are corroborated
 /// 1-to-1 against the outer script's client op and `ExecutionUnit`.
@@ -234,23 +240,60 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
         let mut tr_cursor: TrackingCursor = BTreeMap::new();
         // `client_addr -> (boot_id, watch_recv_us, watched_keys)` for MONITOR WATCH/EXEC tracking.
         let mut monitor_watches: MonitorWatchMap = BTreeMap::new();
+        // `client_addr -> (boot_id, conn_id, saw_auth)` learned from `CLIENT SETNAME dst:<conn_id>`.
+        let mut addr_to_conn: MonitorAddrConnMap = BTreeMap::new();
+        // `(boot_id, conn_id)` pairs positively bound to a `client_addr` since the last disconnect.
+        let mut claimed_conns: BTreeSet<(Option<u32>, String)> = BTreeSet::new();
+        // `client_addr -> (boot_id, matched_multi_op_idx)` for pinning `EXEC` to its own `MULTI`.
+        let mut active_multi_by_addr: MonitorActiveMultiMap = BTreeMap::new();
         // Active outer `EVAL*`/`FCALL*` context for immediately following `[db lua]` MONITOR frames.
         let mut active_lua_ctx: Option<ActiveLuaMonitorCtx> = None;
 
-        // Precompute `next_mon_same_client[rec_idx]` and `has_following_exec[rec_idx]` in a
-        // single O(M) reverse pass so large MONITOR streams never incur O(M^2) lookahead scans.
+        // Precompute `next_mon_same_client[rec_idx]`, `has_following_exec[rec_idx]`, and
+        // `script_has_only_read_lua[rec_idx]` in a single O(M) reverse pass so large MONITOR
+        // streams never incur O(M^2) lookahead scans.
         let mut next_mon_by_idx: Vec<Option<&[ByteStr]>> = vec![None; records.len()];
         let mut has_following_exec = vec![false; records.len()];
+        let mut script_has_only_read_lua = vec![false; records.len()];
         let mut rev_next_by_client: BTreeMap<&str, &[ByteStr]> = BTreeMap::new();
         let mut rev_exec_by_client: BTreeMap<&str, (Option<u32>, bool)> = BTreeMap::new();
+        let mut trailing_lua_count = 0usize;
+        let mut trailing_lua_has_mutate = false;
         for (i, se) in records.iter().enumerate().rev() {
             match &se.kind {
                 SideEffectKind::ObserverDisconnect { .. } => {
                     rev_exec_by_client.clear();
+                    trailing_lua_count = 0;
+                    trailing_lua_has_mutate = false;
+                }
+                SideEffectKind::Monitor {
+                    client_addr, argv, ..
+                } if client_addr == "lua" => {
+                    trailing_lua_count += 1;
+                    if let Some(first) = argv.first() {
+                        let c = first.to_lossy_string().to_ascii_uppercase();
+                        if IGNORED_MONITOR_CMDS.binary_search(&c.as_str()).is_err()
+                            && !is_pure_read_command(&c, &argv[1..])
+                        {
+                            trailing_lua_has_mutate = true;
+                        }
+                    }
                 }
                 SideEffectKind::Monitor {
                     client_addr, argv, ..
                 } if !client_addr.is_empty() => {
+                    if let Some(first) = argv.first() {
+                        let c = first.to_lossy_string().to_ascii_uppercase();
+                        if is_script_monitor_cmd(&c)
+                            && trailing_lua_count > 0
+                            && !trailing_lua_has_mutate
+                        {
+                            script_has_only_read_lua[i] = true;
+                        }
+                    }
+                    trailing_lua_count = 0;
+                    trailing_lua_has_mutate = false;
+
                     next_mon_by_idx[i] = rev_next_by_client.get(client_addr.as_str()).copied();
                     rev_next_by_client.insert(client_addr.as_str(), argv.as_slice());
 
@@ -273,6 +316,10 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                         }
                     }
                 }
+                SideEffectKind::Monitor { .. } => {
+                    trailing_lua_count = 0;
+                    trailing_lua_has_mutate = false;
+                }
                 _ => {}
             }
         }
@@ -287,6 +334,7 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                 } => {
                     let next_mon_same_client = next_mon_by_idx[rec_idx];
                     let same_client_has_following_exec = has_following_exec[rec_idx];
+                    let only_read_lua_follows = script_has_only_read_lua[rec_idx];
                     check_monitor_frame(
                         ctx,
                         node_id,
@@ -297,12 +345,16 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                         argv,
                         next_mon_same_client,
                         same_client_has_following_exec,
+                        only_read_lua_follows,
                         timeline,
                         node_ops,
                         &matched_client_eus,
                         &mut used_op_slots,
                         &mut used_unattributed_subs,
                         &mut monitor_watches,
+                        &mut addr_to_conn,
+                        &mut claimed_conns,
+                        &mut active_multi_by_addr,
                         &mut active_lua_ctx,
                         out,
                     );
@@ -335,11 +387,17 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                         out,
                     );
                 }
+                SideEffectKind::ObserverDisconnect { .. } => {
+                    monitor_watches.clear();
+                    addr_to_conn.clear();
+                    claimed_conns.clear();
+                    active_multi_by_addr.clear();
+                    active_lua_ctx = None;
+                }
                 SideEffectKind::TrackingInvalidation { .. }
                 | SideEffectKind::PubSub { .. }
                 | SideEffectKind::TrackingArm { .. }
-                | SideEffectKind::PubSubSubscribeAck { .. }
-                | SideEffectKind::ObserverDisconnect { .. } => {}
+                | SideEffectKind::PubSubSubscribeAck { .. } => {}
             }
         }
     }
@@ -356,12 +414,16 @@ fn check_monitor_frame(
     argv: &[ByteStr],
     next_mon_same_client: Option<&[ByteStr]>,
     same_client_has_following_exec: bool,
+    only_read_lua_follows: bool,
     timeline: Option<&NodeTimeline>,
     node_ops: &[(usize, &ClientHistoryRecord)],
     matched_client_eus: &BTreeSet<&ExecutionUnitId>,
     used_op_slots: &mut BTreeSet<(usize, Option<usize>)>,
     used_unattributed_subs: &mut BTreeSet<(ExecutionUnitId, usize)>,
     monitor_watches: &mut MonitorWatchMap,
+    addr_to_conn: &mut MonitorAddrConnMap,
+    claimed_conns: &mut BTreeSet<(Option<u32>, String)>,
+    active_multi_by_addr: &mut MonitorActiveMultiMap,
     active_lua_ctx: &mut Option<ActiveLuaMonitorCtx>,
     out: &mut ViolationSink,
 ) {
@@ -410,29 +472,109 @@ fn check_monitor_frame(
     }
     *active_lua_ctx = None;
 
-    if cmd_upper == "WATCH" && argv.len() >= 2 && !client_addr.is_empty() {
-        let keys: Vec<Vec<u8>> = argv[1..].iter().map(|k| k.as_bytes().to_vec()).collect();
-        let entry = monitor_watches
-            .entry(client_addr.to_owned())
-            .or_insert_with(|| (active_boot_id, se.recv_us, Vec::new()));
-        if entry.0 != active_boot_id {
-            *entry = (active_boot_id, se.recv_us, keys);
-        } else {
-            entry.1 = entry.1.min(se.recv_us);
-            entry.2.extend(keys);
+    if !client_addr.is_empty() {
+        // Track `client_addr -> conn_id` from `sim-client`'s handshake `CLIENT SETNAME dst:<id>`
+        // so identical commands (`EXEC`, concurrent `EVALSHA`, etc.) never cross-match between
+        // distinct client connections.
+        if cmd_upper == "CLIENT"
+            && argv.len() >= 3
+            && argv[1].as_bytes().eq_ignore_ascii_case(b"SETNAME")
+        {
+            if let Some(cid) = argv[2].as_str().and_then(|s| s.strip_prefix("dst:")) {
+                if !cid.is_empty() {
+                    addr_to_conn.insert(
+                        client_addr.to_owned(),
+                        (active_boot_id, cid.to_owned(), false),
+                    );
+                    claimed_conns.insert((active_boot_id, cid.to_owned()));
+                    active_multi_by_addr.remove(client_addr);
+                }
+            }
+            return;
         }
-        return;
+        if cmd_upper == "AUTH" {
+            let clear_stale = match addr_to_conn.get_mut(client_addr) {
+                Some((bid, _, saw_auth)) if *bid == active_boot_id => {
+                    if *saw_auth {
+                        true
+                    } else {
+                        *saw_auth = true;
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if clear_stale {
+                addr_to_conn.remove(client_addr);
+                active_multi_by_addr.remove(client_addr);
+            }
+            return;
+        }
+        if cmd_upper == "MULTI" {
+            active_multi_by_addr.insert(client_addr.to_owned(), (active_boot_id, None));
+            return;
+        }
+        if cmd_upper == "WATCH" && argv.len() >= 2 {
+            let keys: Vec<Vec<u8>> = argv[1..].iter().map(|k| k.as_bytes().to_vec()).collect();
+            let entry = monitor_watches
+                .entry(client_addr.to_owned())
+                .or_insert_with(|| (active_boot_id, se.recv_us, Vec::new()));
+            if entry.0 != active_boot_id {
+                *entry = (active_boot_id, se.recv_us, keys);
+            } else {
+                entry.1 = entry.1.min(se.recv_us);
+                entry.2.extend(keys);
+            }
+            return;
+        }
+        if cmd_upper == "UNWATCH" {
+            monitor_watches.remove(client_addr);
+            return;
+        }
+        if cmd_upper == "DISCARD" {
+            monitor_watches.remove(client_addr);
+            active_multi_by_addr.remove(client_addr);
+            return;
+        }
     }
-    if matches!(cmd_upper.as_str(), "UNWATCH" | "DISCARD") && !client_addr.is_empty() {
-        monitor_watches.remove(client_addr);
-        return;
-    }
+
     let watched_for_exec = if cmd_upper == "EXEC" && !client_addr.is_empty() {
         monitor_watches
             .remove(client_addr)
             .filter(|(bid, _, _)| *bid == active_boot_id)
     } else {
         None
+    };
+    let preferred_multi_op_idx = if cmd_upper == "EXEC" && !client_addr.is_empty() {
+        active_multi_by_addr
+            .remove(client_addr)
+            .filter(|(bid, _)| *bid == active_boot_id)
+            .and_then(|(_, idx)| idx)
+            .filter(|&idx| !used_op_slots.contains(&(idx, None)))
+    } else {
+        None
+    };
+    let in_active_multi = cmd_upper != "EXEC"
+        && !client_addr.is_empty()
+        && active_multi_by_addr
+            .get(client_addr)
+            .is_some_and(|(bid, _)| *bid == active_boot_id);
+    let known_conn_id = if client_addr.is_empty() {
+        None
+    } else {
+        addr_to_conn
+            .get(client_addr)
+            .filter(|(bid, _, _)| *bid == active_boot_id)
+            .map(|(_, cid, _)| cid.as_str())
+    };
+    let mut record_active_multi = |op_idx: usize, sub_slot: Option<usize>| {
+        if sub_slot.is_some() && !client_addr.is_empty() {
+            if let Some((bid, slot)) = active_multi_by_addr.get_mut(client_addr) {
+                if *bid == active_boot_id {
+                    *slot = Some(op_idx);
+                }
+            }
+        }
     };
 
     if IGNORED_MONITOR_CMDS
@@ -445,13 +587,14 @@ fn check_monitor_frame(
     // 0. For pure read commands (e.g. `GET`, `MGET`, `PTTL`), prefer matching a standalone
     //    unconsumed pure-read `ClientHistoryRecord` in the active boot before checking `MULTI`
     //    sub-ops, so a standalone `GET` never steals an unrelated `MULTI`'s `GET` sub-op.
-    if is_pure_read_command(&cmd_upper, &argv[1..]) {
+    if !in_active_multi && is_pure_read_command(&cmd_upper, &argv[1..]) {
         for &(op_idx, op) in node_ops {
             if op.outcome == ClientOutcome::Failed
                 || op.invoke_us > se.recv_us
                 || op.db != db
                 || op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI")
                 || used_op_slots.contains(&(op_idx, None))
+                || !conn_id_eligible(op, known_conn_id, active_boot_id, claimed_conns)
             {
                 continue;
             }
@@ -471,39 +614,48 @@ fn check_monitor_frame(
     }
 
     // 1. Prefer matching an executed (non-Failed) client op + ExecutionUnit pair.
-    if let Some((op_idx, sub_slot, op, eu_id)) = find_matching_executed_client_op(
-        ctx,
-        timeline,
-        db,
-        argv,
-        &cmd_upper,
-        se.recv_us,
-        node_ops,
-        used_op_slots,
-    ) {
-        used_op_slots.insert((op_idx, sub_slot));
-        maybe_arm_lua_ctx(
-            active_lua_ctx,
-            active_boot_id,
+    //    If this is an `EVAL*`/`FCALL*` immediately followed by >=1 `[lua]` frames that are ALL
+    //    pure reads/ignored (e.g. an `eval_cas` returning `0` after `GET`), do not steal a
+    //    concurrent mutating `EVAL*` op's EU slot on another pre-existing connection.
+    if !only_read_lua_follows {
+        if let Some((op_idx, sub_slot, op, eu_id)) = find_matching_executed_client_op(
+            ctx,
+            timeline,
+            db,
+            argv,
             &cmd_upper,
-            op,
-            Some(eu_id.clone()),
-        );
-        if let Some(tl) = timeline {
-            if let Some(eu) = tl.unit(&eu_id) {
-                check_monitor_eu_survived(
-                    node_id,
-                    observer_id,
-                    se,
-                    argv,
-                    Some(op.op_id),
-                    tl,
-                    eu,
-                    out,
-                );
+            se.recv_us,
+            known_conn_id,
+            claimed_conns,
+            preferred_multi_op_idx,
+            node_ops,
+            used_op_slots,
+        ) {
+            used_op_slots.insert((op_idx, sub_slot));
+            record_active_multi(op_idx, sub_slot);
+            maybe_arm_lua_ctx(
+                active_lua_ctx,
+                active_boot_id,
+                &cmd_upper,
+                op,
+                Some(eu_id.clone()),
+            );
+            if let Some(tl) = timeline {
+                if let Some(eu) = tl.unit(&eu_id) {
+                    check_monitor_eu_survived(
+                        node_id,
+                        observer_id,
+                        se,
+                        argv,
+                        Some(op.op_id),
+                        tl,
+                        eu,
+                        out,
+                    );
+                }
             }
+            return;
         }
-        return;
     }
 
     // 2. Next, check direct match against unattributed (non-client-matched) ExecutionUnits on `node_id`.
@@ -541,14 +693,44 @@ fn check_monitor_frame(
                 return;
             }
         }
+        // 2c. Replicated companion `DEL`/`UNLINK <key>` after active hash-field expiration:
+        //     Valkey's `dbReclaimExpiredFields` (`src/db.c:2166-2174`) propagates BOTH
+        //     `HDEL <key> <fields...>` and `UNLINK`/`DEL <key>` when expiring the last field
+        //     empties the hash. On the replica, `HDEL` already deletes the empty hash (emitting a
+        //     `MutateCause::Repl` EU), so the following replicated `UNLINK`/`DEL <key>` is a
+        //     0-dirty no-op while still appearing on the replica's `MONITOR` from the primary IP.
+        if is_peer && matches!(cmd_upper.as_str(), "DEL" | "UNLINK") && argv.len() == 2 {
+            if let Some(eu) = find_matching_replicated_hdel_companion_delete_eu(
+                ctx,
+                node_id,
+                tl,
+                db,
+                argv[1].as_bytes(),
+                se.recv_us,
+                active_boot_id,
+                matched_client_eus,
+                used_unattributed_subs,
+            ) {
+                used_unattributed_subs.insert((eu.id.clone(), usize::MAX - 1));
+                check_monitor_eu_survived(node_id, observer_id, se, argv, None, tl, eu, out);
+                return;
+            }
+        }
     }
 
     // 3. Check matching non-EU client ops (pure reads, valid 0-returning/noop writes, or Failed ops).
     let mut matched_failed: Option<(usize, Option<usize>, &ClientHistoryRecord)> = None;
+    let mut matched_failed_is_unsent = false;
     let mut matched_uncommitted: Option<(usize, Option<usize>, &ClientHistoryRecord)> = None;
 
     for &(op_idx, op) in node_ops {
-        if op.invoke_us > se.recv_us || op.db != db {
+        if op.invoke_us > se.recv_us
+            || op.db != db
+            || !conn_id_eligible(op, known_conn_id, active_boot_id, claimed_conns)
+        {
+            continue;
+        }
+        if cmd_upper == "EXEC" && preferred_multi_op_idx.is_some_and(|pref| pref != op_idx) {
             continue;
         }
         // Prevent a post-reboot MONITOR frame from stealing a completed pre-crash op or an EU
@@ -573,13 +755,21 @@ fn check_monitor_frame(
         };
 
         if op.outcome == ClientOutcome::Failed {
-            matched_failed = Some((op_idx, sub_slot, op));
+            let is_unsent = op
+                .error
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("unsent_before_disconnect"));
+            if matched_failed.is_none() || (!is_unsent && matched_failed_is_unsent) {
+                matched_failed = Some((op_idx, sub_slot, op));
+                matched_failed_is_unsent = is_unsent;
+            }
             continue;
         }
 
         // Pure read commands (including arbitrary-arity MGET, GET, HGET, LRANGE, PTTL, etc.).
         if is_pure_read_command(&cmd_upper, &argv[1..]) {
             used_op_slots.insert((op_idx, sub_slot));
+            record_active_multi(op_idx, sub_slot);
             maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, op, None);
             return;
         }
@@ -589,6 +779,7 @@ fn check_monitor_frame(
         if op.outcome == ClientOutcome::Ok && is_valid_non_mutating_ok_op(op, &cmd_upper, sub_slot)
         {
             used_op_slots.insert((op_idx, sub_slot));
+            record_active_multi(op_idx, sub_slot);
             maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, op, None);
             return;
         }
@@ -621,18 +812,19 @@ fn check_monitor_frame(
         // and abruptly disconnected before reading the reply): Valkey feeds every queued sub-op to
         // `MONITOR` at queue time (before `EXEC` runs or aborts). Excuse queued sub-ops when `EXEC`
         // never arrived on the server, or when `EXEC` had a valid abort cause (active `WATCH`,
-        // queue error, `maxmemory`, disk errors, `min-replicas-to-write`, or replica role), OR
-        // when every sub-op in the transaction is plausibly non-mutating in the `[invoke, recv]`
-        // state window.
+        // queue error, ACL `-NOPERM` on an unobserved queue reply, `maxmemory`, disk errors,
+        // `min-replicas-to-write`, or replica role), OR when every sub-op in the transaction is
+        // plausibly non-mutating in the `[invoke, recv]` state window.
         if op.outcome == ClientOutcome::Unknown && op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI")
         {
-            let had_queue_error = op
-                .sub_ops
-                .as_deref()
-                .unwrap_or(&[])
+            let subs = op.sub_ops.as_deref().unwrap_or(&[]);
+            let had_queue_error = subs
                 .iter()
                 .any(|sub| matches!(sub.queue_reply, Some(RespValue::Error { .. })));
+            let had_acl_queue_abort = subs.iter().any(|sub| sub.queue_reply.is_none())
+                && node_has_acl_restrictions(ctx, node_id);
             let had_env_abort_cause = had_queue_error
+                || had_acl_queue_abort
                 || timeline.is_some_and(|tl| {
                     tl.maxmemory > 0
                         || tl.disk_errors.iter().any(|(bid, t_us, _, _)| {
@@ -655,14 +847,12 @@ fn check_monitor_frame(
                     || all_subs_noop
                 {
                     used_op_slots.insert((op_idx, sub_slot));
+                    record_active_multi(op_idx, sub_slot);
                     return;
                 }
             } else if cmd_upper == "EXEC" {
                 let first_sub_ran = next_mon_same_client.is_some_and(|next_argv| {
-                    op.sub_ops
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
+                    subs.iter()
                         .any(|sub| argv_matches_cmd_args(next_argv, &sub.cmd, &sub.args))
                 });
                 let had_exec_abort_cause = watched_for_exec.is_some() || had_env_abort_cause;
@@ -679,18 +869,27 @@ fn check_monitor_frame(
     }
 
     if let Some((op_idx, sub_slot, failed_op)) = matched_failed {
-        // Finding #4: Valkey feeds `EXEC` to `MONITOR` (`src/multi.c:194`, `src/server.c:call`)
-        // before aborting with `-EXECABORT` or `WATCH` dirty-CAS `Nil`, both of which
-        // `sim_client` classifies as `Failed`.
+        // Finding #4: Valkey feeds queued `MULTI` sub-ops (at queue time, when accepted as
+        // `+QUEUED`) and `EXEC` (`src/multi.c:194`, `src/server.c:call`) to `MONITOR` before
+        // aborting with `-EXECABORT` or `WATCH` dirty-CAS `Nil`, both of which `sim_client`
+        // classifies as `Failed`.
         // Similarly, `evalCommand`/`evalShaCommand`/`fcallCommandGeneric` (`src/eval.c:698,712`,
         // `src/functions.c:661`) feed `EVAL*`/`FCALL*` to `MONITOR` *before* checking `-NOSCRIPT`
         // or running `scriptPrepareForRun()` (`-READONLY`, `-MISCONF`, `-NOREPLICAS`, `-OOM`, etc.).
-        if cmd_upper == "EXEC"
-            && sub_slot.is_none()
-            && (is_execabort_error(failed_op) || is_watch_aborted_error(failed_op))
-        {
-            used_op_slots.insert((op_idx, sub_slot));
-            return;
+        if is_execabort_error(failed_op) || is_watch_aborted_error(failed_op) {
+            let is_excused_multi_frame = match sub_slot {
+                None => cmd_upper == "EXEC",
+                Some(sub_idx) => failed_op
+                    .sub_ops
+                    .as_deref()
+                    .and_then(|subs| subs.get(sub_idx))
+                    .is_some_and(|sub| !matches!(sub.queue_reply, Some(RespValue::Error { .. }))),
+            };
+            if is_excused_multi_frame {
+                used_op_slots.insert((op_idx, sub_slot));
+                record_active_multi(op_idx, sub_slot);
+                return;
+            }
         }
         if is_script_monitor_cmd(&cmd_upper)
             && sub_slot.is_none()
@@ -1313,6 +1512,18 @@ fn active_boot_at(timeline: &NodeTimeline, t_us: u64) -> Option<(u32, u64)> {
         .map(|b| (b.boot_id, b.t_us))
 }
 
+fn conn_id_eligible(
+    op: &ClientHistoryRecord,
+    known_conn_id: Option<&str>,
+    active_boot_id: Option<u32>,
+    claimed_conns: &BTreeSet<(Option<u32>, String)>,
+) -> bool {
+    match known_conn_id {
+        Some(cid) => op.conn_id == cid,
+        None => !claimed_conns.contains(&(active_boot_id, op.conn_id.clone())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_matching_executed_client_op<'a>(
     ctx: &CheckContext<'_>,
@@ -1321,6 +1532,9 @@ fn find_matching_executed_client_op<'a>(
     argv: &[ByteStr],
     cmd_upper: &str,
     recv_us: u64,
+    known_conn_id: Option<&str>,
+    claimed_conns: &BTreeSet<(Option<u32>, String)>,
+    preferred_multi_op_idx: Option<usize>,
     node_ops: &[(usize, &'a ClientHistoryRecord)],
     used_op_slots: &BTreeSet<(usize, Option<usize>)>,
 ) -> Option<(
@@ -1335,9 +1549,13 @@ fn find_matching_executed_client_op<'a>(
     const MAX_MONITOR_PRE_MUTATE_LEAD_US: u64 = 5_000;
     let is_blocking = is_blocking_monitor_cmd(cmd_upper, &argv[1..]);
 
-    // Helper returning the eligible `ExecutionUnitId` for `op`, enforcing boot and time bounds.
+    // Helper returning the eligible `ExecutionUnitId` for `op`, enforcing boot, conn, and time bounds.
     let eligible_eu = |op: &ClientHistoryRecord| -> Option<ExecutionUnitId> {
-        if op.outcome == ClientOutcome::Failed || op.invoke_us > recv_us || op.db != db {
+        if op.outcome == ClientOutcome::Failed
+            || op.invoke_us > recv_us
+            || op.db != db
+            || !conn_id_eligible(op, known_conn_id, active_boot, claimed_conns)
+        {
             return None;
         }
         let eu_id = ctx
@@ -1363,40 +1581,19 @@ fn find_matching_executed_client_op<'a>(
         Some(eu_id)
     };
 
-    // Pass 1: Prefer an exact `(cmd, args)` client op match across all `node_ops` before trying
-    // rewritten propagated-EU fallbacks, so an earlier op cannot steal a later op's MONITOR frame.
+    // Match strictly against exact original client `(cmd, args)`: Valkey feeds `MONITOR` in
+    // `src/server.c:call()` *before* `c->cmd->proc(c)` rewrites argv for replication/AOF.
+    // Rewritten replicated commands arriving from peer nodes are handled in Step 2, and inner
+    // `[lua]` rewrites are handled in `check_lua_monitor_frame`.
     for &(op_idx, op) in node_ops {
+        if cmd_upper == "EXEC" && preferred_multi_op_idx.is_some_and(|pref| pref != op_idx) {
+            continue;
+        }
         let Some(eu_id) = eligible_eu(op) else {
             continue;
         };
         if let Some(sub_slot) = match_client_op_slot(op, argv, cmd_upper, op_idx, used_op_slots) {
             return Some((op_idx, sub_slot, op, eu_id));
-        }
-    }
-
-    // Pass 2: Allow matching a non-blocking single command against its rewritten propagated argv
-    // (e.g. `PEXPIRE` -> `PEXPIREAT`). Blocking commands are excluded because Valkey always feeds
-    // `c->original_argv` (the blocking command itself, `src/server.c:4387`) to `MONITOR`, never
-    // the wakeup-rewritten `LPOP`/`RPOP`/`LMOVE`/`ZPOPMIN`/`ZPOPMAX` EU argv.
-    for &(op_idx, op) in node_ops {
-        if op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI")
-            || used_op_slots.contains(&(op_idx, None))
-        {
-            continue;
-        }
-        let op_cmd_upper = op.cmd.to_lossy_string().to_ascii_uppercase();
-        if is_blocking_monitor_cmd(&op_cmd_upper, &op.args) {
-            continue;
-        }
-        let Some(eu_id) = eligible_eu(op) else {
-            continue;
-        };
-        if timeline.and_then(|tl| tl.unit(&eu_id)).is_some_and(|eu| {
-            eu.records
-                .iter()
-                .any(|r| r.db == db && argv_eq(&r.argv, argv))
-        }) {
-            return Some((op_idx, None, op, eu_id));
         }
     }
     None
@@ -1571,6 +1768,78 @@ fn find_matching_replicated_exec_eu<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn find_matching_replicated_hdel_companion_delete_eu<'a>(
+    ctx: &CheckContext<'_>,
+    node_id: &str,
+    timeline: &'a NodeTimeline,
+    db: DbId,
+    key: &[u8],
+    recv_us: u64,
+    active_boot_id: Option<u32>,
+    matched_client_eus: &BTreeSet<&ExecutionUnitId>,
+    used_subs: &BTreeSet<(ExecutionUnitId, usize)>,
+) -> Option<&'a ExecutionUnit> {
+    // Corroborate strictly that a peer node actually emitted an EU pairing `HDEL <key> ...` with
+    // `DEL`/`UNLINK <key>` (the exact fingerprint of `dbReclaimExpiredFields` in `src/db.c:2166-2174`).
+    let peer_emitted_pair = ctx.nodes.iter().any(|(peer_id, peer_tl)| {
+        peer_id != node_id
+            && peer_tl.units.iter().any(|eu| {
+                eu.t_us <= recv_us && {
+                    let has_hdel = eu.records.iter().any(|r| {
+                        r.db == db
+                            && r.argv
+                                .first()
+                                .is_some_and(|c| c.as_bytes().eq_ignore_ascii_case(b"HDEL"))
+                            && r.argv.get(1).map(ByteStr::as_bytes) == Some(key)
+                    });
+                    let has_del = eu.records.iter().any(|r| {
+                        r.db == db
+                            && r.argv.len() == 2
+                            && r.argv.first().is_some_and(|c| {
+                                c.as_bytes().eq_ignore_ascii_case(b"DEL")
+                                    || c.as_bytes().eq_ignore_ascii_case(b"UNLINK")
+                            })
+                            && r.argv.get(1).map(ByteStr::as_bytes) == Some(key)
+                    });
+                    has_hdel && has_del
+                }
+            })
+    });
+    if !peer_emitted_pair {
+        return None;
+    }
+
+    let mut fallback: Option<&'a ExecutionUnit> = None;
+    for eu in &timeline.units {
+        if eu.t_us > recv_us
+            || eu.cause != MutateCause::Repl
+            || matched_client_eus.contains(&eu.id)
+            || active_boot_id.is_some_and(|b| eu.id.boot_id != b)
+            || used_subs.contains(&(eu.id.clone(), usize::MAX - 1))
+        {
+            continue;
+        }
+        let hdel_sub_idx = eu.records.iter().position(|r| {
+            r.db == db
+                && r.argv
+                    .first()
+                    .is_some_and(|c| c.as_bytes().eq_ignore_ascii_case(b"HDEL"))
+                && r.argv.get(1).map(ByteStr::as_bytes) == Some(key)
+        });
+        let Some(sub_idx) = hdel_sub_idx else {
+            continue;
+        };
+        if used_subs.contains(&(eu.id.clone(), sub_idx)) {
+            return Some(eu);
+        }
+        if fallback.is_none() {
+            fallback = Some(eu);
+        }
+    }
+    fallback
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_monitor_eu_survived(
     node_id: &str,
     observer_id: &str,
@@ -1735,7 +2004,13 @@ fn check_keyspace_notify(
                     && op.db == db
                     && op.invoke_us <= se.recv_us
                     && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
-                    && stream_lazy_consumer_touches_key(op, key.as_bytes())
+                    && stream_lazy_consumer_touches_key(
+                        op,
+                        key.as_bytes(),
+                        tl,
+                        Some(db),
+                        active_boot_id,
+                    )
             }))
             || (event.as_bytes().eq_ignore_ascii_case(b"ltrim")
                 && node_ops.iter().any(|(_, op)| {
@@ -1851,7 +2126,13 @@ fn xreadgroup_args_touch_key(args: &[ByteStr], key: &[u8]) -> bool {
     tail[..key_count].iter().any(|k| k.as_bytes() == key)
 }
 
-fn stream_lazy_consumer_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> bool {
+fn stream_lazy_consumer_touches_key(
+    op: &ClientHistoryRecord,
+    key: &[u8],
+    timeline: &NodeTimeline,
+    db: Option<DbId>,
+    active_boot_id: Option<u32>,
+) -> bool {
     let sub_matches = |cmd: &ByteStr, args: &[ByteStr]| -> bool {
         if cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP") {
             return xreadgroup_args_touch_key(args, key);
@@ -1864,7 +2145,35 @@ fn stream_lazy_consumer_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> boo
         false
     };
     if sub_matches(&op.cmd, &op.args) {
-        return !matches!(op.reply, Some(RespValue::Error { .. }));
+        if let Some(RespValue::Error { code, .. }) = &op.reply {
+            // A blocking `XREADGROUP BLOCK ... STREAMS <key> >` can lazily create its consumer
+            // (emitting `xgroup-createconsumer` / tracking invalidation) *before* blocking, and
+            // then wake up with `-NOGROUP` / `-UNBLOCKED` if the stream key or group is evicted
+            // or deleted while blocked.
+            let is_blocked_eviction_err = op.cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP")
+                && is_blocking_monitor_cmd("XREADGROUP", &op.args)
+                && (code.eq_ignore_ascii_case("NOGROUP") || code.eq_ignore_ascii_case("UNBLOCKED"))
+                && timeline.units.iter().any(|eu| {
+                    active_boot_id.is_none_or(|b| eu.id.boot_id == b)
+                        && eu.t_us >= op.invoke_us
+                        && op.complete_us.is_none_or(|c| eu.t_us <= c)
+                        && (eu.touched_all_dbs
+                            || db.map_or(!eu.touched_all_in_db.is_empty(), |d| {
+                                eu.touched_all_in_db.contains(&d)
+                            })
+                            || eu.records.iter().any(|r| {
+                                db.is_none_or(|d| r.db == d)
+                                    && r.argv.first().is_some_and(|c| {
+                                        c.as_bytes().eq_ignore_ascii_case(b"DEL")
+                                            || c.as_bytes().eq_ignore_ascii_case(b"UNLINK")
+                                            || c.as_bytes().eq_ignore_ascii_case(b"XGROUP")
+                                    })
+                                    && r.argv.iter().skip(1).any(|a| a.as_bytes() == key)
+                            }))
+                });
+            return is_blocked_eviction_err;
+        }
+        return true;
     }
     if op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI") {
         if let Some(sub_ops) = &op.sub_ops {
@@ -2036,7 +2345,13 @@ fn check_tracking_invalidation(
                 op.outcome != ClientOutcome::Failed
                     && op.invoke_us <= se.recv_us
                     && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
-                    && stream_lazy_consumer_touches_key(op, key.as_bytes())
+                    && stream_lazy_consumer_touches_key(
+                        op,
+                        key.as_bytes(),
+                        tl,
+                        None,
+                        active_boot_id,
+                    )
             });
             if corroborated_lazy_stream_consumer {
                 continue;
@@ -2596,6 +2911,44 @@ fn is_execabort_error(op: &ClientHistoryRecord) -> bool {
         &op.reply,
         Some(RespValue::Error { code, .. }) if code.eq_ignore_ascii_case("EXECABORT")
     )
+}
+
+fn node_has_acl_restrictions(ctx: &CheckContext<'_>, node_id: &str) -> bool {
+    if ctx.workload.worker_pools.iter().any(|wp| wp.auth.is_some()) {
+        return true;
+    }
+    let in_conf = ctx
+        .schedule
+        .topology
+        .nodes
+        .iter()
+        .find(|n| n.node_id == node_id)
+        .is_some_and(|spec| {
+            spec.valkey_config
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("aclfile") || k.eq_ignore_ascii_case("user"))
+        });
+    if in_conf {
+        return true;
+    }
+    if ctx.workload.bootstrap.init_commands.iter().any(|ic| {
+        ic.argv.len() >= 2
+            && ic.argv[0].eq_ignore_ascii_case("ACL")
+            && ic.argv[1].eq_ignore_ascii_case("SETUSER")
+    }) {
+        return true;
+    }
+    ctx.schedule.atoms.iter().any(|atom| {
+        if let dst_schema::FaultAction::ValkeyAdmin { pipeline, .. } = &atom.action {
+            pipeline.iter().any(|cmd| {
+                cmd.len() >= 2
+                    && cmd[0].eq_ignore_ascii_case("ACL")
+                    && cmd[1].eq_ignore_ascii_case("SETUSER")
+            })
+        } else {
+            false
+        }
+    })
 }
 
 fn node_has_min_replicas_to_write(ctx: &CheckContext<'_>, node_id: &str) -> bool {

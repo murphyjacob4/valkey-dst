@@ -3166,6 +3166,50 @@ pub(crate) fn hsetex_allows_rec_cmd(
     }
 }
 
+/// Returns the slice immediately following the `FIELDS` keyword (`[numfields, f1, v1, ...]`)
+/// in `HSETEX` args (`args[0]` is key).
+fn hsetex_fields_tail(args: &[ByteStr]) -> Option<&[ByteStr]> {
+    let idx = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, a)| a.as_bytes().eq_ignore_ascii_case(b"FIELDS"))
+        .map(|(i, _)| i)?;
+    args.get(idx + 1..)
+}
+
+/// Extracts the effective absolute millisecond expiry from `HSETEX` pre-`FIELDS` options
+/// (`EXAT <sec>` -> `sec * 1000`, `PXAT <ms>` -> `ms`), taking the last expiry option if repeated.
+fn hsetex_abs_expire_ms(args: &[ByteStr]) -> Option<i64> {
+    let opts = hash_pre_fields_opts(args);
+    let mut i = 0usize;
+    let mut abs_ms: Option<i64> = None;
+    while i < opts.len() {
+        let Some(tok) = opts[i].as_str() else {
+            i += 1;
+            continue;
+        };
+        if tok.eq_ignore_ascii_case("EXAT") {
+            if let Some(val) = opts.get(i + 1).and_then(|v| parse_valkey_i64(v.as_bytes())) {
+                abs_ms = val.checked_mul(1_000);
+            }
+            i += 2;
+        } else if tok.eq_ignore_ascii_case("PXAT") {
+            abs_ms = opts.get(i + 1).and_then(|v| parse_valkey_i64(v.as_bytes()));
+            i += 2;
+        } else if tok.eq_ignore_ascii_case("EX") || tok.eq_ignore_ascii_case("PX") {
+            abs_ms = None;
+            i += 2;
+        } else if tok.eq_ignore_ascii_case("KEEPTTL") {
+            abs_ms = None;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    abs_ms
+}
+
 /// Returns `true` iff `SET key val [opts...]` can legally propagate as `DEL`/`UNLINK` (only
 /// when an absolute `EXAT`/`PXAT` timestamp option is present).
 pub(crate) fn set_allows_del(sub_args: &[ByteStr]) -> bool {
@@ -4906,6 +4950,30 @@ fn sub_matches_trace_record(
         "HSETEX" => {
             if rec.argv.get(1) != sub_args.first() {
                 return false;
+            }
+            if rec_cmd == "HSETEX" {
+                let Some(sub_tail) = hsetex_fields_tail(sub_args) else {
+                    return false;
+                };
+                let Some(rec_tail) = hsetex_fields_tail(&rec.argv[1..]) else {
+                    return false;
+                };
+                if sub_tail != rec_tail {
+                    return false;
+                }
+                if let Some(sub_abs_ms) = hsetex_abs_expire_ms(sub_args) {
+                    if hsetex_abs_expire_ms(&rec.argv[1..]) != Some(sub_abs_ms) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if rec_cmd == "HSET" {
+                let Some(sub_tail) = hsetex_fields_tail(sub_args) else {
+                    return false;
+                };
+                // `sub_tail` is `[count, f1, v1, ...]`, whereas `HSET` has `[key, f1, v1, ...]`.
+                return sub_tail.get(1..) == rec.argv.get(2..);
             }
             let sub_fields = extract_hash_fields("HSETEX", sub_args);
             let rec_fields = extract_hash_fields(&rec_cmd, &rec.argv[1..]);
@@ -7987,6 +8055,85 @@ mod tests {
             sol.violations.is_empty(),
             "HGETEX PERSIST noop before HDEL on same hash key must not steal HDEL trace record: {:?}",
             sol.violations
+        );
+
+        // End-to-end seed_3032/3178 regression: MULTI containing an already-expired `HSETEX`
+        // (`EXAT <past>`, `changes == 0`, 0 trace records, returns `1`) followed by a live
+        // `HSETEX` on the same key and field (`PX 5000`, emits `HSETEX ... PXAT ...`).
+        // The already-expired sub-op must NOT steal the live sub-op's trace record!
+        let mut run_hsetex = mk_run(None);
+        let past_exat_s = ((SHADOW_EPOCH_MS - 1_000) / 1_000).to_string();
+        let future_pxat_ms = (SHADOW_EPOCH_MS + 5_200).to_string();
+        run_hsetex.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                mk_trace_mutate(
+                    2,
+                    200_000,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &[
+                        "HSETEX",
+                        "h:0",
+                        "PXAT",
+                        &future_pxat_ms,
+                        "FIELDS",
+                        "1",
+                        "f0",
+                        "live_v",
+                    ],
+                ),
+            ],
+        );
+        run_hsetex.client_ops = vec![ClientHistoryRecord {
+            op_id: 1,
+            attempt: 1,
+            worker_id: 1,
+            pipe_id: None,
+            target_node: "n1".into(),
+            conn_id: "c1".into(),
+            wire_seq: Some(3),
+            slot: None,
+            db: 0,
+            cmd: ByteStr::from("MULTI"),
+            args: vec![],
+            sub_ops: Some(vec![
+                SubOpRecord {
+                    wire_seq: 1,
+                    cmd: ByteStr::from("HSETEX"),
+                    args: bs(&["h:0", "EXAT", &past_exat_s, "FIELDS", "1", "f0", "dead_v"]),
+                    slot: None,
+                    queue_reply: Some(RespValue::Status {
+                        val: ByteStr::from("QUEUED"),
+                    }),
+                },
+                SubOpRecord {
+                    wire_seq: 2,
+                    cmd: ByteStr::from("HSETEX"),
+                    args: bs(&["h:0", "PX", "5000", "FIELDS", "1", "f0", "live_v"]),
+                    slot: None,
+                    queue_reply: Some(RespValue::Status {
+                        val: ByteStr::from("QUEUED"),
+                    }),
+                },
+            ]),
+            outcome: ClientOutcome::Ok,
+            error: None,
+            reply: Some(RespValue::Array {
+                elements: vec![RespValue::Int { val: 1 }, RespValue::Int { val: 1 }],
+            }),
+            invoke_us: 190_000,
+            complete_us: Some(210_000),
+            disconnect_us: None,
+        }];
+        let sol_hsetex = run_solver(&run_hsetex);
+        assert!(
+            sol_hsetex.violations.is_empty(),
+            "already-expired HSETEX (changes==0) must not steal subsequent live HSETEX trace record: {:?}",
+            sol_hsetex.violations
         );
     }
 }

@@ -4799,3 +4799,564 @@ fn s2_6_oracle_edge_case_guardrails_positive_and_negative() {
             .msg_contains("phantom/unmatched command `XCLAIM`")],
     );
 }
+
+#[test]
+fn s4_sweep_monitor_and_keyspace_guardrails() {
+    use common::ref_repl_sim::{simulate_repl, ReplAction, ReplScenario};
+    use dst_schema::{ByteStr, NodeRole, SubOpRecord, TraceAofState};
+
+    let mon_rec =
+        |seq: u64, recv_us: u64, node_id: &str, addr: &str, argv: &[&str]| SideEffectRecord {
+            seq,
+            recv_us,
+            observer_id: "obs_monitor".to_owned(),
+            node_id: node_id.to_owned(),
+            conn_id: "obs1".to_owned(),
+            kind: SideEffectKind::Monitor {
+                server_ts_raw: format!("{}.000000", 946684800 + recv_us / 1_000_000),
+                db: 0,
+                client_addr: addr.to_owned(),
+                argv: argv.iter().map(|s| ByteStr::from(*s)).collect(),
+            },
+        };
+
+    let mk_boot = |seq: u64, t_us: u64| NodeTraceRecord {
+        node_id: NODE_ID.to_owned(),
+        boot_id: 1,
+        seq,
+        t_us,
+        wall_ms: SHADOW_EPOCH_MS + (t_us / 1_000) as i64,
+        payload: NodeTracePayload::Lifecycle(LifecycleEvent::Boot {
+            schema_version: Some(1),
+            mode: BootMode::Empty,
+            run_id: "run-n1-1".to_owned(),
+            role: NodeRole::Primary,
+            aof_state: TraceAofState::Off,
+            replid: format!("{:040x}", 1u32),
+            repl_offset: 0,
+            replid2: "0".repeat(40),
+            second_replid_offset: -1,
+            aof_base_file: None,
+            aof_incr_files: vec![],
+        }),
+    };
+
+    let mk_mutate = |seq: u64,
+                     t_us: u64,
+                     cause: MutateCause,
+                     conn_id: Option<&str>,
+                     wire_seq: Option<u64>,
+                     argv: &[&str]| NodeTraceRecord {
+        node_id: NODE_ID.to_owned(),
+        boot_id: 1,
+        seq,
+        t_us,
+        wall_ms: SHADOW_EPOCH_MS + (t_us / 1_000) as i64,
+        payload: NodeTracePayload::Mutate(MutateRecord {
+            conn_id: conn_id.map(str::to_owned),
+            wire_seq,
+            tx_index: 0,
+            cause,
+            db: 0,
+            slot: -1,
+            argv: argv.iter().map(|s| bs(s)).collect(),
+            aof: None,
+            repl: None,
+            migration_job: None,
+        }),
+    };
+
+    // -------------------------------------------------------------------------
+    // Fix 2: 0-returning `HDEL h:0 f6` MONITOR frame must NOT steal an executed
+    // `HGETDEL h:0 FIELDS 1 f6` op whose propagated EU argv is `HDEL h:0 f6`.
+    // -------------------------------------------------------------------------
+    {
+        let mut b = SyntheticRunBuilder::new_rdb_only();
+        b.node_traces.push(mk_boot(1, 100_000));
+        b.client_ops.push(ClientHistoryRecord {
+            op_id: 1,
+            attempt: 1,
+            worker_id: 1,
+            pipe_id: None,
+            target_node: NODE_ID.to_owned(),
+            conn_id: "c1".to_owned(),
+            wire_seq: Some(1),
+            slot: None,
+            db: 0,
+            cmd: bs("HSET"),
+            args: vec![bs("h:0"), bs("f6"), bs("v6")],
+            sub_ops: None,
+            outcome: ClientOutcome::Ok,
+            error: None,
+            reply: Some(resp_int(1)),
+            invoke_us: 1_000_000,
+            complete_us: Some(1_010_000),
+            disconnect_us: None,
+        });
+        b.node_traces.push(mk_mutate(
+            2,
+            1_005_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(1),
+            &["HSET", "h:0", "f6", "v6"],
+        ));
+        b.client_ops.push(ClientHistoryRecord {
+            op_id: 2,
+            attempt: 1,
+            worker_id: 1,
+            pipe_id: None,
+            target_node: NODE_ID.to_owned(),
+            conn_id: "c1".to_owned(),
+            wire_seq: Some(2),
+            slot: None,
+            db: 0,
+            cmd: bs("HGETDEL"),
+            args: vec![bs("h:0"), bs("FIELDS"), bs("1"), bs("f6")],
+            sub_ops: None,
+            outcome: ClientOutcome::Ok,
+            error: None,
+            reply: Some(resp_array(vec![bulk("v6")])),
+            invoke_us: 1_100_000,
+            complete_us: Some(1_110_000),
+            disconnect_us: None,
+        });
+        b.node_traces.push(mk_mutate(
+            3,
+            1_105_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(2),
+            &["HDEL", "h:0", "f6"],
+        ));
+        b.client_ops.push(ClientHistoryRecord {
+            op_id: 3,
+            attempt: 1,
+            worker_id: 2,
+            pipe_id: None,
+            target_node: NODE_ID.to_owned(),
+            conn_id: "c2".to_owned(),
+            wire_seq: Some(1),
+            slot: None,
+            db: 0,
+            cmd: bs("HDEL"),
+            args: vec![bs("h:0"), bs("f6")],
+            sub_ops: None,
+            outcome: ClientOutcome::Ok,
+            error: None,
+            reply: Some(resp_int(0)),
+            invoke_us: 1_090_000,
+            complete_us: Some(1_120_000),
+            disconnect_us: None,
+        });
+        b.side_effects = vec![
+            mon_rec(
+                1,
+                1_006_000,
+                NODE_ID,
+                "11.0.0.10:1001",
+                &["HSET", "h:0", "f6", "v6"],
+            ),
+            mon_rec(
+                2,
+                1_106_000,
+                NODE_ID,
+                "11.0.0.10:1002",
+                &["HDEL", "h:0", "f6"],
+            ),
+            mon_rec(
+                3,
+                1_107_000,
+                NODE_ID,
+                "11.0.0.10:1001",
+                &["HGETDEL", "h:0", "FIELDS", "1", "f6"],
+            ),
+        ];
+        assert_ok(&b.check_fast());
+    }
+
+    // -------------------------------------------------------------------------
+    // Fix 3a + 3b: `CLIENT SETNAME dst:<id>` + `active_multi_by_addr` pins EXEC
+    // to its own connection/MULTI, and `watch_aborted` queued sub-ops are excused
+    // while `queue_reply = Error` sub-ops are still rejected!
+    // -------------------------------------------------------------------------
+    {
+        let mut b = SyntheticRunBuilder::new_rdb_only();
+        b.node_traces.push(mk_boot(1, 100_000));
+        b.client_ops.push(ClientHistoryRecord {
+            op_id: 1,
+            attempt: 1,
+            worker_id: 1,
+            pipe_id: None,
+            target_node: NODE_ID.to_owned(),
+            conn_id: "c1".to_owned(),
+            wire_seq: Some(2),
+            slot: None,
+            db: 0,
+            cmd: bs("MULTI"),
+            args: vec![],
+            sub_ops: Some(vec![SubOpRecord {
+                wire_seq: 1,
+                cmd: bs("SET"),
+                args: vec![bs("k:a"), bs("1")],
+                slot: None,
+                queue_reply: None,
+            }]),
+            outcome: ClientOutcome::Failed,
+            error: Some("unsent_before_disconnect".to_owned()),
+            reply: None,
+            invoke_us: 1_000_000,
+            complete_us: None,
+            disconnect_us: Some(1_005_000),
+        });
+        b.client_ops.push(ClientHistoryRecord {
+            op_id: 2,
+            attempt: 1,
+            worker_id: 2,
+            pipe_id: None,
+            target_node: NODE_ID.to_owned(),
+            conn_id: "c2".to_owned(),
+            wire_seq: Some(2),
+            slot: None,
+            db: 0,
+            cmd: bs("MULTI"),
+            args: vec![],
+            sub_ops: Some(vec![SubOpRecord {
+                wire_seq: 1,
+                cmd: bs("SPOP"),
+                args: vec![bs("set:0")],
+                slot: None,
+                queue_reply: Some(RespValue::Status { val: bs("QUEUED") }),
+            }]),
+            outcome: ClientOutcome::Failed,
+            error: Some("watch_aborted".to_owned()),
+            reply: Some(RespValue::Nil),
+            invoke_us: 1_001_000,
+            complete_us: Some(1_020_000),
+            disconnect_us: None,
+        });
+        b.client_ops.push(ClientHistoryRecord {
+            op_id: 3,
+            attempt: 1,
+            worker_id: 3,
+            pipe_id: None,
+            target_node: NODE_ID.to_owned(),
+            conn_id: "c3".to_owned(),
+            wire_seq: Some(2),
+            slot: None,
+            db: 0,
+            cmd: bs("MULTI"),
+            args: vec![],
+            sub_ops: Some(vec![SubOpRecord {
+                wire_seq: 1,
+                cmd: bs("SET"),
+                args: vec![bs("k:b"), bs("2")],
+                slot: None,
+                queue_reply: Some(RespValue::Status { val: bs("QUEUED") }),
+            }]),
+            outcome: ClientOutcome::Ok,
+            error: None,
+            reply: Some(resp_array(vec![status_ok()])),
+            invoke_us: 1_002_000,
+            complete_us: Some(1_025_000),
+            disconnect_us: None,
+        });
+        b.node_traces.push(mk_mutate(
+            2,
+            1_015_000,
+            MutateCause::Client,
+            Some("c3"),
+            Some(2),
+            &["SET", "k:b", "2"],
+        ));
+        b.side_effects = vec![
+            mon_rec(
+                1,
+                500_000,
+                NODE_ID,
+                "11.0.0.10:2001",
+                &["CLIENT", "SETNAME", "dst:c1"],
+            ),
+            mon_rec(
+                2,
+                500_000,
+                NODE_ID,
+                "11.0.0.10:2002",
+                &["CLIENT", "SETNAME", "dst:c2"],
+            ),
+            mon_rec(
+                3,
+                500_000,
+                NODE_ID,
+                "11.0.0.10:2003",
+                &["CLIENT", "SETNAME", "dst:c3"],
+            ),
+            mon_rec(4, 1_010_000, NODE_ID, "11.0.0.10:2002", &["MULTI"]),
+            mon_rec(5, 1_011_000, NODE_ID, "11.0.0.10:2002", &["SPOP", "set:0"]),
+            mon_rec(6, 1_012_000, NODE_ID, "11.0.0.10:2002", &["EXEC"]),
+            mon_rec(7, 1_014_000, NODE_ID, "11.0.0.10:2003", &["MULTI"]),
+            mon_rec(
+                8,
+                1_015_000,
+                NODE_ID,
+                "11.0.0.10:2003",
+                &["SET", "k:b", "2"],
+            ),
+            mon_rec(9, 1_016_000, NODE_ID, "11.0.0.10:2003", &["EXEC"]),
+        ];
+        assert_ok(&b.check_fast());
+
+        // Negative: if c2's SPOP had `queue_reply = Error`, MONITOR must NOT excuse it.
+        let mut bad_q = b.clone();
+        bad_q.client_ops[1].sub_ops.as_mut().unwrap()[0].queue_reply =
+            Some(resp_err("ERR", "ERR bad"));
+        assert_has_violations(
+            &bad_q.check_fast(),
+            &[ev_n(
+                "NoLostVisibility",
+                "observed command from Failed op_id=2 (SPOP)",
+            )],
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Fix 3c: Unknown MULTI `EXEC` under ACL restrictions with unobserved
+    // `queue_reply = None` and `!first_sub_ran` is excused; without ACL it fails!
+    // -------------------------------------------------------------------------
+    {
+        let make_acl_case = |with_acl_conf: bool| {
+            let mut b = SyntheticRunBuilder::new_rdb_only();
+            if with_acl_conf {
+                b.schedule.topology.nodes[0]
+                    .valkey_config
+                    .insert("aclfile".to_owned(), vec!["users.acl".to_owned()]);
+            }
+            b.node_traces.push(mk_boot(1, 100_000));
+            b.client_ops.push(ClientHistoryRecord {
+                op_id: 1,
+                attempt: 1,
+                worker_id: 1,
+                pipe_id: None,
+                target_node: NODE_ID.to_owned(),
+                conn_id: "c3".to_owned(),
+                wire_seq: Some(2),
+                slot: None,
+                db: 0,
+                cmd: bs("MULTI"),
+                args: vec![],
+                sub_ops: Some(vec![SubOpRecord {
+                    wire_seq: 1,
+                    cmd: bs("SET"),
+                    args: vec![bs("s:0"), bs("v:1")],
+                    slot: None,
+                    queue_reply: None,
+                }]),
+                outcome: ClientOutcome::Unknown,
+                error: Some("abrupt_disconnect_fin".to_owned()),
+                reply: None,
+                invoke_us: 1_000_000,
+                complete_us: None,
+                disconnect_us: Some(1_002_000),
+            });
+            b.side_effects = vec![
+                mon_rec(
+                    1,
+                    500_000,
+                    NODE_ID,
+                    "11.0.0.10:3001",
+                    &["CLIENT", "SETNAME", "dst:c3"],
+                ),
+                mon_rec(2, 1_001_000, NODE_ID, "11.0.0.10:3001", &["MULTI"]),
+                mon_rec(3, 1_001_500, NODE_ID, "11.0.0.10:3001", &["EXEC"]),
+            ];
+            b.check_fast()
+        };
+        assert_ok(&make_acl_case(true));
+        assert_has_violations(
+            &make_acl_case(false),
+            &[ev_n(
+                "NoLostVisibility",
+                "observed uncommitted mutating command `EXEC`",
+            )],
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Fix 5: Peer-replicated `UNLINK h:3` following `Repl HDEL h:3 f6` when
+    // primary emitted `HDEL + UNLINK` (`dbReclaimExpiredFields`) passes;
+    // uncorroborated peer `UNLINK` fails.
+    // -------------------------------------------------------------------------
+    {
+        let make_peer_unlink = |primary_emits_pair: bool| {
+            let mut sim = simulate_repl(&ReplScenario {
+                node_count: 2,
+                appendfsync_always: false,
+                actions: vec![
+                    ReplAction::PrimarySet {
+                        key: 0,
+                        val: 1,
+                        fsync_primary: true,
+                    },
+                    ReplAction::ReplicaApplyNext {
+                        replica: 1,
+                        fsync: true,
+                    },
+                ],
+            });
+            let mut n1_t = 0u64;
+            let mut n2_t = 0u64;
+            let mut n1_repl = None;
+            for rec in &mut sim.builder.node_traces {
+                if let NodeTracePayload::Mutate(m) = &mut rec.payload {
+                    if rec.node_id == "n1" {
+                        m.cause = MutateCause::Internal;
+                        m.conn_id = None;
+                        m.wire_seq = None;
+                        m.argv = vec![bs("HDEL"), bs("h:3"), bs("f6")];
+                        n1_t = rec.t_us;
+                        n1_repl = m.repl.clone();
+                    } else if rec.node_id == "n2" {
+                        m.argv = vec![bs("HDEL"), bs("h:3"), bs("f6")];
+                        n2_t = rec.t_us;
+                    }
+                }
+            }
+            sim.builder.client_ops.clear();
+            if primary_emits_pair {
+                sim.builder.node_traces.push(NodeTraceRecord {
+                    node_id: "n1".to_owned(),
+                    boot_id: 1,
+                    seq: 99,
+                    t_us: n1_t,
+                    wall_ms: SHADOW_EPOCH_MS + (n1_t / 1_000) as i64,
+                    payload: NodeTracePayload::Mutate(MutateRecord {
+                        conn_id: None,
+                        wire_seq: None,
+                        tx_index: 1,
+                        cause: MutateCause::Internal,
+                        db: 0,
+                        slot: -1,
+                        argv: vec![bs("UNLINK"), bs("h:3")],
+                        aof: None,
+                        repl: n1_repl,
+                        migration_job: None,
+                    }),
+                });
+            }
+            sim.builder.side_effects = vec![
+                mon_rec(1, n2_t + 1_000, "n2", "11.0.0.1:6379", &["MULTI"]),
+                mon_rec(
+                    2,
+                    n2_t + 1_000,
+                    "n2",
+                    "11.0.0.1:6379",
+                    &["HDEL", "h:3", "f6"],
+                ),
+                mon_rec(3, n2_t + 1_000, "n2", "11.0.0.1:6379", &["UNLINK", "h:3"]),
+                mon_rec(4, n2_t + 1_000, "n2", "11.0.0.1:6379", &["EXEC"]),
+            ];
+            sim.builder.check_fast()
+        };
+        let ok_rep = make_peer_unlink(true);
+        assert!(
+            !ok_rep
+                .violations
+                .iter()
+                .any(|v| v.invariant == "NoLostVisibility"),
+            "peer UNLINK following Repl HDEL backed by primary HDEL+UNLINK must pass NoLostVisibility: {:?}",
+            ok_rep.violations
+        );
+        assert_has_violations(
+            &make_peer_unlink(false),
+            &[ExpectedViolation::new("NoLostVisibility")
+                .node("n2")
+                .msg_contains("phantom/unmatched command `UNLINK`")],
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Fix 9: Blocked `XREADGROUP BLOCK ... STREAMS st:0 >` returning `-NOGROUP`
+    // after stream eviction corroborates `xgroup-createconsumer`; without an
+    // intervening deletion/eviction EU, `-NOGROUP` must still fail!
+    // -------------------------------------------------------------------------
+    {
+        let make_xreadgroup_evict = |with_eviction_del: bool| {
+            let mut b = SyntheticRunBuilder::new_rdb_only();
+            b.schedule.topology.nodes[0]
+                .valkey_config
+                .insert("maxmemory".to_owned(), vec!["4mb".to_owned()]);
+            b.node_traces.push(mk_boot(1, 100_000));
+            if with_eviction_del {
+                b.node_traces.push(mk_mutate(
+                    2,
+                    1_200_000,
+                    MutateCause::Internal,
+                    None,
+                    None,
+                    &["DEL", "st:0"],
+                ));
+            }
+            b.client_ops.push(ClientHistoryRecord {
+                op_id: 1,
+                attempt: 1,
+                worker_id: 1,
+                pipe_id: None,
+                target_node: NODE_ID.to_owned(),
+                conn_id: "c1".to_owned(),
+                wire_seq: Some(1),
+                slot: None,
+                db: 0,
+                cmd: bs("XREADGROUP"),
+                args: vec![
+                    bs("GROUP"),
+                    bs("g1"),
+                    bs("c2"),
+                    bs("COUNT"),
+                    bs("2"),
+                    bs("BLOCK"),
+                    bs("300"),
+                    bs("STREAMS"),
+                    bs("st:0"),
+                    bs(">"),
+                ],
+                sub_ops: None,
+                outcome: ClientOutcome::Ok,
+                error: None,
+                reply: Some(resp_err("NOGROUP", "NOGROUP No such key 'st:0'")),
+                invoke_us: 1_000_000,
+                complete_us: Some(1_250_000),
+                disconnect_us: None,
+            });
+            b.side_effects = vec![SideEffectRecord {
+                seq: 1,
+                recv_us: 1_050_000,
+                observer_id: "obs_pubsub".to_owned(),
+                node_id: NODE_ID.to_owned(),
+                conn_id: "obs2".to_owned(),
+                kind: SideEffectKind::KeyspaceNotify {
+                    db: 0,
+                    channel: bs("__keyspace@0__:st:0"),
+                    key: bs("st:0"),
+                    event: bs("xgroup-createconsumer"),
+                },
+            }];
+            b.check_fast()
+        };
+        let ok_evict = make_xreadgroup_evict(true);
+        assert!(
+            !ok_evict
+                .violations
+                .iter()
+                .any(|v| v.invariant == "NoLostVisibility"),
+            "blocked XREADGROUP returning -NOGROUP after stream eviction must corroborate xgroup-createconsumer: {:?}",
+            ok_evict.violations
+        );
+        assert_has_violations(
+            &make_xreadgroup_evict(false),
+            &[ev_n(
+                "NoLostVisibility",
+                "reported event \"xgroup-createconsumer\" for untouched/phantom key \"st:0\"",
+            )],
+        );
+    }
+}

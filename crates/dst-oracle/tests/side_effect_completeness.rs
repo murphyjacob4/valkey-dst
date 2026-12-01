@@ -4138,3 +4138,485 @@ fn tracking_completeness_smove_skips_dst_when_member_already_present_and_catches
         dropped.violations
     );
 }
+
+#[test]
+fn standard_tracking_fsync_always_delayed_flush_uses_durable_us_for_rearm() {
+    // Regression for Series 4 seed_3058: under `appendfsync=always` + `disk_delay`, Valkey
+    // executes a write at `eu.t_us = 3_585_000`, blocks in `fdatasync` until `durable_us =
+    // 3_847_000`, and flushes BOTH the queued re-arm `MGET` reply (`TrackingArm` at `3_847_200`)
+    // and the invalidation (`TrackingInvalidation` at `3_847_300`) together on that single
+    // post-fsync tick! Case B must compare `eu_ref_t = durable_us.max(t_us)` (3_847_000) rather
+    // than `eu.t_us` (3_585_000), while a genuine missing invalidation before re-arm still fails.
+    let run_case = |emit_invalidation: bool| {
+        let dir = TempDir::new().unwrap();
+        build_skeleton(
+            dir.path(),
+            TopologyMode::Standalone,
+            &[("n1", InitialRole::Primary, None)],
+        );
+        // Enable appendonly=yes, appendfsync=always on n1.
+        let mut sched: FaultSchedule = serde_json::from_str(
+            &fs::read_to_string(dir.path().join("fault_schedule.json")).unwrap(),
+        )
+        .unwrap();
+        sched.topology.nodes[0].simdisk_enabled = true;
+        sched.topology.nodes[0]
+            .valkey_config
+            .insert("appendonly".to_owned(), vec!["yes".to_owned()]);
+        sched.topology.nodes[0]
+            .valkey_config
+            .insert("appendfsync".to_owned(), vec!["always".to_owned()]);
+        fs::write(
+            dir.path().join("fault_schedule.json"),
+            serde_json::to_string_pretty(&sched).unwrap(),
+        )
+        .unwrap();
+
+        let mut boot = boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0);
+        if let NodeTracePayload::Lifecycle(LifecycleEvent::Boot {
+            ref mut aof_state,
+            ref mut aof_incr_files,
+            ..
+        }) = boot.payload
+        {
+            *aof_state = TraceAofState::On;
+            *aof_incr_files = vec!["appendonly.aof.1.incr.aof".to_owned()];
+        }
+        let mut m1 = mutate_rec(
+            "n1",
+            1,
+            2,
+            3_585_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(1),
+            0,
+            &["SET", "h:1", "v1"],
+            None,
+        );
+        if let NodeTracePayload::Mutate(ref mut m) = m1.payload {
+            m.aof = Some(AofAnchor {
+                file: "appendonly.aof.1.incr.aof".to_owned(),
+                end_off: 40,
+            });
+        }
+        write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &[boot, m1]);
+
+        write_jsonl(
+            &dir.path().join("simdisk_history.jsonl"),
+            &[
+                SimDiskEventRecord {
+                    seq: 1,
+                    t_us: 110_000,
+                    submit_us: 109_000,
+                    node_id: "n1".to_owned(),
+                    op: SimDiskOp::Mkdir,
+                    phase: SimDiskPhase::Complete,
+                    path: Some("appendonlydir".to_owned()),
+                    old_path: None,
+                    inode: Some(2),
+                    dir_inode: Some(1),
+                    write_off: None,
+                    write_len: None,
+                    staged_size: None,
+                    durable_size: None,
+                    errno: 0,
+                    crash_id: None,
+                    crash_policy: None,
+                    durable_files: None,
+                },
+                SimDiskEventRecord {
+                    seq: 2,
+                    t_us: 111_000,
+                    submit_us: 110_500,
+                    node_id: "n1".to_owned(),
+                    op: SimDiskOp::FsyncDir,
+                    phase: SimDiskPhase::Complete,
+                    path: Some(String::new()),
+                    old_path: None,
+                    inode: Some(1),
+                    dir_inode: None,
+                    write_off: None,
+                    write_len: None,
+                    staged_size: None,
+                    durable_size: None,
+                    errno: 0,
+                    crash_id: None,
+                    crash_policy: None,
+                    durable_files: None,
+                },
+                SimDiskEventRecord {
+                    seq: 3,
+                    t_us: 112_000,
+                    submit_us: 111_500,
+                    node_id: "n1".to_owned(),
+                    op: SimDiskOp::Open,
+                    phase: SimDiskPhase::Complete,
+                    path: Some("appendonlydir/appendonly.aof.1.incr.aof".to_owned()),
+                    old_path: None,
+                    inode: Some(10),
+                    dir_inode: Some(2),
+                    write_off: None,
+                    write_len: None,
+                    staged_size: Some(0),
+                    durable_size: Some(0),
+                    errno: 0,
+                    crash_id: None,
+                    crash_policy: None,
+                    durable_files: None,
+                },
+                SimDiskEventRecord {
+                    seq: 4,
+                    t_us: 112_500,
+                    submit_us: 112_100,
+                    node_id: "n1".to_owned(),
+                    op: SimDiskOp::Open,
+                    phase: SimDiskPhase::Complete,
+                    path: Some("appendonlydir/appendonly.aof.manifest".to_owned()),
+                    old_path: None,
+                    inode: Some(11),
+                    dir_inode: Some(2),
+                    write_off: None,
+                    write_len: None,
+                    staged_size: Some(0),
+                    durable_size: Some(0),
+                    errno: 0,
+                    crash_id: None,
+                    crash_policy: None,
+                    durable_files: None,
+                },
+                SimDiskEventRecord {
+                    seq: 5,
+                    t_us: 112_700,
+                    submit_us: 112_600,
+                    node_id: "n1".to_owned(),
+                    op: SimDiskOp::Write,
+                    phase: SimDiskPhase::Complete,
+                    path: Some("appendonlydir/appendonly.aof.manifest".to_owned()),
+                    old_path: None,
+                    inode: Some(11),
+                    dir_inode: None,
+                    write_off: Some(0),
+                    write_len: Some(48),
+                    staged_size: Some(48),
+                    durable_size: Some(0),
+                    errno: 0,
+                    crash_id: None,
+                    crash_policy: None,
+                    durable_files: None,
+                },
+                SimDiskEventRecord {
+                    seq: 6,
+                    t_us: 113_000,
+                    submit_us: 112_800,
+                    node_id: "n1".to_owned(),
+                    op: SimDiskOp::Fdatasync,
+                    phase: SimDiskPhase::Complete,
+                    path: Some("appendonlydir/appendonly.aof.manifest".to_owned()),
+                    old_path: None,
+                    inode: Some(11),
+                    dir_inode: None,
+                    write_off: None,
+                    write_len: None,
+                    staged_size: Some(48),
+                    durable_size: Some(48),
+                    errno: 0,
+                    crash_id: None,
+                    crash_policy: None,
+                    durable_files: None,
+                },
+                SimDiskEventRecord {
+                    seq: 7,
+                    t_us: 114_000,
+                    submit_us: 113_500,
+                    node_id: "n1".to_owned(),
+                    op: SimDiskOp::FsyncDir,
+                    phase: SimDiskPhase::Complete,
+                    path: Some("appendonlydir".to_owned()),
+                    old_path: None,
+                    inode: Some(2),
+                    dir_inode: None,
+                    write_off: None,
+                    write_len: None,
+                    staged_size: None,
+                    durable_size: None,
+                    errno: 0,
+                    crash_id: None,
+                    crash_policy: None,
+                    durable_files: None,
+                },
+                SimDiskEventRecord {
+                    seq: 8,
+                    t_us: 3_585_100,
+                    submit_us: 3_585_050,
+                    node_id: "n1".to_owned(),
+                    op: SimDiskOp::Write,
+                    phase: SimDiskPhase::Complete,
+                    path: Some("appendonlydir/appendonly.aof.1.incr.aof".to_owned()),
+                    old_path: None,
+                    inode: Some(10),
+                    dir_inode: Some(2),
+                    write_off: Some(0),
+                    write_len: Some(40),
+                    staged_size: Some(40),
+                    durable_size: Some(0),
+                    errno: 0,
+                    crash_id: None,
+                    crash_policy: None,
+                    durable_files: None,
+                },
+                SimDiskEventRecord {
+                    seq: 9,
+                    t_us: 3_847_000,
+                    submit_us: 3_585_200,
+                    node_id: "n1".to_owned(),
+                    op: SimDiskOp::Fdatasync,
+                    phase: SimDiskPhase::Complete,
+                    path: Some("appendonlydir/appendonly.aof.1.incr.aof".to_owned()),
+                    old_path: None,
+                    inode: Some(10),
+                    dir_inode: Some(2),
+                    write_off: None,
+                    write_len: None,
+                    staged_size: Some(40),
+                    durable_size: Some(40),
+                    errno: 0,
+                    crash_id: None,
+                    crash_policy: None,
+                    durable_files: Some(vec![DurableFileEntry {
+                        path: "appendonlydir/appendonly.aof.1.incr.aof".to_owned(),
+                        inode: 10,
+                        size: 40,
+                        sha256: "00".repeat(32),
+                    }]),
+                },
+            ],
+        );
+
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                3_580_000,
+                3_847_500,
+                &["SET", "h:1", "v1"],
+                status_ok(),
+            )],
+        );
+
+        let mut ses = vec![
+            se_rec(
+                1,
+                1_000_000,
+                "obs_trk_std",
+                "n1",
+                "obs10",
+                SideEffectKind::TrackingArm {
+                    mode: TrackingInvalidationMode::Standard,
+                    db: 0,
+                    keys: vec![bs("h:1")],
+                    prefixes: vec![],
+                    noloop: false,
+                    optin: false,
+                },
+            ),
+            // Re-arm MGET reply flushed together with invalidation after the stalled fsync.
+            se_rec(
+                2,
+                3_847_200,
+                "obs_trk_std",
+                "n1",
+                "obs10",
+                SideEffectKind::TrackingArm {
+                    mode: TrackingInvalidationMode::Standard,
+                    db: 0,
+                    keys: vec![bs("h:1")],
+                    prefixes: vec![],
+                    noloop: false,
+                    optin: false,
+                },
+            ),
+        ];
+        if emit_invalidation {
+            ses.push(se_rec(
+                3,
+                3_847_300,
+                "obs_trk_std",
+                "n1",
+                "obs10",
+                SideEffectKind::TrackingInvalidation {
+                    mode: TrackingInvalidationMode::Standard,
+                    flush: false,
+                    keys: Some(vec![bs("h:1")]),
+                },
+            ));
+        } else {
+            // Next re-arm well past durable_us, followed by a late invalidation -> triggers Case B.
+            ses.push(se_rec(
+                3,
+                4_500_000,
+                "obs_trk_std",
+                "n1",
+                "obs10",
+                SideEffectKind::TrackingArm {
+                    mode: TrackingInvalidationMode::Standard,
+                    db: 0,
+                    keys: vec![bs("h:1")],
+                    prefixes: vec![],
+                    noloop: false,
+                    optin: false,
+                },
+            ));
+            ses.push(se_rec(
+                4,
+                4_600_000,
+                "obs_trk_std",
+                "n1",
+                "obs10",
+                SideEffectKind::TrackingInvalidation {
+                    mode: TrackingInvalidationMode::Standard,
+                    flush: false,
+                    keys: Some(vec![bs("h:1")]),
+                },
+            ));
+        }
+        write_jsonl(&dir.path().join("side_effects.jsonl"), &ses);
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    let clean = run_case(true);
+    assert!(
+        clean.violations.is_empty(),
+        "delayed fsync flushing arm+invalidation together at durable_us must pass: {:?}",
+        clean.violations
+    );
+
+    let missing = run_case(false);
+    assert!(
+        missing.violations.iter().any(|v| {
+            v.invariant == "TrackingCompleteness"
+                && v.evidence.get("kind").and_then(|k| k.as_str())
+                    == Some("missing_standard_invalidation_before_rearm")
+        }),
+        "missing invalidation before subsequent re-arm must still fail: {:?}",
+        missing.violations
+    );
+}
+
+#[test]
+fn tracking_abrupt_crash_excuses_invalidation_under_client_blackhole_partition() {
+    // Regression for Series 4 seed_3060: a `client <-> n1` blackhole partition starts at 3_600ms
+    // and stays active across `n1`'s crash at 4_010ms. A write at 3_750ms cannot reach the
+    // tracking observer before the crash; without the partition, the exact same missing
+    // invalidation (260ms > 150ms delivery slack) MUST fail `TrackingCompleteness`.
+    let run_case = |with_partition: bool| {
+        let dir = TempDir::new().unwrap();
+        build_skeleton(
+            dir.path(),
+            TopologyMode::Standalone,
+            &[("n1", InitialRole::Primary, None)],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    3_750_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "h:1", "v1"],
+                    None,
+                ),
+                boot_rec("n1", 2, 1, 4_500_000, NodeRole::Primary, REPLID_1, 0),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[ok_op(
+                1,
+                "n1",
+                "c1",
+                1,
+                0,
+                3_740_000,
+                3_760_000,
+                &["SET", "h:1", "v1"],
+                status_ok(),
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("side_effects.jsonl"),
+            &[
+                se_rec(
+                    1,
+                    1_000_000,
+                    "obs_trk_bcast",
+                    "n1",
+                    "obs11",
+                    SideEffectKind::TrackingArm {
+                        mode: TrackingInvalidationMode::Bcast,
+                        db: 0,
+                        keys: vec![],
+                        prefixes: vec![bs("h:")],
+                        noloop: false,
+                        optin: false,
+                    },
+                ),
+                se_rec(
+                    2,
+                    4_010_000,
+                    "obs_trk_bcast",
+                    "n1",
+                    "obs11",
+                    SideEffectKind::ObserverDisconnect {
+                        reason: "eof".to_owned(),
+                    },
+                ),
+            ],
+        );
+        if with_partition {
+            write_jsonl(
+                &dir.path().join("traces/n1/simfaults_trace.jsonl"),
+                &[serde_json::json!({
+                    "t_us": 3_600_000u64,
+                    "node_id": "n1",
+                    "event": "partition_apply",
+                    "start_ms": 3_600u64,
+                    "end_ms": 4_200u64,
+                    "src": "client",
+                    "dst": "n1",
+                    "direction": "symmetric",
+                    "mode": "blackhole",
+                })],
+            );
+        }
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    let partitioned = run_case(true);
+    assert!(
+        partitioned.violations.is_empty(),
+        "invalidation blocked by active client<->n1 blackhole partition until crash must pass: {:?}",
+        partitioned.violations
+    );
+
+    let unpartitioned = run_case(false);
+    assert!(
+        unpartitioned.violations.iter().any(|v| {
+            v.invariant == "TrackingCompleteness"
+                && v.evidence.get("kind").and_then(|k| k.as_str())
+                    == Some("missing_bcast_invalidation")
+        }),
+        "without client<->n1 partition, missing invalidation 260ms before crash must fail: {:?}",
+        unpartitioned.violations
+    );
+}

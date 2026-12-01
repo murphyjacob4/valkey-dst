@@ -1,0 +1,296 @@
+{
+  "schema_version": 1,
+  "id": "stock_bug18_replica_aof_rewrite_drops_expired_hash_fields",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #18 (src/aof.c:2248): rewriteHashObject() filters volatile hash fields with `if (expiry > commandTimeSnapshot())` without checking `iAmPrimary()` (unlike expire.c:682 checkAlreadyExpired(), rdb.c:1031-1100 rdbSaveObject(), rdb.c:2567 rdbLoadObject(), and aof.c:2531-2571 rewriteObjectRio()). When a replica with `appendonly yes` and `aof-use-rdb-preamble no` runs `BGREWRITEAOF` after a hash field's TTL has passed on its local clock (e.g. replica clock skew or before primary active expiration propagates `HDEL`/`DEL`), `rewriteHashObject()` silently omits the field (and drops the entire hash key when all fields are volatile) from the rewritten base.aof. Restarting the replica from AOF permanently loses the live hash key and diverges from the primary.",
+  "plugins": [],
+  "required_violations": [
+    "PersistenceIntegrity"
+  ],
+  "allowed_extra_violations": [],
+  "workload": {
+    "schema_version": 1,
+    "seed": 81018,
+    "suite": "stock_bug18_replica_aof_rewrite_drops_expired_hash_fields",
+    "timing": {
+      "start_ms": 1000,
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4200,
+      "stop_time_ms": 6200,
+      "drain_lead_ms": 400,
+      "op_timeout_ms": 1500,
+      "no_quiesce": false
+    },
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.1",
+        "port": 6379,
+        "role_hint": "primary"
+      },
+      {
+        "node_id": "n2",
+        "ip": "11.0.0.2",
+        "port": 6379,
+        "role_hint": "replica"
+      }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 4000,
+      "wait_repl_connected": true,
+      "wait_cluster_ok": false,
+      "init_commands": []
+    },
+    "preload": {
+      "enabled": false,
+      "target_node": "n1",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 0,
+      "hash_tag_mode": {
+        "mode": "none"
+      },
+      "value_bytes": 16,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "none",
+      "max_hops": 0,
+      "update_slot_table_on_moved": false,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING",
+        "READONLY",
+        "MASTERDOWN",
+        "MOVED",
+        "ASK",
+        "TRYAGAIN",
+        "CROSSSLOT",
+        "CLUSTERDOWN",
+        "NOREPLICAS",
+        "MISCONF",
+        "BUSY",
+        "EXECABORT",
+        "NOSCRIPT",
+        "NOPERM",
+        "NOAUTH",
+        "WRONGPASS",
+        "UNBLOCKED"
+      ],
+      "single_command_codes": [
+        "OOM"
+      ]
+    },
+    "keyspaces": [
+      {
+        "id": "ks_hash",
+        "data_type": "hash",
+        "prefix": "h:",
+        "count": 2,
+        "hot_key_bias_pct": 0,
+        "slot_spec": {
+          "mode": "untagged"
+        }
+      }
+    ],
+    "value_generators": {},
+    "command_templates": [],
+    "worker_pools": [],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": {
+          "kind": "all_nodes"
+        },
+        "interval_ms": 100,
+        "sections": ["server", "persistence", "replication", "stats"]
+      }
+    ],
+    "explicit_worker_ops": [
+      {
+        "worker_id": 0,
+        "target_node": "n1",
+        "protocol": "resp2",
+        "tracking": "off",
+        "steps": [
+          {
+            "step": "wait_until_us",
+            "t_us": 1200000
+          },
+          {
+            "step": "select_db",
+            "db": 0
+          },
+          {
+            "step": "single",
+            "argv": ["HSETEX", "h:0", "PX", "10000", "FIELDS", "1", "f0", "live_val"],
+            "mutates_hint": true
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:anchor", "ok"],
+            "mutates_hint": true
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 4500000
+          },
+          {
+            "step": "single",
+            "argv": ["HGET", "h:0", "f0"],
+            "mutates_hint": false
+          }
+        ]
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 81018,
+    "scenario": "stock_bug18_replica_aof_rewrite_drops_expired_hash_fields",
+    "topology": {
+      "mode": "replication",
+      "switch_latency_us": 1000,
+      "simdisk": {
+        "ip": "11.0.0.100",
+        "data_port": 19001,
+        "ctrl_port": 19002
+      },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 400,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["no"],
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "databases": ["4"],
+            "io-threads": ["1"],
+            "repl-diskless-load": ["disabled"],
+            "repl-diskless-sync": ["no"],
+            "repl-diskless-sync-delay": ["0"],
+            "repl-ping-replica-period": ["1"],
+            "replica-read-only": ["yes"],
+            "save": [""]
+          }
+        },
+        {
+          "node_id": "n2",
+          "ip": "11.0.0.2",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "replica",
+          "initial_primary_node": "n1",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 400,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["no"],
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "databases": ["4"],
+            "io-threads": ["1"],
+            "repl-diskless-load": ["disabled"],
+            "repl-diskless-sync": ["no"],
+            "repl-diskless-sync-delay": ["0"],
+            "repl-ping-replica-period": ["1"],
+            "replica-read-only": ["yes"],
+            "save": [""]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4200,
+      "settle_ms": 400,
+      "quiesce_lead_ms": 300,
+      "liveness_bound_ms": 800,
+      "liveness_sustain_ms": 300,
+      "stop_time_ms": 6200,
+      "no_quiesce": false
+    },
+    "expected_violations": [
+      "PersistenceIntegrity"
+    ],
+    "sometimes_assertions": [],
+    "atoms": [
+      {
+        "id": 1,
+        "rng_seed": 8181,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 2600
+        },
+        "window": {
+          "after_ms": 2500,
+          "until_ms": 3000,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "clock_jump",
+          "target": {
+            "select": "node",
+            "node_id": "n2"
+          },
+          "clock": "realtime",
+          "delta_us": 15000000
+        }
+      },
+      {
+        "id": 2,
+        "rng_seed": 8182,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 2900
+        },
+        "window": {
+          "after_ms": 2500,
+          "until_ms": 3400,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "valkey_admin",
+          "target": {
+            "select": "node",
+            "node_id": "n2"
+          },
+          "settle_sensitive": false,
+          "bind_to_current_run_id": false,
+          "pipeline": [["BGREWRITEAOF"]]
+        }
+      },
+      {
+        "id": 3,
+        "rng_seed": 8183,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 3400
+        },
+        "window": {
+          "after_ms": 3100,
+          "until_ms": 3700,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "crash",
+          "target": {
+            "select": "node",
+            "node_id": "n2"
+          },
+          "crash_policy": "land",
+          "restart_after_ms": 400
+        }
+      }
+    ]
+  }
+}

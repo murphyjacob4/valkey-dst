@@ -571,6 +571,10 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         loaded_regressions.get("stock_bug17_swapdb_missing_tracking_invalidation"),
         Some(&vec!["TrackingCompleteness".to_owned()])
     );
+    assert_eq!(
+        loaded_regressions.get("stock_bug18_replica_aof_rewrite_drops_expired_hash_fields"),
+        Some(&vec!["PersistenceIntegrity".to_owned()])
+    );
 
     // 3. Non-clustering negative controls.
     let negctl_files = json_files_in(&root.join("negative_controls"));

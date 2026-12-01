@@ -794,15 +794,20 @@ fn check_standard_tracking_segment(
                     return;
                 }
 
-                // Case B: A later re-arm arrived strictly after `eu.t_us + rearm_margin` BEFORE
+                // Case B: A later re-arm arrived strictly after `ref_t + rearm_margin` BEFORE
                 // `win.disarm`, meaning `eu`'s invalidation was dropped before the re-arm read
                 // was executed and a later mutation's invalidation closed the window!
+                // Use `ref_t = eu.durable_us.unwrap_or(eu.t_us).max(eu.t_us)` because under
+                // `appendfsync always` + `disk_delay`, `flushAppendOnlyFile()` stalls before
+                // `handleClientsWithPendingWrites()`, so an earlier `MGET` reply queued prior to
+                // `eu` and `eu`'s invalidation are flushed together when `fsync()` completes.
                 if let Some((disarm_seq, disarm_us)) = win.disarm {
+                    let ref_t = eu.durable_us.unwrap_or(eu.t_us).max(eu.t_us);
                     let dropped_before_rearm = win
                         .rearms
                         .iter()
                         .find(|&&(r_seq, r_us)| {
-                            r_seq < disarm_seq && eu.t_us.saturating_add(rearm_margin) < r_us
+                            r_seq < disarm_seq && ref_t.saturating_add(rearm_margin) < r_us
                         })
                         .copied();
                     if let Some((rearm_seq, rearm_us)) = dropped_before_rearm {
@@ -1844,6 +1849,48 @@ fn abrupt_stall_adjusted_end_us(
 
     if let Some(node_clock) = ctx.clock.node(node_id) {
         intervals.extend_from_slice(node_clock.pause_intervals());
+    }
+
+    // Include blackhole network partitions between `client` (where observers run) and `node_id`
+    // that remain active up through the abrupt disconnect/crash: queued invalidation/PubSub TCP
+    // packets are blackholed until the node dies and can never reach the observer.
+    if let Some(sf_recs) = ctx.run.simfaults_traces.get(node_id) {
+        let mut open_parts: Vec<(u64, u64)> = Vec::new();
+        for ev in sf_recs {
+            let touches_client_node = matches!(
+                (ev.src.as_deref(), ev.dst.as_deref()),
+                (Some("client"), Some(d)) if d == node_id
+            ) || matches!(
+                (ev.src.as_deref(), ev.dst.as_deref()),
+                (Some(s), Some("client")) if s == node_id
+            );
+            if !touches_client_node {
+                continue;
+            }
+            match ev.event {
+                dst_schema::SimFaultsEventKind::PartitionApply => {
+                    if ev.mode.as_deref().unwrap_or("blackhole") == "blackhole" {
+                        let start_us = ev
+                            .start_ms
+                            .map(|m| m.saturating_mul(1_000))
+                            .unwrap_or(ev.t_us)
+                            .min(ev.t_us);
+                        let end_us = ev
+                            .end_ms
+                            .map(|m| m.saturating_mul(1_000))
+                            .unwrap_or(u64::MAX);
+                        open_parts.push((start_us, end_us));
+                    }
+                }
+                dst_schema::SimFaultsEventKind::PartitionHeal => {
+                    for (start_us, planned_end) in open_parts.drain(..) {
+                        intervals.push((start_us, planned_end.min(ev.t_us)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        intervals.extend(open_parts);
     }
 
     let mut effective_end_us = seg_end_us;
