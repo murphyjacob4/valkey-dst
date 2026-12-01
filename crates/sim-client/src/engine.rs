@@ -2298,6 +2298,11 @@ impl Engine {
             let out = self.workers[w_idx].node_conns[n_idx]
                 .conn
                 .read_and_decode(tick_us);
+            let read_us = if !out.frames.is_empty() || out.closed_err.is_some() {
+                self.clock.now_us().max(tick_us)
+            } else {
+                tick_us
+            };
             let conn_id = self.workers[w_idx].node_conns[n_idx].conn.conn_id.clone();
             let node_id = self.nodes[n_idx].spec.node_id.clone();
             let wid = self.workers[w_idx].worker_id;
@@ -2310,7 +2315,7 @@ impl Engine {
                         _ => TrackingInvalidationMode::Standard,
                     };
                     self.writers.write_side_effect(
-                        tick_us,
+                        read_us,
                         &format!("inline_w{wid}"),
                         &node_id,
                         &conn_id,
@@ -2319,7 +2324,7 @@ impl Engine {
                     continue;
                 }
                 if let Some(comp) = self.workers[w_idx].node_conns[n_idx].deliver_reply(frame) {
-                    emit_completed_op(&comp.op, &comp.reply, tick_us, &self.wl, &mut self.writers);
+                    emit_completed_op(&comp.op, &comp.reply, read_us, &self.wl, &mut self.writers);
                     if let Some(retry) =
                         maybe_build_redirect(&comp, &self.wl, &self.nodes, &mut self.slot_owner)
                     {
@@ -2338,7 +2343,7 @@ impl Engine {
                             .is_some_and(|pdr| pdr.dump_op_id == comp.op.op_id)
                         {
                             if let Some(mut pdr) = self.workers[w_idx].pending_dump_restore.take() {
-                                if tick_us < self.drain_start_us {
+                                if read_us < self.drain_start_us {
                                     if let RespValue::Bulk { val } = &comp.reply {
                                         if !val.as_bytes().is_empty() {
                                             for arg in &mut pdr.restore_argv {
@@ -2354,7 +2359,7 @@ impl Engine {
                                                 n_idx,
                                                 pdr.restore_slot,
                                                 &pdr.restore_argv,
-                                                tick_us,
+                                                read_us,
                                                 pdr.abrupt_delay,
                                             );
                                         }
@@ -2366,9 +2371,9 @@ impl Engine {
                 }
             }
             if let Some(err) = out.closed_err {
-                self.close_worker_conn(w_idx, n_idx, tick_us, &err);
+                self.close_worker_conn(w_idx, n_idx, read_us, &err);
             } else if (rev & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                self.close_worker_conn(w_idx, n_idx, tick_us, "poll_err");
+                self.close_worker_conn(w_idx, n_idx, read_us, "poll_err");
             }
         }
     }
@@ -2489,6 +2494,12 @@ impl Engine {
         }
         if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
             let out = self.observers[o_idx].queue.conn.read_and_decode(tick_us);
+            let read_us = if out.became_ready || !out.frames.is_empty() || out.closed_err.is_some()
+            {
+                self.clock.now_us().max(tick_us)
+            } else {
+                tick_us
+            };
             if out.became_ready {
                 let obs = &self.observers[o_idx];
                 if let ObserverKind::TrackingProbe {
@@ -2505,7 +2516,7 @@ impl Engine {
                         prefixes.iter().map(|p| ByteStr::from(p.as_str())).collect();
                     let noloop_v = *noloop;
                     self.writers.write_side_effect(
-                        tick_us,
+                        read_us,
                         &observer_id,
                         &node_id,
                         &conn_id,
@@ -2523,19 +2534,19 @@ impl Engine {
             let mut info_done = None;
             let mut obs_err = out.closed_err;
             for frame in out.frames {
-                if let Err(err) = self.process_observer_frame(o_idx, frame, tick_us, &mut info_done)
+                if let Err(err) = self.process_observer_frame(o_idx, frame, read_us, &mut info_done)
                 {
                     obs_err = Some(err);
                     break;
                 }
             }
             if let Some((node_id, invoke_us, fields)) = info_done {
-                self.on_info_sample_complete(o_idx, &node_id, invoke_us, tick_us, fields);
+                self.on_info_sample_complete(o_idx, &node_id, invoke_us, read_us, fields);
             }
             if let Some(err) = obs_err {
-                self.on_observer_disconnected(o_idx, tick_us, &err);
+                self.on_observer_disconnected(o_idx, read_us, &err);
             } else if (rev & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-                self.on_observer_disconnected(o_idx, tick_us, "poll_err");
+                self.on_observer_disconnected(o_idx, read_us, "poll_err");
             }
         }
     }
