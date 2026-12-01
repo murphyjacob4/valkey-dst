@@ -1,0 +1,325 @@
+From a831943558604d86ac7ccfc8c7ced8ac17f0de6a Mon Sep 17 00:00:00 2001
+From: Jacob Murphy <jkmurphy@google.com>
+Date: Mon, 30 Nov 2026 12:23:44 +0000
+Subject: [PATCH 4/5] DST: Emit read-only eventloop_state lifecycle trace
+ snapshots
+
+Add read-only VALKEY_DST tracing for event-loop, client-table, and TLS
+pending-list state (dstTraceEventLoopState, dstTraceAeWakeup, and
+dstTlsPendingListLen), emitted right after DST_TRACE_BOOT() and
+periodically in serverCron(), with unit test coverage in
+test_dst_trace.cpp and zero behavioral changes.
+
+Signed-off-by: Jacob Murphy <jkmurphy@google.com>
+---
+ src/dst_trace.c             |  61 ++++++++++++++++++++++
+ src/dst_trace.h             |   7 +++
+ src/server.c                |   6 +++
+ src/tls.c                   |  12 +++++
+ src/unit/test_dst_trace.cpp | 100 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 186 insertions(+)
+
+diff --git a/src/dst_trace.c b/src/dst_trace.c
+index 6def314b6..c8f8a2d61 100644
+--- a/src/dst_trace.c
++++ b/src/dst_trace.c
+@@ -96,6 +96,9 @@ static struct dstTraceState {
+     long long *si_wall_ms_buf;
+     int si_len;
+     int si_cap;
++
++    /* Main-thread event-loop poll wakeup counter (incremented in afterSleep). */
++    uint64_t ae_poll_wakeups;
+ } dst_trace = {
+     .init_done = 0,
+     .fd = -1,
+@@ -128,6 +131,7 @@ static struct dstTraceState {
+     .si_wall_ms_buf = NULL,
+     .si_len = 0,
+     .si_cap = 0,
++    .ae_poll_wakeups = 0,
+ };
+ 
+ static void dstFreeStagedMutate(dstStagedMutate *sm) {
+@@ -273,6 +277,7 @@ void dstTraceReset(void) {
+     dst_trace.forkless_has_socket_cut = false;
+     dst_trace.forkless_socket_cut_seq = 0;
+     dst_trace.forkless_socket_repl_offset = 0;
++    dst_trace.ae_poll_wakeups = 0;
+ }
+ 
+ static uint64_t dstNowMonotonicUs(void) {
+@@ -1203,6 +1208,62 @@ void dstTraceClusterConfig(bool use_bio, bool do_fsync) {
+     sdsfree(line);
+ }
+ 
++void dstTraceAeWakeup(void) {
++    dst_trace.ae_poll_wakeups++;
++}
++
++void dstTraceEventLoopState(void) {
++    if (!dstCanEmit()) return;
++
++    unsigned long ae_registered_fds = 0;
++    unsigned long ae_high_priority_fds = 0;
++    int ae_maxfd = -1;
++    if (server.el != NULL) {
++        ae_maxfd = server.el->maxfd;
++        if (server.el->events != NULL && server.el->maxfd >= 0 && server.el->setsize > 0) {
++            int limit = server.el->maxfd;
++            if (limit >= server.el->setsize) limit = server.el->setsize - 1;
++            for (int fd = 0; fd <= limit; fd++) {
++                int mask = server.el->events[fd].mask;
++                if (mask != AE_NONE) {
++                    ae_registered_fds++;
++                    if ((mask & AE_HIGH_PRIORITY) != 0) {
++                        ae_high_priority_fds++;
++                    }
++                }
++            }
++        }
++    }
++
++    unsigned long clients_count = server.clients ? listLength(server.clients) : 0;
++    unsigned long clients_to_close = server.clients_to_close ? listLength(server.clients_to_close) : 0;
++    unsigned long clients_pending_read =
++        server.stat_io_reads_pending > 0 ? (unsigned long)server.stat_io_reads_pending : 0;
++    unsigned long clients_pending_write = server.clients_pending_write ? listLength(server.clients_pending_write) : 0;
++    unsigned long blocked_clients = (unsigned long)server.blocked_clients;
++    unsigned long tls_pending_list_len = dstTlsPendingListLen();
++
++    uint64_t seq = ++dst_trace.seq;
++    uint64_t t_us = dstNowMonotonicUs();
++    long long wall_ms = (long long)(ustime() / 1000);
++
++    sds line = sdsempty();
++    line = dstAppendEnvelopePrefix(line, false, seq, t_us, wall_ms);
++    line = sdscatprintf(
++        line,
++        ",\"kind\":\"lifecycle\",\"event\":\"eventloop_state\","
++        "\"ae_registered_fds\":%lu,\"ae_high_priority_fds\":%lu,\"ae_maxfd\":%d,"
++        "\"ae_poll_wakeups\":%llu,\"clients_count\":%lu,\"clients_to_close\":%lu,"
++        "\"clients_pending_read\":%lu,\"clients_pending_write\":%lu,"
++        "\"blocked_clients\":%lu,\"tls_pending_list_len\":%lu}\n",
++        ae_registered_fds, ae_high_priority_fds, ae_maxfd, (unsigned long long)dst_trace.ae_poll_wakeups,
++        clients_count, clients_to_close, clients_pending_read, clients_pending_write, blocked_clients,
++        tls_pending_list_len);
++
++    dstWriteLine(line, sdslen(line));
++    sdsfree(line);
++}
++
+ #else /* !VALKEY_DST */
+ 
+ typedef int valkey_dst_unused_tu_t;
+diff --git a/src/dst_trace.h b/src/dst_trace.h
+index 0c78db5f3..1cc744cc3 100644
+--- a/src/dst_trace.h
++++ b/src/dst_trace.h
+@@ -50,6 +50,9 @@ void dstTraceReplSync(bool full_sync);
+ void dstTraceRoleChange(void);
+ void dstTraceClusterConfig(bool use_bio, bool do_fsync);
+ void dstTraceFlushSlotImport(bool proxied_to_repl);
++unsigned long dstTlsPendingListLen(void);
++void dstTraceAeWakeup(void);
++void dstTraceEventLoopState(void);
+ 
+ #ifdef __cplusplus
+ }
+@@ -80,6 +83,8 @@ void dstTraceFlushSlotImport(bool proxied_to_repl);
+ #define DST_TRACE_ROLE_CHANGE() dstTraceRoleChange()
+ #define DST_TRACE_CLUSTER_CONFIG(use_bio, do_fsync) dstTraceClusterConfig((use_bio), (do_fsync))
+ #define DST_TRACE_FLUSH_SLOT_IMPORT(proxied) dstTraceFlushSlotImport(proxied)
++#define DST_TRACE_AE_WAKEUP() dstTraceAeWakeup()
++#define DST_TRACE_EVENTLOOP_STATE() dstTraceEventLoopState()
+ #define DST_SPIN_YIELD() ((void)sched_yield())
+ 
+ #else /* !VALKEY_DST */
+@@ -103,6 +108,8 @@ void dstTraceFlushSlotImport(bool proxied_to_repl);
+ #define DST_TRACE_ROLE_CHANGE() ((void)0)
+ #define DST_TRACE_CLUSTER_CONFIG(use_bio, do_fsync) ((void)0)
+ #define DST_TRACE_FLUSH_SLOT_IMPORT(proxied) ((void)(proxied))
++#define DST_TRACE_AE_WAKEUP() ((void)0)
++#define DST_TRACE_EVENTLOOP_STATE() ((void)0)
+ #define DST_SPIN_YIELD() ((void)0)
+ 
+ #endif /* VALKEY_DST */
+diff --git a/src/server.c b/src/server.c
+index d55b07c95..a3867fecf 100644
+--- a/src/server.c
++++ b/src/server.c
+@@ -1836,6 +1836,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
+     ValkeyModuleCronLoopV1 ei = {VALKEYMODULE_CRON_LOOP_VERSION, server.hz};
+     moduleFireServerEvent(VALKEYMODULE_EVENT_CRON_LOOP, 0, &ei);
+ 
++    run_with_period(250) {
++        DST_TRACE_EVENTLOOP_STATE();
++    }
++
+     server.cronloops++;
+ 
+     server.el_cron_duration += elapsedUs(cron_start);
+@@ -2199,6 +2203,7 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
+     }
+ 
+     IOThreadsAfterSleep(numevents);
++    DST_TRACE_AE_WAKEUP();
+ }
+ 
+ /* Callback invoked by the event loop after draining priority events.
+@@ -8270,6 +8275,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
+         loadDataFromDisk();
+         aofOpenIfNeededOnServerStart();
+         DST_TRACE_BOOT();
++        DST_TRACE_EVENTLOOP_STATE();
+         aofDelHistoryFiles();
+         if (server.cluster_enabled) {
+             serverAssert(verifyClusterConfigWithData() == C_OK);
+diff --git a/src/tls.c b/src/tls.c
+index 66eef0dd6..dfdd4df50 100644
+--- a/src/tls.c
++++ b/src/tls.c
+@@ -2063,6 +2063,12 @@ int RedisRegisterConnectionTypeTLS(void) {
+     return connTypeRegister(&CT_TLS);
+ }
+ 
++#ifdef VALKEY_DST
++unsigned long dstTlsPendingListLen(void) {
++    return pending_list ? listLength(pending_list) : 0;
++}
++#endif
++
+ #else /* USE_OPENSSL */
+ 
+ static void tlsClearAllCertInfo(void);
+@@ -2077,6 +2083,12 @@ int RedisRegisterConnectionTypeTLS(void) {
+     return C_ERR;
+ }
+ 
++#ifdef VALKEY_DST
++unsigned long dstTlsPendingListLen(void) {
++    return 0;
++}
++#endif
++
+ #endif
+ 
+ static void tlsClearCertInfo(long long *expiry, sds *serial) {
+diff --git a/src/unit/test_dst_trace.cpp b/src/unit/test_dst_trace.cpp
+index 319ed3c1f..748755849 100644
+--- a/src/unit/test_dst_trace.cpp
++++ b/src/unit/test_dst_trace.cpp
+@@ -1144,6 +1144,104 @@ TEST_F(DstTraceTest, NestedModuleCallPreservesOuterClientAttribution) {
+     sdsfree(content);
+ }
+ 
++TEST_F(DstTraceTest, EventLoopStateSnapshotAndForkSilence) {
++    enableTraceEnv("n3", "2");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    /* Baseline call with NULL server.el / lists emits zeroed fields safely. */
++    DST_TRACE_EVENTLOOP_STATE();
++
++    aeFileEvent events[16];
++    memset(events, 0, sizeof(events));
++    events[3].mask = AE_READABLE;
++    events[7].mask = AE_READABLE | AE_WRITABLE;
++    events[9].mask = AE_READABLE | AE_HIGH_PRIORITY;
++    events[12].mask = AE_READABLE; /* Beyond maxfd=9: must not be counted. */
++
++    aeEventLoop el;
++    memset(&el, 0, sizeof(el));
++    el.events = events;
++    el.setsize = 16;
++    el.maxfd = 9;
++
++    list *clients = listCreate();
++    list *to_close = listCreate();
++    list *pending_write = listCreate();
++    int dummy = 1;
++    listAddNodeTail(clients, &dummy);
++    listAddNodeTail(clients, &dummy);
++    listAddNodeTail(to_close, &dummy);
++    listAddNodeTail(pending_write, &dummy);
++    listAddNodeTail(pending_write, &dummy);
++    listAddNodeTail(pending_write, &dummy);
++    listAddNodeTail(pending_write, &dummy);
++
++    server.el = &el;
++    server.clients = clients;
++    server.clients_to_close = to_close;
++    server.clients_pending_write = pending_write;
++    server.stat_io_reads_pending = 3;
++    server.blocked_clients = 2;
++
++    for (int i = 0; i < 5; i++) {
++        DST_TRACE_AE_WAKEUP();
++    }
++    DST_TRACE_EVENTLOOP_STATE();
++
++    /* Fork child must remain silent. */
++    server.in_fork_child = CHILD_TYPE_RDB;
++    DST_TRACE_EVENTLOOP_STATE();
++    server.in_fork_child = CHILD_TYPE_NONE;
++
++    server.el = NULL;
++    server.clients = NULL;
++    server.clients_to_close = NULL;
++    server.clients_pending_write = NULL;
++    server.stat_io_reads_pending = 0;
++    server.blocked_clients = 0;
++    listRelease(clients);
++    listRelease(to_close);
++    listRelease(pending_write);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 2);
++
++    EXPECT_NE(strstr(lines[0], "\"node_id\":\"n3\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"boot_id\":2"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"seq\":1"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"kind\":\"lifecycle\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"event\":\"eventloop_state\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"ae_registered_fds\":0"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"ae_high_priority_fds\":0"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"ae_maxfd\":-1"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"ae_poll_wakeups\":0"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"clients_count\":0"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"clients_to_close\":0"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"clients_pending_read\":0"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"clients_pending_write\":0"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"blocked_clients\":0"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"tls_pending_list_len\":0"), nullptr);
++
++    EXPECT_NE(strstr(lines[1], "\"seq\":2"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"event\":\"eventloop_state\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"ae_registered_fds\":3"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"ae_high_priority_fds\":1"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"ae_maxfd\":9"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"ae_poll_wakeups\":5"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"clients_count\":2"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"clients_to_close\":1"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"clients_pending_read\":3"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"clients_pending_write\":4"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"blocked_clients\":2"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"tls_pending_list_len\":0"), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
+ #else /* !VALKEY_DST */
+ 
+ TEST(DstTraceTest, DisabledMacrosAreNoOps) {
+@@ -1169,6 +1267,8 @@ TEST(DstTraceTest, DisabledMacrosAreNoOps) {
+     DST_TRACE_ROLE_CHANGE();
+     DST_TRACE_CLUSTER_CONFIG(false, false);
+     DST_TRACE_FLUSH_SLOT_IMPORT(false);
++    DST_TRACE_AE_WAKEUP();
++    DST_TRACE_EVENTLOOP_STATE();
+     DST_SPIN_YIELD();
+ }
+ 

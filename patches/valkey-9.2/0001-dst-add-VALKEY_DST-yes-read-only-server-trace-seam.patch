@@ -1,0 +1,2557 @@
+From 59f0204264613a40bd81cf8735848522d3fc68be Mon Sep 17 00:00:00 2001
+From: Jacob Murphy <jkmurphy@google.com>
+Date: Tue, 1 Dec 2026 17:31:17 +0000
+Subject: [PATCH 1/5] dst: add VALKEY_DST=yes read-only server trace seam
+
+Add the compile-time gated (VALKEY_DST=yes) purely read-only JSONL trace
+seam in src/dst_trace.{h,c} and its unit tests in src/unit/test_dst_trace.cpp,
+compiled out completely by default.
+
+Emits structured mutation coordinates (conn_id, wire_seq), AOF/replication
+offsets, and lifecycle cut records (boot, snapshot_fork, rdb_save, forkless,
+repl_sync, role_change) with zero behavior-altering or fault-injection hooks
+in Valkey itself.
+
+Signed-off-by: Jacob Murphy <jkmurphy@google.com>
+---
+ .github/workflows/ci.yml    |  12 +
+ CMakeLists.txt              |   3 +
+ src/CMakeLists.txt          |   6 +
+ src/Makefile                |  11 +-
+ src/db.c                    |   2 +
+ src/dst_trace.c             | 908 ++++++++++++++++++++++++++++++++++
+ src/dst_trace.h             | 103 ++++
+ src/forkless.c              |   7 +
+ src/io_threads.c            |   6 +
+ src/module.c                |   3 +-
+ src/networking.c            |   2 +
+ src/rdb.c                   |   3 +
+ src/replication.c           |   4 +
+ src/server.c                |  45 +-
+ src/server.h                |   5 +
+ src/unit/CMakeLists.txt     |   7 +
+ src/unit/Makefile           |  11 +-
+ src/unit/test_dst_trace.cpp | 949 ++++++++++++++++++++++++++++++++++++
+ 18 files changed, 2077 insertions(+), 10 deletions(-)
+ create mode 100644 src/dst_trace.c
+ create mode 100644 src/dst_trace.h
+ create mode 100644 src/unit/test_dst_trace.cpp
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 3af741139..17e5b3ade 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -59,6 +59,18 @@ jobs:
+         run: |
+           make test-unit
+ 
++  test-dst-trace:
++    runs-on: ubuntu-latest
++    steps:
++      - name: Checkout Valkey
++        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
++      - name: Build Valkey with VALKEY_DST=yes and run DST trace unit tests
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y pkg-config libgtest-dev libgmock-dev
++          make -j4 all-with-unit-tests VALKEY_DST=yes SERVER_CFLAGS='-Werror'
++          ./src/unit/valkey-unit-gtests --gtest_filter='DstTraceTest.*'
++
+   test-ubuntu-latest-compatibility:
+     runs-on: ubuntu-latest
+     strategy:
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a39fec62a..43f0053bc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -18,6 +18,7 @@ set(BUILD_ZSTD "no" CACHE STRING "Build Zstandard streaming RDB and replication
+ option(BUILD_UNIT_GTESTS "Build valkey-unit-gtests" OFF)
+ option(BUILD_TEST_MODULES "Build all test modules" OFF)
+ option(BUILD_EXAMPLE_MODULES "Build example modules" OFF)
++option(VALKEY_DST "Build valkey-server with DST trace hooks" OFF)
+ 
+ set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake/Modules/")
+ project("valkey")
+@@ -46,6 +47,7 @@ unset(BUILD_TEST_MODULES CACHE)
+ unset(BUILD_EXAMPLE_MODULES CACHE)
+ unset(USE_TLS CACHE)
+ unset(DEBUG_FORCE_DEFRAG CACHE)
++unset(VALKEY_DST CACHE)
+ 
+ # Helper to copy runtest scripts to allow running tests with CMake built binaries
+ function(copy_runtest_script script_name)
+@@ -77,3 +79,4 @@ copy_runtest_script("runtest-cluster")
+ copy_runtest_script("runtest-moduleapi")
+ copy_runtest_script("runtest-rdma")
+ copy_runtest_script("runtest-sentinel")
++copy_runtest_script("runtest-dst")
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 54824e2c7..797311ca0 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -62,6 +62,12 @@ if (DEBUG_FORCE_DEFRAG)
+     target_compile_definitions(valkey-server PRIVATE HAVE_DEFRAG)
+ endif ()
+ 
++if (VALKEY_DST)
++    message(STATUS "Enabling DST trace hooks on valkey-server")
++    target_sources(valkey-server PRIVATE "${CMAKE_SOURCE_DIR}/src/dst_trace.c")
++    target_compile_definitions(valkey-server PRIVATE VALKEY_DST NO_PROCESSOR_CLOCK)
++endif ()
++
+ if (BUILD_SANITIZER)
+     # 'BUILD_SANITIZER' is defined in ValkeySetup module (based on user input) If defined, the variables
+     # 'VALKEY_SANITIZER_CFLAGS' and 'VALKEY_SANITIZER_LDFLAGS' are set with the link & compile flags required
+diff --git a/src/Makefile b/src/Makefile
+index 92bf77622..3e3875c1e 100644
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -142,6 +142,11 @@ FINAL_LDFLAGS=$(LDFLAGS) $(OPT) $(SERVER_LDFLAGS) $(DEBUG)
+ FINAL_LIBS=-lm
+ DEBUG=-g -ggdb
+ 
++VALKEY_DST ?= no
++ifeq ($(VALKEY_DST),yes)
++	FINAL_CFLAGS += -DVALKEY_DST -DNO_PROCESSOR_CLOCK
++endif
++
+ # Linux ARM32 needs -latomic at linking time
+ ifneq (,$(findstring armv,$(uname_M)))
+         FINAL_LIBS+=-latomic
+@@ -640,6 +645,9 @@ ENGINE_SERVER_OBJ = \
+     throttle_repl.o \
+     throttle.o
+ ENGINE_SERVER_OBJ+=$(ENGINE_TRACE_OBJ)
++ifeq ($(VALKEY_DST),yes)
++	ENGINE_SERVER_OBJ += dst_trace.o
++endif
+ ENGINE_CLI_NAME=$(ENGINE_NAME)-cli$(PROG_SUFFIX)
+ ENGINE_CLI_OBJ = \
+     adlist.o \
+@@ -743,6 +751,7 @@ persist-settings: distclean
+ 	echo BUILD_LUA=$(BUILD_LUA) >> .make-settings
+ 	echo USE_LIBBACKTRACE=$(USE_LIBBACKTRACE) >> .make-settings
+ 	echo LIBBACKTRACE_PREFIX=$(LIBBACKTRACE_PREFIX) >> .make-settings
++	echo VALKEY_DST=$(VALKEY_DST) >> .make-settings
+ 	echo CFLAGS=$(CFLAGS) >> .make-settings
+ 	echo LDFLAGS=$(LDFLAGS) >> .make-settings
+ 	echo CPPFLAGS=$(CPPFLAGS) >> .make-settings
+@@ -841,7 +850,7 @@ commands.c: $(COMMANDS_DEF_FILENAME).def
+ 
+ clean:
+ 	rm -rf $(SERVER_NAME) $(ENGINE_SENTINEL_NAME) $(ENGINE_CLI_NAME) $(ENGINE_BENCHMARK_NAME) $(ENGINE_CHECK_RDB_NAME) $(ENGINE_CHECK_AOF_NAME) $(ENGINE_UNIT_GTESTS) $(ENGINE_LIB_NAME) trace/*.o trace/*.d *.o *.gcda *.gcno *.gcov valkey.info lcov-html Makefile.dep *.so
+-	rm -f $(DEP)
++	rm -f $(DEP) dst_trace.d
+ 	-(cd modules/lua && $(MAKE) clean)
+ 
+ .PHONY: clean
+diff --git a/src/db.c b/src/db.c
+index 35168cb31..1a4dd1516 100644
+--- a/src/db.c
++++ b/src/db.c
+@@ -2094,6 +2094,7 @@ void propagateDeletion(serverDb *db, robj *key, int lazy, int slot) {
+      * Even if module executed a command without asking for propagation. */
+     int prev_replication_allowed = server.replication_allowed;
+     server.replication_allowed = 1;
++    DST_MARK_INTERNAL_PROPAGATE();
+     alsoPropagate(db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, slot);
+     server.replication_allowed = prev_replication_allowed;
+ }
+@@ -2122,6 +2123,7 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
+         argv[argc++] = fields[i];
+     }
+ 
++    DST_MARK_INTERNAL_PROPAGATE();
+     alsoPropagate(db->id, argv, argc, PROPAGATE_AOF | PROPAGATE_REPL, didx);
+     server.replication_allowed = prev_replication_allowed;
+     for (int i = 0; i < argc; i++) {
+diff --git a/src/dst_trace.c b/src/dst_trace.c
+new file mode 100644
+index 000000000..676309cfd
+--- /dev/null
++++ b/src/dst_trace.c
+@@ -0,0 +1,908 @@
++/*
++ * Copyright (c) Valkey Contributors
++ * All rights reserved.
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#ifdef VALKEY_DST
++
++#include "server.h"
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++/* Shadow v3.3.0 starts CLOCK_MONOTONIC at 2000-01-01T00:00:00Z in microseconds. */
++#define DST_SHADOW_EPOCH_US 946684800000000ULL
++
++typedef uint64_t (*dstRawMonoUsFn)(void);
++
++typedef struct dstStagedMutate {
++    const char *cause;
++    sds conn_id;
++    bool has_wire_seq;
++    uint64_t wire_seq;
++    int dbid;
++    int slot;
++    sds argv_json;
++    sds migration_job;
++    bool had_aof;
++    bool had_repl;
++} dstStagedMutate;
++
++static struct dstTraceState {
++    int init_done;
++    int fd;
++    pid_t owner_pid;
++    uint64_t seq;
++    dstRawMonoUsFn raw_mono_us_fn;
++    char node_id[128];
++    uint32_t boot_id;
++    char boot_mode[16];
++    int pending_rdb_fork_target;
++
++    /* Captured cut points for forkless RDB saves:
++     * - RDB_WRITE_TARGET_DISK cuts at iterator creation (BGITERATOR_CONSISTENCY_START).
++     * - RDB_WRITE_TARGET_SOCKET cuts at keyspace-iteration completion
++     *   (BGITERATOR_CONSISTENCY_EVENTUAL, right when renderForklessRdbTail captures
++     *   server.primary_repl_offset and pins the replica cohort to the backlog). */
++    bool forkless_has_disk_cut;
++    uint64_t forkless_disk_cut_seq;
++    long long forkless_disk_repl_offset;
++    bool forkless_has_socket_cut;
++    uint64_t forkless_socket_cut_seq;
++    long long forkless_socket_repl_offset;
++
++    /* Per-execution-unit internal propagation tracking for propagateDeletion /
++     * propagateFieldsDeletion so lazy expires inside CMD_WRITE or MULTI/EXEC
++     * always emit cause: "internal" with null client coordinates. */
++    bool pending_internal_mark;
++    int cur_op_idx;
++    uint8_t *internal_ops;
++    int internal_ops_len;
++    int internal_ops_cap;
++
++    /* Atomic MULTI..EXEC staging buffer flushed on shared.exec. */
++    bool in_tx;
++    dstStagedMutate *tx_buf;
++    int tx_len;
++    int tx_cap;
++} dst_trace = {
++    .init_done = 0,
++    .fd = -1,
++    .owner_pid = 0,
++    .seq = 0,
++    .raw_mono_us_fn = NULL,
++    .node_id = "n1",
++    .boot_id = 1,
++    .boot_mode = "empty",
++    .pending_rdb_fork_target = RDB_WRITE_TARGET_NONE,
++    .forkless_has_disk_cut = false,
++    .forkless_disk_cut_seq = 0,
++    .forkless_disk_repl_offset = 0,
++    .forkless_has_socket_cut = false,
++    .forkless_socket_cut_seq = 0,
++    .forkless_socket_repl_offset = 0,
++    .pending_internal_mark = false,
++    .cur_op_idx = -1,
++    .internal_ops = NULL,
++    .internal_ops_len = 0,
++    .internal_ops_cap = 0,
++    .in_tx = false,
++    .tx_buf = NULL,
++    .tx_len = 0,
++    .tx_cap = 0,
++};
++
++static void dstFreeStagedMutate(dstStagedMutate *sm) {
++    if (sm->conn_id) {
++        sdsfree(sm->conn_id);
++        sm->conn_id = NULL;
++    }
++    if (sm->argv_json) {
++        sdsfree(sm->argv_json);
++        sm->argv_json = NULL;
++    }
++    if (sm->migration_job) {
++        sdsfree(sm->migration_job);
++        sm->migration_job = NULL;
++    }
++}
++
++static void dstClearTxBuf(void) {
++    for (int i = 0; i < dst_trace.tx_len; i++) {
++        dstFreeStagedMutate(&dst_trace.tx_buf[i]);
++    }
++    dst_trace.tx_len = 0;
++    dst_trace.in_tx = false;
++}
++
++static void dstTraceEnsureInit(void) {
++    if (dst_trace.init_done) return;
++    if (server.in_fork_child != CHILD_TYPE_NONE) return;
++
++    dst_trace.init_done = 1;
++    void *raw_mono_sym = dlsym(RTLD_DEFAULT, "simfaults_raw_monotonic_us");
++    memcpy(&dst_trace.raw_mono_us_fn, &raw_mono_sym, sizeof(dst_trace.raw_mono_us_fn));
++
++    const char *node_env = getenv("VALKEY_DST_NODE_ID");
++    if (node_env && node_env[0] != '\0') {
++        snprintf(dst_trace.node_id, sizeof(dst_trace.node_id), "%s", node_env);
++    } else {
++        snprintf(dst_trace.node_id, sizeof(dst_trace.node_id), "n1");
++    }
++
++    const char *boot_env = getenv("VALKEY_DST_BOOT_ID");
++    if (boot_env && boot_env[0] != '\0') {
++        char *endptr = NULL;
++        unsigned long parsed = strtoul(boot_env, &endptr, 10);
++        dst_trace.boot_id =
++            (endptr != boot_env && *endptr == '\0' && parsed > 0 && parsed <= UINT32_MAX) ? (uint32_t)parsed : 1;
++    } else {
++        dst_trace.boot_id = 1;
++    }
++
++    const char *trace_file = getenv("VALKEY_DST_TRACE_FILE");
++    if (!trace_file || trace_file[0] == '\0') {
++        dst_trace.fd = -1;
++        return;
++    }
++
++    dst_trace.fd = open(trace_file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++    if (dst_trace.fd >= 0) {
++        dst_trace.owner_pid = getpid();
++        dst_trace.seq = 0;
++    }
++}
++
++static inline bool dstCanEmit(void) {
++    dstTraceEnsureInit();
++    return dst_trace.fd >= 0 && server.in_fork_child == CHILD_TYPE_NONE && getpid() == dst_trace.owner_pid;
++}
++
++bool dstTraceEnabled(void) {
++    dstTraceEnsureInit();
++    return dst_trace.fd >= 0;
++}
++
++void dstTraceReset(void) {
++    if (dst_trace.fd >= 0) {
++        close(dst_trace.fd);
++        dst_trace.fd = -1;
++    }
++    dstClearTxBuf();
++    zfree(dst_trace.tx_buf);
++    dst_trace.tx_buf = NULL;
++    dst_trace.tx_cap = 0;
++
++    zfree(dst_trace.internal_ops);
++    dst_trace.internal_ops = NULL;
++    dst_trace.internal_ops_len = 0;
++    dst_trace.internal_ops_cap = 0;
++    dst_trace.pending_internal_mark = false;
++    dst_trace.cur_op_idx = -1;
++
++    dst_trace.init_done = 0;
++    dst_trace.owner_pid = 0;
++    dst_trace.seq = 0;
++    dst_trace.raw_mono_us_fn = NULL;
++    snprintf(dst_trace.node_id, sizeof(dst_trace.node_id), "n1");
++    dst_trace.boot_id = 1;
++    snprintf(dst_trace.boot_mode, sizeof(dst_trace.boot_mode), "empty");
++    dst_trace.pending_rdb_fork_target = RDB_WRITE_TARGET_NONE;
++    dst_trace.forkless_has_disk_cut = false;
++    dst_trace.forkless_disk_cut_seq = 0;
++    dst_trace.forkless_disk_repl_offset = 0;
++    dst_trace.forkless_has_socket_cut = false;
++    dst_trace.forkless_socket_cut_seq = 0;
++    dst_trace.forkless_socket_repl_offset = 0;
++}
++
++static uint64_t dstNowMonotonicUs(void) {
++    if (dst_trace.raw_mono_us_fn != NULL) {
++        return dst_trace.raw_mono_us_fn();
++    }
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
++    uint64_t raw_us = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
++    return raw_us >= DST_SHADOW_EPOCH_US ? (raw_us - DST_SHADOW_EPOCH_US) : raw_us;
++}
++
++static void dstWriteLine(const char *buf, size_t len) {
++    if (dst_trace.fd < 0 || server.in_fork_child != CHILD_TYPE_NONE || getpid() != dst_trace.owner_pid) return;
++    size_t off = 0;
++    while (off < len) {
++        ssize_t n = write(dst_trace.fd, buf + off, len - off);
++        if (n > 0) {
++            off += (size_t)n;
++        } else if (n < 0 && errno == EINTR) {
++            continue;
++        } else {
++            break;
++        }
++    }
++}
++
++static sds dstAppendJsonEscapedBytes(sds out, const unsigned char *p, size_t len) {
++    static const char hex[] = "0123456789abcdef";
++    out = sdscatlen(out, "\"", 1);
++    for (size_t i = 0; i < len; i++) {
++        unsigned char c = p[i];
++        switch (c) {
++        case '"': out = sdscatlen(out, "\\\"", 2); break;
++        case '\\': out = sdscatlen(out, "\\\\", 2); break;
++        case '\b': out = sdscatlen(out, "\\b", 2); break;
++        case '\f': out = sdscatlen(out, "\\f", 2); break;
++        case '\n': out = sdscatlen(out, "\\n", 2); break;
++        case '\r': out = sdscatlen(out, "\\r", 2); break;
++        case '\t': out = sdscatlen(out, "\\t", 2); break;
++        default:
++            if (c < 0x20 || c == 0x7f) {
++                char esc[6];
++                esc[0] = '\\';
++                esc[1] = 'u';
++                esc[2] = '0';
++                esc[3] = '0';
++                esc[4] = hex[(c >> 4) & 0x0f];
++                esc[5] = hex[c & 0x0f];
++                out = sdscatlen(out, esc, sizeof(esc));
++            } else {
++                out = sdscatlen(out, (const char *)&c, 1);
++            }
++            break;
++        }
++    }
++    out = sdscatlen(out, "\"", 1);
++    return out;
++}
++
++static sds dstAppendJsonCStr(sds out, const char *s) {
++    if (!s) return sdscatlen(out, "null", 4);
++    return dstAppendJsonEscapedBytes(out, (const unsigned char *)s, strlen(s));
++}
++
++/* Binary-safe ByteStr representation matching crates/dst-schema:
++ * - Pure 7-bit ASCII (0x00..0x7f): plain JSON string with RFC 8259 escapes.
++ * - Any byte >= 0x80: {"hex":"<lowercase-hex>"}. */
++static sds dstAppendByteStr(sds out, const unsigned char *p, size_t len) {
++    static const char hex[] = "0123456789abcdef";
++    bool has_high_byte = false;
++    for (size_t i = 0; i < len; i++) {
++        if (p[i] >= 0x80) {
++            has_high_byte = true;
++            break;
++        }
++    }
++    if (!has_high_byte) {
++        return dstAppendJsonEscapedBytes(out, p, len);
++    }
++
++    out = sdscatlen(out, "{\"hex\":\"", 8);
++    for (size_t i = 0; i < len; i++) {
++        char pair[2];
++        pair[0] = hex[(p[i] >> 4) & 0x0f];
++        pair[1] = hex[p[i] & 0x0f];
++        out = sdscatlen(out, pair, 2);
++    }
++    out = sdscatlen(out, "\"}", 2);
++    return out;
++}
++
++static sds dstAppendAofRelPath(sds out, const char *file_name) {
++    if (!file_name) return sdscatlen(out, "null", 4);
++    if (server.aof_dirname && server.aof_dirname[0] != '\0') {
++        sds rel = sdscatprintf(sdsempty(), "%s/%s", server.aof_dirname, file_name);
++        out = dstAppendJsonCStr(out, rel);
++        sdsfree(rel);
++        return out;
++    }
++    return dstAppendJsonCStr(out, file_name);
++}
++
++static sds dstAppendEnvelopePrefix(sds out, bool include_schema_version, uint64_t seq, uint64_t t_us, long long wall_ms) {
++    if (include_schema_version) {
++        out = sdscatlen(out, "{\"schema_version\":1,\"node_id\":", 30);
++    } else {
++        out = sdscatlen(out, "{\"node_id\":", 11);
++    }
++    out = dstAppendJsonCStr(out, dst_trace.node_id);
++    out = sdscatprintf(out, ",\"boot_id\":%u,\"seq\":%llu,\"t_us\":%llu,\"wall_ms\":%lld", dst_trace.boot_id,
++                       (unsigned long long)seq, (unsigned long long)t_us, wall_ms);
++    return out;
++}
++
++void dstTraceSetBootMode(const char *mode) {
++    if (!mode || mode[0] == '\0') return;
++    snprintf(dst_trace.boot_mode, sizeof(dst_trace.boot_mode), "%s", mode);
++}
++
++void dstTraceBoot(void) {
++    if (!dstCanEmit()) return;
++
++    uint64_t seq = ++dst_trace.seq;
++    uint64_t t_us = dstNowMonotonicUs();
++    long long wall_ms = (long long)(ustime() / 1000);
++
++    const char *role = server.primary_host == NULL ? "primary" : "replica";
++    const char *aof_state = "off";
++    if (server.aof_state == AOF_ON) {
++        aof_state = "on";
++    } else if (server.aof_state == AOF_WAIT_REWRITE) {
++        aof_state = "wait_rewrite";
++    }
++
++    sds line = sdsempty();
++    line = dstAppendEnvelopePrefix(line, true, seq, t_us, wall_ms);
++    line = sdscatlen(line, ",\"kind\":\"lifecycle\",\"event\":\"boot\",\"mode\":", 42);
++    line = dstAppendJsonCStr(line, dst_trace.boot_mode);
++    line = sdscatlen(line, ",\"run_id\":", 10);
++    line = dstAppendJsonCStr(line, server.runid);
++    line = sdscatlen(line, ",\"role\":", 8);
++    line = dstAppendJsonCStr(line, role);
++    line = sdscatlen(line, ",\"aof_state\":", 13);
++    line = dstAppendJsonCStr(line, aof_state);
++    line = sdscatlen(line, ",\"replid\":", 10);
++    line = dstAppendJsonCStr(line, server.replid);
++    line = sdscatprintf(line, ",\"repl_offset\":%lld,\"replid2\":", (long long)server.primary_repl_offset);
++    line = dstAppendJsonCStr(line, server.replid2);
++    line = sdscatprintf(line, ",\"second_replid_offset\":%lld,\"aof_base_file\":",
++                        (long long)server.second_replid_offset);
++
++    if (server.aof_manifest && server.aof_manifest->base_aof_info && server.aof_manifest->base_aof_info->file_name) {
++        line = dstAppendAofRelPath(line, server.aof_manifest->base_aof_info->file_name);
++    } else {
++        line = sdscatlen(line, "null", 4);
++    }
++
++    line = sdscatlen(line, ",\"aof_incr_files\":[", 19);
++    if (server.aof_manifest && server.aof_manifest->incr_aof_list) {
++        listIter li;
++        listNode *ln;
++        bool first = true;
++        listRewind(server.aof_manifest->incr_aof_list, &li);
++        while ((ln = listNext(&li)) != NULL) {
++            aofInfo *ai = (aofInfo *)listNodeValue(ln);
++            if (!ai || ai->file_type != AOF_FILE_TYPE_INCR || !ai->file_name) continue;
++            if (!first) line = sdscatlen(line, ",", 1);
++            first = false;
++            line = dstAppendAofRelPath(line, ai->file_name);
++        }
++    }
++    line = sdscatlen(line, "]}\n", 3);
++
++    dstWriteLine(line, sdslen(line));
++    sdsfree(line);
++}
++
++void dstTraceMarkInternalPropagate(void) {
++    dst_trace.pending_internal_mark = true;
++}
++
++bool dstTraceConsumeInternalMark(void) {
++    bool v = dst_trace.pending_internal_mark;
++    dst_trace.pending_internal_mark = false;
++    return v;
++}
++
++void dstTraceRecordOpInternal(int op_idx, bool is_internal) {
++    if (op_idx < 0) return;
++    if (op_idx >= dst_trace.internal_ops_cap) {
++        int new_cap = dst_trace.internal_ops_cap == 0 ? 16 : dst_trace.internal_ops_cap;
++        while (new_cap <= op_idx) new_cap *= 2;
++        dst_trace.internal_ops = (uint8_t *)zrealloc(dst_trace.internal_ops, (size_t)new_cap * sizeof(uint8_t));
++        memset(dst_trace.internal_ops + dst_trace.internal_ops_cap, 0,
++               (size_t)(new_cap - dst_trace.internal_ops_cap) * sizeof(uint8_t));
++        dst_trace.internal_ops_cap = new_cap;
++    }
++    dst_trace.internal_ops[op_idx] = is_internal ? 1 : 0;
++    if (op_idx >= dst_trace.internal_ops_len) dst_trace.internal_ops_len = op_idx + 1;
++}
++
++void dstTraceSetCurOpIndex(int op_idx) {
++    dst_trace.cur_op_idx = op_idx;
++}
++
++void dstTraceClearOpInternal(void) {
++    if (dst_trace.internal_ops && dst_trace.internal_ops_len > 0) {
++        memset(dst_trace.internal_ops, 0, (size_t)dst_trace.internal_ops_len * sizeof(uint8_t));
++    }
++    dst_trace.internal_ops_len = 0;
++    dst_trace.cur_op_idx = -1;
++    dst_trace.pending_internal_mark = false;
++}
++
++static bool dstTakeMarkedInternal(void) {
++    bool marked = false;
++    if (dst_trace.cur_op_idx >= 0) {
++        if (dst_trace.cur_op_idx < dst_trace.internal_ops_len && dst_trace.internal_ops[dst_trace.cur_op_idx] != 0) {
++            marked = true;
++        }
++        dst_trace.cur_op_idx = -1;
++    } else if (dst_trace.pending_internal_mark) {
++        marked = true;
++        dst_trace.pending_internal_mark = false;
++    }
++    return marked;
++}
++
++static sds dstFormatArgvJson(robj **argv, int argc) {
++    sds out = sdsnewlen("[", 1);
++    for (int i = 0; i < argc; i++) {
++        if (i > 0) out = sdscatlen(out, ",", 1);
++        robj *o = argv[i];
++        char llbuf[LONG_STR_SIZE];
++        const unsigned char *p = (const unsigned char *)"";
++        size_t plen = 0;
++        if (o != NULL) {
++            if (sdsEncodedObject(o)) {
++                sds s = objectGetVal(o);
++                p = (const unsigned char *)s;
++                plen = sdslen(s);
++            } else {
++                int n = ll2string(llbuf, sizeof(llbuf), (long)objectGetVal(o));
++                p = (const unsigned char *)llbuf;
++                plen = n > 0 ? (size_t)n : 0;
++            }
++        }
++        out = dstAppendByteStr(out, p, plen);
++    }
++    out = sdscatlen(out, "]", 1);
++    return out;
++}
++
++static void dstResolveMutateCause(bool marked_internal,
++                                  const char **cause_out,
++                                  sds *conn_id_out,
++                                  bool *has_wire_seq_out,
++                                  uint64_t *wire_seq_out) {
++    *conn_id_out = NULL;
++    *has_wire_seq_out = false;
++    *wire_seq_out = 0;
++
++    client *cc = server.current_client;
++    client *ec = server.executing_client;
++
++    if (marked_internal) {
++        *cause_out = "internal";
++        return;
++    }
++    if (cc != NULL && cc->slot_migration_job && isImportSlotMigrationJob(cc->slot_migration_job)) {
++        *cause_out = "slot_import";
++        return;
++    }
++    if (cc != NULL && isReplicatedClient(cc)) {
++        *cause_out = "repl";
++        return;
++    }
++    if (ec == NULL || (ec->cmd != NULL && (ec->cmd->flags & CMD_READONLY) != 0)) {
++        *cause_out = "internal";
++        return;
++    }
++    if (ec->conn == NULL) {
++        *cause_out = "module";
++        return;
++    }
++
++    *cause_out = "client";
++    if (ec->name != NULL && sdsEncodedObject(ec->name)) {
++        sds raw_name = objectGetVal(ec->name);
++        size_t nlen = sdslen(raw_name);
++        if (nlen > 4 && memcmp(raw_name, "dst:", 4) == 0) {
++            *conn_id_out = sdsnewlen(raw_name + 4, nlen - 4);
++            *has_wire_seq_out = true;
++            *wire_seq_out = ec->dst_wire_seq;
++        } else if (nlen > 0 && !(nlen == 4 && memcmp(raw_name, "dst:", 4) == 0)) {
++            *conn_id_out = sdsnewlen(raw_name, nlen);
++            *has_wire_seq_out = true;
++            *wire_seq_out = ec->dst_wire_seq;
++        }
++    }
++}
++
++static sds dstFormatAofAnchor(bool should_emit_aof) {
++    bool active_aof = should_emit_aof && server.aof_fd != -1 &&
++                      (server.aof_state == AOF_ON ||
++                       (server.aof_state == AOF_WAIT_REWRITE && server.child_type == CHILD_TYPE_AOF));
++    if (!active_aof) return sdsnewlen("null", 4);
++
++    sds temp_name = NULL;
++    const char *base_name = NULL;
++    if (server.aof_state == AOF_WAIT_REWRITE) {
++        const char *aof_fn = (server.aof_filename && server.aof_filename[0] != '\0') ? server.aof_filename
++                                                                                     : "appendonly.aof";
++        temp_name = sdscatprintf(sdsempty(), "temp-%s.incr", aof_fn);
++        base_name = temp_name;
++    } else if (server.aof_manifest && server.aof_manifest->incr_aof_list &&
++               listLength(server.aof_manifest->incr_aof_list) > 0) {
++        listNode *ln = listLast(server.aof_manifest->incr_aof_list);
++        aofInfo *ai = (aofInfo *)listNodeValue(ln);
++        if (ai && ai->file_name) base_name = ai->file_name;
++    }
++    if (!base_name) {
++        base_name = (server.aof_filename && server.aof_filename[0] != '\0') ? server.aof_filename
++                                                                            : "appendonly.aof.1.incr.aof";
++    }
++
++    uint64_t end_off = (uint64_t)server.aof_last_incr_size + (uint64_t)(server.aof_buf ? sdslen(server.aof_buf) : 0);
++    sds out = sdsnewlen("{\"file\":", 8);
++    out = dstAppendAofRelPath(out, base_name);
++    out = sdscatprintf(out, ",\"end_off\":%llu}", (unsigned long long)end_off);
++    if (temp_name) sdsfree(temp_name);
++    return out;
++}
++
++static sds dstFormatReplAnchor(bool should_emit_repl) {
++    client *cc = server.current_client;
++    if (cc != NULL && cc == server.primary && cc->repl_data != NULL) {
++        long long qblen = (long long)(cc->querybuf ? sdslen(cc->querybuf) : 0);
++        long long end_off = cc->repl_data->read_reploff - qblen + (long long)cc->qb_applied;
++        sds out = sdsnewlen("{\"replid\":", 10);
++        out = dstAppendJsonCStr(out, cc->repl_data->replid);
++        out = sdscatprintf(out, ",\"end_off\":%lld}", end_off);
++        return out;
++    }
++    if (server.primary_host == NULL && should_emit_repl) {
++        sds out = sdsnewlen("{\"replid\":", 10);
++        out = dstAppendJsonCStr(out, server.replid);
++        out = sdscatprintf(out, ",\"end_off\":%lld}", (long long)server.primary_repl_offset);
++        return out;
++    }
++    return sdsnewlen("null", 4);
++}
++
++static void dstEmitMutateRecord(uint64_t t_us,
++                                long long wall_ms,
++                                uint32_t tx_index,
++                                const char *cause,
++                                const char *conn_id,
++                                bool has_wire_seq,
++                                uint64_t wire_seq,
++                                int dbid,
++                                int slot,
++                                const char *argv_json,
++                                size_t argv_json_len,
++                                const char *aof_json,
++                                size_t aof_json_len,
++                                const char *repl_json,
++                                size_t repl_json_len,
++                                const char *migration_job) {
++    uint64_t seq = ++dst_trace.seq;
++    sds line = sdsempty();
++    line = dstAppendEnvelopePrefix(line, false, seq, t_us, wall_ms);
++    line = sdscatlen(line, ",\"kind\":\"mutate\",\"conn_id\":", 27);
++    if (conn_id != NULL) {
++        line = dstAppendJsonCStr(line, conn_id);
++    } else {
++        line = sdscatlen(line, "null", 4);
++    }
++    if (has_wire_seq) {
++        line = sdscatprintf(line, ",\"wire_seq\":%llu", (unsigned long long)wire_seq);
++    } else {
++        line = sdscatlen(line, ",\"wire_seq\":null", 16);
++    }
++    line = sdscatprintf(line, ",\"tx_index\":%u,\"cause\":", tx_index);
++    line = dstAppendJsonCStr(line, cause);
++    line = sdscatprintf(line, ",\"db\":%d,\"slot\":%d,\"argv\":", dbid, slot);
++    line = sdscatlen(line, argv_json, argv_json_len);
++    line = sdscatlen(line, ",\"aof\":", 7);
++    line = sdscatlen(line, aof_json, aof_json_len);
++    line = sdscatlen(line, ",\"repl\":", 8);
++    line = sdscatlen(line, repl_json, repl_json_len);
++    line = sdscatlen(line, ",\"migration_job\":", 17);
++    if (migration_job != NULL) {
++        line = dstAppendJsonCStr(line, migration_job);
++    } else {
++        line = sdscatlen(line, "null", 4);
++    }
++    line = sdscatlen(line, "}\n", 2);
++
++    dstWriteLine(line, sdslen(line));
++    sdsfree(line);
++}
++
++void dstTraceMutate(int dbid,
++                    struct serverObject **argv,
++                    int argc,
++                    int target,
++                    int slot,
++                    int prop_to_aof,
++                    int prop_to_repl) {
++    bool marked_internal = dstTakeMarkedInternal();
++    if (!dstCanEmit()) return;
++
++    UNUSED(target);
++
++    if (dbid == -1 && argc == 1 && shared.multi != NULL && argv[0] == shared.multi) {
++        dstClearTxBuf();
++        dst_trace.in_tx = true;
++        return;
++    }
++
++    if (dbid == -1 && argc == 1 && shared.exec != NULL && argv[0] == shared.exec) {
++        if (!dst_trace.in_tx) return;
++        uint64_t t_us = dstNowMonotonicUs();
++        long long wall_ms = (long long)(ustime() / 1000);
++        sds aof_anchor = dstFormatAofAnchor(prop_to_aof != 0);
++        sds repl_anchor = dstFormatReplAnchor(prop_to_repl != 0);
++        for (int i = 0; i < dst_trace.tx_len; i++) {
++            dstStagedMutate *sm = &dst_trace.tx_buf[i];
++            const char *aof_s = sm->had_aof ? aof_anchor : "null";
++            size_t aof_l = sm->had_aof ? sdslen(aof_anchor) : 4;
++            const char *repl_s = sm->had_repl ? repl_anchor : "null";
++            size_t repl_l = sm->had_repl ? sdslen(repl_anchor) : 4;
++            dstEmitMutateRecord(t_us, wall_ms, (uint32_t)i, sm->cause, sm->conn_id, sm->has_wire_seq, sm->wire_seq,
++                                sm->dbid, sm->slot, sm->argv_json, sdslen(sm->argv_json), aof_s, aof_l, repl_s, repl_l,
++                                sm->migration_job);
++        }
++        sdsfree(aof_anchor);
++        sdsfree(repl_anchor);
++        dstClearTxBuf();
++        return;
++    }
++
++    const char *cause = NULL;
++    sds conn_id = NULL;
++    bool has_wire_seq = false;
++    uint64_t wire_seq = 0;
++    dstResolveMutateCause(marked_internal, &cause, &conn_id, &has_wire_seq, &wire_seq);
++
++    sds argv_json = dstFormatArgvJson(argv, argc);
++    bool is_replica_apply = (server.current_client != NULL && server.current_client == server.primary &&
++                             server.current_client->repl_data != NULL);
++
++    if (dst_trace.in_tx) {
++        if (dst_trace.tx_len >= dst_trace.tx_cap) {
++            int new_cap = dst_trace.tx_cap == 0 ? 16 : dst_trace.tx_cap * 2;
++            dst_trace.tx_buf = (dstStagedMutate *)zrealloc(dst_trace.tx_buf, (size_t)new_cap * sizeof(dstStagedMutate));
++            dst_trace.tx_cap = new_cap;
++        }
++        dstStagedMutate *sm = &dst_trace.tx_buf[dst_trace.tx_len++];
++        sm->cause = cause;
++        sm->conn_id = conn_id;
++        sm->has_wire_seq = has_wire_seq;
++        sm->wire_seq = wire_seq;
++        sm->dbid = dbid;
++        sm->slot = slot;
++        sm->argv_json = argv_json;
++        sm->migration_job = NULL;
++        sm->had_aof = (prop_to_aof != 0);
++        sm->had_repl = (prop_to_repl != 0 || is_replica_apply);
++        return;
++    }
++
++    uint64_t t_us = dstNowMonotonicUs();
++    long long wall_ms = (long long)(ustime() / 1000);
++    sds aof_anchor = dstFormatAofAnchor(prop_to_aof != 0);
++    sds repl_anchor = dstFormatReplAnchor(prop_to_repl != 0);
++    dstEmitMutateRecord(t_us, wall_ms, 0, cause, conn_id, has_wire_seq, wire_seq, dbid, slot, argv_json,
++                        sdslen(argv_json), aof_anchor, sdslen(aof_anchor), repl_anchor, sdslen(repl_anchor), NULL);
++    sdsfree(aof_anchor);
++    sdsfree(repl_anchor);
++    sdsfree(argv_json);
++    if (conn_id) sdsfree(conn_id);
++}
++
++void dstTraceSetRdbForkTarget(int write_target) {
++    dst_trace.pending_rdb_fork_target = write_target;
++}
++
++void dstTraceFork(int purpose, int childpid) {
++    int rdb_target = dst_trace.pending_rdb_fork_target != RDB_WRITE_TARGET_NONE ? dst_trace.pending_rdb_fork_target
++                                                                                : (int)server.rdb_write_target;
++    dst_trace.pending_rdb_fork_target = RDB_WRITE_TARGET_NONE;
++
++    if (childpid <= 0) return;
++    if (!dstCanEmit()) return;
++
++    const char *purpose_str = NULL;
++    switch (purpose) {
++    case CHILD_TYPE_RDB: purpose_str = "rdb"; break;
++    case CHILD_TYPE_AOF: purpose_str = "aof"; break;
++    case CHILD_TYPE_SLOT_MIGRATION: purpose_str = "slot_migration"; break;
++    case CHILD_TYPE_MODULE: purpose_str = "module"; break;
++    default: return;
++    }
++
++    uint64_t seq = ++dst_trace.seq;
++    uint64_t cut_seq = seq - 1;
++    uint64_t t_us = dstNowMonotonicUs();
++    long long wall_ms = (long long)(ustime() / 1000);
++
++    char tmp_buf[128];
++    const char *temp_file = NULL;
++    const char *final_file = NULL;
++    if (purpose == CHILD_TYPE_RDB) {
++        snprintf(tmp_buf, sizeof(tmp_buf), "temp-%d.rdb", childpid);
++        temp_file = tmp_buf;
++        if (rdb_target == RDB_WRITE_TARGET_DISK && server.rdb_filename && server.rdb_filename[0] != '\0') {
++            final_file = server.rdb_filename;
++        }
++    } else if (purpose == CHILD_TYPE_AOF) {
++        snprintf(tmp_buf, sizeof(tmp_buf), "temp-rewriteaof-%d.aof", childpid);
++        temp_file = tmp_buf;
++    }
++
++    sds line = sdsempty();
++    line = dstAppendEnvelopePrefix(line, false, seq, t_us, wall_ms);
++    line = sdscatlen(line, ",\"kind\":\"lifecycle\",\"event\":\"snapshot_fork\",\"purpose\":", 54);
++    line = dstAppendJsonCStr(line, purpose_str);
++    line = sdscatprintf(line, ",\"child_pid\":%u,\"cut_seq\":%llu,\"repl_offset\":%lld,\"temp_file\":",
++                        (unsigned int)childpid, (unsigned long long)cut_seq, (long long)server.primary_repl_offset);
++    if (temp_file != NULL) {
++        line = dstAppendJsonCStr(line, temp_file);
++    } else {
++        line = sdscatlen(line, "null", 4);
++    }
++    line = sdscatlen(line, ",\"final_file\":", 14);
++    if (final_file != NULL) {
++        line = dstAppendJsonCStr(line, final_file);
++    } else {
++        line = sdscatlen(line, "null", 4);
++    }
++    line = sdscatlen(line, "}\n", 2);
++
++    dstWriteLine(line, sdslen(line));
++    sdsfree(line);
++}
++
++void dstTraceRdbSave(const char *filename, int req, int rdbflags) {
++    if (!dstCanEmit()) return;
++
++    uint64_t seq = ++dst_trace.seq;
++    uint64_t cut_seq = seq - 1;
++    uint64_t t_us = dstNowMonotonicUs();
++    long long wall_ms = (long long)(ustime() / 1000);
++
++    char tmp_buf[128];
++    snprintf(tmp_buf, sizeof(tmp_buf), "temp-%d.rdb", (int)getpid());
++
++    sds line = sdsempty();
++    line = dstAppendEnvelopePrefix(line, false, seq, t_us, wall_ms);
++    line = sdscatprintf(line, ",\"kind\":\"lifecycle\",\"event\":\"rdb_save\",\"cut_seq\":%llu,\"temp_file\":",
++                        (unsigned long long)cut_seq);
++    line = dstAppendJsonCStr(line, tmp_buf);
++    line = sdscatlen(line, ",\"filename\":", 12);
++    line = dstAppendJsonCStr(line, filename ? filename : "");
++    line = sdscatprintf(line, ",\"req\":%d,\"rdbflags\":%d,\"repl_offset\":%lld,\"ok\":true}\n", req, rdbflags,
++                        (long long)server.primary_repl_offset);
++
++    dstWriteLine(line, sdslen(line));
++    sdsfree(line);
++}
++
++void dstTraceForklessStart(int write_target) {
++    if (!dstCanEmit()) return;
++
++    if (write_target == RDB_WRITE_TARGET_DISK) {
++        dst_trace.forkless_has_disk_cut = true;
++        dst_trace.forkless_disk_cut_seq = dst_trace.seq;
++        dst_trace.forkless_disk_repl_offset = (long long)server.primary_repl_offset;
++    } else if (write_target == RDB_WRITE_TARGET_SOCKET) {
++        dst_trace.forkless_has_socket_cut = true;
++        dst_trace.forkless_socket_cut_seq = dst_trace.seq;
++        dst_trace.forkless_socket_repl_offset = (long long)server.primary_repl_offset;
++    }
++}
++
++void dstTraceForklessComplete(int write_target, bool ok, const char *temp_file, const char *final_file) {
++    const char *target_str = NULL;
++    uint64_t cut_seq = dst_trace.seq;
++    long long repl_offset = (long long)server.primary_repl_offset;
++
++    if (write_target == RDB_WRITE_TARGET_DISK) {
++        target_str = "disk";
++        if (dst_trace.forkless_has_disk_cut) {
++            cut_seq = dst_trace.forkless_disk_cut_seq;
++            repl_offset = dst_trace.forkless_disk_repl_offset;
++        }
++        dst_trace.forkless_has_disk_cut = false;
++    } else if (write_target == RDB_WRITE_TARGET_SOCKET) {
++        target_str = "socket";
++        if (dst_trace.forkless_has_socket_cut) {
++            cut_seq = dst_trace.forkless_socket_cut_seq;
++            repl_offset = dst_trace.forkless_socket_repl_offset;
++        }
++        dst_trace.forkless_has_socket_cut = false;
++    } else {
++        return;
++    }
++
++    if (!dstCanEmit()) return;
++
++    uint64_t seq = ++dst_trace.seq;
++    uint64_t t_us = dstNowMonotonicUs();
++    long long wall_ms = (long long)(ustime() / 1000);
++
++    sds line = sdsempty();
++    line = dstAppendEnvelopePrefix(line, false, seq, t_us, wall_ms);
++    line = sdscatlen(line, ",\"kind\":\"lifecycle\",\"event\":\"forkless_complete\",\"target\":", 57);
++    line = dstAppendJsonCStr(line, target_str);
++    line = sdscatprintf(line, ",\"cut_seq\":%llu,\"temp_file\":", (unsigned long long)cut_seq);
++    if (temp_file != NULL) {
++        line = dstAppendJsonCStr(line, temp_file);
++    } else {
++        line = sdscatlen(line, "null", 4);
++    }
++    line = sdscatlen(line, ",\"final_file\":", 14);
++    if (final_file != NULL) {
++        line = dstAppendJsonCStr(line, final_file);
++    } else {
++        line = sdscatlen(line, "null", 4);
++    }
++    line = sdscatprintf(line, ",\"repl_offset\":%lld,\"ok\":%s}\n", repl_offset, ok ? "true" : "false");
++
++    dstWriteLine(line, sdslen(line));
++    sdsfree(line);
++}
++
++void dstTraceReplSync(bool full_sync) {
++    if (!dstCanEmit()) return;
++
++    const char *primary_replid = server.replid;
++    long long primary_initial_offset = (long long)server.primary_repl_offset;
++    if (server.primary != NULL && server.primary->repl_data != NULL) {
++        if (server.primary->repl_data->replid[0] != '\0') {
++            primary_replid = server.primary->repl_data->replid;
++        }
++        primary_initial_offset = (long long)server.primary->repl_data->reploff;
++    } else if (server.primary_replid[0] != '\0') {
++        primary_replid = server.primary_replid;
++    }
++
++    uint64_t seq = ++dst_trace.seq;
++    uint64_t t_us = dstNowMonotonicUs();
++    long long wall_ms = (long long)(ustime() / 1000);
++
++    sds line = sdsempty();
++    line = dstAppendEnvelopePrefix(line, false, seq, t_us, wall_ms);
++    line = sdscatlen(line, ",\"kind\":\"lifecycle\",\"event\":\"repl_sync\",\"primary_replid\":", 57);
++    line = dstAppendJsonCStr(line, primary_replid);
++    line = sdscatprintf(line, ",\"primary_initial_offset\":%lld,\"full_sync\":%s}\n", primary_initial_offset,
++                        full_sync ? "true" : "false");
++
++    dstWriteLine(line, sdslen(line));
++    sdsfree(line);
++}
++
++void dstTraceRoleChange(void) {
++    if (!dstCanEmit()) return;
++
++    const char *role = server.primary_host == NULL ? "primary" : "replica";
++    uint64_t seq = ++dst_trace.seq;
++    uint64_t t_us = dstNowMonotonicUs();
++    long long wall_ms = (long long)(ustime() / 1000);
++
++    sds line = sdsempty();
++    line = dstAppendEnvelopePrefix(line, false, seq, t_us, wall_ms);
++    line = sdscatlen(line, ",\"kind\":\"lifecycle\",\"event\":\"role_change\",\"role\":", 49);
++    line = dstAppendJsonCStr(line, role);
++    line = sdscatlen(line, ",\"replid\":", 10);
++    line = dstAppendJsonCStr(line, server.replid);
++    line = sdscatprintf(line, ",\"repl_offset\":%lld,\"replid2\":", (long long)server.primary_repl_offset);
++    line = dstAppendJsonCStr(line, server.replid2);
++    line = sdscatprintf(line, ",\"second_replid_offset\":%lld,\"primary_host\":",
++                        (long long)server.second_replid_offset);
++    if (server.primary_host != NULL) {
++        line = dstAppendJsonCStr(line, server.primary_host);
++    } else {
++        line = sdscatlen(line, "null", 4);
++    }
++    if (server.primary_host != NULL && server.primary_port > 0 && server.primary_port <= UINT16_MAX) {
++        line = sdscatprintf(line, ",\"primary_port\":%u}\n", (unsigned int)server.primary_port);
++    } else {
++        line = sdscatlen(line, ",\"primary_port\":null}\n", 22);
++    }
++
++    dstWriteLine(line, sdslen(line));
++    sdsfree(line);
++}
++
++#else /* !VALKEY_DST */
++
++typedef int valkey_dst_unused_tu_t;
++
++#endif /* VALKEY_DST */
+diff --git a/src/dst_trace.h b/src/dst_trace.h
+new file mode 100644
+index 000000000..318394d4d
+--- /dev/null
++++ b/src/dst_trace.h
+@@ -0,0 +1,103 @@
++/*
++ * Copyright (c) Valkey Contributors
++ * All rights reserved.
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#ifndef VALKEY_DST_TRACE_H
++#define VALKEY_DST_TRACE_H
++
++#ifdef VALKEY_DST
++
++#include <sched.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct client;
++struct serverObject;
++
++/* Extra target bit used in alsoPropagate() when a slot-import mutation has
++ * AOF disabled: keeps rop->target non-zero for serverAssert(rop->target) in
++ * propagatePendingCommands() without feeding AOF or replicas in propagateNow(). */
++#define PROPAGATE_DST_ONLY 4
++
++bool dstTraceEnabled(void);
++void dstTraceReset(void);
++void dstTraceSetBootMode(const char *mode);
++void dstTraceBoot(void);
++void dstTraceMarkInternalPropagate(void);
++bool dstTraceConsumeInternalMark(void);
++void dstTraceRecordOpInternal(int op_idx, bool is_internal);
++void dstTraceSetCurOpIndex(int op_idx);
++void dstTraceClearOpInternal(void);
++void dstTraceMutate(int dbid,
++                    struct serverObject **argv,
++                    int argc,
++                    int target,
++                    int slot,
++                    int prop_to_aof,
++                    int prop_to_repl);
++void dstTraceSetRdbForkTarget(int write_target);
++void dstTraceFork(int purpose, int childpid);
++void dstTraceRdbSave(const char *filename, int req, int rdbflags);
++void dstTraceForklessStart(int write_target);
++void dstTraceForklessComplete(int write_target, bool ok, const char *temp_file, const char *final_file);
++void dstTraceReplSync(bool full_sync);
++void dstTraceRoleChange(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#define DST_TRACE_ENABLED() dstTraceEnabled()
++#define DST_IS_DST_ONLY_TARGET(target) ((target) == PROPAGATE_DST_ONLY)
++#define DST_CLIENT_INIT(c) ((c)->dst_wire_seq = 0)
++#define DST_CLIENT_RESET(c)                                                                                  \
++    do {                                                                                                     \
++        if ((c)->conn && !((c)->flag.primary || (c)->flag.replica) &&                                        \
++            !((c)->read_flags & (READ_FLAGS_INLINE_ZERO_QUERY_LEN | READ_FLAGS_PARSING_NEGATIVE_MBULK_LEN))) \
++            (c)->dst_wire_seq++;                                                                             \
++    } while (0)
++#define DST_MARK_INTERNAL_PROPAGATE() dstTraceMarkInternalPropagate()
++#define DST_SET_CUR_OP_INDEX(idx) dstTraceSetCurOpIndex(idx)
++#define DST_CLEAR_OP_INTERNAL() dstTraceClearOpInternal()
++#define DST_SET_BOOT_MODE(mode) dstTraceSetBootMode(mode)
++#define DST_TRACE_BOOT() dstTraceBoot()
++#define DST_TRACE_MUTATE(dbid, argv, argc, target, slot, paof, prepl) \
++    dstTraceMutate((dbid), (argv), (argc), (target), (slot), (paof), (prepl))
++#define DST_SET_RDB_FORK_TARGET(target) dstTraceSetRdbForkTarget(target)
++#define DST_TRACE_FORK(purpose, childpid) dstTraceFork((purpose), (childpid))
++#define DST_TRACE_RDB_SAVE(filename, req, rdbflags) dstTraceRdbSave((filename), (req), (rdbflags))
++#define DST_TRACE_FORKLESS_START(target) dstTraceForklessStart(target)
++#define DST_TRACE_FORKLESS_COMPLETE(target, ok, tmp, fin) dstTraceForklessComplete((target), (ok), (tmp), (fin))
++#define DST_TRACE_REPL_SYNC(full_sync) dstTraceReplSync(full_sync)
++#define DST_TRACE_ROLE_CHANGE() dstTraceRoleChange()
++#define DST_SPIN_YIELD() ((void)sched_yield())
++
++#else /* !VALKEY_DST */
++
++#define DST_TRACE_ENABLED() 0
++#define DST_IS_DST_ONLY_TARGET(target) 0
++#define DST_CLIENT_INIT(c) ((void)0)
++#define DST_CLIENT_RESET(c) ((void)0)
++#define DST_MARK_INTERNAL_PROPAGATE() ((void)0)
++#define DST_SET_CUR_OP_INDEX(idx) ((void)0)
++#define DST_CLEAR_OP_INTERNAL() ((void)0)
++#define DST_SET_BOOT_MODE(mode) ((void)0)
++#define DST_TRACE_BOOT() ((void)0)
++#define DST_TRACE_MUTATE(dbid, argv, argc, target, slot, paof, prepl) ((void)0)
++#define DST_SET_RDB_FORK_TARGET(target) ((void)0)
++#define DST_TRACE_FORK(purpose, childpid) ((void)0)
++#define DST_TRACE_RDB_SAVE(filename, req, rdbflags) ((void)0)
++#define DST_TRACE_FORKLESS_START(target) ((void)0)
++#define DST_TRACE_FORKLESS_COMPLETE(target, ok, tmp, fin) ((void)0)
++#define DST_TRACE_REPL_SYNC(full_sync) ((void)0)
++#define DST_TRACE_ROLE_CHANGE() ((void)0)
++#define DST_SPIN_YIELD() ((void)0)
++
++#endif /* VALKEY_DST */
++#endif /* VALKEY_DST_TRACE_H */
+diff --git a/src/forkless.c b/src/forkless.c
+index b53cc699e..3da0c7e58 100644
+--- a/src/forkless.c
++++ b/src/forkless.c
+@@ -672,6 +672,8 @@ static void forklessSaveComplete(bool terminated, void *privdata) {
+         mutexQueueAdd(saveInfo->foreground_queue, (void *)PROCESS_COMPLETE_ITEM);
+         saveInfo->foreground_queue = NULL;
+ 
++        DST_TRACE_FORKLESS_COMPLETE(saveInfo->write_target, !saveInfo->terminated && saveInfo->err_code == C_OK, NULL,
++                                    NULL);
+         cleanupSaveInfoAndEmitEndMetrics(saveInfo);
+     } else {
+         /* For file based forkless save, we need to generate the RDB end marker. and complete the save */
+@@ -682,6 +684,9 @@ static void forklessSaveComplete(bool terminated, void *privdata) {
+         /* Done writing, capture bytes written (regardless of pass/fail) */
+         saveInfo->bytes_written = saveInfo->save_rio.processed_bytes;
+ 
++        DST_TRACE_FORKLESS_COMPLETE(saveInfo->write_target, !saveInfo->terminated && saveInfo->err_code == C_OK,
++                                    saveInfo->u.file.temp_file, saveInfo->u.file.final_file);
++
+         /* Start a cron job to check for the background job completion */
+         aeCreateTimeEvent(server.el, SNAPSHOT_FILE_CLOSE_MONITOR_INTERVAL_MS, snapshotEndMonitorTimeProc, saveInfo, NULL);
+         /* Submit a background job to close and rename the snapshot file */
+@@ -701,6 +706,7 @@ static int forklessSaveCommonStart(forklessSaveInfo *saveInfo, int req, int rdbv
+     serverLog(LL_NOTICE, "Using forkless save for next backup");
+     rdbRecordStartMetrics(RDB_BGSAVE_TYPE_FORKLESS, saveInfo->write_target);
+     startSaving(RDBFLAGS_FORKLESS_SAVE);
++    if (saveInfo->write_target == RDB_WRITE_TARGET_DISK) DST_TRACE_FORKLESS_START(saveInfo->write_target);
+ 
+     rdbSaveInfo rsi, *rsiptr = NULL;
+     /* A socket save's offset is only known at the cut and is emitted in the RDB
+@@ -951,6 +957,7 @@ static bool forklessDoneIteratingKeyspace(void *privdata) {
+     } else {
+         /* Move the cohort onto the shared backlog for post-cut-point writes. */
+         pinForklessCohortToBacklog();
++        DST_TRACE_FORKLESS_START(saveInfo->write_target);
+     }
+ 
+     /* The iterator is done inlining replication. from here,
+diff --git a/src/io_threads.c b/src/io_threads.c
+index 27a1680ee..717a78b4d 100644
+--- a/src/io_threads.c
++++ b/src/io_threads.c
+@@ -126,6 +126,7 @@ void drainIOThreadsQueue(void) {
+     commitIOJobs();
+     while (getPendingIOThreadsJobs()) {
+         atomic_thread_fence(memory_order_acquire);
++        DST_SPIN_YIELD();
+     }
+ }
+ 
+@@ -142,11 +143,13 @@ void waitForClientIO(client *c) {
+     /* Wait for read operation to complete if pending. */
+     while (c->io_read_state == CLIENT_PENDING_IO) {
+         atomic_thread_fence(memory_order_acquire);
++        DST_SPIN_YIELD();
+     }
+ 
+     /* Wait for write operation to complete if pending. */
+     while (c->io_write_state == CLIENT_PENDING_IO) {
+         atomic_thread_fence(memory_order_acquire);
++        DST_SPIN_YIELD();
+     }
+ 
+     /* Final memory barrier to ensure all changes are visible */
+@@ -300,6 +303,7 @@ static void flushPendingIOResponsesList(list **pending_list, mpscQueue *outbox,
+                 atomic_load_explicit(&io_threads_exiting, memory_order_acquire))
+                 break;
+             atomic_thread_fence(memory_order_acquire);
++            DST_SPIN_YIELD();
+         } while (true);
+ 
+         if (pushed) {
+@@ -446,10 +450,12 @@ static void *IOThreadMain(void *myid) {
+             }
+             if (unlikely(has_pending)) {
+                 flushPendingIOResponses(0);
++                DST_SPIN_YIELD();
+             } else {
+                 /* If it is locked. We should block until main thread unlocks it. */
+                 pthread_mutex_lock(&io_threads_mutex[id]);
+                 pthread_mutex_unlock(&io_threads_mutex[id]);
++                DST_SPIN_YIELD();
+             }
+         }
+     }
+diff --git a/src/module.c b/src/module.c
+index c6a72bf68..50bac0829 100644
+--- a/src/module.c
++++ b/src/module.c
+@@ -14021,7 +14021,8 @@ int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loa
+     }
+ 
+     int dlopen_flags = RTLD_NOW | RTLD_LOCAL;
+-#if (defined(__GLIBC__) || defined(__FreeBSD__)) && !defined(VALKEY_ADDRESS_SANITIZER) && !defined(VALKEY_THREAD_SANITIZER) && __has_include(<dlfcn.h>)
++#if (defined(__GLIBC__) || defined(__FreeBSD__)) && !defined(VALKEY_ADDRESS_SANITIZER) && \
++    !defined(VALKEY_THREAD_SANITIZER) && !defined(VALKEY_DST) && __has_include(<dlfcn.h>)
+     /* RTLD_DEEPBIND, which is required for loading modules that contains the
+      * same symbols, does not work with ASAN or TSAN. Therefore, we exclude
+      * RTLD_DEEPBIND when doing test builds with sanitizers.
+diff --git a/src/networking.c b/src/networking.c
+index 8d5bd3e4b..a03ef8b96 100644
+--- a/src/networking.c
++++ b/src/networking.c
+@@ -350,6 +350,7 @@ client *createClient(connection *conn) {
+ #else
+     c->resp = 2;
+ #endif
++    DST_CLIENT_INIT(c);
+     c->conn = conn;
+     c->name = NULL;
+     c->lib_name = NULL;
+@@ -3819,6 +3820,7 @@ void resetClient(client *c) {
+     serverCommandProc *prevcmd = c->cmd ? c->cmd->proc : NULL;
+     serverCommandProc *prevParentCmd = c->cmd && c->cmd->parent ? c->cmd->parent->proc : NULL;
+ 
++    DST_CLIENT_RESET(c);
+     freeClientArgv(c);
+     freeClientOriginalArgv(c);
+     c->redact_arg_bitmap = 0;
+diff --git a/src/rdb.c b/src/rdb.c
+index 6861d0b4a..614757cb3 100644
+--- a/src/rdb.c
++++ b/src/rdb.c
+@@ -1838,6 +1838,7 @@ int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
+         stopSaving(0);
+         return C_ERR;
+     }
++    DST_TRACE_RDB_SAVE(filename, req, rdbflags);
+ 
+     serverLog(LL_NOTICE, "DB saved on disk");
+     server.dirty = 0;
+@@ -1898,6 +1899,7 @@ int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
+     if (hasActiveChildProcess()) return C_ERR;
+     server.stat_rdb_saves++;
+ 
++    DST_SET_RDB_FORK_TARGET(RDB_WRITE_TARGET_DISK);
+     if ((childpid = serverFork(CHILD_TYPE_RDB)) == 0) {
+         int retval;
+ 
+@@ -4506,6 +4508,7 @@ int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSave
+     }
+ 
+     /* Create the child process. */
++    DST_SET_RDB_FORK_TARGET(RDB_WRITE_TARGET_SOCKET);
+     if ((childpid = serverFork(CHILD_TYPE_RDB)) == 0) {
+         /* Child */
+         int retval, dummy;
+diff --git a/src/replication.c b/src/replication.c
+index a0891a5aa..4ddeb128c 100644
+--- a/src/replication.c
++++ b/src/replication.c
+@@ -2876,6 +2876,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
+         server.primary_repl_offset = server.primary->repl_data->reploff;
+     }
+     clearReplicationId2();
++    if (conn != server.repl_rdb_transfer_s) DST_TRACE_REPL_SYNC(true);
+ 
+     /* Let's create the replication backlog if needed. Replicas need to
+      * accumulate the backlog regardless of the fact they have sub-replicas
+@@ -5150,6 +5151,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
+         moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_DOWN, NULL);
+ 
+     server.repl_state = REPL_STATE_CONNECT;
++    DST_TRACE_ROLE_CHANGE();
+     /* Allow trying dual-channel-replication with the new primary. If new primary doesn't
+      * support dual-channel-replication, we will set to 0 afterwards. */
+     serverLog(LL_NOTICE, "Connecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
+@@ -5190,6 +5192,7 @@ void replicationUnsetPrimary(void) {
+     disconnectReplicas();
+     replFreeStreamReader();
+     server.repl_state = REPL_STATE_NONE;
++    DST_TRACE_ROLE_CHANGE();
+ 
+     /* We need to make sure the new primary will start the replication stream
+      * with a SELECT statement. This is forced after a full resync, but
+@@ -5536,6 +5539,7 @@ void establishPrimaryConnection(void) {
+ 
+     /* Fire the primary link modules event. */
+     moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
++    DST_TRACE_REPL_SYNC(server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE);
+ }
+ 
+ /* Replication: Replica side.
+diff --git a/src/server.c b/src/server.c
+index 05f80cf0b..d55b07c95 100644
+--- a/src/server.c
++++ b/src/server.c
+@@ -3685,6 +3685,7 @@ void serverOpArrayFree(serverOpArray *oa) {
+     }
+     /* no need to free the actual op array, we reuse the memory for future commands */
+     serverAssert(!oa->numops);
++    if (oa == &server.also_propagate) DST_CLEAR_OP_INTERNAL();
+ }
+ 
+ /* ====================== Commands lookup and execution ===================== */
+@@ -3801,6 +3802,7 @@ bool clientSupportStandAloneRedirect(client *c) {
+ 
+ static int shouldPropagate(int target) {
+     if (!server.replication_allowed || target == PROPAGATE_NONE || server.loading) return 0;
++    if (DST_TRACE_ENABLED()) return 1;
+ 
+     if (target & PROPAGATE_AOF) {
+         if (server.aof_state != AOF_OFF) return 1;
+@@ -3852,8 +3854,8 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot)
+      *    In this case, primary lost a slot during the pausing.
+      * 3) The primary was paused by CLIENT PAUSE, and lost a slot during the
+      *    pausing. */
+-    serverAssert(!isPausedActions(PAUSE_ACTION_REPLICA) || server.client_pause_in_transaction ||
+-                 server.server_del_keys_in_slot);
++    serverAssert(DST_IS_DST_ONLY_TARGET(target) || !isPausedActions(PAUSE_ACTION_REPLICA) ||
++                 server.client_pause_in_transaction || server.server_del_keys_in_slot);
+ 
+     int propagate_to_aof = server.aof_state != AOF_OFF && target & PROPAGATE_AOF;
+ 
+@@ -3869,6 +3871,7 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot)
+     if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
+     if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
+     if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
++    DST_TRACE_MUTATE(dbid, argv, argc, target, slot, propagate_to_aof, propagate_to_repl);
+ }
+ 
+ /* BgIteration requires that replication is sent after each command, however the
+@@ -3935,6 +3938,9 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target)
+  * stack allocated).  The function automatically increments ref count of
+  * passed objects, so the caller does not need to. */
+ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
++#ifdef VALKEY_DST
++    bool dst_internal = dstTraceConsumeInternalMark();
++#endif
+     propagateToBgIteration(dbid, argc, argv, target);
+ 
+     robj **argvcopy;
+@@ -3958,11 +3964,23 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
+     client *cc = server.current_client;
+     if (cc != NULL && cc->slot_migration_job && isImportSlotMigrationJob(cc->slot_migration_job) &&
+         server.executing_client != NULL) {
++#ifdef VALKEY_DST
++        if (!propagate_aof) {
++            if (!DST_TRACE_ENABLED()) return;
++            target = PROPAGATE_DST_ONLY;
++        } else {
++            target &= ~PROPAGATE_REPL;
++        }
++#else
+         if (!propagate_aof) return;
+         /* Disable propagation to replication (just do the AOF) */
+         target &= ~PROPAGATE_REPL;
++#endif
+     }
+ 
++#ifdef VALKEY_DST
++    dstTraceRecordOpInternal(server.also_propagate.numops, dst_internal);
++#endif
+     argvcopy = zmalloc(sizeof(robj *) * argc);
+     for (j = 0; j < argc; j++) {
+         argvcopy[j] = argv[j];
+@@ -4037,21 +4055,33 @@ static void propagatePendingCommands(void) {
+         transaction = 0;
+     }
+ 
++    int tx_target = PROPAGATE_AOF | PROPAGATE_REPL;
++#ifdef VALKEY_DST
++    if (transaction) {
++        int any_real_target = 0;
++        for (j = 0; j < server.also_propagate.numops; j++) {
++            any_real_target |= (server.also_propagate.ops[j].target & (PROPAGATE_AOF | PROPAGATE_REPL));
++        }
++        if (!any_real_target) tx_target = PROPAGATE_DST_ONLY;
++    }
++#endif
++
+     if (transaction) {
+         /* We use dbid=-1 to indicate we do not want to replicate SELECT.
+          * It'll be inserted together with the next command (inside the MULTI) */
+-        propagateNow(-1, &shared.multi, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
++        propagateNow(-1, &shared.multi, 1, tx_target, -1);
+     }
+ 
+     for (j = 0; j < server.also_propagate.numops; j++) {
+         rop = &server.also_propagate.ops[j];
+         serverAssert(rop->target);
++        DST_SET_CUR_OP_INDEX(j);
+         propagateNow(rop->dbid, rop->argv, rop->argc, rop->target, rop->slot);
+     }
+ 
+     if (transaction) {
+         /* We use dbid=-1 to indicate we do not want to replicate select */
+-        propagateNow(-1, &shared.exec, 1, PROPAGATE_AOF | PROPAGATE_REPL, -1);
++        propagateNow(-1, &shared.exec, 1, tx_target, -1);
+     }
+ 
+     serverOpArrayFree(&server.also_propagate);
+@@ -7627,6 +7657,7 @@ int serverFork(int purpose) {
+ 
+         updateDictResizePolicy();
+         moduleFireServerEvent(VALKEYMODULE_EVENT_FORK_CHILD, VALKEYMODULE_SUBEVENT_FORK_CHILD_BORN, NULL);
++        DST_TRACE_FORK(purpose, childpid);
+     }
+     return childpid;
+ }
+@@ -7720,8 +7751,10 @@ void loadDataFromDisk(void) {
+     if (server.aof_state == AOF_ON) {
+         int ret = loadAppendOnlyFiles(server.aof_manifest);
+         if (ret == AOF_FAILED || ret == AOF_OPEN_ERR) exit(1);
+-        if (ret != AOF_NOT_EXIST)
++        if (ret != AOF_NOT_EXIST) {
++            DST_SET_BOOT_MODE("aof");
+             serverLog(LL_NOTICE, "DB loaded from append only file: %.3f seconds", (float)(ustime() - start) / 1000000);
++        }
+     } else {
+         rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
+         int rsi_is_valid = 0;
+@@ -7735,6 +7768,7 @@ void loadDataFromDisk(void) {
+         }
+         int rdb_load_ret = rdbLoad(server.rdb_filename, &rsi, rdb_flags);
+         if (rdb_load_ret == RDB_OK) {
++            DST_SET_BOOT_MODE("rdb");
+             serverLog(LL_NOTICE, "DB loaded from disk: %.3f seconds", (float)(ustime() - start) / 1000000);
+ 
+             /* Restore the replication ID / offset from the RDB file. */
+@@ -8235,6 +8269,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
+         aofLoadManifestFromDisk();
+         loadDataFromDisk();
+         aofOpenIfNeededOnServerStart();
++        DST_TRACE_BOOT();
+         aofDelHistoryFiles();
+         if (server.cluster_enabled) {
+             serverAssert(verifyClusterConfigWithData() == C_OK);
+diff --git a/src/server.h b/src/server.h
+index 61fd136c7..b9030ff2c 100644
+--- a/src/server.h
++++ b/src/server.h
+@@ -1535,8 +1535,13 @@ typedef struct client {
+ #ifdef LOG_REQ_RES
+     clientReqResInfo reqres;
+ #endif
++#ifdef VALKEY_DST
++    uint64_t dst_wire_seq;
++#endif
+ } client;
+ 
++#include "dst_trace.h"
++
+ /* Forward declaration */
+ bool isImportSlotMigrationJob(slotMigrationJob *job);
+ 
+diff --git a/src/unit/CMakeLists.txt b/src/unit/CMakeLists.txt
+index 5eb4436e5..478708d1e 100644
+--- a/src/unit/CMakeLists.txt
++++ b/src/unit/CMakeLists.txt
+@@ -32,6 +32,10 @@ if (USE_ZSTD)
+     list(APPEND COMPILE_DEFINITIONS "HAVE_ZSTD")
+ endif ()
+ 
++if (VALKEY_DST)
++    list(APPEND COMPILE_DEFINITIONS "VALKEY_DST" "NO_PROCESSOR_CLOCK")
++endif ()
++
+ # Fetch GoogleTest using FetchContent (modern approach)
+ include(FetchContent)
+ FetchContent_Declare(
+@@ -75,6 +79,9 @@ target_link_libraries(valkeylib-gtest PRIVATE ffc)
+ if (USE_ZSTD)
+     target_link_libraries(valkeylib-gtest PRIVATE valkey_zstd)
+ endif ()
++if (VALKEY_DST)
++    target_sources(valkeylib-gtest PRIVATE "${CMAKE_SOURCE_DIR}/src/dst_trace.c")
++endif ()
+ 
+ # Generate wrapper files from wrappers.h
+ set(GENERATED_WRAPPERS_DIR ${CMAKE_BINARY_DIR}/gtest_generated)
+diff --git a/src/unit/Makefile b/src/unit/Makefile
+index 8629ebf2e..d9c688c7d 100644
+--- a/src/unit/Makefile
++++ b/src/unit/Makefile
+@@ -18,6 +18,11 @@ DEPENDS := $(patsubst %.cpp,%.d,$(SOURCES))
+ # Inherit CFLAGS from parent Makefile
+ TEST_CFLAGS := $(CFLAGS)
+ 
++VALKEY_DST ?= no
++ifeq ($(VALKEY_DST),yes)
++	TEST_CFLAGS += -DVALKEY_DST -DNO_PROCESSOR_CLOCK
++endif
++
+ # Hold new gtest test to a high standard
+ # The -Wframe-larger-than cap must accommodate the compiler-generated static
+ # initialization function, whose frame grows with the number of TEST_F
+@@ -89,7 +94,7 @@ ifdef FORCE_RUN_SKIPPED_TESTS
+ endif
+ 
+ # Track compilation flags to force rebuild when they change
+-.flags: FORCE
++.flags: FORCE make-prerequisites
+ 	@echo '$(TEST_CFLAGS)' | cmp -s - $@ || echo '$(TEST_CFLAGS)' > $@
+ 
+ .PHONY: FORCE
+@@ -204,12 +209,12 @@ endif
+ 
+ # Ensure Valkey server library is built
+ $(VALKEY_SERVER_LIB): make-prerequisites
+-	cd .. && $(MAKE) libvalkey.a
++	cd .. && $(MAKE) VALKEY_DST=$(VALKEY_DST) libvalkey.a
+ 
+ # Ensure parent prerequisites are built
+ .PHONY: make-prerequisites
+ make-prerequisites:
+-	cd .. && $(MAKE) .make-prerequisites
++	cd .. && $(MAKE) VALKEY_DST=$(VALKEY_DST) .make-prerequisites
+ 
+ # Read MALLOC / USE_JEMALLOC setting from parent Makefile
+ JEMALLOC_CFLAGS := -DUSE_JEMALLOC -isystem../../deps/jemalloc/include
+diff --git a/src/unit/test_dst_trace.cpp b/src/unit/test_dst_trace.cpp
+new file mode 100644
+index 000000000..120ed8724
+--- /dev/null
++++ b/src/unit/test_dst_trace.cpp
+@@ -0,0 +1,949 @@
++/*
++ * Copyright (c) Valkey Contributors
++ * All rights reserved.
++ * SPDX-License-Identifier: BSD-3-Clause
++ */
++
++#include "generated_wrappers.hpp"
++
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++extern "C" {
++#include "server.h"
++
++void createSharedObjects(void);
++void moduleInitModulesSystem(void);
++void initClientReplicationData(client *c);
++}
++
++#ifdef VALKEY_DST
++
++static sds readTraceFile(const char *path) {
++    int fd = open(path, O_RDONLY);
++    if (fd < 0) return NULL;
++
++    sds out = sdsempty();
++    char buf[4096];
++    for (;;) {
++        ssize_t n = read(fd, buf, sizeof(buf));
++        if (n > 0) {
++            out = sdscatlen(out, buf, (size_t)n);
++        } else if (n == 0) {
++            break;
++        } else {
++            close(fd);
++            sdsfree(out);
++            return NULL;
++        }
++    }
++    close(fd);
++    return out;
++}
++
++static sds *splitTraceLines(sds content, int *line_count) {
++    *line_count = 0;
++    if (content == NULL || sdslen(content) == 0) return NULL;
++    size_t len = sdslen(content);
++    while (len > 0 && content[len - 1] == '\n') len--;
++    if (len == 0) return NULL;
++    return sdssplitlen(content, (ssize_t)len, "\n", 1, line_count);
++}
++
++static void freeClientHelper(client *c) {
++    if (!c) return;
++    if (c->name) decrRefCount(c->name);
++    if (c->mstate) {
++        freeClientMultiState(c);
++        zfree(c->mstate);
++    }
++    if (c->reply) listRelease(c->reply);
++    if (c->deferred_reply) listRelease(c->deferred_reply);
++    if (c->repl_data) zfree(c->repl_data);
++    if (c->querybuf) sdsfree(c->querybuf);
++    if (c->conn) zfree(c->conn);
++    zfree(c);
++}
++
++static aofManifest *makeTestAofManifest(const char *base_name, const char *incr_name) {
++    aofManifest *am = (aofManifest *)zcalloc(sizeof(aofManifest));
++    am->incr_aof_list = listCreate();
++    am->history_aof_list = listCreate();
++
++    if (base_name != NULL) {
++        aofInfo *bi = (aofInfo *)zcalloc(sizeof(aofInfo));
++        bi->file_name = sdsnew(base_name);
++        bi->file_seq = 1;
++        bi->file_type = AOF_FILE_TYPE_BASE;
++        am->base_aof_info = bi;
++        am->curr_base_file_seq = 1;
++    }
++
++    if (incr_name != NULL) {
++        aofInfo *ii = (aofInfo *)zcalloc(sizeof(aofInfo));
++        ii->file_name = sdsnew(incr_name);
++        ii->file_seq = 1;
++        ii->file_type = AOF_FILE_TYPE_INCR;
++        listAddNodeTail(am->incr_aof_list, ii);
++        am->curr_incr_file_seq = 1;
++    }
++
++    return am;
++}
++
++static void freeTestAofManifest(aofManifest *am) {
++    if (!am) return;
++    if (am->base_aof_info) {
++        sdsfree(am->base_aof_info->file_name);
++        zfree(am->base_aof_info);
++    }
++    if (am->incr_aof_list) {
++        listIter li;
++        listNode *ln;
++        listRewind(am->incr_aof_list, &li);
++        while ((ln = listNext(&li)) != NULL) {
++            aofInfo *ai = (aofInfo *)listNodeValue(ln);
++            sdsfree(ai->file_name);
++            zfree(ai);
++        }
++        listRelease(am->incr_aof_list);
++    }
++    if (am->history_aof_list) {
++        listRelease(am->history_aof_list);
++    }
++    zfree(am);
++}
++
++class DstTraceTest : public ::testing::Test {
++  protected:
++    struct valkeyServer saved_server;
++    char trace_path[128];
++    int trace_path_created;
++
++    static void SetUpTestSuite() {
++        if (getMonotonicUs == NULL) monotonicInit();
++        if (shared.multi == NULL) createSharedObjects();
++        if (modules == NULL) moduleInitModulesSystem();
++    }
++
++    void SetUp() override {
++        memcpy(&saved_server, &server, sizeof(server));
++        memset(&server, 0, sizeof(server));
++
++        server.hz = CONFIG_DEFAULT_HZ;
++        server.replication_allowed = 1;
++        server.dbnum = 16;
++        server.aof_state = AOF_OFF;
++        server.aof_fd = -1;
++        server.aof_selected_db = -1;
++        server.aof_buf = sdsempty();
++        server.aof_dirname = zstrdup("appendonlydir");
++        server.aof_filename = zstrdup("appendonly.aof");
++        server.rdb_filename = zstrdup("dump.rdb");
++        server.replicas = listCreate();
++        server.repl_buffer_blocks = listCreate();
++        snprintf(server.runid, sizeof(server.runid), "0123456789abcdef0123456789abcdef01234567");
++        snprintf(server.replid, sizeof(server.replid), "fedcba9876543210fedcba9876543210fedcba98");
++        snprintf(server.replid2, sizeof(server.replid2), "0000000000000000000000000000000000000000");
++        server.second_replid_offset = -1;
++
++        snprintf(trace_path, sizeof(trace_path), "/tmp/valkey_dst_trace_test_XXXXXX");
++        int fd = mkstemp(trace_path);
++        ASSERT_GE(fd, 0);
++        close(fd);
++        unlink(trace_path);
++        trace_path_created = 1;
++
++        unsetenv("VALKEY_DST_TRACE_FILE");
++        unsetenv("VALKEY_DST_NODE_ID");
++        unsetenv("VALKEY_DST_BOOT_ID");
++        dstTraceReset();
++    }
++
++    void TearDown() override {
++        dstTraceReset();
++        unsetenv("VALKEY_DST_TRACE_FILE");
++        unsetenv("VALKEY_DST_NODE_ID");
++        unsetenv("VALKEY_DST_BOOT_ID");
++
++        if (trace_path_created) {
++            unlink(trace_path);
++            trace_path_created = 0;
++        }
++
++        if (server.also_propagate.numops > 0) {
++            serverOpArrayFree(&server.also_propagate);
++        }
++        zfree(server.also_propagate.ops);
++        server.also_propagate.ops = NULL;
++
++        freeTestAofManifest(server.aof_manifest);
++        server.aof_manifest = NULL;
++
++        sdsfree(server.aof_buf);
++        zfree(server.aof_dirname);
++        zfree(server.aof_filename);
++        zfree(server.rdb_filename);
++        zfree(server.primary_host);
++        listRelease(server.replicas);
++        listRelease(server.repl_buffer_blocks);
++
++        memcpy(&server, &saved_server, sizeof(server));
++    }
++
++    void enableTraceEnv(const char *node_id, const char *boot_id) {
++        setenv("VALKEY_DST_TRACE_FILE", trace_path, 1);
++        if (node_id) setenv("VALKEY_DST_NODE_ID", node_id, 1);
++        if (boot_id) setenv("VALKEY_DST_BOOT_ID", boot_id, 1);
++        dstTraceReset();
++    }
++
++    client *makeSocketClient(const char *client_name, serverDb *db) {
++        client *c = (client *)zcalloc(sizeof(client));
++        c->conn = (connection *)zcalloc(sizeof(connection));
++        c->reply = listCreate();
++        c->deferred_reply = listCreate();
++        c->deferred_reply_bytes = ULLONG_MAX;
++        c->db = db;
++        DST_CLIENT_INIT(c);
++        if (client_name != NULL) {
++            c->name = createStringObject(client_name, strlen(client_name));
++        }
++        return c;
++    }
++};
++
++TEST_F(DstTraceTest, DisabledWhenEnvUnset) {
++    EXPECT_FALSE(dstTraceEnabled());
++    EXPECT_EQ(DST_TRACE_ENABLED(), 0);
++
++    DST_TRACE_BOOT();
++    robj *argv[2];
++    argv[0] = createStringObject("DEL", 3);
++    argv[1] = createStringObject("k", 1);
++    dstTraceMutate(0, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, 0, 0, 0);
++    DST_TRACE_FORK(CHILD_TYPE_RDB, 1234);
++    DST_TRACE_RDB_SAVE("dump.rdb", 0, 0);
++    decrRefCount(argv[0]);
++    decrRefCount(argv[1]);
++
++    EXPECT_EQ(access(trace_path, F_OK), -1);
++}
++
++TEST_F(DstTraceTest, BootAndSingleMutate) {
++    enableTraceEnv("n7", "3");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    server.aof_state = AOF_ON;
++    server.aof_fd = 42;
++    server.aof_last_incr_size = 100;
++    server.aof_manifest = makeTestAofManifest("appendonly.aof.1.base.rdb", "appendonly.aof.1.incr.aof");
++
++    DST_SET_BOOT_MODE("aof");
++    DST_TRACE_BOOT();
++
++    serverDb db;
++    memset(&db, 0, sizeof(db));
++    db.id = 0;
++
++    client *c = makeSocketClient("dst:c4", &db);
++    struct serverCommand set_cmd;
++    memset(&set_cmd, 0, sizeof(set_cmd));
++    set_cmd.flags = CMD_WRITE;
++    c->cmd = &set_cmd;
++    c->dst_wire_seq = 3;
++
++    server.current_client = c;
++    server.executing_client = c;
++
++    robj *argv[3];
++    argv[0] = createStringObject("SET", 3);
++    argv[1] = createStringObject("k1", 2);
++    argv[2] = createStringObject("v1", 2);
++    alsoPropagate(0, argv, 3, PROPAGATE_AOF | PROPAGATE_REPL, 123);
++    postExecutionUnitOperations();
++
++    decrRefCount(argv[0]);
++    decrRefCount(argv[1]);
++    decrRefCount(argv[2]);
++    server.current_client = NULL;
++    server.executing_client = NULL;
++    freeClientHelper(c);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 2);
++
++    EXPECT_NE(strstr(lines[0], "\"schema_version\":1"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"node_id\":\"n7\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"boot_id\":3"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"seq\":1"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"t_us\":"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"wall_ms\":"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"kind\":\"lifecycle\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"event\":\"boot\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"mode\":\"aof\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"role\":\"primary\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"aof_state\":\"on\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"aof_base_file\":\"appendonlydir/appendonly.aof.1.base.rdb\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"aof_incr_files\":[\"appendonlydir/appendonly.aof.1.incr.aof\"]"), nullptr);
++
++    char expected_aof[256];
++    snprintf(expected_aof, sizeof(expected_aof),
++             "\"aof\":{\"file\":\"appendonlydir/appendonly.aof.1.incr.aof\",\"end_off\":%llu}",
++             (unsigned long long)(100 + sdslen(server.aof_buf)));
++    char expected_repl[256];
++    snprintf(expected_repl, sizeof(expected_repl), "\"repl\":{\"replid\":\"%s\",\"end_off\":%lld}", server.replid,
++             (long long)server.primary_repl_offset);
++
++    EXPECT_EQ(strstr(lines[1], "\"schema_version\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"node_id\":\"n7\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"boot_id\":3"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"seq\":2"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"kind\":\"mutate\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"conn_id\":\"c4\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"wire_seq\":3"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"tx_index\":0"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"cause\":\"client\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"db\":0"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"slot\":123"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"argv\":[\"SET\",\"k1\",\"v1\"]"), nullptr);
++    EXPECT_NE(strstr(lines[1], expected_aof), nullptr);
++    EXPECT_NE(strstr(lines[1], expected_repl), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"migration_job\":null"), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++TEST_F(DstTraceTest, MultiExecWireSeqAndAtomicFlush) {
++    enableTraceEnv("n1", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    server.aof_state = AOF_ON;
++    server.aof_fd = 42;
++    server.aof_last_incr_size = 50;
++    server.aof_manifest = makeTestAofManifest(NULL, "appendonly.aof.1.incr.aof");
++
++    serverDb db;
++    memset(&db, 0, sizeof(db));
++    db.id = 0;
++
++    client *c = makeSocketClient("dst:c1", &db);
++    EXPECT_EQ(c->dst_wire_seq, 0ULL);
++
++    /* Non-command resets must not advance dst_wire_seq. */
++    c->read_flags = READ_FLAGS_INLINE_ZERO_QUERY_LEN;
++    resetClient(c);
++    EXPECT_EQ(c->dst_wire_seq, 0ULL);
++
++    c->read_flags = READ_FLAGS_PARSING_NEGATIVE_MBULK_LEN;
++    resetClient(c);
++    EXPECT_EQ(c->dst_wire_seq, 0ULL);
++
++    c->read_flags = 0;
++    c->flag.primary = 1;
++    resetClient(c);
++    EXPECT_EQ(c->dst_wire_seq, 0ULL);
++    c->flag.primary = 0;
++
++    c->flag.replica = 1;
++    resetClient(c);
++    EXPECT_EQ(c->dst_wire_seq, 0ULL);
++    c->flag.replica = 0;
++
++    /* CLIENT SETNAME (wire_seq 0 -> 1) and MULTI (wire_seq 1 -> 2). */
++    resetClient(c);
++    EXPECT_EQ(c->dst_wire_seq, 1ULL);
++    resetClient(c);
++    EXPECT_EQ(c->dst_wire_seq, 2ULL);
++
++    /* Two queued MULTI sub-commands: queueMultiCommand zeroes c->argc = 0
++     * before resetClient() runs, yet dst_wire_seq must still advance. */
++    struct serverCommand write_cmd;
++    memset(&write_cmd, 0, sizeof(write_cmd));
++    write_cmd.flags = CMD_WRITE;
++
++    for (int q = 0; q < 2; q++) {
++        c->cmd = &write_cmd;
++        c->argc = 3;
++        c->argv_len = 3;
++        c->argv = (robj **)zmalloc(sizeof(robj *) * 3);
++        c->argv[0] = createStringObject("SET", 3);
++        c->argv[1] = createStringObject(q == 0 ? "k1" : "k2", 2);
++        c->argv[2] = createStringObject(q == 0 ? "v1" : "v2", 2);
++        queueMultiCommand(c, CMD_WRITE);
++        EXPECT_EQ(c->argc, 0);
++        resetClient(c);
++    }
++    /* Now executing EXEC sees wire_seq == 4. */
++    EXPECT_EQ(c->dst_wire_seq, 4ULL);
++
++    c->cmd = &write_cmd;
++    server.current_client = c;
++    server.executing_client = c;
++
++    robj *op0[3];
++    op0[0] = createStringObject("SET", 3);
++    op0[1] = createStringObject("k1", 2);
++    op0[2] = createStringObject("v1", 2);
++    alsoPropagate(0, op0, 3, PROPAGATE_AOF | PROPAGATE_REPL, 10);
++
++    robj *op1[3];
++    op1[0] = createStringObject("SET", 3);
++    op1[1] = createStringObject("k2", 2);
++    op1[2] = createStringObject("v2", 2);
++    alsoPropagate(0, op1, 3, PROPAGATE_AOF | PROPAGATE_REPL, 11);
++
++    postExecutionUnitOperations();
++
++    for (int i = 0; i < 3; i++) {
++        decrRefCount(op0[i]);
++        decrRefCount(op1[i]);
++    }
++    server.current_client = NULL;
++    server.executing_client = NULL;
++    freeClientHelper(c);
++
++    /* Verify AOF buffer ends with EXEC frame and both staged mutations share
++     * the exact post-EXEC\r\n offset with tx_index 0..1 and zero MULTI/EXEC pseudo-ops. */
++    const char *exec_tail = "*1\r\n$4\r\nEXEC\r\n";
++    size_t tail_len = strlen(exec_tail);
++    ASSERT_GE(sdslen(server.aof_buf), tail_len);
++    EXPECT_EQ(memcmp(server.aof_buf + sdslen(server.aof_buf) - tail_len, exec_tail, tail_len), 0);
++
++    char expected_aof[256];
++    snprintf(expected_aof, sizeof(expected_aof),
++             "\"aof\":{\"file\":\"appendonlydir/appendonly.aof.1.incr.aof\",\"end_off\":%llu}",
++             (unsigned long long)(50 + sdslen(server.aof_buf)));
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 2);
++
++    EXPECT_NE(strstr(lines[0], "\"seq\":1"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"conn_id\":\"c1\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"wire_seq\":4"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"tx_index\":0"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"argv\":[\"SET\",\"k1\",\"v1\"]"), nullptr);
++    EXPECT_NE(strstr(lines[0], expected_aof), nullptr);
++
++    EXPECT_NE(strstr(lines[1], "\"seq\":2"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"conn_id\":\"c1\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"wire_seq\":4"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"tx_index\":1"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"argv\":[\"SET\",\"k2\",\"v2\"]"), nullptr);
++    EXPECT_NE(strstr(lines[1], expected_aof), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++TEST_F(DstTraceTest, LazyExpireReadonlyAndWriteEmitInternal) {
++    enableTraceEnv("n1", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    serverDb db;
++    memset(&db, 0, sizeof(db));
++    db.id = 0;
++
++    client *c = makeSocketClient("dst:c9", &db);
++    c->dst_wire_seq = 7;
++
++    struct serverCommand ro_cmd;
++    memset(&ro_cmd, 0, sizeof(ro_cmd));
++    ro_cmd.flags = CMD_READONLY;
++
++    struct serverCommand wr_cmd;
++    memset(&wr_cmd, 0, sizeof(wr_cmd));
++    wr_cmd.flags = CMD_WRITE;
++
++    server.current_client = c;
++    server.executing_client = c;
++
++    /* 1. Lazy expire during CMD_READONLY command. */
++    c->cmd = &ro_cmd;
++    robj *k_ro = createStringObject("k_ro", 4);
++    propagateDeletion(&db, k_ro, 0, 100);
++    postExecutionUnitOperations();
++    decrRefCount(k_ro);
++
++    /* 2. Lazy expire during CMD_WRITE command (e.g. LSET/RENAME/LPUSHX). */
++    c->cmd = &wr_cmd;
++    robj *k_wr = createStringObject("k_wr", 4);
++    propagateDeletion(&db, k_wr, 1, 200);
++    postExecutionUnitOperations();
++    decrRefCount(k_wr);
++
++    /* 3. Mixed execution unit: lazy-expire deletion + client SET in one MULTI/EXEC. */
++    robj *k_mix = createStringObject("k_mix", 5);
++    robj *set_mix[3];
++    set_mix[0] = createStringObject("SET", 3);
++    set_mix[1] = createStringObject("k_live", 6);
++    set_mix[2] = createStringObject("v_live", 6);
++    propagateDeletion(&db, k_mix, 0, 300);
++    alsoPropagate(0, set_mix, 3, PROPAGATE_AOF | PROPAGATE_REPL, 300);
++    postExecutionUnitOperations();
++    decrRefCount(k_mix);
++    for (int i = 0; i < 3; i++) decrRefCount(set_mix[i]);
++
++    /* 4. Early return in shouldPropagate() (server.loading == 1) must not leak
++     * the pending internal mark to the next client write. */
++    robj *k_load = createStringObject("k_load", 6);
++    server.loading = 1;
++    propagateDeletion(&db, k_load, 0, 400);
++    server.loading = 0;
++    decrRefCount(k_load);
++
++    robj *set_after[3];
++    set_after[0] = createStringObject("SET", 3);
++    set_after[1] = createStringObject("k_after", 7);
++    set_after[2] = createStringObject("v_after", 7);
++    alsoPropagate(0, set_after, 3, PROPAGATE_AOF | PROPAGATE_REPL, 401);
++    postExecutionUnitOperations();
++    for (int i = 0; i < 3; i++) decrRefCount(set_after[i]);
++
++    server.current_client = NULL;
++    server.executing_client = NULL;
++    freeClientHelper(c);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 5);
++
++    EXPECT_NE(strstr(lines[0], "\"cause\":\"internal\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"conn_id\":null"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"wire_seq\":null"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"argv\":[\"DEL\",\"k_ro\"]"), nullptr);
++
++    EXPECT_NE(strstr(lines[1], "\"cause\":\"internal\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"conn_id\":null"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"wire_seq\":null"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"argv\":[\"UNLINK\",\"k_wr\"]"), nullptr);
++
++    EXPECT_NE(strstr(lines[2], "\"tx_index\":0"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"cause\":\"internal\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"conn_id\":null"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"wire_seq\":null"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"argv\":[\"DEL\",\"k_mix\"]"), nullptr);
++
++    EXPECT_NE(strstr(lines[3], "\"tx_index\":1"), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"cause\":\"client\""), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"conn_id\":\"c9\""), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"wire_seq\":7"), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"argv\":[\"SET\",\"k_live\",\"v_live\"]"), nullptr);
++
++    EXPECT_NE(strstr(lines[4], "\"cause\":\"client\""), nullptr);
++    EXPECT_NE(strstr(lines[4], "\"conn_id\":\"c9\""), nullptr);
++    EXPECT_NE(strstr(lines[4], "\"wire_seq\":7"), nullptr);
++    EXPECT_NE(strstr(lines[4], "\"argv\":[\"SET\",\"k_after\",\"v_after\"]"), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++TEST_F(DstTraceTest, AofWaitRewriteEmitsNullAofAnchor) {
++    enableTraceEnv("n1", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    robj *argv[3];
++    argv[0] = createStringObject("SET", 3);
++    argv[1] = createStringObject("k", 1);
++    argv[2] = createStringObject("v", 1);
++
++    /* Gap 1: AOF_WAIT_REWRITE with aof_fd == -1 and no active AOF child. */
++    server.aof_state = AOF_WAIT_REWRITE;
++    server.aof_fd = -1;
++    server.child_type = CHILD_TYPE_NONE;
++    alsoPropagate(0, argv, 3, PROPAGATE_AOF | PROPAGATE_REPL, 0);
++    postExecutionUnitOperations();
++
++    /* Gap 2: AOF_WAIT_REWRITE with aof_fd >= 0 but child_type != CHILD_TYPE_AOF. */
++    server.aof_fd = 42;
++    server.child_type = CHILD_TYPE_NONE;
++    alsoPropagate(0, argv, 3, PROPAGATE_AOF | PROPAGATE_REPL, 0);
++    postExecutionUnitOperations();
++
++    /* Active rewrite temp incr: AOF_WAIT_REWRITE with aof_fd >= 0 and CHILD_TYPE_AOF. */
++    server.child_type = CHILD_TYPE_AOF;
++    server.aof_last_incr_size = 0;
++    alsoPropagate(0, argv, 3, PROPAGATE_AOF | PROPAGATE_REPL, 0);
++    postExecutionUnitOperations();
++
++    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 3);
++
++    EXPECT_NE(strstr(lines[0], "\"aof\":null"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"aof\":null"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"aof\":{\"file\":\"appendonlydir/temp-appendonly.aof.incr\",\"end_off\":"), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++TEST_F(DstTraceTest, ForkChildSilenceAndLifecycleEvents) {
++    enableTraceEnv("n1", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    server.primary_repl_offset = 77;
++    DST_TRACE_BOOT();
++
++    DST_SET_RDB_FORK_TARGET(RDB_WRITE_TARGET_DISK);
++    DST_TRACE_FORK(CHILD_TYPE_RDB, 4321);
++
++    DST_SET_RDB_FORK_TARGET(RDB_WRITE_TARGET_SOCKET);
++    DST_TRACE_FORK(CHILD_TYPE_RDB, 4322);
++
++    DST_TRACE_FORK(CHILD_TYPE_AOF, 4323);
++    DST_TRACE_RDB_SAVE("dump.rdb", 0, 2);
++
++    /* Inside a forked child, all trace hooks must be strict no-ops. */
++    server.in_fork_child = CHILD_TYPE_RDB;
++    DST_TRACE_BOOT();
++    DST_TRACE_FORK(CHILD_TYPE_RDB, 9999);
++    DST_TRACE_RDB_SAVE("dump.rdb", 0, 0);
++    robj *argv[2];
++    argv[0] = createStringObject("DEL", 3);
++    argv[1] = createStringObject("k", 1);
++    dstTraceMutate(0, argv, 2, PROPAGATE_AOF, 0, 0, 0);
++    decrRefCount(argv[0]);
++    decrRefCount(argv[1]);
++
++    /* Returning to parent must continue sequence cleanly without gaps. */
++    server.in_fork_child = CHILD_TYPE_NONE;
++    DST_TRACE_RDB_SAVE("dump.rdb", 1, 0);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 6);
++
++    EXPECT_NE(strstr(lines[0], "\"seq\":1"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"event\":\"boot\""), nullptr);
++
++    EXPECT_NE(strstr(lines[1], "\"seq\":2"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"event\":\"snapshot_fork\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"purpose\":\"rdb\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"child_pid\":4321"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"cut_seq\":1"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"repl_offset\":77"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"temp_file\":\"temp-4321.rdb\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"final_file\":\"dump.rdb\""), nullptr);
++
++    EXPECT_NE(strstr(lines[2], "\"seq\":3"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"purpose\":\"rdb\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"child_pid\":4322"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"cut_seq\":2"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"temp_file\":\"temp-4322.rdb\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"final_file\":null"), nullptr);
++
++    EXPECT_NE(strstr(lines[3], "\"seq\":4"), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"purpose\":\"aof\""), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"child_pid\":4323"), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"cut_seq\":3"), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"temp_file\":\"temp-rewriteaof-4323.aof\""), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"final_file\":null"), nullptr);
++
++    EXPECT_NE(strstr(lines[4], "\"seq\":5"), nullptr);
++    EXPECT_NE(strstr(lines[4], "\"event\":\"rdb_save\""), nullptr);
++    EXPECT_NE(strstr(lines[4], "\"cut_seq\":4"), nullptr);
++    EXPECT_NE(strstr(lines[4], "\"filename\":\"dump.rdb\""), nullptr);
++    EXPECT_NE(strstr(lines[4], "\"req\":0"), nullptr);
++    EXPECT_NE(strstr(lines[4], "\"rdbflags\":2"), nullptr);
++    EXPECT_NE(strstr(lines[4], "\"ok\":true"), nullptr);
++
++    EXPECT_NE(strstr(lines[5], "\"seq\":6"), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"event\":\"rdb_save\""), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"cut_seq\":5"), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"req\":1"), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++TEST_F(DstTraceTest, BinaryByteStrAndIntEncodedArgv) {
++    enableTraceEnv("n1", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    const char ascii_esc[] = {'a', '"', 'b', '\\', 'c', '\n', 0x01};
++    const char raw_bin[] = {0x00, (char)0xff, (char)0x80, (char)0xfe};
++    const char utf8_e_acute[] = {(char)0xc3, (char)0xa9};
++
++    robj *argv[5];
++    argv[0] = createStringObject("SET", 3);
++    argv[1] = createStringObject(ascii_esc, sizeof(ascii_esc));
++    argv[2] = createStringObject(raw_bin, sizeof(raw_bin));
++    argv[3] = createStringObject(utf8_e_acute, sizeof(utf8_e_acute));
++    argv[4] = createStringObjectFromLongLong(946684805512LL);
++
++    dstTraceMutate(0, argv, 5, PROPAGATE_AOF | PROPAGATE_REPL, 42, 0, 0);
++
++    for (int i = 0; i < 5; i++) decrRefCount(argv[i]);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 1);
++
++    EXPECT_NE(strstr(lines[0], "\"argv\":[\"SET\",\"a\\\"b\\\\c\\n\\u0001\",{\"hex\":\"00ff80fe\"},{\"hex\":\"c3a9\"},"
++                               "\"946684805512\"]"),
++              nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++TEST_F(DstTraceTest, ReplicaReplAnchor) {
++    enableTraceEnv("n2", "2");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    serverDb db;
++    memset(&db, 0, sizeof(db));
++    db.id = 0;
++
++    client *primary = makeSocketClient(NULL, &db);
++    primary->flag.primary = 1;
++    initClientReplicationData(primary);
++    snprintf(primary->repl_data->replid, sizeof(primary->repl_data->replid),
++             "1111111111111111111111111111111111111111");
++    primary->repl_data->read_reploff = 500;
++    primary->querybuf = sdsnewlen("0123456789", 10);
++    primary->qb_applied = 6;
++
++    server.primary_host = zstrdup("11.0.0.1");
++    server.primary = primary;
++    server.current_client = primary;
++    server.executing_client = primary;
++
++    robj *argv[3];
++    argv[0] = createStringObject("SET", 3);
++    argv[1] = createStringObject("rk", 2);
++    argv[2] = createStringObject("rv", 2);
++    alsoPropagate(0, argv, 3, PROPAGATE_AOF | PROPAGATE_REPL, 7);
++    postExecutionUnitOperations();
++
++    for (int i = 0; i < 3; i++) decrRefCount(argv[i]);
++    server.primary = NULL;
++    server.current_client = NULL;
++    server.executing_client = NULL;
++    freeClientHelper(primary);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 1);
++
++    EXPECT_NE(strstr(lines[0], "\"cause\":\"repl\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"conn_id\":null"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"wire_seq\":null"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"aof\":null"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"repl\":{\"replid\":\"1111111111111111111111111111111111111111\",\"end_off\":496}"),
++              nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++TEST_F(DstTraceTest, ForklessCompleteDiskAndSocketCuts) {
++    enableTraceEnv("n1", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    DST_TRACE_BOOT(); /* seq = 1 */
++    server.primary_repl_offset = 100;
++
++    /* Disk forkless save cuts at start (BGITERATOR_CONSISTENCY_START). */
++    DST_TRACE_FORKLESS_START(RDB_WRITE_TARGET_DISK);
++
++    /* Concurrent mutation after disk cut advances seq=2 and primary_repl_offset=140. */
++    server.primary_repl_offset = 140;
++    robj *argv[2];
++    argv[0] = createStringObject("DEL", 3);
++    argv[1] = createStringObject("k_after_disk", 12);
++    dstTraceMutate(0, argv, 2, PROPAGATE_REPL, 0, 0, 1);                                             /* seq = 2 */
++    DST_TRACE_FORKLESS_COMPLETE(RDB_WRITE_TARGET_DISK, true, "temp-forkless-100-1.rdb", "dump.rdb"); /* seq = 3 */
++
++    /* Socket forkless save cuts at keyspace-iteration completion (EVENTUAL). */
++    server.primary_repl_offset = 200;
++    dstTraceMutate(0, argv, 2, PROPAGATE_REPL, 0, 0, 1); /* seq = 4 */
++    DST_TRACE_FORKLESS_START(RDB_WRITE_TARGET_SOCKET);
++
++    /* Post-cut write goes to backlog (seq=5, offset=260), must NOT shift socket cut_seq/offset. */
++    server.primary_repl_offset = 260;
++    dstTraceMutate(0, argv, 2, PROPAGATE_REPL, 0, 0, 1);                    /* seq = 5 */
++    DST_TRACE_FORKLESS_COMPLETE(RDB_WRITE_TARGET_SOCKET, true, NULL, NULL); /* seq = 6 */
++
++    /* Aborted socket save before cut emits ok:false using current seq/offset. */
++    DST_TRACE_FORKLESS_COMPLETE(RDB_WRITE_TARGET_SOCKET, false, NULL, NULL); /* seq = 7 */
++
++    /* Fork child must remain silent. */
++    server.in_fork_child = CHILD_TYPE_RDB;
++    DST_TRACE_FORKLESS_COMPLETE(RDB_WRITE_TARGET_DISK, true, "temp.rdb", "dump.rdb");
++    server.in_fork_child = CHILD_TYPE_NONE;
++
++    decrRefCount(argv[0]);
++    decrRefCount(argv[1]);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 7);
++
++    /* Line 2 (seq=3): disk forkless_complete with start cut_seq=1, repl_offset=100. */
++    EXPECT_NE(strstr(lines[2], "\"seq\":3"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"kind\":\"lifecycle\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"event\":\"forkless_complete\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"target\":\"disk\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"cut_seq\":1"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"temp_file\":\"temp-forkless-100-1.rdb\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"final_file\":\"dump.rdb\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"repl_offset\":100"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"ok\":true"), nullptr);
++
++    /* Line 5 (seq=6): socket forkless_complete with eventual cut_seq=4, repl_offset=200. */
++    EXPECT_NE(strstr(lines[5], "\"seq\":6"), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"event\":\"forkless_complete\""), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"target\":\"socket\""), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"cut_seq\":4"), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"temp_file\":null"), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"final_file\":null"), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"repl_offset\":200"), nullptr);
++    EXPECT_NE(strstr(lines[5], "\"ok\":true"), nullptr);
++
++    /* Line 6 (seq=7): aborted socket forkless_complete with ok=false. */
++    EXPECT_NE(strstr(lines[6], "\"seq\":7"), nullptr);
++    EXPECT_NE(strstr(lines[6], "\"target\":\"socket\""), nullptr);
++    EXPECT_NE(strstr(lines[6], "\"cut_seq\":6"), nullptr);
++    EXPECT_NE(strstr(lines[6], "\"repl_offset\":260"), nullptr);
++    EXPECT_NE(strstr(lines[6], "\"ok\":false"), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++TEST_F(DstTraceTest, ReplSyncFullPartialAndRoleChange) {
++    enableTraceEnv("n2", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    serverDb db;
++    memset(&db, 0, sizeof(db));
++    db.id = 0;
++
++    /* Role change to replica pointing at 11.0.0.1:6379. */
++    server.primary_host = zstrdup("11.0.0.1");
++    server.primary_port = 6379;
++    server.primary_repl_offset = 0;
++    DST_TRACE_ROLE_CHANGE();
++
++    /* Full sync & partial +CONTINUE sync read primary replid/offset from server.primary->repl_data
++     * even when server.primary_replid is empty. */
++    client *primary = makeSocketClient(NULL, &db);
++    primary->flag.primary = 1;
++    initClientReplicationData(primary);
++    snprintf(primary->repl_data->replid, sizeof(primary->repl_data->replid),
++             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
++    primary->repl_data->reploff = 1234;
++    server.primary_replid[0] = '\0';
++    server.primary = primary;
++
++    DST_TRACE_REPL_SYNC(true);
++
++    primary->repl_data->reploff = 1500;
++    DST_TRACE_REPL_SYNC(false);
++
++    /* Promote replica to primary: primary_host cleared, replid shifted, replid2 recorded. */
++    server.primary = NULL;
++    freeClientHelper(primary);
++    zfree(server.primary_host);
++    server.primary_host = NULL;
++    server.primary_port = 0;
++    snprintf(server.replid, sizeof(server.replid), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
++    snprintf(server.replid2, sizeof(server.replid2), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
++    server.primary_repl_offset = 1500;
++    server.second_replid_offset = 1501;
++    DST_TRACE_ROLE_CHANGE();
++
++    /* Fork child must remain silent. */
++    server.in_fork_child = CHILD_TYPE_AOF;
++    DST_TRACE_REPL_SYNC(true);
++    DST_TRACE_ROLE_CHANGE();
++    server.in_fork_child = CHILD_TYPE_NONE;
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 4);
++
++    EXPECT_NE(strstr(lines[0], "\"event\":\"role_change\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"role\":\"replica\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"primary_host\":\"11.0.0.1\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"primary_port\":6379"), nullptr);
++
++    EXPECT_NE(strstr(lines[1], "\"event\":\"repl_sync\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"primary_replid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"primary_initial_offset\":1234"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"full_sync\":true"), nullptr);
++
++    EXPECT_NE(strstr(lines[2], "\"event\":\"repl_sync\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"primary_replid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"primary_initial_offset\":1500"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"full_sync\":false"), nullptr);
++
++    EXPECT_NE(strstr(lines[3], "\"event\":\"role_change\""), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"role\":\"primary\""), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"replid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\""), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"repl_offset\":1500"), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"replid2\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"second_replid_offset\":1501"), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"primary_host\":null"), nullptr);
++    EXPECT_NE(strstr(lines[3], "\"primary_port\":null"), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++#else /* !VALKEY_DST */
++
++TEST(DstTraceTest, DisabledMacrosAreNoOps) {
++    EXPECT_EQ(DST_TRACE_ENABLED(), 0);
++    EXPECT_EQ(DST_IS_DST_ONLY_TARGET(4), 0);
++
++    client dummy;
++    memset(&dummy, 0, sizeof(dummy));
++    DST_CLIENT_INIT(&dummy);
++    DST_CLIENT_RESET(&dummy);
++    DST_MARK_INTERNAL_PROPAGATE();
++    DST_SET_CUR_OP_INDEX(0);
++    DST_CLEAR_OP_INTERNAL();
++    DST_SET_BOOT_MODE("empty");
++    DST_TRACE_BOOT();
++    DST_TRACE_MUTATE(0, NULL, 0, 0, -1, 0, 0);
++    DST_SET_RDB_FORK_TARGET(0);
++    DST_TRACE_FORK(0, 0);
++    DST_TRACE_RDB_SAVE("dump.rdb", 0, 0);
++    DST_TRACE_FORKLESS_START(0);
++    DST_TRACE_FORKLESS_COMPLETE(0, false, NULL, NULL);
++    DST_TRACE_REPL_SYNC(false);
++    DST_TRACE_ROLE_CHANGE();
++    DST_SPIN_YIELD();
++}
++
++#endif /* VALKEY_DST */

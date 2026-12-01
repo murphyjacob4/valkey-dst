@@ -1,0 +1,351 @@
+From b6bcbcbc6396ed5d7c74bc06dac5388072689f77 Mon Sep 17 00:00:00 2001
+From: Jacob Murphy <jkmurphy@google.com>
+Date: Tue, 1 Dec 2026 15:03:27 +0000
+Subject: [PATCH 5/5] dst_trace: buffer and rebase RDBFLAGS_FEED_REPL boot-time
+ feeds
+
+During loadDataFromDisk(), rdbLoadObject() and rdbLoadRioInternal() call
+replicationFeedReplicas() under RDBFLAGS_FEED_REPL when dropping expired
+hash fields or keys into server.repl_backlog before DST_TRACE_BOOT() runs,
+and loadDataFromDisk() subsequently rebases server.primary_repl_offset by
+adding rsi.repl_offset (or frees the backlog if !rsi_is_valid).
+
+Buffer those pre-boot feeds in dstTraceBootReplFeed() and flush them inside
+dstTraceBoot() immediately after the boot lifecycle record (carrying the
+exact pre-feed rebased repl_offset and per-feed rebased end_off values), or
+discard them if server.repl_backlog was freed. Zero behavioral changes.
+
+Signed-off-by: Jacob Murphy <jkmurphy@google.com>
+---
+ src/dst_trace.c             | 109 +++++++++++++++++++++++++++++++++++-
+ src/dst_trace.h             |  10 ++++
+ src/rdb.c                   |   6 ++
+ src/unit/test_dst_trace.cpp |  69 +++++++++++++++++++++++
+ 4 files changed, 192 insertions(+), 2 deletions(-)
+
+diff --git a/src/dst_trace.c b/src/dst_trace.c
+index c8f8a2d61..77060d08e 100644
+--- a/src/dst_trace.c
++++ b/src/dst_trace.c
+@@ -46,6 +46,12 @@ typedef struct dstRecordedOpMeta {
+     uint64_t wire_seq;
+ } dstRecordedOpMeta;
+ 
++typedef struct dstBootReplFeed {
++    int dbid;
++    sds argv_json;
++    long long raw_end_off;
++} dstBootReplFeed;
++
+ static struct dstTraceState {
+     int init_done;
+     int fd;
+@@ -97,6 +103,13 @@ static struct dstTraceState {
+     int si_len;
+     int si_cap;
+ 
++    /* Boot-time RDBFLAGS_FEED_REPL deletions emitted to repl_backlog during
++     * loadDataFromDisk() before DST_TRACE_BOOT() runs. */
++    dstBootReplFeed *boot_repl_buf;
++    int boot_repl_len;
++    int boot_repl_cap;
++    long long boot_pre_feed_repl_offset;
++
+     /* Main-thread event-loop poll wakeup counter (incremented in afterSleep). */
+     uint64_t ae_poll_wakeups;
+ } dst_trace = {
+@@ -131,6 +144,10 @@ static struct dstTraceState {
+     .si_wall_ms_buf = NULL,
+     .si_len = 0,
+     .si_cap = 0,
++    .boot_repl_buf = NULL,
++    .boot_repl_len = 0,
++    .boot_repl_cap = 0,
++    .boot_pre_feed_repl_offset = 0,
+     .ae_poll_wakeups = 0,
+ };
+ 
+@@ -187,6 +204,18 @@ static void dstClearOpMeta(void) {
+     dst_trace.pending_internal_mark = false;
+ }
+ 
++static void dstClearBootReplBuf(void) {
++    for (int i = 0; i < dst_trace.boot_repl_len; i++) {
++        if (dst_trace.boot_repl_buf[i].argv_json) {
++            sdsfree(dst_trace.boot_repl_buf[i].argv_json);
++            dst_trace.boot_repl_buf[i].argv_json = NULL;
++        }
++        dst_trace.boot_repl_buf[i].raw_end_off = 0;
++    }
++    dst_trace.boot_repl_len = 0;
++    dst_trace.boot_pre_feed_repl_offset = 0;
++}
++
+ static void dstTraceEnsureInit(void) {
+     if (dst_trace.init_done) return;
+     if (server.in_fork_child != CHILD_TYPE_NONE) return;
+@@ -263,6 +292,11 @@ void dstTraceReset(void) {
+     dst_trace.op_meta = NULL;
+     dst_trace.op_meta_cap = 0;
+ 
++    dstClearBootReplBuf();
++    zfree(dst_trace.boot_repl_buf);
++    dst_trace.boot_repl_buf = NULL;
++    dst_trace.boot_repl_cap = 0;
++
+     dst_trace.init_done = 0;
+     dst_trace.owner_pid = 0;
+     dst_trace.seq = 0;
+@@ -398,8 +432,67 @@ void dstTraceSetBootMode(const char *mode) {
+     snprintf(dst_trace.boot_mode, sizeof(dst_trace.boot_mode), "%s", mode);
+ }
+ 
++static sds dstFormatArgvJson(robj **argv, int argc);
++static sds dstFormatReplAnchor(bool should_emit_repl);
++static void dstEmitMutateRecord(uint64_t t_us,
++                                long long wall_ms,
++                                uint32_t tx_index,
++                                const char *cause,
++                                const char *conn_id,
++                                bool has_wire_seq,
++                                uint64_t wire_seq,
++                                int dbid,
++                                int slot,
++                                const char *argv_json,
++                                size_t argv_json_len,
++                                const char *aof_json,
++                                size_t aof_json_len,
++                                const char *repl_json,
++                                size_t repl_json_len,
++                                const char *migration_job);
++
++void dstTraceBootReplFeed(int dbid, struct serverObject **argv, int argc, long long pre_repl_offset) {
++    if (!dstCanEmit() || argv == NULL || argc <= 0) return;
++
++    if (dst_trace.boot_repl_len == 0) {
++        dst_trace.boot_pre_feed_repl_offset = pre_repl_offset;
++    }
++    if (dst_trace.boot_repl_len >= dst_trace.boot_repl_cap) {
++        int new_cap = dst_trace.boot_repl_cap == 0 ? 8 : dst_trace.boot_repl_cap * 2;
++        dst_trace.boot_repl_buf =
++            (dstBootReplFeed *)zrealloc(dst_trace.boot_repl_buf, (size_t)new_cap * sizeof(dstBootReplFeed));
++        dst_trace.boot_repl_cap = new_cap;
++    }
++    dstBootReplFeed *slot = &dst_trace.boot_repl_buf[dst_trace.boot_repl_len++];
++    slot->dbid = dbid;
++    slot->argv_json = dstFormatArgvJson(argv, argc);
++    slot->raw_end_off = server.primary_repl_offset;
++}
++
+ void dstTraceBoot(void) {
+-    if (!dstCanEmit()) return;
++    if (!dstCanEmit()) {
++        dstClearBootReplBuf();
++        return;
++    }
++
++    /* If loadDataFromDisk() discarded the temporary boot backlog (!rsi_is_valid ->
++     * freeReplicationBacklog(), server.c:7818), those RDBFLAGS_FEED_REPL commands
++     * were never retained for partial resync, so drop the buffered feeds too. */
++    if (dst_trace.boot_repl_len > 0 && server.repl_backlog == NULL) {
++        dstClearBootReplBuf();
++    }
++
++    /* After rdbLoad() finishes, loadDataFromDisk() rebases server.primary_repl_offset
++     * by adding rsi.repl_offset (server.c:7801). Compute the exact rebase delta from
++     * the final server.primary_repl_offset so boot.repl_offset and every buffered
++     * internal mutate record carry the rebased (replid, end_off) visible to replicas. */
++    long long repl_rebase = 0;
++    long long boot_repl_offset = server.primary_repl_offset;
++    if (dst_trace.boot_repl_len > 0) {
++        long long last_raw_end = dst_trace.boot_repl_buf[dst_trace.boot_repl_len - 1].raw_end_off;
++        repl_rebase = server.primary_repl_offset - last_raw_end;
++        boot_repl_offset = dst_trace.boot_pre_feed_repl_offset + repl_rebase;
++    }
+ 
+     uint64_t seq = ++dst_trace.seq;
+     uint64_t t_us = dstNowMonotonicUs();
+@@ -425,7 +518,7 @@ void dstTraceBoot(void) {
+     line = dstAppendJsonCStr(line, aof_state);
+     line = sdscatlen(line, ",\"replid\":", 10);
+     line = dstAppendJsonCStr(line, server.replid);
+-    line = sdscatprintf(line, ",\"repl_offset\":%lld,\"replid2\":", (long long)server.primary_repl_offset);
++    line = sdscatprintf(line, ",\"repl_offset\":%lld,\"replid2\":", boot_repl_offset);
+     line = dstAppendJsonCStr(line, server.replid2);
+     line = sdscatprintf(line, ",\"second_replid_offset\":%lld,\"aof_base_file\":",
+                         (long long)server.second_replid_offset);
+@@ -455,6 +548,18 @@ void dstTraceBoot(void) {
+     dstWriteLine(line, sdslen(line));
+     sdsfree(line);
+ 
++    for (int i = 0; i < dst_trace.boot_repl_len; i++) {
++        dstBootReplFeed *f = &dst_trace.boot_repl_buf[i];
++        sds repl_json = sdsempty();
++        repl_json = sdscatlen(repl_json, "{\"replid\":", 10);
++        repl_json = dstAppendJsonCStr(repl_json, server.replid);
++        repl_json = sdscatprintf(repl_json, ",\"end_off\":%lld}", f->raw_end_off + repl_rebase);
++        dstEmitMutateRecord(t_us, wall_ms, 0, "internal", NULL, false, 0, f->dbid, -1, f->argv_json,
++                            sdslen(f->argv_json), "null", 4, repl_json, sdslen(repl_json), NULL);
++        sdsfree(repl_json);
++    }
++    dstClearBootReplBuf();
++
+     if (server.cluster_enabled && server.cluster != NULL && server.cluster->myself != NULL) {
+         dstTraceClusterConfig(false, false);
+     }
+diff --git a/src/dst_trace.h b/src/dst_trace.h
+index 1cc744cc3..8bdb6145e 100644
+--- a/src/dst_trace.h
++++ b/src/dst_trace.h
+@@ -28,6 +28,7 @@ struct serverObject;
+ bool dstTraceEnabled(void);
+ void dstTraceReset(void);
+ void dstTraceSetBootMode(const char *mode);
++void dstTraceBootReplFeed(int dbid, struct serverObject **argv, int argc, long long pre_repl_offset);
+ void dstTraceBoot(void);
+ void dstTraceMarkInternalPropagate(void);
+ bool dstTraceConsumeInternalMark(void);
+@@ -71,6 +72,8 @@ void dstTraceEventLoopState(void);
+ #define DST_SET_CUR_OP_INDEX(idx) dstTraceSetCurOpIndex(idx)
+ #define DST_CLEAR_OP_INTERNAL() dstTraceClearOpInternal()
+ #define DST_SET_BOOT_MODE(mode) dstTraceSetBootMode(mode)
++#define DST_TRACE_BOOT_REPL_FEED(dbid, argv, argc, pre_off) \
++    dstTraceBootReplFeed((dbid), (argv), (argc), (pre_off))
+ #define DST_TRACE_BOOT() dstTraceBoot()
+ #define DST_TRACE_MUTATE(dbid, argv, argc, target, slot, paof, prepl) \
+     dstTraceMutate((dbid), (argv), (argc), (target), (slot), (paof), (prepl))
+@@ -97,6 +100,13 @@ void dstTraceEventLoopState(void);
+ #define DST_SET_CUR_OP_INDEX(idx) ((void)0)
+ #define DST_CLEAR_OP_INTERNAL() ((void)0)
+ #define DST_SET_BOOT_MODE(mode) ((void)0)
++#define DST_TRACE_BOOT_REPL_FEED(dbid, argv, argc, pre_off) \
++    do {                                                    \
++        (void)(dbid);                                       \
++        (void)(argv);                                       \
++        (void)(argc);                                       \
++        (void)(pre_off);                                    \
++    } while (0)
+ #define DST_TRACE_BOOT() ((void)0)
+ #define DST_TRACE_MUTATE(dbid, argv, argc, target, slot, paof, prepl) ((void)0)
+ #define DST_SET_RDB_FORK_TARGET(target) ((void)0)
+diff --git a/src/rdb.c b/src/rdb.c
+index 614757cb3..d932cf541 100644
+--- a/src/rdb.c
++++ b/src/rdb.c
+@@ -2457,7 +2457,9 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
+                     argv[0] = shared.hdel;
+                     argv[1] = &keyobj;
+                     argv[2] = &fieldobj;
++                    long long dst_pre_off = server.primary_repl_offset;
+                     replicationFeedReplicas(dbid, argv, 3);
++                    DST_TRACE_BOOT_REPL_FEED(dbid, argv, 3, dst_pre_off);
+                 }
+                 sdsfree(field);
+                 sdsfree(value);
+@@ -2575,7 +2577,9 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
+                     argv[0] = shared.hdel;
+                     argv[1] = &keyobj;
+                     argv[2] = &fieldobj;
++                    long long dst_pre_off = server.primary_repl_offset;
+                     replicationFeedReplicas(dbid, argv, 3);
++                    DST_TRACE_BOOT_REPL_FEED(dbid, argv, 3, dst_pre_off);
+                 }
+                 sdsfree(field);
+                 sdsfree(value);
+@@ -4164,7 +4168,9 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
+                 robj *argv[2];
+                 argv[0] = server.lazyfree_lazy_expire ? shared.unlink : shared.del;
+                 argv[1] = &keyobj;
++                long long dst_pre_off = server.primary_repl_offset;
+                 replicationFeedReplicas(dbid, argv, 2);
++                DST_TRACE_BOOT_REPL_FEED(dbid, argv, 2, dst_pre_off);
+             }
+             sdsfree(key);
+             decrRefCount(val);
+diff --git a/src/unit/test_dst_trace.cpp b/src/unit/test_dst_trace.cpp
+index 748755849..3d3432718 100644
+--- a/src/unit/test_dst_trace.cpp
++++ b/src/unit/test_dst_trace.cpp
+@@ -1242,6 +1242,74 @@ TEST_F(DstTraceTest, EventLoopStateSnapshotAndForkSilence) {
+     sdsfree(content);
+ }
+ 
++TEST_F(DstTraceTest, BootReplFeedEmitsPreOffsetAndInternalMutates) {
++    enableTraceEnv("n1", "2");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    server.primary_host = NULL;
++    snprintf(server.replid, sizeof(server.replid), "6aac00611f15ef575475ffc0766effd4c84b38ba");
++    snprintf(server.replid2, sizeof(server.replid2), "dcce3ad8524da726007bd468ef54f9cdfa42e03f");
++    server.second_replid_offset = 227795;
++
++    DST_SET_BOOT_MODE("rdb");
++
++    /* Simulate loadDataFromDisk() RDBFLAGS_FEED_REPL followed by server.c:7801 rebase:
++     * during rdbLoad(), primary_repl_offset starts at 0 and advances 0 -> 54 -> 85;
++     * afterwards loadDataFromDisk() rebases primary_repl_offset += rsi.repl_offset (227794). */
++    replBacklog dummy_backlog;
++    memset(&dummy_backlog, 0, sizeof(dummy_backlog));
++    server.repl_backlog = &dummy_backlog;
++
++    robj *argv1[3];
++    argv1[0] = createStringObject("HDEL", 4);
++    argv1[1] = createStringObject("h:1", 3);
++    argv1[2] = createStringObject("f0", 2);
++    server.primary_repl_offset = 54;
++    DST_TRACE_BOOT_REPL_FEED(1, argv1, 3, 0);
++    for (int i = 0; i < 3; i++) decrRefCount(argv1[i]);
++
++    robj *argv2[3];
++    argv2[0] = createStringObject("HDEL", 4);
++    argv2[1] = createStringObject("h:1", 3);
++    argv2[2] = createStringObject("f1", 2);
++    server.primary_repl_offset = 85;
++    DST_TRACE_BOOT_REPL_FEED(1, argv2, 3, 54);
++    for (int i = 0; i < 3; i++) decrRefCount(argv2[i]);
++
++    /* Rebase as loadDataFromDisk() does after rdbLoad() returns rsi.repl_offset = 227794. */
++    server.primary_repl_offset += 227794;
++    DST_TRACE_BOOT();
++    server.repl_backlog = NULL;
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 3);
++
++    EXPECT_NE(strstr(lines[0], "\"seq\":1"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"event\":\"boot\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"mode\":\"rdb\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"repl_offset\":227794"), nullptr);
++
++    EXPECT_NE(strstr(lines[1], "\"seq\":2"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"kind\":\"mutate\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"cause\":\"internal\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"db\":1"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"argv\":[\"HDEL\",\"h:1\",\"f0\"]"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"end_off\":227848"), nullptr);
++
++    EXPECT_NE(strstr(lines[2], "\"seq\":3"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"kind\":\"mutate\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"cause\":\"internal\""), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"db\":1"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"argv\":[\"HDEL\",\"h:1\",\"f1\"]"), nullptr);
++    EXPECT_NE(strstr(lines[2], "\"end_off\":227879"), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
+ #else /* !VALKEY_DST */
+ 
+ TEST(DstTraceTest, DisabledMacrosAreNoOps) {
+@@ -1256,6 +1324,7 @@ TEST(DstTraceTest, DisabledMacrosAreNoOps) {
+     DST_SET_CUR_OP_INDEX(0);
+     DST_CLEAR_OP_INTERNAL();
+     DST_SET_BOOT_MODE("empty");
++    DST_TRACE_BOOT_REPL_FEED(0, NULL, 0, 0);
+     DST_TRACE_BOOT();
+     DST_TRACE_MUTATE(0, NULL, 0, 0, -1, 0, 0);
+     DST_SET_RDB_FORK_TARGET(0);

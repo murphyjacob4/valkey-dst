@@ -1,0 +1,434 @@
+From 0fe481db792b53b09df43872111aef6084347ec6 Mon Sep 17 00:00:00 2001
+From: Jacob Murphy <jkmurphy@google.com>
+Date: Mon, 30 Nov 2026 05:11:30 +0000
+Subject: [PATCH 3/5] dst: capture per-op client attribution at alsoPropagate()
+ for unblocked commands
+
+When unblockClientOnKey() re-executes a blocked command (BLPOP, BRPOP, BLMOVE,
+BZPOPMIN, BZPOPMAX, BZMPOP, XREADGROUP BLOCK) inside enterExecutionUnit(1, 0),
+call() clears server.executing_client and resetClient() increments
+c->dst_wire_seq before postExecutionUnitOperations() flushes alsoPropagate()
+records to dstTraceMutate(). Capture resolved (is_internal, cause, conn_id,
+wire_seq) per op_idx in dstTraceRecordOpInternal() while executing_client and
+dst_wire_seq are exact, falling back to live resolution when executing_client is
+still active so nested module/Lua calls preserve outer client attribution.
+
+Add DstTraceTest unit tests verifying deferred unblock attribution and nested
+outer-client preservation.
+
+Signed-off-by: Jacob Murphy <jkmurphy@google.com>
+---
+ src/dst_trace.c             | 163 ++++++++++++++++++++++++++----------
+ src/unit/test_dst_trace.cpp | 146 ++++++++++++++++++++++++++++++++
+ 2 files changed, 265 insertions(+), 44 deletions(-)
+
+diff --git a/src/dst_trace.c b/src/dst_trace.c
+index 0bef9ce33..6def314b6 100644
+--- a/src/dst_trace.c
++++ b/src/dst_trace.c
+@@ -37,6 +37,15 @@ typedef struct dstStagedMutate {
+     bool had_repl;
+ } dstStagedMutate;
+ 
++typedef struct dstRecordedOpMeta {
++    bool valid;
++    bool is_internal;
++    const char *cause;
++    sds conn_id;
++    bool has_wire_seq;
++    uint64_t wire_seq;
++} dstRecordedOpMeta;
++
+ static struct dstTraceState {
+     int init_done;
+     int fd;
+@@ -60,14 +69,17 @@ static struct dstTraceState {
+     uint64_t forkless_socket_cut_seq;
+     long long forkless_socket_repl_offset;
+ 
+-    /* Per-execution-unit internal propagation tracking for propagateDeletion /
+-     * propagateFieldsDeletion so lazy expires inside CMD_WRITE or MULTI/EXEC
+-     * always emit cause: "internal" with null client coordinates. */
++    /* Per-execution-unit propagation metadata captured at alsoPropagate() time:
++     * - Tracks internal marks (propagateDeletion / propagateFieldsDeletion) so lazy
++     *   expires inside CMD_WRITE or MULTI/EXEC always emit cause: "internal".
++     * - Captures resolved client cause / (conn_id, wire_seq) before unblockClientOnKey()
++     *   runs call() -> server.executing_client = NULL -> resetClient() (wire_seq++)
++     *   prior to postExecutionUnitOperations(). */
+     bool pending_internal_mark;
+     int cur_op_idx;
+-    uint8_t *internal_ops;
+-    int internal_ops_len;
+-    int internal_ops_cap;
++    dstRecordedOpMeta *op_meta;
++    int op_meta_len;
++    int op_meta_cap;
+ 
+     /* Atomic MULTI..EXEC staging buffer flushed on shared.exec. */
+     bool in_tx;
+@@ -102,9 +114,9 @@ static struct dstTraceState {
+     .forkless_socket_repl_offset = 0,
+     .pending_internal_mark = false,
+     .cur_op_idx = -1,
+-    .internal_ops = NULL,
+-    .internal_ops_len = 0,
+-    .internal_ops_cap = 0,
++    .op_meta = NULL,
++    .op_meta_len = 0,
++    .op_meta_cap = 0,
+     .in_tx = false,
+     .tx_buf = NULL,
+     .tx_len = 0,
+@@ -152,6 +164,25 @@ static void dstClearSiBuf(void) {
+     dst_trace.si_len = 0;
+ }
+ 
++static void dstClearOpMeta(void) {
++    if (dst_trace.op_meta) {
++        for (int i = 0; i < dst_trace.op_meta_len; i++) {
++            if (dst_trace.op_meta[i].conn_id) {
++                sdsfree(dst_trace.op_meta[i].conn_id);
++                dst_trace.op_meta[i].conn_id = NULL;
++            }
++            dst_trace.op_meta[i].valid = false;
++            dst_trace.op_meta[i].is_internal = false;
++            dst_trace.op_meta[i].cause = NULL;
++            dst_trace.op_meta[i].has_wire_seq = false;
++            dst_trace.op_meta[i].wire_seq = 0;
++        }
++    }
++    dst_trace.op_meta_len = 0;
++    dst_trace.cur_op_idx = -1;
++    dst_trace.pending_internal_mark = false;
++}
++
+ static void dstTraceEnsureInit(void) {
+     if (dst_trace.init_done) return;
+     if (server.in_fork_child != CHILD_TYPE_NONE) return;
+@@ -223,12 +254,10 @@ void dstTraceReset(void) {
+     dst_trace.si_wall_ms_buf = NULL;
+     dst_trace.si_cap = 0;
+ 
+-    zfree(dst_trace.internal_ops);
+-    dst_trace.internal_ops = NULL;
+-    dst_trace.internal_ops_len = 0;
+-    dst_trace.internal_ops_cap = 0;
+-    dst_trace.pending_internal_mark = false;
+-    dst_trace.cur_op_idx = -1;
++    dstClearOpMeta();
++    zfree(dst_trace.op_meta);
++    dst_trace.op_meta = NULL;
++    dst_trace.op_meta_cap = 0;
+ 
+     dst_trace.init_done = 0;
+     dst_trace.owner_pid = 0;
+@@ -436,18 +465,34 @@ bool dstTraceConsumeInternalMark(void) {
+     return v;
+ }
+ 
++static void dstResolveMutateCause(bool marked_internal,
++                                  const char **cause_out,
++                                  sds *conn_id_out,
++                                  bool *has_wire_seq_out,
++                                  uint64_t *wire_seq_out);
++
+ void dstTraceRecordOpInternal(int op_idx, bool is_internal) {
+-    if (op_idx < 0) return;
+-    if (op_idx >= dst_trace.internal_ops_cap) {
+-        int new_cap = dst_trace.internal_ops_cap == 0 ? 16 : dst_trace.internal_ops_cap;
++    if (op_idx < 0 || !dstCanEmit()) return;
++    if (op_idx >= dst_trace.op_meta_cap) {
++        int new_cap = dst_trace.op_meta_cap == 0 ? 16 : dst_trace.op_meta_cap;
+         while (new_cap <= op_idx) new_cap *= 2;
+-        dst_trace.internal_ops = (uint8_t *)zrealloc(dst_trace.internal_ops, (size_t)new_cap * sizeof(uint8_t));
+-        memset(dst_trace.internal_ops + dst_trace.internal_ops_cap, 0,
+-               (size_t)(new_cap - dst_trace.internal_ops_cap) * sizeof(uint8_t));
+-        dst_trace.internal_ops_cap = new_cap;
++        dst_trace.op_meta = (dstRecordedOpMeta *)zrealloc(dst_trace.op_meta, (size_t)new_cap * sizeof(dstRecordedOpMeta));
++        memset(dst_trace.op_meta + dst_trace.op_meta_cap, 0,
++               (size_t)(new_cap - dst_trace.op_meta_cap) * sizeof(dstRecordedOpMeta));
++        dst_trace.op_meta_cap = new_cap;
++    }
++    dstRecordedOpMeta *m = &dst_trace.op_meta[op_idx];
++    if (m->conn_id) {
++        sdsfree(m->conn_id);
++        m->conn_id = NULL;
+     }
+-    dst_trace.internal_ops[op_idx] = is_internal ? 1 : 0;
+-    if (op_idx >= dst_trace.internal_ops_len) dst_trace.internal_ops_len = op_idx + 1;
++    m->valid = true;
++    m->is_internal = is_internal;
++    m->cause = NULL;
++    m->has_wire_seq = false;
++    m->wire_seq = 0;
++    dstResolveMutateCause(is_internal, &m->cause, &m->conn_id, &m->has_wire_seq, &m->wire_seq);
++    if (op_idx >= dst_trace.op_meta_len) dst_trace.op_meta_len = op_idx + 1;
+ }
+ 
+ void dstTraceSetCurOpIndex(int op_idx) {
+@@ -455,26 +500,40 @@ void dstTraceSetCurOpIndex(int op_idx) {
+ }
+ 
+ void dstTraceClearOpInternal(void) {
+-    if (dst_trace.internal_ops && dst_trace.internal_ops_len > 0) {
+-        memset(dst_trace.internal_ops, 0, (size_t)dst_trace.internal_ops_len * sizeof(uint8_t));
+-    }
+-    dst_trace.internal_ops_len = 0;
+-    dst_trace.cur_op_idx = -1;
+-    dst_trace.pending_internal_mark = false;
++    dstClearOpMeta();
+ }
+ 
+-static bool dstTakeMarkedInternal(void) {
+-    bool marked = false;
++static void dstTakeOpAttribution(bool *has_recorded_out,
++                                 bool *marked_internal_out,
++                                 const char **cause_out,
++                                 sds *conn_id_out,
++                                 bool *has_wire_seq_out,
++                                 uint64_t *wire_seq_out) {
++    *has_recorded_out = false;
++    *marked_internal_out = false;
++    *cause_out = NULL;
++    *conn_id_out = NULL;
++    *has_wire_seq_out = false;
++    *wire_seq_out = 0;
++
+     if (dst_trace.cur_op_idx >= 0) {
+-        if (dst_trace.cur_op_idx < dst_trace.internal_ops_len && dst_trace.internal_ops[dst_trace.cur_op_idx] != 0) {
+-            marked = true;
+-        }
++        int idx = dst_trace.cur_op_idx;
+         dst_trace.cur_op_idx = -1;
++        if (idx < dst_trace.op_meta_len && dst_trace.op_meta[idx].valid) {
++            dstRecordedOpMeta *m = &dst_trace.op_meta[idx];
++            *has_recorded_out = true;
++            *marked_internal_out = m->is_internal;
++            *cause_out = m->cause;
++            *conn_id_out = m->conn_id;
++            *has_wire_seq_out = m->has_wire_seq;
++            *wire_seq_out = m->wire_seq;
++            m->conn_id = NULL;
++            m->valid = false;
++        }
+     } else if (dst_trace.pending_internal_mark) {
+-        marked = true;
++        *marked_internal_out = true;
+         dst_trace.pending_internal_mark = false;
+     }
+-    return marked;
+ }
+ 
+ static sds dstFormatArgvJson(robj **argv, int argc) {
+@@ -717,12 +776,22 @@ void dstTraceMutate(int dbid,
+                     int slot,
+                     int prop_to_aof,
+                     int prop_to_repl) {
+-    bool marked_internal = dstTakeMarkedInternal();
+-    if (!dstCanEmit()) return;
++    bool has_recorded_meta = false;
++    bool marked_internal = false;
++    const char *cause = NULL;
++    sds conn_id = NULL;
++    bool has_wire_seq = false;
++    uint64_t wire_seq = 0;
++    dstTakeOpAttribution(&has_recorded_meta, &marked_internal, &cause, &conn_id, &has_wire_seq, &wire_seq);
++    if (!dstCanEmit()) {
++        if (conn_id) sdsfree(conn_id);
++        return;
++    }
+ 
+     UNUSED(target);
+ 
+     if (dbid == -1 && argc == 1 && shared.multi != NULL && argv[0] == shared.multi) {
++        if (conn_id) sdsfree(conn_id);
+         dstClearTxBuf();
+         dst_trace.in_tx = true;
+         return;
+@@ -734,6 +803,7 @@ void dstTraceMutate(int dbid,
+          isImportSlotMigrationJob(server.current_client->slot_migration_job));
+ 
+     if (dbid == -1 && argc == 1 && shared.exec != NULL && argv[0] == shared.exec) {
++        if (conn_id) sdsfree(conn_id);
+         if (!dst_trace.in_tx) return;
+         uint64_t t_us = dstNowMonotonicUs();
+         long long wall_ms = (long long)(ustime() / 1000);
+@@ -772,11 +842,16 @@ void dstTraceMutate(int dbid,
+         return;
+     }
+ 
+-    const char *cause = NULL;
+-    sds conn_id = NULL;
+-    bool has_wire_seq = false;
+-    uint64_t wire_seq = 0;
+-    dstResolveMutateCause(marked_internal, &cause, &conn_id, &has_wire_seq, &wire_seq);
++    if (!has_recorded_meta || (!marked_internal && server.executing_client != NULL)) {
++        if (conn_id) {
++            sdsfree(conn_id);
++            conn_id = NULL;
++        }
++        cause = NULL;
++        has_wire_seq = false;
++        wire_seq = 0;
++        dstResolveMutateCause(marked_internal, &cause, &conn_id, &has_wire_seq, &wire_seq);
++    }
+ 
+     sds argv_json = dstFormatArgvJson(argv, argc);
+     sds migration_job = NULL;
+diff --git a/src/unit/test_dst_trace.cpp b/src/unit/test_dst_trace.cpp
+index 566ca27e3..319ed3c1f 100644
+--- a/src/unit/test_dst_trace.cpp
++++ b/src/unit/test_dst_trace.cpp
+@@ -998,6 +998,152 @@ TEST_F(DstTraceTest, ClusterConfigLifecycleAndSlotRanges) {
+     sdsfree(content);
+ }
+ 
++TEST_F(DstTraceTest, DeferredOpAttributionSurvivesUnblockResetClient) {
++    enableTraceEnv("n1", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    server.aof_state = AOF_ON;
++    server.aof_fd = 42;
++    server.aof_manifest = makeTestAofManifest(NULL, "appendonly.aof.1.incr.aof");
++
++    serverDb db;
++    memset(&db, 0, sizeof(db));
++    db.id = 0;
++
++    client *c = makeSocketClient("dst:blk1", &db);
++    /* Simulate two prior commands (e.g. CLIENT SETNAME + SELECT) so BLPOP runs at wire_seq == 2. */
++    resetClient(c);
++    resetClient(c);
++    ASSERT_EQ(c->dst_wire_seq, 2ULL);
++
++    struct serverCommand blpop_cmd;
++    memset(&blpop_cmd, 0, sizeof(blpop_cmd));
++    blpop_cmd.flags = CMD_WRITE;
++
++    /* Mirror unblockClientOnKey(): enterExecutionUnit() keeps execution_nesting == 1 across
++     * call() and resetClient(c), so server.executing_client is NULL and dst_wire_seq has
++     * already advanced to 3 by the time postExecutionUnitOperations() flushes also_propagate. */
++    c->cmd = &blpop_cmd;
++    server.current_client = c;
++    server.executing_client = c;
++
++    robj *del_op[2];
++    del_op[0] = createStringObject("DEL", 3);
++    del_op[1] = createStringObject("expired_key", 11);
++    DST_MARK_INTERNAL_PROPAGATE();
++    alsoPropagate(0, del_op, 2, PROPAGATE_AOF | PROPAGATE_REPL, 0);
++
++    robj *lpop_op[2];
++    lpop_op[0] = createStringObject("LPOP", 4);
++    lpop_op[1] = createStringObject("l:wake", 6);
++    alsoPropagate(0, lpop_op, 2, PROPAGATE_AOF | PROPAGATE_REPL, 0);
++
++    /* call() clears executing_client and processCommandAndResetClient() calls resetClient(c). */
++    server.executing_client = NULL;
++    resetClient(c);
++    ASSERT_EQ(c->dst_wire_seq, 3ULL);
++    ASSERT_EQ(c->cmd, nullptr);
++
++    /* Now afterCommand(c) flushes server.also_propagate. */
++    postExecutionUnitOperations();
++
++    for (int i = 0; i < 2; i++) {
++        decrRefCount(del_op[i]);
++        decrRefCount(lpop_op[i]);
++    }
++    server.current_client = NULL;
++    server.executing_client = NULL;
++    freeClientHelper(c);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 2);
++
++    /* Op 0: internal lazy expiry keeps cause="internal" and null client coordinates. */
++    EXPECT_NE(strstr(lines[0], "\"cause\":\"internal\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"conn_id\":null"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"wire_seq\":null"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"tx_index\":0"), nullptr);
++
++    /* Op 1: unblocked BLPOP -> LPOP preserves exact conn_id="blk1" and pre-reset wire_seq=2. */
++    EXPECT_NE(strstr(lines[1], "\"cause\":\"client\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"conn_id\":\"blk1\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"wire_seq\":2"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"tx_index\":1"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"LPOP\""), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
++TEST_F(DstTraceTest, NestedModuleCallPreservesOuterClientAttribution) {
++    /* Mirrors Lua EVAL / FCALL via ValkeyModule_CallArgv: inner call() sets
++     * server.executing_client to a fake module client (conn == NULL) while
++     * calling alsoPropagate(), then restores server.executing_client to the
++     * outer TCP client before outer afterCommand() -> propagatePendingCommands().
++     * Must attribute to the outer client (cause: "client", conn_id, wire_seq),
++     * not "module". */
++    enableTraceEnv("n1", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    server.aof_state = AOF_ON;
++    server.aof_fd = 42;
++    server.aof_manifest = makeTestAofManifest(NULL, "appendonly.aof.1.incr.aof");
++
++    serverDb db;
++    memset(&db, 0, sizeof(db));
++    db.id = 0;
++
++    client *outer = makeSocketClient("dst:lua1", &db);
++    outer->dst_wire_seq = 7;
++
++    struct serverCommand eval_cmd;
++    memset(&eval_cmd, 0, sizeof(eval_cmd));
++    eval_cmd.flags = CMD_WRITE;
++    outer->cmd = &eval_cmd;
++
++    client fake;
++    memset(&fake, 0, sizeof(fake));
++    fake.db = &db;
++    fake.conn = NULL;
++
++    robj *set_argv[3];
++    set_argv[0] = createStringObject("SET", 3);
++    set_argv[1] = createStringObject("lk", 2);
++    set_argv[2] = createStringObject("lv", 2);
++
++    /* Inner ValkeyModule_CallArgv runs with executing_client == &fake. */
++    server.current_client = outer;
++    server.executing_client = &fake;
++    alsoPropagate(0, set_argv, 3, PROPAGATE_AOF | PROPAGATE_REPL, 0);
++
++    /* Inner call() exits and restores executing_client = outer; outer
++     * afterCommand() flushes server.also_propagate. */
++    server.executing_client = outer;
++    postExecutionUnitOperations();
++
++    for (int i = 0; i < 3; i++) decrRefCount(set_argv[i]);
++    server.executing_client = NULL;
++    server.current_client = NULL;
++    freeClientHelper(outer);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 1);
++
++    EXPECT_NE(strstr(lines[0], "\"cause\":\"client\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"conn_id\":\"lua1\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"wire_seq\":7"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"SET\""), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
+ #else /* !VALKEY_DST */
+ 
+ TEST(DstTraceTest, DisabledMacrosAreNoOps) {
