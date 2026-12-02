@@ -463,8 +463,19 @@ fn dynamic_matrix_achieves_100_pct_coverage_across_core_profiles() {
 
 #[test]
 fn known_bug_gates_are_string_based_and_functional() {
+    // 1. Arbitrary custom string gate on a command template activates with zero schema edits.
     let mut prof = builtin_profile("extended_types").expect("extended_types");
-    // Default clean profile excludes Bug #16 all-FAIL bitfield template
+    let custom_gate = "custom_feature_known_bug_gate".to_owned();
+    let tpl = prof
+        .command_templates
+        .iter_mut()
+        .find(|t| t.template.id == "bm_bitfield_overflow_fail_all")
+        .expect("bm_bitfield_overflow_fail_all");
+    tpl.when = Some(dst_gen::ConditionExpr {
+        require_known_bugs: vec![custom_gate.clone()],
+        ..Default::default()
+    });
+
     let clean = generate_run(&GenOptions {
         seed: 7,
         profile: prof.clone(),
@@ -478,9 +489,7 @@ fn known_bug_gates_are_string_based_and_functional() {
         .iter()
         .any(|t| t.id == "bm_bitfield_overflow_fail_all"));
 
-    // Enabling the string bug ID immediately activates it with zero schema edits!
-    prof.allow_known_bugs
-        .insert(known_bugs::BUG16_BITFIELD_OVERFLOW_FAIL_UNPROPAGATED.to_owned());
+    prof.allow_known_bugs.insert(custom_gate);
     let opt_in = generate_run(&GenOptions {
         seed: 7,
         profile: prof,
@@ -493,4 +502,29 @@ fn known_bug_gates_are_string_based_and_functional() {
         .command_templates
         .iter()
         .any(|t| t.id == "bm_bitfield_overflow_fail_all"));
+
+    // 2. Built-in active gate (Bug #3: io-threads > 1 + appendfsync=always) toggles cleanly.
+    let mut b3_prof = builtin_profile("aof_crash").expect("aof_crash");
+    b3_prof.persistence.modes = vec![dst_gen::PersistenceMode::AofAlways];
+    b3_prof.persistence.io_threads_choices = vec![2];
+    let b3_clean = generate_run(&GenOptions {
+        seed: 7,
+        profile: b3_prof.clone(),
+        io_threads_override: None,
+        duration_ms_override: None,
+    })
+    .expect("b3_clean");
+    assert_eq!(b3_clean.coverage.io_threads, 1);
+
+    b3_prof
+        .allow_known_bugs
+        .insert(known_bugs::BUG3_IO_THREADS_FSYNC_ALWAYS.to_owned());
+    let b3_opt_in = generate_run(&GenOptions {
+        seed: 7,
+        profile: b3_prof,
+        io_threads_override: None,
+        duration_ms_override: None,
+    })
+    .expect("b3_opt_in");
+    assert_eq!(b3_opt_in.coverage.io_threads, 2);
 }

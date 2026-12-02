@@ -498,8 +498,7 @@
     {
       "id": "adv_stateful_stream_xadd",
       "match_ids": [
-        "stream_xadd",
-        "stream_xadd_notrim"
+        "stream_xadd"
       ],
       "bucket": "stateful",
       "op": {

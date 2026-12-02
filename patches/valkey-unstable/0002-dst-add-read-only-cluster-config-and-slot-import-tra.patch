@@ -1,4 +1,4 @@
-From e07ace396d233dfe5f821c804f98f6c7ea6122e6 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Sun, 29 Nov 2026 03:55:09 +0000
 Subject: [PATCH 2/5] dst: add read-only cluster config and slot-import trace
@@ -28,10 +28,10 @@ Signed-off-by: Jacob Murphy <jkmurphy@google.com>
  7 files changed, 329 insertions(+), 3 deletions(-)
 
 diff --git a/src/cluster_legacy.c b/src/cluster_legacy.c
-index 01875b455..b59c09fa4 100644
+index d4129bfa9..810330b98 100644
 --- a/src/cluster_legacy.c
 +++ b/src/cluster_legacy.c
-@@ -1230,12 +1230,14 @@ static int clusterSaveConfig(bool use_bio, bool do_fsync) {
+@@ -1259,12 +1259,14 @@ static int clusterSaveConfig(bool use_bio, bool do_fsync) {
      if (use_bio) {
          /* We can actually always fsync the file in bio, but anyway lets follow the old code. */
          bioCreateClusterConfigSaveJob(content, do_fsync);
@@ -47,10 +47,10 @@ index 01875b455..b59c09fa4 100644
              atomic_store_explicit(&server.cluster_config_save_status, C_ERR, memory_order_relaxed);
          }
 diff --git a/src/cluster_migrateslots.c b/src/cluster_migrateslots.c
-index 1dca56470..e3d0012c8 100644
+index abd44eb78..2c370c301 100644
 --- a/src/cluster_migrateslots.c
 +++ b/src/cluster_migrateslots.c
-@@ -2537,6 +2537,10 @@ bool isImportSlotMigrationJob(slotMigrationJob *job) {
+@@ -2539,6 +2539,10 @@ bool isImportSlotMigrationJob(slotMigrationJob *job) {
      return job->type == SLOT_MIGRATION_IMPORT;
  }
  
@@ -62,7 +62,7 @@ index 1dca56470..e3d0012c8 100644
   * operator. */
  void clusterCommandGetSlotMigrations(client *c) {
 diff --git a/src/cluster_migrateslots.h b/src/cluster_migrateslots.h
-index ddde101ad..c41fb4e6f 100644
+index 19465151b..172441e26 100644
 --- a/src/cluster_migrateslots.h
 +++ b/src/cluster_migrateslots.h
 @@ -9,6 +9,7 @@
@@ -434,10 +434,10 @@ index 318394d4d..0c78db5f3 100644
  
  #endif /* VALKEY_DST */
 diff --git a/src/networking.c b/src/networking.c
-index a03ef8b96..34c88eb65 100644
+index 5ed496036..1694a423d 100644
 --- a/src/networking.c
 +++ b/src/networking.c
-@@ -4362,7 +4362,10 @@ void commandProcessed(client *c) {
+@@ -4385,7 +4385,10 @@ void commandProcessed(client *c) {
      clusterSlotStatsAddNetworkBytesInForUserClient(c);
      resetClient(c);
  
@@ -449,7 +449,7 @@ index a03ef8b96..34c88eb65 100644
  
      long long prev_offset = c->repl_data->reploff;
      if (isReplicatedClient(c) && !c->flag.multi) {
-@@ -4384,6 +4387,7 @@ void commandProcessed(client *c) {
+@@ -4407,6 +4410,7 @@ void commandProcessed(client *c) {
       * applied to the state: this quantity, and its corresponding
       * part of the replication stream, will be propagated to the
       * sub-replicas and to the replication backlog. */
@@ -457,7 +457,7 @@ index a03ef8b96..34c88eb65 100644
      if (isReplicatedClient(c)) {
          long long applied = c->repl_data->reploff - prev_offset;
          if (applied) {
-@@ -4393,12 +4397,14 @@ void commandProcessed(client *c) {
+@@ -4416,12 +4420,14 @@ void commandProcessed(client *c) {
                   * of the client is the one the proxied stream ends in. */
                  replicationFeedStreamFromSlotImport(c->repl_data->repl_applied_dbid, c->db->id, stream, applied);
                  c->repl_data->repl_applied_dbid = c->db->id;

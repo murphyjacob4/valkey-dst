@@ -35,10 +35,10 @@ PR, or downstream fork) can be targeted via `--valkey-bin-dir` / `VALKEY_BIN_DIR
 
 - **Fast unit, conformance & oracle tests (no Shadow required):**
   - C/C++ compiler + `make`, Rust toolchain (`cargo`/`rustc`), `openssl` (to auto-generate ephemeral TLS test certs via `scripts/gen-test-certs.sh`), and `clang-format-18` (for C format checks).
-  - Build Valkey with DST tracing enabled in a sibling `../valkey` checkout (or any path passed via `VALKEY_BIN_DIR` / `--valkey-bin-dir`). Until the read-only `VALKEY_DST=yes` trace seam lands upstream in `valkey-io/valkey`, apply the temporary patches from [`patches/valkey-9.2/`](patches/valkey-9.2/README.md) first:
+  - Build Valkey with DST tracing enabled in a sibling `../valkey` checkout (or any path passed via `VALKEY_BIN_DIR` / `--valkey-bin-dir`). Until the read-only `VALKEY_DST=yes` trace seam lands upstream in `valkey-io/valkey`, apply the temporary patches from [`patches/valkey-unstable/`](patches/valkey-unstable/README.md) first:
     ```sh
-    git -C ../valkey am ../valkey-dst/patches/valkey-9.2/*.patch
-    make -C ../valkey -j4 VALKEY_DST=yes
+    git -C ../valkey am ../valkey-dst/patches/valkey-unstable/*.patch
+    make -C ../valkey -j4 BUILD_TLS=yes VALKEY_DST=yes
     ```
 - **Full simulation tests:**
   - [Shadow v3.3.0](https://github.com/shadow/shadow/releases/tag/v3.3.0) installed on `PATH` or pointed to via `VALKEY_DST_SHADOW_BIN=/path/to/shadow`.
@@ -62,7 +62,7 @@ VALKEY_DST_REQUIRE_LIVE_BINS=1 VALKEY_BIN_DIR=../valkey/src make test
 # 4. Run stock Valkey negative controls (must trip their required invariants)
 ./runtest-dst neg-controls
 
-# 5. Run curated regression reproducers (12 stock Valkey 9.2 bugs)
+# 5. Run curated regression reproducers (5 fixed on unstable, 10 open)
 ./runtest-dst regressions
 
 # 6. Run a parallel multi-seed sweep (retains failing run directories)

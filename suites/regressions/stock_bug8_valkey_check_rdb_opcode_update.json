@@ -1,11 +1,9 @@
 {
   "schema_version": 1,
   "id": "stock_bug8_valkey_check_rdb_opcode_update",
-  "description": "Regression for upstream Valkey 9.2.0 Bug #8 (src/valkey-check-rdb.c:710-836): forkless diskless-socket FULLRESYNC (forkless-infrastructure-enabled yes, forkless-policy prefer-forkless, repl-diskless-sync yes) embeds inline replication commands into the RDB v81 stream via RDB_OPCODE_UPDATE (242) (src/forkless.c:118). Replicas save this stream to dump.rdb (or reuse it as appendonly.aof.N.base.rdb); valkey-server rdbLoad() handles opcode 242 (src/rdb.c:3816), but valkey-check-rdb (and valkey-check-aof via redis_check_rdb_main) never added RDB_OPCODE_UPDATE and fails with 'Invalid object type: 242'. Note: Stock Bug 1 (bgiteration.c:1514 FLUSHDB assert) was fixed upstream by PR #5365 (8544a3ed5).",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #8 (fixed on unstable by valkey-io/valkey#5617, commit c2ed7cb9f): forkless diskless-socket FULLRESYNC embeds inline replication commands into the RDB v81 stream via RDB_OPCODE_UPDATE (242), which valkey-check-rdb previously rejected with 'Invalid object type: 242'. Also exercises Stock Bug 1 (fixed by PR #5365, 8544a3ed5). Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "PersistenceIntegrity"
-  ],
+  "required_violations": [],
   "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
@@ -231,9 +229,7 @@
       "stop_time_ms": 5800,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "PersistenceIntegrity"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {

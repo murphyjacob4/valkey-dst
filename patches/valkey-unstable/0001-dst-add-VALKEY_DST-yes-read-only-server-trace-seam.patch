@@ -1,4 +1,4 @@
-From 59f0204264613a40bd81cf8735848522d3fc68be Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Tue, 1 Dec 2026 17:31:17 +0000
 Subject: [PATCH 1/5] dst: add VALKEY_DST=yes read-only server trace seam
@@ -103,7 +103,7 @@ index 54824e2c7..797311ca0 100644
      # 'BUILD_SANITIZER' is defined in ValkeySetup module (based on user input) If defined, the variables
      # 'VALKEY_SANITIZER_CFLAGS' and 'VALKEY_SANITIZER_LDFLAGS' are set with the link & compile flags required
 diff --git a/src/Makefile b/src/Makefile
-index 92bf77622..3e3875c1e 100644
+index 2931aa9e8..4a954e4f0 100644
 --- a/src/Makefile
 +++ b/src/Makefile
 @@ -142,6 +142,11 @@ FINAL_LDFLAGS=$(LDFLAGS) $(OPT) $(SERVER_LDFLAGS) $(DEBUG)
@@ -118,7 +118,7 @@ index 92bf77622..3e3875c1e 100644
  # Linux ARM32 needs -latomic at linking time
  ifneq (,$(findstring armv,$(uname_M)))
          FINAL_LIBS+=-latomic
-@@ -640,6 +645,9 @@ ENGINE_SERVER_OBJ = \
+@@ -648,6 +653,9 @@ ENGINE_SERVER_OBJ = \
      throttle_repl.o \
      throttle.o
  ENGINE_SERVER_OBJ+=$(ENGINE_TRACE_OBJ)
@@ -128,7 +128,7 @@ index 92bf77622..3e3875c1e 100644
  ENGINE_CLI_NAME=$(ENGINE_NAME)-cli$(PROG_SUFFIX)
  ENGINE_CLI_OBJ = \
      adlist.o \
-@@ -743,6 +751,7 @@ persist-settings: distclean
+@@ -751,6 +759,7 @@ persist-settings: distclean
  	echo BUILD_LUA=$(BUILD_LUA) >> .make-settings
  	echo USE_LIBBACKTRACE=$(USE_LIBBACKTRACE) >> .make-settings
  	echo LIBBACKTRACE_PREFIX=$(LIBBACKTRACE_PREFIX) >> .make-settings
@@ -136,7 +136,7 @@ index 92bf77622..3e3875c1e 100644
  	echo CFLAGS=$(CFLAGS) >> .make-settings
  	echo LDFLAGS=$(LDFLAGS) >> .make-settings
  	echo CPPFLAGS=$(CPPFLAGS) >> .make-settings
-@@ -841,7 +850,7 @@ commands.c: $(COMMANDS_DEF_FILENAME).def
+@@ -849,7 +858,7 @@ commands.c: $(COMMANDS_DEF_FILENAME).def
  
  clean:
  	rm -rf $(SERVER_NAME) $(ENGINE_SENTINEL_NAME) $(ENGINE_CLI_NAME) $(ENGINE_BENCHMARK_NAME) $(ENGINE_CHECK_RDB_NAME) $(ENGINE_CHECK_AOF_NAME) $(ENGINE_UNIT_GTESTS) $(ENGINE_LIB_NAME) trace/*.o trace/*.d *.o *.gcda *.gcno *.gcov valkey.info lcov-html Makefile.dep *.so
@@ -146,10 +146,10 @@ index 92bf77622..3e3875c1e 100644
  
  .PHONY: clean
 diff --git a/src/db.c b/src/db.c
-index 35168cb31..1a4dd1516 100644
+index 40559c026..76e2354fd 100644
 --- a/src/db.c
 +++ b/src/db.c
-@@ -2094,6 +2094,7 @@ void propagateDeletion(serverDb *db, robj *key, int lazy, int slot) {
+@@ -2107,6 +2107,7 @@ void propagateDeletion(serverDb *db, robj *key, int lazy, int slot) {
       * Even if module executed a command without asking for propagation. */
      int prev_replication_allowed = server.replication_allowed;
      server.replication_allowed = 1;
@@ -157,7 +157,7 @@ index 35168cb31..1a4dd1516 100644
      alsoPropagate(db->id, argv, 2, PROPAGATE_AOF | PROPAGATE_REPL, slot);
      server.replication_allowed = prev_replication_allowed;
  }
-@@ -2122,6 +2123,7 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
+@@ -2135,6 +2136,7 @@ int propagateFieldsDeletion(serverDb *db, robj *o, size_t n_fields, robj *fields
          argv[argc++] = fields[i];
      }
  
@@ -1189,7 +1189,7 @@ index 000000000..318394d4d
 +#endif /* VALKEY_DST */
 +#endif /* VALKEY_DST_TRACE_H */
 diff --git a/src/forkless.c b/src/forkless.c
-index b53cc699e..3da0c7e58 100644
+index e9b8d7221..dd0701da1 100644
 --- a/src/forkless.c
 +++ b/src/forkless.c
 @@ -672,6 +672,8 @@ static void forklessSaveComplete(bool terminated, void *privdata) {
@@ -1228,7 +1228,7 @@ index b53cc699e..3da0c7e58 100644
  
      /* The iterator is done inlining replication. from here,
 diff --git a/src/io_threads.c b/src/io_threads.c
-index 27a1680ee..717a78b4d 100644
+index 24b8b3744..13684e2c3 100644
 --- a/src/io_threads.c
 +++ b/src/io_threads.c
 @@ -126,6 +126,7 @@ void drainIOThreadsQueue(void) {
@@ -1275,10 +1275,10 @@ index 27a1680ee..717a78b4d 100644
          }
      }
 diff --git a/src/module.c b/src/module.c
-index c6a72bf68..50bac0829 100644
+index 2103aecbd..cc1c5d2c2 100644
 --- a/src/module.c
 +++ b/src/module.c
-@@ -14021,7 +14021,8 @@ int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loa
+@@ -14023,7 +14023,8 @@ int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loa
      }
  
      int dlopen_flags = RTLD_NOW | RTLD_LOCAL;
@@ -1289,10 +1289,10 @@ index c6a72bf68..50bac0829 100644
       * same symbols, does not work with ASAN or TSAN. Therefore, we exclude
       * RTLD_DEEPBIND when doing test builds with sanitizers.
 diff --git a/src/networking.c b/src/networking.c
-index 8d5bd3e4b..a03ef8b96 100644
+index f5b24af47..5ed496036 100644
 --- a/src/networking.c
 +++ b/src/networking.c
-@@ -350,6 +350,7 @@ client *createClient(connection *conn) {
+@@ -353,6 +353,7 @@ client *createClient(connection *conn) {
  #else
      c->resp = 2;
  #endif
@@ -1300,7 +1300,7 @@ index 8d5bd3e4b..a03ef8b96 100644
      c->conn = conn;
      c->name = NULL;
      c->lib_name = NULL;
-@@ -3819,6 +3820,7 @@ void resetClient(client *c) {
+@@ -3842,6 +3843,7 @@ void resetClient(client *c) {
      serverCommandProc *prevcmd = c->cmd ? c->cmd->proc : NULL;
      serverCommandProc *prevParentCmd = c->cmd && c->cmd->parent ? c->cmd->parent->proc : NULL;
  
@@ -1309,10 +1309,10 @@ index 8d5bd3e4b..a03ef8b96 100644
      freeClientOriginalArgv(c);
      c->redact_arg_bitmap = 0;
 diff --git a/src/rdb.c b/src/rdb.c
-index 6861d0b4a..614757cb3 100644
+index d6adc54e0..4c8958893 100644
 --- a/src/rdb.c
 +++ b/src/rdb.c
-@@ -1838,6 +1838,7 @@ int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
+@@ -1840,6 +1840,7 @@ int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
          stopSaving(0);
          return C_ERR;
      }
@@ -1320,7 +1320,7 @@ index 6861d0b4a..614757cb3 100644
  
      serverLog(LL_NOTICE, "DB saved on disk");
      server.dirty = 0;
-@@ -1898,6 +1899,7 @@ int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
+@@ -1900,6 +1901,7 @@ int rdbSaveBackground(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
      if (hasActiveChildProcess()) return C_ERR;
      server.stat_rdb_saves++;
  
@@ -1328,7 +1328,7 @@ index 6861d0b4a..614757cb3 100644
      if ((childpid = serverFork(CHILD_TYPE_RDB)) == 0) {
          int retval;
  
-@@ -4506,6 +4508,7 @@ int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSave
+@@ -4512,6 +4514,7 @@ int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSave
      }
  
      /* Create the child process. */
@@ -1337,10 +1337,10 @@ index 6861d0b4a..614757cb3 100644
          /* Child */
          int retval, dummy;
 diff --git a/src/replication.c b/src/replication.c
-index a0891a5aa..4ddeb128c 100644
+index 6478f2e82..b02ec8350 100644
 --- a/src/replication.c
 +++ b/src/replication.c
-@@ -2876,6 +2876,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
+@@ -2873,6 +2873,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
          server.primary_repl_offset = server.primary->repl_data->reploff;
      }
      clearReplicationId2();
@@ -1348,7 +1348,7 @@ index a0891a5aa..4ddeb128c 100644
  
      /* Let's create the replication backlog if needed. Replicas need to
       * accumulate the backlog regardless of the fact they have sub-replicas
-@@ -5150,6 +5151,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
+@@ -5166,6 +5167,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
          moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_DOWN, NULL);
  
      server.repl_state = REPL_STATE_CONNECT;
@@ -1356,7 +1356,7 @@ index a0891a5aa..4ddeb128c 100644
      /* Allow trying dual-channel-replication with the new primary. If new primary doesn't
       * support dual-channel-replication, we will set to 0 afterwards. */
      serverLog(LL_NOTICE, "Connecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
-@@ -5190,6 +5192,7 @@ void replicationUnsetPrimary(void) {
+@@ -5206,6 +5208,7 @@ void replicationUnsetPrimary(void) {
      disconnectReplicas();
      replFreeStreamReader();
      server.repl_state = REPL_STATE_NONE;
@@ -1364,7 +1364,7 @@ index a0891a5aa..4ddeb128c 100644
  
      /* We need to make sure the new primary will start the replication stream
       * with a SELECT statement. This is forced after a full resync, but
-@@ -5536,6 +5539,7 @@ void establishPrimaryConnection(void) {
+@@ -5552,6 +5555,7 @@ void establishPrimaryConnection(void) {
  
      /* Fire the primary link modules event. */
      moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
@@ -1373,10 +1373,10 @@ index a0891a5aa..4ddeb128c 100644
  
  /* Replication: Replica side.
 diff --git a/src/server.c b/src/server.c
-index 05f80cf0b..d55b07c95 100644
+index 073d6d9ef..cda72df52 100644
 --- a/src/server.c
 +++ b/src/server.c
-@@ -3685,6 +3685,7 @@ void serverOpArrayFree(serverOpArray *oa) {
+@@ -3723,6 +3723,7 @@ void serverOpArrayFree(serverOpArray *oa) {
      }
      /* no need to free the actual op array, we reuse the memory for future commands */
      serverAssert(!oa->numops);
@@ -1384,7 +1384,7 @@ index 05f80cf0b..d55b07c95 100644
  }
  
  /* ====================== Commands lookup and execution ===================== */
-@@ -3801,6 +3802,7 @@ bool clientSupportStandAloneRedirect(client *c) {
+@@ -3839,6 +3840,7 @@ bool clientSupportStandAloneRedirect(client *c) {
  
  static int shouldPropagate(int target) {
      if (!server.replication_allowed || target == PROPAGATE_NONE || server.loading) return 0;
@@ -1392,7 +1392,7 @@ index 05f80cf0b..d55b07c95 100644
  
      if (target & PROPAGATE_AOF) {
          if (server.aof_state != AOF_OFF) return 1;
-@@ -3852,8 +3854,8 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot)
+@@ -3890,8 +3892,8 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot)
       *    In this case, primary lost a slot during the pausing.
       * 3) The primary was paused by CLIENT PAUSE, and lost a slot during the
       *    pausing. */
@@ -1403,7 +1403,7 @@ index 05f80cf0b..d55b07c95 100644
  
      int propagate_to_aof = server.aof_state != AOF_OFF && target & PROPAGATE_AOF;
  
-@@ -3869,6 +3871,7 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot)
+@@ -3907,6 +3909,7 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot)
      if (propagate_to_aof) feedAppendOnlyFile(dbid, argv, argc);
      if (propagate_to_repl) replicationFeedReplicas(dbid, argv, argc);
      if (propagate_to_slot_migration) clusterFeedSlotExportJobs(dbid, argv, argc, slot);
@@ -1411,7 +1411,7 @@ index 05f80cf0b..d55b07c95 100644
  }
  
  /* BgIteration requires that replication is sent after each command, however the
-@@ -3935,6 +3938,9 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target)
+@@ -3973,6 +3976,9 @@ static void propagateToBgIteration(int dbid, int argc, robj **argv, int target)
   * stack allocated).  The function automatically increments ref count of
   * passed objects, so the caller does not need to. */
  void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
@@ -1421,7 +1421,7 @@ index 05f80cf0b..d55b07c95 100644
      propagateToBgIteration(dbid, argc, argv, target);
  
      robj **argvcopy;
-@@ -3958,11 +3964,23 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
+@@ -3996,11 +4002,23 @@ void alsoPropagate(int dbid, robj **argv, int argc, int target, int slot) {
      client *cc = server.current_client;
      if (cc != NULL && cc->slot_migration_job && isImportSlotMigrationJob(cc->slot_migration_job) &&
          server.executing_client != NULL) {
@@ -1445,7 +1445,7 @@ index 05f80cf0b..d55b07c95 100644
      argvcopy = zmalloc(sizeof(robj *) * argc);
      for (j = 0; j < argc; j++) {
          argvcopy[j] = argv[j];
-@@ -4037,21 +4055,33 @@ static void propagatePendingCommands(void) {
+@@ -4075,21 +4093,33 @@ static void propagatePendingCommands(void) {
          transaction = 0;
      }
  
@@ -1481,7 +1481,7 @@ index 05f80cf0b..d55b07c95 100644
      }
  
      serverOpArrayFree(&server.also_propagate);
-@@ -7627,6 +7657,7 @@ int serverFork(int purpose) {
+@@ -7663,6 +7693,7 @@ int serverFork(int purpose) {
  
          updateDictResizePolicy();
          moduleFireServerEvent(VALKEYMODULE_EVENT_FORK_CHILD, VALKEYMODULE_SUBEVENT_FORK_CHILD_BORN, NULL);
@@ -1489,7 +1489,7 @@ index 05f80cf0b..d55b07c95 100644
      }
      return childpid;
  }
-@@ -7720,8 +7751,10 @@ void loadDataFromDisk(void) {
+@@ -7756,8 +7787,10 @@ void loadDataFromDisk(void) {
      if (server.aof_state == AOF_ON) {
          int ret = loadAppendOnlyFiles(server.aof_manifest);
          if (ret == AOF_FAILED || ret == AOF_OPEN_ERR) exit(1);
@@ -1501,7 +1501,7 @@ index 05f80cf0b..d55b07c95 100644
      } else {
          rdbSaveInfo rsi = RDB_SAVE_INFO_INIT;
          int rsi_is_valid = 0;
-@@ -7735,6 +7768,7 @@ void loadDataFromDisk(void) {
+@@ -7771,6 +7804,7 @@ void loadDataFromDisk(void) {
          }
          int rdb_load_ret = rdbLoad(server.rdb_filename, &rsi, rdb_flags);
          if (rdb_load_ret == RDB_OK) {
@@ -1509,7 +1509,7 @@ index 05f80cf0b..d55b07c95 100644
              serverLog(LL_NOTICE, "DB loaded from disk: %.3f seconds", (float)(ustime() - start) / 1000000);
  
              /* Restore the replication ID / offset from the RDB file. */
-@@ -8235,6 +8269,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
+@@ -8271,6 +8305,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
          aofLoadManifestFromDisk();
          loadDataFromDisk();
          aofOpenIfNeededOnServerStart();
@@ -1518,10 +1518,10 @@ index 05f80cf0b..d55b07c95 100644
          if (server.cluster_enabled) {
              serverAssert(verifyClusterConfigWithData() == C_OK);
 diff --git a/src/server.h b/src/server.h
-index 61fd136c7..b9030ff2c 100644
+index 2e19ea6ad..dff7f7056 100644
 --- a/src/server.h
 +++ b/src/server.h
-@@ -1535,8 +1535,13 @@ typedef struct client {
+@@ -1537,8 +1537,13 @@ typedef struct client {
  #ifdef LOG_REQ_RES
      clientReqResInfo reqres;
  #endif
@@ -1536,10 +1536,10 @@ index 61fd136c7..b9030ff2c 100644
  bool isImportSlotMigrationJob(slotMigrationJob *job);
  
 diff --git a/src/unit/CMakeLists.txt b/src/unit/CMakeLists.txt
-index 5eb4436e5..478708d1e 100644
+index e4d27cfbf..6219ba9b6 100644
 --- a/src/unit/CMakeLists.txt
 +++ b/src/unit/CMakeLists.txt
-@@ -32,6 +32,10 @@ if (USE_ZSTD)
+@@ -35,6 +35,10 @@ if (USE_ZSTD)
      list(APPEND COMPILE_DEFINITIONS "HAVE_ZSTD")
  endif ()
  
@@ -1550,7 +1550,7 @@ index 5eb4436e5..478708d1e 100644
  # Fetch GoogleTest using FetchContent (modern approach)
  include(FetchContent)
  FetchContent_Declare(
-@@ -75,6 +79,9 @@ target_link_libraries(valkeylib-gtest PRIVATE ffc)
+@@ -78,6 +82,9 @@ target_link_libraries(valkeylib-gtest PRIVATE ffc)
  if (USE_ZSTD)
      target_link_libraries(valkeylib-gtest PRIVATE valkey_zstd)
  endif ()
@@ -1561,7 +1561,7 @@ index 5eb4436e5..478708d1e 100644
  # Generate wrapper files from wrappers.h
  set(GENERATED_WRAPPERS_DIR ${CMAKE_BINARY_DIR}/gtest_generated)
 diff --git a/src/unit/Makefile b/src/unit/Makefile
-index 8629ebf2e..d9c688c7d 100644
+index 2142af16a..5005b7f21 100644
 --- a/src/unit/Makefile
 +++ b/src/unit/Makefile
 @@ -18,6 +18,11 @@ DEPENDS := $(patsubst %.cpp,%.d,$(SOURCES))

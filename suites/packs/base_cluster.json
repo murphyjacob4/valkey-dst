@@ -103,36 +103,8 @@
           }
         },
         {
-          "id": "forkless_disk",
-          "weight": 20,
-          "when": {
-            "forbid_known_bugs": [
-              "bug8_forkless_diskless_rdb_opcode_242"
-            ]
-          },
-          "conf": {
-            "forkless-infrastructure-enabled": [
-              "yes"
-            ],
-            "forkless-policy": [
-              "prefer-forkless"
-            ],
-            "repl-diskless-sync": [
-              "no"
-            ],
-            "repl-diskless-load": [
-              "disabled"
-            ]
-          }
-        },
-        {
-          "id": "forkless_bug8_diskless",
+          "id": "forkless_diskless",
           "weight": 15,
-          "when": {
-            "require_known_bugs": [
-              "bug8_forkless_diskless_rdb_opcode_242"
-            ]
-          },
           "conf": {
             "forkless-infrastructure-enabled": [
               "yes"
@@ -149,13 +121,8 @@
           }
         },
         {
-          "id": "forkless_bug8_disk",
+          "id": "forkless_disk",
           "weight": 5,
-          "when": {
-            "require_known_bugs": [
-              "bug8_forkless_diskless_rdb_opcode_242"
-            ]
-          },
           "conf": {
             "forkless-infrastructure-enabled": [
               "yes"

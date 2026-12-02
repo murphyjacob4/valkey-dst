@@ -28,14 +28,9 @@ pub mod known_bugs {
     pub const BUG3_IO_THREADS_FSYNC_ALWAYS: &str = "bug3_io_threads_fsync_always";
     pub const U1_MANIFEST_STAT_EIO: &str = "u1_manifest_stat_eio";
     pub const U3_AOF_OFF_REWRITE_STALE_INCR: &str = "u3_aof_off_rewrite_stale_incr";
-    pub const BUG4_RESP_AOF_STREAM_PEL_LOSS: &str = "bug4_resp_aof_stream_pel_loss";
     pub const BUG5_EVERYSEC_FSYNC_DISCARD_DIRTY: &str = "bug5_everysec_fsync_discard_dirty";
     pub const BUG6_EVERYSEC_BGREWRITE_TORN_INCR: &str = "bug6_everysec_bgrewrite_torn_incr";
     pub const BUG7_EVERYSEC_FSYNC_MISCONF_DEADLOCK: &str = "bug7_everysec_fsync_misconf_deadlock";
-    pub const BUG8_FORKLESS_DISKLESS_RDB_OPCODE_242: &str = "bug8_forkless_diskless_rdb_opcode_242";
-    pub const BUG16_BITFIELD_OVERFLOW_FAIL_UNPROPAGATED: &str =
-        "bug16_bitfield_overflow_fail_unpropagated";
-    pub const BUG17_SWAPDB_TRACKING_STALE_CACHE: &str = "bug17_swapdb_tracking_stale_cache";
 }
 
 fn default_true() -> bool {

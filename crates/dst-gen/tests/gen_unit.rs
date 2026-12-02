@@ -510,8 +510,11 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             "cluster regression `{}` belongs under suites/cluster/regressions/",
             path.display()
         );
-        assert!(!bundle.required_violations.is_empty());
-        assert!(!bundle.schedule.expected_violations.is_empty());
+        assert_eq!(
+            bundle.required_violations, bundle.schedule.expected_violations,
+            "regression `{}` required_violations != schedule.expected_violations",
+            bundle.id
+        );
         loaded_regressions.insert(bundle.id, bundle.required_violations);
     }
     assert_eq!(
@@ -545,10 +548,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     );
     assert_eq!(
         loaded_regressions.get("stock_bug4_resp_aof_stream_pel_loss"),
-        Some(&vec![
-            "Linearizable".to_owned(),
-            "PersistenceIntegrity".to_owned()
-        ])
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug5_everysec_bio_fsync_discard_dirty"),
@@ -570,7 +570,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     );
     assert_eq!(
         loaded_regressions.get("stock_bug8_valkey_check_rdb_opcode_update"),
-        Some(&vec!["PersistenceIntegrity".to_owned()])
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug9_bgiteration_update_ptr_assert"),
@@ -578,14 +578,15 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     );
     assert_eq!(
         loaded_regressions.get("stock_bug11_forkless_copy_torn_snapshot"),
-        Some(&vec![
-            "PersistenceIntegrity".to_owned(),
-            "Linearizable".to_owned()
-        ])
+        Some(&Vec::<String>::new())
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug16_bitfield_overflow_fail_unpropagated_key"),
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug17_swapdb_missing_tracking_invalidation"),
-        Some(&vec!["TrackingCompleteness".to_owned()])
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug18_replica_aof_rewrite_drops_expired_hash_fields"),
@@ -1005,7 +1006,7 @@ fn allow_fsync_dir_eio_during_bgrewrite_flag_and_error_paths() {
 #[test]
 fn s1_9_bugs4_and_5_clean_sweep_gates_and_opt_in_flags() {
     let profile = builtin_profile("persistence_single").expect("persistence_single");
-    let mut saw_stream_untrimmed_resp_rewrite = false;
+    let mut saw_stream_trimmed_resp_rewrite = false;
     let mut saw_stream_trimmed_rdb_preamble = false;
     let mut saw_always_fsync_discard_dirty = false;
 
@@ -1084,7 +1085,7 @@ fn s1_9_bugs4_and_5_clean_sweep_gates_and_opt_in_flags() {
             .workload
             .command_templates
             .iter()
-            .find(|t| t.id == "stream_xadd" || t.id == "stream_xadd_notrim");
+            .find(|t| t.id == "stream_xadd");
         let has_stream_xtrim = run
             .workload
             .command_templates
@@ -1095,65 +1096,29 @@ fn s1_9_bugs4_and_5_clean_sweep_gates_and_opt_in_flags() {
                 .argv
                 .iter()
                 .any(|arg| matches!(arg, dst_schema::ArgExpr::Lit { val } if val == "MAXLEN"));
+            assert!(
+                xadd_has_maxlen && has_stream_xtrim,
+                "Bug #4 is fixed upstream (PR #4973): clean sweeps must always emit trimmed Streams (seed={seed})"
+            );
             if aof_on && (preamble_no || has_preamble_no_reconfig) && has_bgrewrite_or_aof_toggle {
-                assert!(
-                    !xadd_has_maxlen && !has_stream_xtrim,
-                    "clean sweep must not trim streams when RESP AOF rewrite is possible (seed={seed})"
-                );
-                saw_stream_untrimmed_resp_rewrite = true;
-            } else if xadd_has_maxlen && has_stream_xtrim {
+                saw_stream_trimmed_resp_rewrite = true;
+            } else {
                 saw_stream_trimmed_rdb_preamble = true;
             }
         }
     }
 
     assert!(
-        saw_stream_untrimmed_resp_rewrite,
-        "expected clean sweeps to keep untrimmed Streams under RESP AOF rewrite"
+        saw_stream_trimmed_resp_rewrite,
+        "expected clean sweeps to exercise trimmed Streams under RESP AOF rewrite (Bug #4 fixed)"
     );
     assert!(
         saw_stream_trimmed_rdb_preamble,
-        "expected clean sweeps to still exercise trimmed Streams outside RESP AOF rewrite"
+        "expected clean sweeps to exercise trimmed Streams outside RESP AOF rewrite"
     );
     assert!(
         saw_always_fsync_discard_dirty,
         "expected clean sweeps to still exercise DiscardDirtyPages on strict appendfsync=always"
-    );
-
-    // Opt-in Bug #4 gate: allow_resp_aof_stream_pel_loss_bug = true emits MAXLEN + XTRIM with RESP AOF rewrite.
-    let mut b4_prof = builtin_profile("aof_crash").unwrap();
-    b4_prof.persistence.modes = vec![PersistenceMode::AofAlways];
-    b4_prof.faults.classes = vec![FaultClass::BackgroundRewrite, FaultClass::CrashDrop];
-    b4_prof
-        .server_conf_overrides
-        .insert("aof-use-rdb-preamble".to_owned(), vec!["no".to_owned()]);
-    b4_prof
-        .allow_known_bugs
-        .insert(known_bugs::BUG4_RESP_AOF_STREAM_PEL_LOSS.to_owned());
-    let mut saw_b4_combo = false;
-    for seed in 1u64..=100 {
-        let run = generate_run(&GenOptions {
-            seed,
-            profile: b4_prof.clone(),
-            io_threads_override: Some(1),
-            duration_ms_override: None,
-        })
-        .expect("b4 generate_run");
-        validate_pair(&run.workload, &run.schedule).expect("b4 validate_pair");
-        let has_bgr = run.coverage.bg_op == "bgrewriteaof";
-        let has_xtrim = run
-            .workload
-            .command_templates
-            .iter()
-            .any(|t| t.id == "stream_xtrim");
-        if has_bgr && has_xtrim {
-            saw_b4_combo = true;
-            break;
-        }
-    }
-    assert!(
-        saw_b4_combo,
-        "expected allow_resp_aof_stream_pel_loss_bug=true to emit stream_xtrim with RESP BGREWRITEAOF"
     );
 
     // Opt-in Bug #5 gate: allow_everysec_fsync_discard_dirty_bug = true emits DiscardDirtyPages on everysec .incr.aof fdatasync.
@@ -1396,6 +1361,7 @@ fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof(
     let mut saw_replica_crash = false;
     let mut saw_diskless = false;
     let mut saw_forkless_disk = false;
+    let mut saw_forkless_diskless = false;
 
     let mut saw_waitaof_both_1 = false;
     let mut saw_waitaof_both_2 = false;
@@ -1471,15 +1437,15 @@ fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof(
             .get("repl-diskless-sync")
             .and_then(|v| v.last())
             .is_some_and(|s| s == "yes");
-        assert!(
-            !(is_forkless && is_diskless),
-            "clean replication sweep must guard Stock Bug 1 (forkless + diskless socket sync)"
-        );
         if is_diskless {
             saw_diskless = true;
         }
         if is_forkless {
-            saw_forkless_disk = true;
+            if is_diskless {
+                saw_forkless_diskless = true;
+            } else {
+                saw_forkless_disk = true;
+            }
             assert_eq!(
                 cfg.get("forkless-infrastructure-enabled")
                     .and_then(|v| v.last())
@@ -1542,6 +1508,10 @@ fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof(
     assert!(saw_diskless, "expected diskless sync seeds");
     assert!(saw_forkless_disk, "expected forkless disk sync seeds");
     assert!(
+        saw_forkless_diskless,
+        "expected forkless diskless sync seeds (Bug #8 fixed upstream in PR #5617)"
+    );
+    assert!(
         saw_waitaof_both_1 && saw_waitaof_both_2,
         "expected WAITAOF replica quorum templates on appendfsync=always seeds"
     );
@@ -1586,7 +1556,7 @@ fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof(
 
     // Verify S2.4 replication clean-sweep guards across 100 seeds:
     //  1) DiskErrno always targets CurrentRole::Primary (avoiding intentional replica serverPanic at server.c:4967).
-    //  2) Multi-node RESP AOF (`aof-use-rdb-preamble no`) omits Stream MAXLEN trimming (Stock Bug #4).
+    //  2) Multi-node RESP AOF (`aof-use-rdb-preamble no`) exercises Stream MAXLEN trimming (Bug #4 fixed in PR #4973).
     //  3) crash-memcheck-enabled is set to `no`.
     let waitaof_prof = builtin_profile("replication_waitaof").unwrap();
     for seed in 1..=100u64 {
@@ -1627,19 +1597,25 @@ fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof(
             .and_then(|v| v.last())
             .is_some_and(|s| s == "no");
         if aof_on && preamble_no {
-            for tpl in &run.workload.command_templates {
+            if let Some(xadd) = run
+                .workload
+                .command_templates
+                .iter()
+                .find(|t| t.id == "stream_xadd")
+            {
                 assert!(
-                    tpl.id != "stream_xtrim",
-                    "seed {seed} multi-node RESP AOF should omit stream_xtrim"
+                    xadd.argv
+                        .iter()
+                        .any(|e| matches!(e, dst_schema::ArgExpr::Lit { val } if val == "MAXLEN"),),
+                    "seed {seed} multi-node RESP AOF should include XADD MAXLEN (Bug #4 fixed)"
                 );
-                if tpl.id == "stream_xadd" {
-                    assert!(
-                        !tpl.argv.iter().any(
-                            |e| matches!(e, dst_schema::ArgExpr::Lit { val } if val == "MAXLEN"),
-                        ),
-                        "seed {seed} multi-node RESP AOF should omit XADD MAXLEN"
-                    );
-                }
+                assert!(
+                    run.workload
+                        .command_templates
+                        .iter()
+                        .any(|t| t.id == "stream_xtrim"),
+                    "seed {seed} multi-node RESP AOF should include stream_xtrim (Bug #4 fixed)"
+                );
             }
         }
     }
@@ -3858,32 +3834,13 @@ fn m5_extended_types_and_replication_profiles_and_matrix() {
             "bm_bitfield_overflow_fail must lead with guaranteed-mutating WRAP INCRBY: {bf_lits:?}"
         );
         assert!(
-            !run.workload
+            run.workload
                 .command_templates
                 .iter()
                 .any(|t| t.id == "bm_bitfield_overflow_fail_all"),
-            "{prof_name} must not emit all-FAIL template when Bug #16 guard is off"
+            "{prof_name} must emit all-FAIL template by default (Bug #16 fixed upstream in PR #5611)"
         );
     }
-
-    // Verify opt-in `allow_bitfield_overflow_fail_unpropagated_bug: true` emits all-FAIL template.
-    let mut bug16_prof = standalone_prof.clone();
-    bug16_prof
-        .allow_known_bugs
-        .insert(known_bugs::BUG16_BITFIELD_OVERFLOW_FAIL_UNPROPAGATED.to_owned());
-    let bug16_run = generate_run(&GenOptions {
-        seed: 55,
-        profile: bug16_prof,
-        io_threads_override: None,
-        duration_ms_override: None,
-    })
-    .expect("generate opt-in Bug #16 run");
-    validate_pair(&bug16_run.workload, &bug16_run.schedule).expect("validate_pair opt-in Bug #16");
-    assert!(bug16_run
-        .workload
-        .command_templates
-        .iter()
-        .any(|t| t.id == "bm_bitfield_overflow_fail_all"));
 
     // 3. Untouched baseline profiles must remain free of extended_types features.
     for base_name in ["smoke", "persistence_single"] {
@@ -4024,7 +3981,6 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
     assert!(standalone_prof
         .resolved_packs
         .contains("packs/side_effects"));
-    assert!(!standalone_prof.allows_bug(known_bugs::BUG17_SWAPDB_TRACKING_STALE_CACHE));
 
     let repl_prof = load_profile_from_file(
         &suites_root().join("profiles/replication_side_effects_completeness.json"),
@@ -4037,7 +3993,6 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
     );
     assert!(repl_prof.resolved_packs.contains("packs/side_effects"));
     assert!(repl_prof.resolved_packs.contains("packs/wait_commands"));
-    assert!(!repl_prof.allows_bug(known_bugs::BUG17_SWAPDB_TRACKING_STALE_CACHE));
 
     let required_cmds: BTreeSet<&str> = BTreeSet::from([
         "PUBLISH", "SPUBLISH", "SET", "DEL", "PEXPIRE", "RENAME", "COPY", "HSET", "HDEL", "HSETEX",
@@ -4081,6 +4036,7 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
         let mut seen_cmds: BTreeSet<String> = BTreeSet::new();
         let mut saw_publish_seq = false;
         let mut saw_spublish_seq = false;
+        let mut saw_swapdb = false;
         for tpl in &run.workload.command_templates {
             if tpl.mode == TemplateMode::Single {
                 if let Some(ArgExpr::Lit { val }) = tpl.argv.first() {
@@ -4103,12 +4059,15 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
                 ));
                 saw_spublish_seq = true;
             }
-            assert_ne!(
-                tpl.id, "se_swapdb",
-                "{prof_name} must omit se_swapdb when Bug #17 guard is off"
-            );
+            if tpl.id == "se_swapdb" {
+                saw_swapdb = true;
+            }
         }
         assert!(saw_publish_seq && saw_spublish_seq);
+        assert!(
+            saw_swapdb,
+            "{prof_name} must emit se_swapdb by default (Bug #17 fixed upstream in PR #5690)"
+        );
         for req in &required_cmds {
             assert!(
                 seen_cmds.contains(*req),
@@ -4206,25 +4165,6 @@ fn m6_side_effects_completeness_and_replication_profiles_and_matrix() {
             "{prof_name} missing M6 observer(s): pubsub={saw_pubsub} std={saw_std} bcast={saw_bcast} optin={saw_optin}"
         );
     }
-
-    // Verify opt-in `allow_swapdb_tracking_stale_cache_bug: true` emits `se_swapdb`.
-    let mut bug17_prof = standalone_prof.clone();
-    bug17_prof
-        .allow_known_bugs
-        .insert(known_bugs::BUG17_SWAPDB_TRACKING_STALE_CACHE.to_owned());
-    let bug17_run = generate_run(&GenOptions {
-        seed: 66,
-        profile: bug17_prof,
-        io_threads_override: None,
-        duration_ms_override: None,
-    })
-    .expect("generate opt-in Bug #17 run");
-    validate_pair(&bug17_run.workload, &bug17_run.schedule).expect("validate_pair opt-in Bug #17");
-    assert!(bug17_run
-        .workload
-        .command_templates
-        .iter()
-        .any(|t| t.id == "se_swapdb"));
 
     // 3. Untouched baseline profiles must remain free of side_effects_completeness features.
     for base_name in ["smoke", "persistence_single"] {

@@ -1,12 +1,9 @@
 {
   "schema_version": 1,
   "id": "stock_bug16_bitfield_overflow_fail_unpropagated_key",
-  "description": "Regression for upstream Valkey 9.2.0 Bug #16 (src/bitops.c:1303,1416): bitfieldGeneric() calls lookupStringForBitCommand(c, highest_write_offset, &dirty) before executing sub-ops, unconditionally creating an absent key via dbAdd() or zero-extending a shorter key via sdsgrowzero() (dirty = 1). When every write sub-op uses OVERFLOW FAIL and overflows, changes stays 0 so line 1416 (if (changes)) skips signalModifiedKey(), notifyKeyspaceEvent(), and server.dirty += changes — leaving an unpropagated, unpersisted phantom key / extended value in primary RAM and subsequent RDB snapshots while absent/stale in AOF and replicas, with zero disk faults or crashes.",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #16 (fixed on unstable by valkey-io/valkey#5611, commit 55eebf210): bitfieldGeneric() previously called lookupStringForBitCommand() before executing sub-ops, creating an unpropagated phantom/zero-extended key in RAM/RDB when all OVERFLOW FAIL sub-ops overflowed. Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "Linearizable",
-    "PersistenceIntegrity"
-  ],
+  "required_violations": [],
   "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
@@ -202,10 +199,7 @@
       "stop_time_ms": 6000,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "Linearizable",
-      "PersistenceIntegrity"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {

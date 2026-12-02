@@ -1,4 +1,4 @@
-From a831943558604d86ac7ccfc8c7ced8ac17f0de6a Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Mon, 30 Nov 2026 12:23:44 +0000
 Subject: [PATCH 4/5] DST: Emit read-only eventloop_state lifecycle trace
@@ -145,10 +145,10 @@ index 0c78db5f3..1cc744cc3 100644
  
  #endif /* VALKEY_DST */
 diff --git a/src/server.c b/src/server.c
-index d55b07c95..a3867fecf 100644
+index cda72df52..ca191e6e3 100644
 --- a/src/server.c
 +++ b/src/server.c
-@@ -1836,6 +1836,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
+@@ -1833,6 +1833,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
      ValkeyModuleCronLoopV1 ei = {VALKEYMODULE_CRON_LOOP_VERSION, server.hz};
      moduleFireServerEvent(VALKEYMODULE_EVENT_CRON_LOOP, 0, &ei);
  
@@ -159,7 +159,7 @@ index d55b07c95..a3867fecf 100644
      server.cronloops++;
  
      server.el_cron_duration += elapsedUs(cron_start);
-@@ -2199,6 +2203,7 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
+@@ -2196,6 +2200,7 @@ void afterSleep(struct aeEventLoop *eventLoop, int numevents) {
      }
  
      IOThreadsAfterSleep(numevents);
@@ -167,7 +167,7 @@ index d55b07c95..a3867fecf 100644
  }
  
  /* Callback invoked by the event loop after draining priority events.
-@@ -8270,6 +8275,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
+@@ -8306,6 +8311,7 @@ __attribute__((weak)) int main(int argc, char **argv) {
          loadDataFromDisk();
          aofOpenIfNeededOnServerStart();
          DST_TRACE_BOOT();
@@ -176,10 +176,10 @@ index d55b07c95..a3867fecf 100644
          if (server.cluster_enabled) {
              serverAssert(verifyClusterConfigWithData() == C_OK);
 diff --git a/src/tls.c b/src/tls.c
-index 66eef0dd6..dfdd4df50 100644
+index 304113725..d24d3dc8f 100644
 --- a/src/tls.c
 +++ b/src/tls.c
-@@ -2063,6 +2063,12 @@ int RedisRegisterConnectionTypeTLS(void) {
+@@ -2186,6 +2186,12 @@ int RedisRegisterConnectionTypeTLS(void) {
      return connTypeRegister(&CT_TLS);
  }
  
@@ -192,7 +192,7 @@ index 66eef0dd6..dfdd4df50 100644
  #else /* USE_OPENSSL */
  
  static void tlsClearAllCertInfo(void);
-@@ -2077,6 +2083,12 @@ int RedisRegisterConnectionTypeTLS(void) {
+@@ -2200,6 +2206,12 @@ int RedisRegisterConnectionTypeTLS(void) {
      return C_ERR;
  }
  

@@ -1,12 +1,9 @@
 {
   "schema_version": 1,
   "id": "stock_bug11_forkless_copy_torn_snapshot",
-  "description": "Regression for upstream Valkey 9.2.0 Bug #11 (src/bgiteration.c:1136-1159): expediteSingleKeyWithoutOptimization() (called by expediteKeysForCopy() on COPY and expediteKeysForMove() on MOVE) omits the iterator_epoch <= it->consistent_modification_id check present in expediteKeysForWrite() (src/bgiteration.c:1287). While forklessSaveToDisk() is active, creating a new key on db 1 after the consistency cut and then overwriting it via COPY ... DB 1 REPLACE forces the post-cut key into dump.rdb via addEarlyIterationKey(), producing a torn point-in-time snapshot with zero disk faults.",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #11 (fixed on unstable by valkey-io/valkey#4941, commit 0110a6836): expediteSingleKeyWithoutOptimization() (COPY/MOVE) previously omitted the iterator_epoch <= it->consistent_modification_id check, allowing post-cut keys overwritten via COPY ... DB 1 REPLACE during forklessSaveToDisk() to leak into dump.rdb as a torn snapshot. Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "PersistenceIntegrity",
-    "Linearizable"
-  ],
+  "required_violations": [],
   "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
@@ -209,10 +206,7 @@
       "stop_time_ms": 7000,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "PersistenceIntegrity",
-      "Linearizable"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {

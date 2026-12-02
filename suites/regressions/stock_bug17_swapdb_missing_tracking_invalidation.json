@@ -1,11 +1,9 @@
 {
   "schema_version": 1,
   "id": "stock_bug17_swapdb_missing_tracking_invalidation",
-  "description": "Regression for upstream Valkey 9.2.0 Bug #17 (src/db.c:1828-1871): dbSwapDatabases() (called by SWAPDB db1 db2) invokes touchAllWatchedKeysInDb(), scanDatabaseForDeletedKeys(), and scanDatabaseForReadyKeys(), but completely omits trackingInvalidateKeysOnFlush() (unlike swapMainDbWithTempDb() at src/db.c:1921). Any CLIENT TRACKING client (Standard, OPTIN, OPTOUT, or BCAST) caching key s:0 in db 0 receives zero invalidation when SWAPDB 0 1 swaps in db 1's keyspace, permanently serving stale cached values with zero disk faults or crashes.",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #17 (fixed on unstable by valkey-io/valkey#5690, commit 41f873f02): dbSwapDatabases() (SWAPDB) previously omitted trackingInvalidateKeysOnFlush(), leaving CLIENT TRACKING caches permanently stale across SWAPDB. Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "TrackingCompleteness"
-  ],
+  "required_violations": [],
   "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
@@ -221,9 +219,7 @@
       "stop_time_ms": 6000,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "TrackingCompleteness"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": []
   }

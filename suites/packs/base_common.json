@@ -1809,46 +1809,6 @@
       }
     },
     {
-      "id": "stream_xadd_notrim",
-      "mode": "single",
-      "mutates_state_hint": true,
-      "pipeline_eligible": true,
-      "argv": [
-        {
-          "kind": "lit",
-          "val": "XADD"
-        },
-        {
-          "kind": "key",
-          "keyspace": "ks_stream"
-        },
-        {
-          "kind": "lit",
-          "val": "*"
-        },
-        {
-          "kind": "lit",
-          "val": "f"
-        },
-        {
-          "kind": "val",
-          "gen": "v_stream_val"
-        }
-      ],
-      "when": {
-        "resp_aof_rewrite_possible": true,
-        "forbid_known_bugs": [
-          "bug4_resp_aof_stream_pel_loss"
-        ]
-      },
-      "weights": {
-        "writer": 10
-      },
-      "tags": [
-        "stream_producer"
-      ]
-    },
-    {
       "id": "stream_xadd",
       "mode": "single",
       "mutates_state_hint": true,
@@ -1887,18 +1847,6 @@
           "gen": "v_stream_val"
         }
       ],
-      "when": {
-        "any_of": [
-          {
-            "resp_aof_rewrite_possible": false
-          },
-          {
-            "require_known_bugs": [
-              "bug4_resp_aof_stream_pel_loss"
-            ]
-          }
-        ]
-      },
       "weights": {
         "writer": 10
       },
@@ -1933,18 +1881,6 @@
           "val": "8"
         }
       ],
-      "when": {
-        "any_of": [
-          {
-            "resp_aof_rewrite_possible": false
-          },
-          {
-            "require_known_bugs": [
-              "bug4_resp_aof_stream_pel_loss"
-            ]
-          }
-        ]
-      },
       "weights": {
         "writer": 4
       }

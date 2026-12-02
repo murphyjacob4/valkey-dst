@@ -1,16 +1,10 @@
 {
   "schema_version": 1,
   "id": "stock_bug4_resp_aof_stream_pel_loss",
-  "description": "Regression for upstream Valkey 9.2.0 Bug #4: RESP AOF rewrite (aof-use-rdb-preamble no) emits XCLAIM ... FORCE for trimmed Stream PEL entries (src/aof.c:2324-2348), but on reload xclaimCommand() checks streamEntryExists() before if (force && nack == NULL) (src/t_stream.c:3381-3406), silently dropping all trimmed PEL entries with zero disk faults.",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #4 (fixed on unstable by valkey-io/valkey#4973, commit c0e9bcc3e): RESP AOF rewrite (aof-use-rdb-preamble no) emits XCLAIM ... FORCE for trimmed Stream PEL entries, and on reload xclaimCommand() previously checked streamEntryExists() before if (force && nack == NULL), silently dropping trimmed PEL entries. Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "Linearizable",
-    "PersistenceIntegrity"
-  ],
-  "allowed_extra_violations": [
-    "AckedDurable",
-    "NoLostVisibility"
-  ],
+  "required_violations": [],
+  "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
     "seed": 70006,
@@ -75,6 +69,22 @@
             "node_id": "n1"
           },
           "argv": ["XADD", "st:0", "*", "f", "v4"],
+          "reapply_on_run_id_change": false
+        },
+        {
+          "target": {
+            "kind": "node",
+            "node_id": "n1"
+          },
+          "argv": ["XREADGROUP", "GROUP", "g0", "c0", "COUNT", "2", "STREAMS", "st:0", ">"],
+          "reapply_on_run_id_change": false
+        },
+        {
+          "target": {
+            "kind": "node",
+            "node_id": "n1"
+          },
+          "argv": ["XTRIM", "st:0", "MAXLEN", "=", "1"],
           "reapply_on_run_id_change": false
         },
         {
@@ -283,10 +293,7 @@
       "stop_time_ms": 9000,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "Linearizable",
-      "PersistenceIntegrity"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {
@@ -310,8 +317,6 @@
           "settle_sensitive": false,
           "bind_to_current_run_id": false,
           "pipeline": [
-            ["XREADGROUP", "GROUP", "g0", "c0", "COUNT", "2", "STREAMS", "st:0", ">"],
-            ["XTRIM", "st:0", "MAXLEN", "=", "1"],
             ["BGREWRITEAOF"]
           ]
         }

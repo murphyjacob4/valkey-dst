@@ -1576,6 +1576,47 @@ fn is_declared_bootstrap_or_admin_eu(run: &LoadedRun, node_id: &str, eu: &Execut
         let Some(cmd0) = declared.first() else {
             return false;
         };
+        if cmd0.eq_ignore_ascii_case("XREADGROUP") {
+            // Valkey rewrites `XREADGROUP GROUP <group> <consumer> ... STREAMS <key>... <id>...`
+            // into propagated `XCLAIM <key> <group> ...` and/or `XGROUP SETID|CREATECONSUMER
+            // <key> <group> ...` records in AOF/replication traces (`src/t_stream.c`).
+            let group = declared
+                .windows(2)
+                .find(|w| w[0].eq_ignore_ascii_case("GROUP"))
+                .map(|w| w[1].as_str());
+            let streams_idx = declared
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case("STREAMS"));
+            if let (Some(group), Some(s_idx)) = (group, streams_idx) {
+                let tail = &declared[s_idx + 1..];
+                if tail.len() >= 2 && tail.len().is_multiple_of(2) {
+                    let keys = &tail[..tail.len() / 2];
+                    return !eu.records.is_empty()
+                        && eu.records.iter().all(|sub| {
+                            let c = sub.argv.first().and_then(ByteStr::as_str);
+                            match c {
+                                Some(s) if s.eq_ignore_ascii_case("XCLAIM") => {
+                                    let k = sub.argv.get(1).and_then(ByteStr::as_str);
+                                    let g = sub.argv.get(2).and_then(ByteStr::as_str);
+                                    k.is_some_and(|k| keys.iter().any(|dk| dk == k))
+                                        && g == Some(group)
+                                }
+                                Some(s) if s.eq_ignore_ascii_case("XGROUP") => {
+                                    let subcmd = sub.argv.get(1).and_then(ByteStr::as_str);
+                                    let k = sub.argv.get(2).and_then(ByteStr::as_str);
+                                    let g = sub.argv.get(3).and_then(ByteStr::as_str);
+                                    subcmd.is_some_and(|sc| {
+                                        sc.eq_ignore_ascii_case("SETID")
+                                            || sc.eq_ignore_ascii_case("CREATECONSUMER")
+                                    }) && k.is_some_and(|k| keys.iter().any(|dk| dk == k))
+                                        && g == Some(group)
+                                }
+                                _ => false,
+                            }
+                        });
+                }
+            }
+        }
         eu.records.iter().any(|sub| {
             sub.argv.first().and_then(ByteStr::as_str).is_some_and(|c| {
                 c.eq_ignore_ascii_case(cmd0)
@@ -8134,6 +8175,120 @@ mod tests {
             sol_hsetex.violations.is_empty(),
             "already-expired HSETEX (changes==0) must not steal subsequent live HSETEX trace record: {:?}",
             sol_hsetex.violations
+        );
+    }
+
+    #[test]
+    fn bootstrap_xreadgroup_matches_propagated_xclaim_and_xgroup_setid_only() {
+        let mut run = mk_run(None);
+        run.workload
+            .bootstrap
+            .init_commands
+            .push(dst_schema::InitCmdSpec {
+                target: dst_schema::EndpointSelector::Node {
+                    node_id: "n1".into(),
+                },
+                argv: vec![
+                    "XREADGROUP",
+                    "GROUP",
+                    "g0",
+                    "c0",
+                    "COUNT",
+                    "2",
+                    "STREAMS",
+                    "st:0",
+                    ">",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+                reapply_on_run_id_change: false,
+            });
+        let mut xgroup_rec = mk_trace_mutate(
+            3,
+            100,
+            0,
+            MutateCause::Client,
+            Some("boot1"),
+            Some(7),
+            &["XGROUP", "SETID", "st:0", "g0", "1-0", "ENTRIESREAD", "1"],
+        );
+        if let NodeTracePayload::Mutate(m) = &mut xgroup_rec.payload {
+            m.tx_index = 1;
+        }
+        run.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                mk_trace_mutate(
+                    2,
+                    100,
+                    0,
+                    MutateCause::Client,
+                    Some("boot1"),
+                    Some(7),
+                    &[
+                        "XCLAIM",
+                        "st:0",
+                        "g0",
+                        "c0",
+                        "0",
+                        "1-0",
+                        "TIME",
+                        "100",
+                        "RETRYCOUNT",
+                        "1",
+                        "FORCE",
+                        "JUSTID",
+                    ],
+                ),
+                xgroup_rec,
+            ],
+        );
+        let sol_ok = run_solver(&run);
+        assert!(
+            sol_ok.violations.is_empty(),
+            "declared bootstrap XREADGROUP should match propagated XCLAIM + XGROUP SETID: {:?}",
+            sol_ok.violations
+        );
+
+        // An undeclared stream key on boot1 must still be flagged as unmatched cause=client.
+        let mut run_bad = run.clone();
+        run_bad
+            .node_traces
+            .get_mut("n1")
+            .unwrap()
+            .push(mk_trace_mutate(
+                4,
+                110,
+                0,
+                MutateCause::Client,
+                Some("boot1"),
+                Some(8),
+                &[
+                    "XCLAIM",
+                    "st:other",
+                    "g0",
+                    "c0",
+                    "0",
+                    "1-0",
+                    "TIME",
+                    "110",
+                    "RETRYCOUNT",
+                    "1",
+                    "FORCE",
+                    "JUSTID",
+                ],
+            ));
+        let sol_bad = run_solver(&run_bad);
+        assert!(
+            sol_bad
+                .violations
+                .iter()
+                .any(|v| v.invariant == "Linearizable"
+                    && v.message.contains("unmatched cause=client")),
+            "undeclared stream key must still trigger unmatched cause=client: {:?}",
+            sol_bad.violations
         );
     }
 }

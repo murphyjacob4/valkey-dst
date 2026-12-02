@@ -242,9 +242,6 @@
         "topology_in": [
           "standalone",
           "replication"
-        ],
-        "require_known_bugs": [
-          "bug17_swapdb_tracking_stale_cache"
         ]
       },
       "weights": {

@@ -998,11 +998,6 @@
           "gen": "v_bf_offset"
         }
       ],
-      "when": {
-        "require_known_bugs": [
-          "bug16_bitfield_overflow_fail_unpropagated"
-        ]
-      },
       "weights": {
         "writer": 4
       }

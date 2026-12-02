@@ -4,10 +4,10 @@ All rights reserved.
 SPDX-License-Identifier: BSD-3-Clause
 -->
 
-# Temporary Valkey 9.2 Trace Seam Patches
+# Temporary Valkey `unstable` Trace Seam Patches
 
 These patches add the compile-time gated (`VALKEY_DST=yes`) purely read-only JSONL
-trace seam (`src/dst_trace.{h,c}` + `src/unit/test_dst_trace.cpp`) to Valkey `9.2`
+trace seam (`src/dst_trace.{h,c}` + `src/unit/test_dst_trace.cpp`) to Valkey `unstable`
 with zero fault-injection or behavior-altering hooks in Valkey itself.
 
 They are hosted here temporarily so contributors can build and run `valkey-dst`
@@ -17,22 +17,22 @@ removed once upstream carries the seam.
 ## Tested Base
 
 - Repository: `https://github.com/valkey-io/valkey`
-- Branch: `9.2`
-- Base commit: `cd38a77aff56bf66ce8ce4e01226aebb7388bf81`
+- Branch: `unstable`
+- Base commit: `4b41ec7fd6e6c4b6c4ab19bf111f5de3526899a0`
 
 ## Applying & Building
 
 ```sh
-git clone --branch 9.2 https://github.com/valkey-io/valkey ../valkey
+git clone --branch unstable https://github.com/valkey-io/valkey ../valkey
 cd ../valkey
-git am ../valkey-dst/patches/valkey-9.2/*.patch
-make -j4 VALKEY_DST=yes
+git am ../valkey-dst/patches/valkey-unstable/*.patch
+make -j4 BUILD_TLS=yes VALKEY_DST=yes
 ```
 
 To also run the Valkey C++ unit tests for the trace seam:
 
 ```sh
-make -j4 all-with-unit-tests VALKEY_DST=yes
+make -j4 all-with-unit-tests USE_SYSTEMD=no BUILD_TLS=yes VALKEY_DST=yes
 ./src/unit/valkey-unit-gtests --gtest_filter='DstTraceTest.*'
 ```
 

@@ -2047,8 +2047,12 @@ fn cmd_regressions(
         let passed = !out.meta.timed_out && verdict.passed;
         let status = if passed { "PASS" } else { "FAIL" };
         println!(
-            "{status} regression `{}`: fired={:?} missing={:?} wall_ms={}",
-            bundle.id, verdict.fired, verdict.missing_required, out.meta.wall_ms
+            "{status} regression `{}`: fired={:?} missing={:?} unexpected={:?} wall_ms={}",
+            bundle.id,
+            verdict.fired,
+            verdict.missing_required,
+            verdict.unexpected,
+            out.meta.wall_ms
         );
         if !passed {
             all_ok = false;
