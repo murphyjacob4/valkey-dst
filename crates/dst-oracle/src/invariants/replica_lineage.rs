@@ -22,9 +22,12 @@
 
 use crate::durability::{BootRecord, ExecutionUnit, MutateSubOp, NodeTimeline};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
-use dst_schema::{ClientOutcome, MutateCause, NodeRole};
+use dst_schema::{
+    ClientOutcome, ForkPurpose, ForklessTarget, LifecycleEvent, MutateCause, NodeRole,
+    NodeTracePayload,
+};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 const ZERO_REPLID: &str = "0000000000000000000000000000000000000000";
 
@@ -232,6 +235,12 @@ fn check_node_lineage(
                     if rs.full_sync {
                         if rs.primary_initial_offset > 0
                             && !ctx.lineage.is_valid_primary_replid(&rs.primary_replid)
+                            && !corroborated_by_quiet_primary_sync_replid_change(
+                                ctx,
+                                node_id,
+                                rs.t_us,
+                                rs.primary_initial_offset,
+                            )
                         {
                             out.emit(Violation {
                                 invariant: "ReplicaLineage",
@@ -754,6 +763,76 @@ fn parse_parent(replid2: &str, second_replid_offset: i64) -> Option<(String, i64
     } else {
         Some((replid2.to_owned(), second_replid_offset - 1))
     }
+}
+
+/// Returns `true` iff another node acting as Primary performed an RDB sync transfer
+/// (`ForklessComplete { target: Socket, ok: true }` or `SnapshotFork { purpose: Rdb }`) at
+/// `repl_offset == target_offset` before `sync_t_us` and emitted NO subsequent `Mutate` record
+/// with a `repl` anchor in that boot.
+///
+/// When a Valkey primary boots without a replication backlog, executes writes/expirations that
+/// advance `primary_repl_offset > 0` under its boot `replid`, and then accepts its first replica
+/// `PSYNC`, `createReplicationBacklog()` calls `changeReplicationId()` — producing a fresh
+/// `replid` at that non-zero `repl_offset`. If the primary crashes (or stays quiet) before any
+/// subsequent mutation or `INFO replication` sample logs that new `replid`, `dst-oracle` only
+/// observes the new `replid` on the replica's `ReplSync { full_sync: true }` record.
+fn corroborated_by_quiet_primary_sync_replid_change(
+    ctx: &CheckContext<'_>,
+    replica_node_id: &str,
+    sync_t_us: u64,
+    target_offset: i64,
+) -> bool {
+    for (other_id, recs) in &ctx.run.node_traces {
+        if other_id == replica_node_id {
+            continue;
+        }
+        let mut role_by_boot: BTreeMap<u32, NodeRole> = BTreeMap::new();
+        let mut candidate_syncs: Vec<(u32, u64)> = Vec::new();
+        for rec in recs {
+            match &rec.payload {
+                NodeTracePayload::Lifecycle(LifecycleEvent::Boot { role, .. })
+                | NodeTracePayload::Lifecycle(LifecycleEvent::RoleChange { role, .. }) => {
+                    role_by_boot.insert(rec.boot_id, *role);
+                }
+                NodeTracePayload::Lifecycle(LifecycleEvent::ForklessComplete {
+                    target: ForklessTarget::Socket,
+                    repl_offset,
+                    ok: true,
+                    ..
+                }) if rec.t_us <= sync_t_us
+                    && *repl_offset == target_offset
+                    && role_by_boot.get(&rec.boot_id) == Some(&NodeRole::Primary) =>
+                {
+                    candidate_syncs.push((rec.boot_id, rec.seq));
+                }
+                NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
+                    purpose: ForkPurpose::Rdb,
+                    repl_offset,
+                    ..
+                }) if rec.t_us <= sync_t_us
+                    && *repl_offset == target_offset
+                    && role_by_boot.get(&rec.boot_id) == Some(&NodeRole::Primary) =>
+                {
+                    candidate_syncs.push((rec.boot_id, rec.seq));
+                }
+                _ => {}
+            }
+        }
+        for (boot_id, sync_seq) in candidate_syncs {
+            let had_post_sync_repl_mutate = recs.iter().any(|rec| {
+                rec.boot_id == boot_id
+                    && rec.seq > sync_seq
+                    && matches!(
+                        &rec.payload,
+                        NodeTracePayload::Mutate(m) if m.repl.is_some()
+                    )
+            });
+            if !had_post_sync_repl_mutate {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

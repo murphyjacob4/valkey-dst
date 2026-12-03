@@ -1283,7 +1283,10 @@ impl Invariant for ReplicationReadMonotonicity {
                         continue;
                     };
                     let w_comp = w.complete_us.expect("filtered Some");
-                    if write_may_be_lost_by_primary_crash(ctx, w, r.complete_us) {
+                    if write_may_be_lost_by_primary_crash(ctx, w, r.complete_us)
+                        || (r.node_id != w.node_id
+                            && reading_primary_lost_key_on_crash(ctx, r, w.eu_t_us, *db, key))
+                    {
                         continue;
                     }
 
@@ -1346,7 +1349,10 @@ impl Invariant for ReplicationReadMonotonicity {
                 }
 
                 for r1 in latest_by_node.into_values() {
-                    if read_may_be_lost_by_primary_crash(ctx, r1, *db, key, r2.complete_us) {
+                    if read_may_be_lost_by_primary_crash(ctx, r1, *db, key, r2.complete_us)
+                        || (r2.node_id != r1.node_id
+                            && reading_primary_lost_key_on_crash(ctx, r2, r1.invoke_us, *db, key))
+                    {
                         continue;
                     }
                     let allowed = build_allowed_values_for_ref(
@@ -2187,6 +2193,49 @@ fn read_may_be_lost_by_primary_crash(
                     .iter()
                     .any(|(d, k)| *d == db && k.as_slice() == key))
     })
+}
+
+/// Returns `true` iff a promoted reading primary `r.node_id` crashed and rebooted strictly after
+/// `ref_us` (by `r.complete_us`, into a boot `<= r.boot_id`) while holding non-locally-durable
+/// state for `(db, key)` (either an unpersisted EU touching `(db, key)` or an unpersisted
+/// non-empty `FULLRESYNC`) prior to that reboot.
+fn reading_primary_lost_key_on_crash(
+    ctx: &CheckContext<'_>,
+    r: &ReplKeyReadOp,
+    ref_us: u64,
+    db: DbId,
+    key: &[u8],
+) -> bool {
+    let Some(r_tl) = ctx.nodes.get(&r.node_id) else {
+        return false;
+    };
+    for b in &r_tl.boots {
+        if b.boot_id <= 1 || b.boot_id > r.boot_id || b.t_us <= ref_us || b.t_us > r.complete_us {
+            continue;
+        }
+        let had_undurable_eu = r_tl.units.iter().any(|eu| {
+            eu.id.boot_id < b.boot_id
+                && eu.t_us <= b.t_us
+                && !is_eu_locally_durable(eu, b.t_us)
+                && (eu.touched_all_dbs
+                    || eu.touched_all_in_db.contains(&db)
+                    || eu
+                        .touched_keys
+                        .iter()
+                        .any(|(d, k)| *d == db && k.as_slice() == key))
+        });
+        let had_undurable_full_sync = r_tl.repl_syncs.iter().any(|rs| {
+            rs.boot_id < b.boot_id
+                && rs.full_sync
+                && rs.primary_initial_offset > 0
+                && rs.t_us <= b.t_us
+                && rs.durable_us.is_none_or(|d| d > b.t_us)
+        });
+        if had_undurable_eu || had_undurable_full_sync {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_read_candidate_indices(

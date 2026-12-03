@@ -13,11 +13,12 @@ use dst_oracle::{check_run_dir, OracleConfig, PluginRegistry};
 use dst_schema::{
     BootMode, BootstrapSpec, ByteStr, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
     ClientTrackingMode, ExplicitOpStep, ExplicitWorkerScript, FaultAction, FaultAtom, FaultNodeRef,
-    FaultSchedule, InitialRole, LifecycleEvent, MutateCause, MutateRecord, NodeRole, NodeRoleHint,
-    NodeSampleRecord, NodeTracePayload, NodeTraceRecord, PreExecErrorRules, PreloadHashTagMode,
-    PreloadSpec, QuiesceEnvelope, RedirectMode, RedirectPolicy, ReplAnchor, RespProtocolVersion,
-    RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SubOpRecord,
-    TopologyMode, TopologySpec, TraceAofState, WorkloadSpec, WorkloadTiming,
+    FaultSchedule, ForklessTarget, InitialRole, LifecycleEvent, MutateCause, MutateRecord,
+    NodeRole, NodeRoleHint, NodeSampleRecord, NodeTracePayload, NodeTraceRecord, PreExecErrorRules,
+    PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RedirectMode, RedirectPolicy, ReplAnchor,
+    RespProtocolVersion, RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord,
+    SimDiskEndpointSpec, SubOpRecord, TopologyMode, TopologySpec, TraceAofState, WorkloadSpec,
+    WorkloadTiming,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -5624,5 +5625,287 @@ fn replication_read_monotonicity_allows_subsequent_expiring_write_silent_rdb_exp
         }),
         "without subsequent TTL write, nil read on WAIT-synced replica must still fail: {:?}",
         without_ttl.violations
+    );
+}
+
+#[test]
+fn replication_read_monotonicity_allows_promoted_primary_non_durable_crash_rollback() {
+    // Regression for wave3c replication_blocking_and_pause seed_450065:
+    // After FAILOVER promotes RDB-only `n2` to primary, crashing `n2` legitimately rolls back
+    // non-locally-durable keys written on `n1` before failover; without an `n2` crash, the same
+    // stale read on `n2` MUST still fail `cross_failover_stale_read_after_write` and
+    // `cross_failover_non_monotonic_read`.
+    let run_case = |crash_n2: bool| {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    2_600_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "s:2", "v1"],
+                    Some((REPLID_1, 100)),
+                ),
+                role_change_rec(
+                    "n1",
+                    1,
+                    3,
+                    3_220_000,
+                    NodeRole::Replica,
+                    REPLID_1,
+                    100,
+                    ZERO_REPLID,
+                    -1,
+                    Some("11.0.0.2"),
+                    Some(6379),
+                ),
+            ],
+        );
+        let mut n2_recs = vec![
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 236_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                2_610_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "s:2", "v1"],
+                Some((REPLID_1, 100)),
+            ),
+            role_change_rec(
+                "n2",
+                1,
+                4,
+                3_236_000,
+                NodeRole::Primary,
+                REPLID_2,
+                100,
+                REPLID_1,
+                101,
+                None,
+                None,
+            ),
+        ];
+        if crash_n2 {
+            // `n2` crashes (RDB-only) and reboots empty at 5_574_000, losing non-durable `s:2`.
+            n2_recs.push(boot_rec(
+                "n2",
+                2,
+                1,
+                5_574_000,
+                NodeRole::Primary,
+                "3333333333333333333333333333333333333333",
+                0,
+            ));
+        }
+        write_jsonl(&dir.path().join("traces/n2/node_trace.jsonl"), &n2_recs);
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    2_590_000,
+                    2_610_000,
+                    &["SET", "s:2", "v1"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    2_770_000,
+                    2_780_000,
+                    &["GET", "s:2"],
+                    bulk("v1"),
+                ),
+                ok_op(
+                    3,
+                    "n2",
+                    "c2",
+                    1,
+                    0,
+                    6_776_000,
+                    6_780_000,
+                    &["GET", "s:2"],
+                    RespValue::Nil,
+                ),
+            ],
+        );
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    let crashed = run_case(true);
+    let crashed_mono: Vec<_> = crashed
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "ReplicationReadMonotonicity")
+        .collect();
+    assert!(
+        crashed_mono.is_empty(),
+        "promoted RDB-only primary crash rollback must not fail ReplicationReadMonotonicity: {crashed_mono:?}"
+    );
+
+    let uncrashed = run_case(false);
+    let kinds: Vec<&str> = uncrashed
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "ReplicationReadMonotonicity")
+        .filter_map(|v| v.evidence.get("kind").and_then(|k| k.as_str()))
+        .collect();
+    assert!(
+        kinds.contains(&"cross_failover_stale_read_after_write")
+            && kinds.contains(&"cross_failover_non_monotonic_read"),
+        "without promoted-primary crash, stale read must still fail both checks: {kinds:?}"
+    );
+}
+
+#[test]
+fn replica_lineage_allows_quiet_primary_backlog_init_replid_change_full_sync() {
+    // Regression for wave3c replication_blocking_and_pause seed_450099:
+    // Primary `n1` boots at offset 0 (`REPLID_1`), runs 2 internal expirations advancing offset
+    // to 2, then accepts its first replica `PSYNC` (calling `createReplicationBacklog()` ->
+    // `changeReplicationId()` to fresh `REPLID_FRESH`), finishes forkless socket RDB at offset 2,
+    // and crashes 6ms later before any mutation/INFO sample logs `REPLID_FRESH`.
+    const REPLID_FRESH: &str = "4444444444444444444444444444444444444444";
+
+    let run_case = |include_forkless: bool, add_post_sync_mutate: bool| {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            false,
+        );
+        let mut n1_recs = vec![
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                200_000,
+                MutateCause::Internal,
+                None,
+                None,
+                0,
+                &["DEL", "s:1"],
+                Some((REPLID_1, 1)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                3,
+                300_000,
+                MutateCause::Internal,
+                None,
+                None,
+                0,
+                &["DEL", "s:2"],
+                Some((REPLID_1, 2)),
+            ),
+        ];
+        if include_forkless {
+            n1_recs.push(NodeTraceRecord {
+                node_id: "n1".to_owned(),
+                boot_id: 1,
+                seq: 4,
+                t_us: 7_140_000,
+                wall_ms: SHADOW_EPOCH_MS + 7_140,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::ForklessComplete {
+                    target: ForklessTarget::Socket,
+                    cut_seq: 3,
+                    temp_file: None,
+                    final_file: None,
+                    repl_offset: 2,
+                    ok: true,
+                }),
+            });
+        }
+        if add_post_sync_mutate {
+            n1_recs.push(mutate_rec(
+                "n1",
+                1,
+                5,
+                7_150_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &["SET", "k:post", "v"],
+                Some((REPLID_2, 40)),
+            ));
+        }
+        write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &n1_recs);
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 8_013_000, REPLID_FRESH, 2, true),
+            ],
+        );
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    // Positive: primary completed forkless socket RDB at offset 2 and had no post-sync mutations.
+    let quiet = run_case(true, false);
+    let quiet_lin: Vec<_> = quiet
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "ReplicaLineage")
+        .collect();
+    assert!(
+        quiet_lin.is_empty(),
+        "quiet primary backlog-init replid change during FULLRESYNC must pass: {quiet_lin:?}"
+    );
+
+    // Negative control 1: no matching primary sync transfer -> unknown primary replid MUST fail!
+    let forged_no_sync = run_case(false, false);
+    assert!(
+        forged_no_sync.violations.iter().any(
+            |v| v.invariant == "ReplicaLineage" && v.message.contains("unknown primary replid")
+        ),
+        "FULLRESYNC from unknown replid without matching primary sync must fail: {:?}",
+        forged_no_sync.violations
+    );
+
+    // Negative control 2: primary continued mutating under a different replid (`REPLID_2`) after
+    // the sync -> unknown `REPLID_FRESH` MUST fail!
+    let forged_with_post_mut = run_case(true, true);
+    assert!(
+        forged_with_post_mut.violations.iter().any(
+            |v| v.invariant == "ReplicaLineage" && v.message.contains("unknown primary replid")
+        ),
+        "unknown replid when primary mutated afterwards under another replid must fail: {:?}",
+        forged_with_post_mut.violations
     );
 }
