@@ -187,8 +187,13 @@ struct simfaultsRuleEntry {
     bool src_wild;
     uint32_t dst_ip_net;
     bool dst_wild;
-    /* Per-rule deterministic syscall hit counter for SIMFAULTS_RULE_SOCK_IO_FAULT. */
-    uint64_t sock_io_hits;
+    /* Per-rule, per-direction deterministic syscall hit counters for
+     * SIMFAULTS_RULE_SOCK_IO_FAULT. Keeping inbound and outbound counters
+     * separate prevents interleaved read/write loops (e.g. TLS want-write
+     * retries probing read before retrying write) from phase-locking one
+     * direction onto every `every_n`-th hit and failing 100% of calls. */
+    uint64_t sock_io_read_hits;
+    uint64_t sock_io_write_hits;
 };
 
 struct simfaultsFdInfo {
@@ -4216,9 +4221,10 @@ static int check_sock_io_fault(int fd, bool is_outbound, size_t *short_bytes_out
             continue;
         }
 
-        e->sock_io_hits++;
+        uint64_t *hits = is_outbound ? &e->sock_io_write_hits : &e->sock_io_read_hits;
+        (*hits)++;
         uint32_t every_n = e->rule.u.sock_io_fault.every_n;
-        if (every_n == 0 || (e->sock_io_hits % (uint64_t)every_n) != 0) continue;
+        if (every_n == 0 || (*hits % (uint64_t)every_n) != 0) continue;
 
         switch (mode) {
         case SIMFAULTS_SOCK_IO_SHORT_WRITE:

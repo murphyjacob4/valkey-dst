@@ -1077,10 +1077,10 @@ static void child_sock_io_errnos(void) {
     char msg[8] = "1234567";
     char rbuf[8];
 
-    /* Rule has every_n=2:
-     * - For epipe (write-only): hit 1 = write(afd) OK, read(cfd) NOT counted & OK, hit 2 = write(afd) -> EPIPE!
-     * - For eagain/econnreset (read+write): hit 1 = write(afd) OK, hit 2 = read(cfd) -> want_errno,
-     *   hit 3 = read(cfd) OK, hit 4 = send(afd) -> want_errno! */
+    /* Rule has every_n=2 with independent per-direction counters:
+     * - For epipe (write-only): write hit 1 = OK, read NOT counted & OK, write hit 2 = EPIPE.
+     * - For eagain/econnreset (read+write): read and write counters advance independently so
+     *   interleaving read() and write() cannot phase-lock write() onto 100% faults. */
     if (!faults_read) {
         CHECK(write(afd, msg, 7) == 7);
         CHECK(read(cfd, rbuf, 7) == 7);
@@ -1090,12 +1090,23 @@ static void child_sock_io_errnos(void) {
         CHECK(write(afd, msg, 7) == 7);
         CHECK(recv(cfd, rbuf, 7, 0) == 7);
     } else {
-        CHECK(write(afd, msg, 7) == 7); /* hit 1 -> OK */
+        /* Interleave writes and reads: every 2nd write faults and every 2nd read faults,
+         * never phase-locking one direction into consecutive faults. */
+        CHECK(write(afd, msg, 7) == 7); /* write hit 1 -> OK */
+        CHECK(read(cfd, rbuf, 7) == 7); /* read  hit 1 -> OK */
         errno = 0;
-        CHECK(read(cfd, rbuf, 7) == -1 && errno == want_errno); /* hit 2 -> fault */
-        CHECK(read(cfd, rbuf, 7) == 7);                         /* hit 3 -> OK */
+        CHECK(send(afd, msg, 7, 0) == -1 && errno == want_errno); /* write hit 2 -> fault */
         errno = 0;
-        CHECK(send(afd, msg, 7, 0) == -1 && errno == want_errno); /* hit 4 -> fault */
+        CHECK(read(cfd, rbuf, 7) == -1 && errno == want_errno); /* read  hit 2 -> fault */
+        CHECK(write(afd, msg, 7) == 7);                         /* write hit 3 -> OK */
+        CHECK(read(cfd, rbuf, 7) == 7);                         /* read  hit 3 -> OK */
+        errno = 0;
+        CHECK(write(afd, msg, 7) == -1 && errno == want_errno); /* write hit 4 -> fault */
+        errno = 0;
+        CHECK(recv(cfd, rbuf, 7, 0) == -1 && errno == want_errno); /* read  hit 4 -> fault */
+        /* Drain nothing extra; verify next write still recovers immediately. */
+        CHECK(write(afd, msg, 7) == 7); /* write hit 5 -> OK */
+        CHECK(read(cfd, rbuf, 7) == 7); /* read  hit 5 -> OK */
     }
 
     CHECK(close(afd) == 0);
