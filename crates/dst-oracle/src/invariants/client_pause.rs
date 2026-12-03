@@ -242,7 +242,9 @@ fn collect_pause_and_unblock_windows(ctx: &CheckContext<'_>) -> PauseAndUnblockM
         match ev.event {
             DirectorEventKind::AdminReply => {
                 let detail = ev.detail.as_deref().unwrap_or("");
-                if detail.contains("ok=false") {
+                let is_ok = !detail.contains("ok=false");
+                let sent_any_bytes = detail.contains("sent_any_bytes=true");
+                if !is_ok && !sent_any_bytes {
                     continue;
                 }
                 let is_undo = detail.contains("is_undo=true");
@@ -267,6 +269,14 @@ fn collect_pause_and_unblock_windows(ctx: &CheckContext<'_>) -> PauseAndUnblockM
                 };
                 for cmd in cmds {
                     if let Some(parsed) = parse_admin_pause_cmd(cmd) {
+                        // A failed/unacked `CLIENT PAUSE` cannot be assumed to have taken effect,
+                        // whereas a `CLIENT UNPAUSE` / `CLIENT UNBLOCK` whose bytes were written
+                        // to the wire (`sent_any_bytes=true`) may execute on Valkey and release
+                        // paused/blocked clients right before the server exits (e.g. AOF EIO
+                        // under `appendfsync always` before flushing `+OK` back to the director).
+                        if !is_ok && matches!(parsed, AdminPauseCmd::Pause { .. }) {
+                            continue;
+                        }
                         raw_events.push(RawPauseEvent {
                             node_id: node_id.to_owned(),
                             start_t_us,
@@ -294,23 +304,32 @@ fn collect_pause_and_unblock_windows(ctx: &CheckContext<'_>) -> PauseAndUnblockM
         }
     }
 
-    // Also inspect `Ok` client-originated `CLIENT PAUSE` / `CLIENT UNPAUSE` / `CLIENT UNBLOCK` ops.
+    // Also inspect `Ok` client-originated `CLIENT PAUSE` / `CLIENT UNPAUSE` / `CLIENT UNBLOCK` ops,
+    // plus `Unknown` (sent-but-unacked) `CLIENT UNPAUSE` / `CLIENT UNBLOCK` ops that may have
+    // executed before a crash/disconnect.
     for op in ctx.client_ops {
-        if op.outcome != ClientOutcome::Ok || matches!(op.reply, Some(RespValue::Error { .. })) {
+        let is_ok =
+            op.outcome == ClientOutcome::Ok && !matches!(op.reply, Some(RespValue::Error { .. }));
+        let is_unknown = op.outcome == ClientOutcome::Unknown;
+        if !is_ok && !is_unknown {
             continue;
         }
-        let Some(comp_us) = op.complete_us else {
+        let Some(parsed) = parse_client_op_pause_cmd(&op.cmd, &op.args) else {
             continue;
         };
-        if let Some(parsed) = parse_client_op_pause_cmd(&op.cmd, &op.args) {
-            raw_events.push(RawPauseEvent {
-                node_id: op.target_node.clone(),
-                start_t_us: op.invoke_us,
-                reply_t_us: comp_us,
-                atom_id: None,
-                cmd: parsed,
-            });
+        if !is_ok && matches!(parsed, AdminPauseCmd::Pause { .. }) {
+            continue;
         }
+        let Some(comp_us) = op.complete_us.or(is_unknown.then_some(op.invoke_us)) else {
+            continue;
+        };
+        raw_events.push(RawPauseEvent {
+            node_id: op.target_node.clone(),
+            start_t_us: op.invoke_us,
+            reply_t_us: comp_us,
+            atom_id: None,
+            cmd: parsed,
+        });
     }
 
     raw_events.sort_by_key(|ev| (ev.reply_t_us, ev.start_t_us));
@@ -331,12 +350,14 @@ fn collect_pause_and_unblock_windows(ctx: &CheckContext<'_>) -> PauseAndUnblockM
                     .push((ev.start_t_us, ev.reply_t_us));
             }
             AdminPauseCmd::Unpause => {
-                let target_boot = boot_at_reply.or(boot_at_start);
                 if let Some(wins) = pause_by_node.get_mut(&ev.node_id) {
                     for w in wins.iter_mut() {
-                        let same_boot = match (w.boot_id, target_boot) {
-                            (Some(a), Some(b)) => a == b,
-                            _ => true,
+                        let same_boot = match w.boot_id {
+                            Some(wb) => {
+                                boot_at_start.is_none_or(|b| b == wb)
+                                    || boot_at_reply.is_some_and(|b| b == wb)
+                            }
+                            None => true,
                         };
                         if same_boot && w.start_t_us <= ev.reply_t_us {
                             w.explicit_unpause_us = Some(

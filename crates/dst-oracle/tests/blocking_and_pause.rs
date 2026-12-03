@@ -2234,3 +2234,99 @@ fn blocking_monitor_pre_wakeup_does_not_require_appendfsync_always_survival_whil
         r_neg.violations
     );
 }
+
+#[test]
+fn client_pause_unacked_sent_unpause_ends_window_while_unsent_or_earlier_write_still_fails() {
+    // Regression for wave3b dynamic_tx_lua seed_320089:
+    // Director sends `CLIENT UNPAUSE` (`sent_any_bytes=true`) at 4_435_000us; Valkey executes
+    // `CLIENT UNPAUSE` and immediately unblocks queued client writes at 4_445_000us, then hits
+    // an AOF write EIO under `appendfsync always` at 4_449_000us and exits before flushing `+OK`
+    // to the director (`AdminReply detail: "is_undo=true sent_any_bytes=true ok=false"`).
+    let run_case = |undo_detail: &str, write_t_us: u64| {
+        let mut b = M4RunBuilder::new();
+        b.add_admin_atom(
+            5,
+            &[&["CLIENT", "PAUSE", "320", "WRITE"]],
+            Some(&[&["CLIENT", "UNPAUSE"]]),
+            4_219_000,
+            4_231_000,
+        );
+        let seq1 = b.next_dir_seq;
+        b.next_dir_seq += 1;
+        b.director_trace.push(DirectorTraceRecord {
+            seq: seq1,
+            t_us: 4_435_000,
+            event: DirectorEventKind::AtomEnded,
+            atom_id: Some(5),
+            action_kind: Some("valkey_admin".to_owned()),
+            resolved_target: Some("n1".to_owned()),
+            detail: None,
+        });
+        let seq2 = b.next_dir_seq;
+        b.next_dir_seq += 1;
+        b.director_trace.push(DirectorTraceRecord {
+            seq: seq2,
+            t_us: 4_451_000,
+            event: DirectorEventKind::AdminReply,
+            atom_id: Some(5),
+            action_kind: Some("valkey_admin".to_owned()),
+            resolved_target: Some("n1".to_owned()),
+            detail: Some(undo_detail.to_owned()),
+        });
+        b.add_mutate(
+            1,
+            write_t_us,
+            None,
+            Some("c13"),
+            Some(1),
+            0,
+            MutateCause::Client,
+            &["LPUSH", "l:0", "e0"],
+        );
+        b.check()
+    };
+
+    // Positive: `sent_any_bytes=true ok=false` UNPAUSE at 4_435_000 lifts the pause before 4_445_000.
+    let r_pos = run_case(
+        "req_id=3 is_undo=true sent_any_bytes=true ok=false",
+        4_445_000,
+    );
+    assert!(
+        !r_pos
+            .violations
+            .iter()
+            .any(|v| v.invariant == "ClientPauseSafety"),
+        "sent-but-unacked CLIENT UNPAUSE must end pause window at AtomEnded: {:?}",
+        r_pos.violations
+    );
+
+    // Negative control 1: UNPAUSE failed before writing any bytes (`sent_any_bytes=false ok=false`) ->
+    // write at 4_445_000 must STILL fail `ClientPauseSafety`!
+    let r_unsent = run_case(
+        "req_id=3 is_undo=true sent_any_bytes=false ok=false",
+        4_445_000,
+    );
+    assert!(
+        r_unsent
+            .violations
+            .iter()
+            .any(|v| v.invariant == "ClientPauseSafety"),
+        "unsent CLIENT UNPAUSE (`sent_any_bytes=false`) must NOT end pause window: {:?}",
+        r_unsent.violations
+    );
+
+    // Negative control 2: write executed at 4_350_000 STRICTLY BEFORE UNPAUSE was sent at 4_435_000 ->
+    // must STILL fail `ClientPauseSafety`!
+    let r_early = run_case(
+        "req_id=3 is_undo=true sent_any_bytes=true ok=false",
+        4_350_000,
+    );
+    assert!(
+        r_early
+            .violations
+            .iter()
+            .any(|v| v.invariant == "ClientPauseSafety"),
+        "write executed before sent-but-unacked UNPAUSE must still fail ClientPauseSafety: {:?}",
+        r_early.violations
+    );
+}
