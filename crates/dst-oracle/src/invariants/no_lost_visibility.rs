@@ -243,8 +243,14 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
         let mut monitor_watches: MonitorWatchMap = BTreeMap::new();
         // `client_addr -> (boot_id, conn_id, saw_auth)` learned from `CLIENT SETNAME dst:<conn_id>`.
         let mut addr_to_conn: MonitorAddrConnMap = BTreeMap::new();
-        // `(boot_id, conn_id)` pairs positively bound to a `client_addr` since the last disconnect.
-        let mut claimed_conns: BTreeSet<(Option<u32>, String)> = BTreeSet::new();
+        // `(boot_id, conn_id)` pairs positively bound to a `client_addr` in the current observer
+        // segment (between `ObserverDisconnect` boundaries). Pre-populating from all
+        // `CLIENT SETNAME dst:<conn_id>` frames in the current segment prevents an unmapped
+        // pre-existing connection (whose own `CLIENT SETNAME` predated `MONITOR`) from stealing
+        // an op belonging to a newly-opened connection whose `CLIENT SETNAME` appears later in
+        // the same segment (e.g. within `MAX_MONITOR_PRE_MUTATE_LEAD_US`).
+        let mut claimed_conns: BTreeSet<(Option<u32>, String)> =
+            collect_segment_claimed_conns(&records, timeline);
         // `client_addr -> (boot_id, matched_multi_op_idx)` for pinning `EXEC` to its own `MULTI`.
         let mut active_multi_by_addr: MonitorActiveMultiMap = BTreeMap::new();
         // Active outer `EVAL*`/`FCALL*` context for immediately following `[db lua]` MONITOR frames.
@@ -393,7 +399,8 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                 SideEffectKind::ObserverDisconnect { .. } => {
                     monitor_watches.clear();
                     addr_to_conn.clear();
-                    claimed_conns.clear();
+                    claimed_conns =
+                        collect_segment_claimed_conns(&records[rec_idx + 1..], timeline);
                     active_multi_by_addr.clear();
                     active_lua_ctx = None;
                 }
@@ -404,6 +411,38 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
             }
         }
     }
+}
+
+/// Collects all `(boot_id, conn_id)` pairs introduced via `CLIENT SETNAME dst:<conn_id>` in the
+/// current observer segment (stopping at the next `ObserverDisconnect`).
+fn collect_segment_claimed_conns(
+    records: &[&SideEffectRecord],
+    timeline: Option<&NodeTimeline>,
+) -> BTreeSet<(Option<u32>, String)> {
+    let mut claimed = BTreeSet::new();
+    for se in records {
+        match &se.kind {
+            SideEffectKind::ObserverDisconnect { .. } => break,
+            SideEffectKind::Monitor {
+                client_addr, argv, ..
+            } if !client_addr.is_empty()
+                && client_addr != "lua"
+                && argv.len() >= 3
+                && argv[0].as_bytes().eq_ignore_ascii_case(b"CLIENT")
+                && argv[1].as_bytes().eq_ignore_ascii_case(b"SETNAME") =>
+            {
+                if let Some(cid) = argv[2].as_str().and_then(|s| s.strip_prefix("dst:")) {
+                    if !cid.is_empty() {
+                        let boot_id =
+                            timeline.and_then(|tl| active_boot_at(tl, se.recv_us).map(|(b, _)| b));
+                        claimed.insert((boot_id, cid.to_owned()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    claimed
 }
 
 #[allow(clippy::too_many_arguments)]

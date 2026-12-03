@@ -4840,3 +4840,156 @@ fn no_lost_visibility_corroborates_replica_full_sync_inline_updates_and_rejects_
         phantom_trk.violations
     );
 }
+
+#[test]
+fn no_lost_visibility_monitor_preexisting_conn_cannot_steal_later_setname_conn_op() {
+    // Regression for wave3d replication_adversarial_load seed_510030:
+    // An unmapped pre-existing connection (`c12`, whose `CLIENT SETNAME` predated `MONITOR`) runs
+    // a 0-returning `UNLINK set:2` (no EU) at `recv_us=4_362_000`. A newly-opened connection
+    // (`c57`, whose `CLIENT SETNAME dst:c57` appears later in the same observer segment) invokes a
+    // mutating `UNLINK set:2` (`EU t_us=4_364_000 <= 4_362_000 + 5_000`). Pre-populating
+    // `claimed_conns` per observer segment prevents `c12`'s frame from stealing `c57`'s EU op.
+    let run_case = |include_c12_op: bool| {
+        let dir = TempDir::new().unwrap();
+        build_skeleton(
+            dir.path(),
+            TopologyMode::Standalone,
+            &[("n1", InitialRole::Primary, None)],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    4_363_000,
+                    MutateCause::Client,
+                    Some("c9"),
+                    Some(1),
+                    0,
+                    &["SADD", "set:2", "m1"],
+                    None,
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    4_364_000,
+                    MutateCause::Client,
+                    Some("c57"),
+                    Some(8),
+                    0,
+                    &["UNLINK", "set:2"],
+                    None,
+                ),
+            ],
+        );
+        let mut ops = vec![
+            ok_op(
+                1,
+                "n1",
+                "c9",
+                1,
+                0,
+                4_362_500,
+                4_363_500,
+                &["SADD", "set:2", "m1"],
+                resp_int(1),
+            ),
+            ok_op(
+                1016,
+                "n1",
+                "c57",
+                8,
+                0,
+                4_362_000,
+                4_374_000,
+                &["UNLINK", "set:2"],
+                resp_int(1),
+            ),
+        ];
+        if include_c12_op {
+            ops.push(ok_op(
+                704,
+                "n1",
+                "c12",
+                15,
+                0,
+                3_775_000,
+                4_362_000,
+                &["UNLINK", "set:2"],
+                resp_int(0),
+            ));
+        }
+        write_jsonl(&dir.path().join("client_history.jsonl"), &ops);
+        write_jsonl(
+            &dir.path().join("side_effects.jsonl"),
+            &[
+                se_rec(
+                    1336,
+                    4_362_000,
+                    "obs_monitor",
+                    "n1",
+                    "obs4",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684804.352000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:48103".to_owned(),
+                        argv: vec![bs("UNLINK"), bs("set:2")],
+                    },
+                ),
+                se_rec(
+                    1430,
+                    4_362_000,
+                    "obs_monitor",
+                    "n1",
+                    "obs4",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684804.352000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:29248".to_owned(),
+                        argv: vec![bs("CLIENT"), bs("SETNAME"), bs("dst:c57")],
+                    },
+                ),
+                se_rec(
+                    1728,
+                    4_374_000,
+                    "obs_monitor",
+                    "n1",
+                    "obs4",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684804.364000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:29248".to_owned(),
+                        argv: vec![bs("UNLINK"), bs("set:2")],
+                    },
+                ),
+            ],
+        );
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    let clean = run_case(true);
+    let clean_nlv: Vec<_> = clean
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "NoLostVisibility")
+        .collect();
+    assert!(
+        clean_nlv.is_empty(),
+        "pre-existing c12 UNLINK no-op must not steal c57's mutating UNLINK: {clean_nlv:?}"
+    );
+
+    // Negative control: if c12 never sent `UNLINK set:2`, seq=1336 is a genuine phantom frame!
+    let phantom = run_case(false);
+    assert!(
+        phantom
+            .violations
+            .iter()
+            .any(|v| v.invariant == "NoLostVisibility" && v.message.contains("seq=1336")),
+        "unmatched phantom MONITOR frame from unmapped addr must still fail: {:?}",
+        phantom.violations
+    );
+}
