@@ -126,6 +126,22 @@ impl HashModel {
         }
         count
     }
+
+    /// Removes fields with `expire_at_ms <= wall_ms`, matching `rewriteHashObject()` in
+    /// `src/aof.c:2932` (`if (expiry > commandTimeSnapshot())`).
+    pub fn purge_expired_at_or_before(&mut self, wall_ms: i64) -> usize {
+        let expired: Vec<Vec<u8>> = self
+            .fields
+            .iter()
+            .filter(|(_, fe)| fe.expire_at_ms.is_some_and(|exp| exp <= wall_ms))
+            .map(|(f, _)| f.clone())
+            .collect();
+        let count = expired.len();
+        for f in expired {
+            self.fields.remove(&f);
+        }
+        count
+    }
 }
 
 /// Returns `true` iff `fe` could be observed as alive at some instant in `[w_lo, w_hi]`

@@ -267,6 +267,26 @@ impl DbTable {
         }
         count
     }
+
+    /// Purges hash fields with `expire_at_ms <= wall_ms` and removes hashes that become empty,
+    /// leaving top-level key expirations untouched. Mirrors `rewriteHashObject()` (`src/aof.c:2932`)
+    /// during pure-RESP `.base.aof` rewrites (`rewriteObjectRio()` still emits expired top-level keys).
+    pub fn purge_expired_hash_fields_at_or_before(&mut self, wall_ms: i64) -> usize {
+        let mut count = 0;
+        let mut emptied_hashes = Vec::new();
+        for (k, entry) in &mut self.entries {
+            if let KvValue::Hash(h) = &mut entry.value {
+                count += h.purge_expired_at_or_before(wall_ms);
+                if h.is_empty() {
+                    emptied_hashes.push(k.clone());
+                }
+            }
+        }
+        for k in emptied_hashes {
+            self.remove(&k);
+        }
+        count
+    }
 }
 
 /// Multi-database Valkey state container (`0..dbnum`, default `16`) plus loaded Valkey
@@ -380,6 +400,15 @@ impl KvState {
         self.dbs
             .iter_mut()
             .map(|t| t.purge_expired_before(wall_ms))
+            .sum()
+    }
+
+    /// Mirrors `rewriteHashObject()` (`src/aof.c:2932`) omitting volatile hash fields with
+    /// `expiry <= commandTimeSnapshot()` during pure-RESP `.base.aof` rewrites.
+    pub fn purge_expired_hash_fields_at_or_before(&mut self, wall_ms: i64) -> usize {
+        self.dbs
+            .iter_mut()
+            .map(|t| t.purge_expired_hash_fields_at_or_before(wall_ms))
             .sum()
     }
 
@@ -2317,6 +2346,59 @@ mod tests {
         // FLUSHDB clears only targeted DB.
         apply(&mut st, 2, &["FLUSHDB"], 10_600);
         assert!(st.db(2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn purge_expired_hash_fields_at_or_before_matches_resp_aof_rewrite() {
+        // Regression for wave4e replication_side_effects_completeness seed_470116:
+        // `rewriteHashObject()` (`src/aof.c:2932`) only emits volatile hash fields with
+        // `expiry > commandTimeSnapshot()`, dropping empty hashes while `rewriteObjectRio()`
+        // still emits expired top-level keys.
+        let mut st = KvState::empty();
+        apply(
+            &mut st,
+            1,
+            &["HSETEX", "h:7", "PXAT", "10500", "FIELDS", "1", "f4", "v"],
+            10_000,
+        );
+        apply(
+            &mut st,
+            1,
+            &[
+                "HSETEX", "h:mixed", "PXAT", "10500", "FIELDS", "1", "f_exp", "v1",
+            ],
+            10_000,
+        );
+        apply(
+            &mut st,
+            1,
+            &[
+                "HSETEX", "h:mixed", "PXAT", "10501", "FIELDS", "1", "f_live", "v2",
+            ],
+            10_000,
+        );
+        apply(
+            &mut st,
+            1,
+            &["SET", "s:exp", "still_emitted", "PXAT", "10500"],
+            10_000,
+        );
+
+        assert_eq!(st.purge_expired_hash_fields_at_or_before(10_499), 0);
+        assert!(st.get(1, b"h:7").is_some());
+
+        // At wall_ms=10_500: fields with exp <= 10_500 are purged (`h:7` deleted, `h:mixed` keeps
+        // only `f_live`, and top-level `s:exp` is preserved).
+        assert_eq!(st.purge_expired_hash_fields_at_or_before(10_500), 2);
+        assert!(st.get(1, b"h:7").is_none());
+        match &st.get(1, b"h:mixed").unwrap().value {
+            KvValue::Hash(h) => {
+                assert!(h.get(b"f_exp").is_none());
+                assert!(h.get(b"f_live").is_some());
+            }
+            other => panic!("expected hash, got {other:?}"),
+        }
+        assert!(st.get(1, b"s:exp").is_some());
     }
 
     #[test]

@@ -340,6 +340,12 @@ struct SnapshotOrigin {
     /// (`temp-<unixtime>.<pid>.rdb -> dump.rdb`) that became durable before SIGKILL preempted
     /// `DST_TRACE_REPL_SYNC(full_sync=true)` inside `rdbLoad()`.
     override_state: Option<KvState>,
+    /// Wall-clock `(prev_trace_wall_ms, fork_wall_ms)` window bracketing `commandTimeSnapshot()`
+    /// for `ForkPurpose::Aof` rewrites (`src/aof.c:2932`). `BGREWRITEAOF` freezes
+    /// `server.cmd_time_snapshot` at command entry before `persistAofManifest()` I/O and
+    /// `valkeyFork()`, so pure-RESP `.base.aof` rewrites omit volatile hash fields with
+    /// `expiry <= commandTimeSnapshot()` where `lo <= commandTimeSnapshot() <= hi`.
+    aof_rewrite_wall_window: Option<(i64, i64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -405,6 +411,7 @@ struct RawLifecycleSnapshot {
     cut_seq: u64,
     candidate_paths: Vec<String>,
     before_t_us: bool,
+    aof_rewrite_wall_window: Option<(i64, i64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1203,6 +1210,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
         let mut raw_boot: Option<RawBoot> = None;
         let mut eus: Vec<RawEu> = Vec::new();
         let mut snapshots: Vec<RawLifecycleSnapshot> = Vec::new();
+        let mut last_wall_ms: Option<i64> = None;
 
         for rec in &recs {
             match &rec.payload {
@@ -1274,11 +1282,14 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                         ForkPurpose::SlotMigration | ForkPurpose::Module => {}
                     }
                     if !cands.is_empty() {
+                        let prev_ms = last_wall_ms.unwrap_or(rec.wall_ms);
                         snapshots.push(RawLifecycleSnapshot {
                             t_us: rec.t_us,
                             cut_seq: *cut_seq,
                             candidate_paths: cands,
                             before_t_us: false,
+                            aof_rewrite_wall_window: matches!(purpose, ForkPurpose::Aof)
+                                .then_some((prev_ms.min(rec.wall_ms), prev_ms.max(rec.wall_ms))),
                         });
                     }
                 }
@@ -1299,6 +1310,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                         cut_seq: *cut_seq,
                         candidate_paths: cands,
                         before_t_us: true,
+                        aof_rewrite_wall_window: None,
                     });
                 }
                 NodeTracePayload::Lifecycle(LifecycleEvent::ForklessComplete {
@@ -1322,6 +1334,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                             cut_seq: *cut_seq,
                             candidate_paths: cands,
                             before_t_us: true,
+                            aof_rewrite_wall_window: None,
                         });
                     }
                 }
@@ -1485,6 +1498,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                     }
                 }
             }
+            last_wall_ms = Some(rec.wall_ms);
         }
 
         let mut boot = raw_boot.unwrap_or_else(|| {
@@ -1523,6 +1537,112 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
         cluster_configs,
         eventloop_states,
     }
+}
+
+fn infer_resp_base_aof_hash_expiry_cutoff(
+    st: &KvState,
+    disk_path: &std::path::Path,
+    lo: i64,
+    hi: i64,
+) -> i64 {
+    if lo >= hi {
+        return lo;
+    }
+    let mut in_window: BTreeMap<(DbId, Vec<u8>, Vec<u8>), i64> = BTreeMap::new();
+    for (db_idx, table) in st.dbs().iter().enumerate() {
+        for (key, entry) in table.entries() {
+            if let crate::kv_model::KvValue::Hash(h) = &entry.value {
+                for (field, fe) in h.fields() {
+                    if let Some(exp) = fe.expire_at_ms {
+                        if exp > lo && exp <= hi {
+                            in_window.insert((db_idx as DbId, key.clone(), field.clone()), exp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if in_window.is_empty() {
+        return lo;
+    }
+    let Ok(bytes) = fs::read(disk_path) else {
+        return lo;
+    };
+    let mut cur_db: DbId = 0;
+    let mut min_emitted: Option<i64> = None;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'#' {
+            let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            pos += rel + 1;
+            continue;
+        }
+        if bytes[pos] != b'*' {
+            break;
+        }
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = &bytes[pos + 1..pos + rel];
+        let header = header.strip_suffix(b"\r").unwrap_or(header);
+        let Some(argc) = std::str::from_utf8(header)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            break;
+        };
+        pos += rel + 1;
+        let mut argv: Vec<&[u8]> = Vec::with_capacity(argc.min(16));
+        let mut ok = true;
+        for _ in 0..argc {
+            if pos >= bytes.len() || bytes[pos] != b'$' {
+                ok = false;
+                break;
+            }
+            let Some(lrel) = bytes[pos..].iter().position(|&b| b == b'\n') else {
+                ok = false;
+                break;
+            };
+            let lhdr = &bytes[pos + 1..pos + lrel];
+            let lhdr = lhdr.strip_suffix(b"\r").unwrap_or(lhdr);
+            let Some(blen) = std::str::from_utf8(lhdr)
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                ok = false;
+                break;
+            };
+            pos += lrel + 1;
+            if pos + blen + 2 > bytes.len() {
+                ok = false;
+                break;
+            }
+            argv.push(&bytes[pos..pos + blen]);
+            pos += blen + 2;
+        }
+        if !ok {
+            break;
+        }
+        if argv.len() >= 2 && argv[0].eq_ignore_ascii_case(b"SELECT") {
+            if let Some(db) = std::str::from_utf8(argv[1])
+                .ok()
+                .and_then(|s| s.parse::<DbId>().ok())
+            {
+                cur_db = db;
+            }
+        } else if argv.len() >= 8
+            && argv[0].eq_ignore_ascii_case(b"HSETEX")
+            && argv[2].eq_ignore_ascii_case(b"PXAT")
+            && argv[4].eq_ignore_ascii_case(b"FIELDS")
+        {
+            if let Some(&exp) = in_window.get(&(cur_db, argv[1].to_vec(), argv[6].to_vec())) {
+                min_emitted = Some(min_emitted.map_or(exp, |prev| prev.min(exp)));
+            }
+        }
+    }
+    min_emitted.map_or(hi, |m| (m - 1).max(lo))
 }
 
 fn normalize_rel_path(raw: &str) -> String {
@@ -2717,6 +2837,7 @@ fn build_node_timeline(
                             cut_seq: 0,
                             size_at_close: sz,
                             override_state: None,
+                            aof_rewrite_wall_window: None,
                         }
                     });
                 }
@@ -2949,6 +3070,7 @@ fn build_node_timeline(
                             cut_seq: rs.seq,
                             size_at_close: sz,
                             override_state: None,
+                            aof_rewrite_wall_window: None,
                         },
                     );
                 }
@@ -2974,6 +3096,7 @@ fn build_node_timeline(
                             cut_seq: snap.cut_seq,
                             size_at_close: sz,
                             override_state: None,
+                            aof_rewrite_wall_window: snap.aof_rewrite_wall_window,
                         },
                     );
                 }
@@ -3000,6 +3123,7 @@ fn build_node_timeline(
                         cut_seq: 0,
                         size_at_close: sz,
                         override_state: Some(st.clone()),
+                        aof_rewrite_wall_window: None,
                     },
                 );
             }
@@ -3061,6 +3185,7 @@ fn build_node_timeline(
                             cut_seq,
                             size_at_close: sz,
                             override_state: None,
+                            aof_rewrite_wall_window: None,
                         },
                     );
                 }
@@ -3853,7 +3978,7 @@ fn reconstruct_checkpoint_snapshot(
                                         }
                                         match snapshot_origins.get(&inode_b) {
                                             Some(origin) => {
-                                                let (st, eus, fs_cov) = state_and_eus_at(
+                                                let (mut st, eus, fs_cov) = state_and_eus_at(
                                                     origin.boot_id,
                                                     origin.cut_seq,
                                                     cfg.dbnum,
@@ -3865,6 +3990,19 @@ fn reconstruct_checkpoint_snapshot(
                                                     boot_covered_full_syncs,
                                                     boot_eu_ranges,
                                                 );
+                                                if base_entry.file.ends_with(".base.aof") {
+                                                    if let Some((lo, hi)) =
+                                                        origin.aof_rewrite_wall_window
+                                                    {
+                                                        let cutoff =
+                                                            infer_resp_base_aof_hash_expiry_cutoff(
+                                                                &st, &disk_path, lo, hi,
+                                                            );
+                                                        st.purge_expired_hash_fields_at_or_before(
+                                                            cutoff,
+                                                        );
+                                                    }
+                                                }
                                                 predicted_state = st;
                                                 surviving_eus = eus;
                                                 covered_full_syncs = fs_cov;
@@ -7554,6 +7692,7 @@ mod tests {
                 cut_seq: 13,
                 size_at_close: Some(0),
                 override_state: None,
+                aof_rewrite_wall_window: None,
             },
         );
 
@@ -7621,6 +7760,56 @@ mod tests {
         assert_eq!(
             compute_seq_snap_durable_us(1, 13, 0, &cfg, &disk_dirty, &origins),
             None
+        );
+    }
+
+    #[test]
+    fn infer_resp_base_aof_hash_expiry_cutoff_preserves_emitted_in_window_and_monotonicity() {
+        // Regression for wave4e replication_side_effects_completeness seed_470116:
+        // `lo=3391`, `hi=3439`. `h:7 f4` expired at 3347 (<= lo -> purged), `h:6 f4` expired at
+        // 3417 (in (lo, hi], emitted in `.base.aof` -> kept!), and `h:8 f1` expiring at 3425
+        // (>= 3417 -> MUST NOT be purged even if omitted from `.base.aof`!).
+        let mut st = KvState::new(16);
+        let apply = |st: &mut KvState, db: DbId, argv: &[&str], ms: i64| {
+            let bs: Vec<ByteStr> = argv.iter().map(|s| ByteStr::from(*s)).collect();
+            let _ = apply_propagated_argv(st, db, &bs, ms, &[]);
+        };
+        apply(
+            &mut st,
+            1,
+            &["HSETEX", "h:7", "PXAT", "3347", "FIELDS", "1", "f4", "v7"],
+            1000,
+        );
+        apply(
+            &mut st,
+            1,
+            &["HSETEX", "h:6", "PXAT", "3417", "FIELDS", "1", "f4", "v6"],
+            1000,
+        );
+        apply(
+            &mut st,
+            1,
+            &["HSETEX", "h:8", "PXAT", "3425", "FIELDS", "1", "f1", "v8"],
+            1000,
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let base_path = dir.path().join("appendonly.aof.2.base.aof");
+        fs::write(
+            &base_path,
+            b"*2\r\n$6\r\nSELECT\r\n$1\r\n1\r\n\
+              *8\r\n$6\r\nHSETEX\r\n$3\r\nh:6\r\n$4\r\nPXAT\r\n$4\r\n3417\r\n$6\r\nFIELDS\r\n$1\r\n1\r\n$2\r\nf4\r\n$2\r\nv6\r\n",
+        )
+        .unwrap();
+
+        let cutoff = infer_resp_base_aof_hash_expiry_cutoff(&st, &base_path, 3391, 3439);
+        assert_eq!(cutoff, 3416);
+        st.purge_expired_hash_fields_at_or_before(cutoff);
+        assert!(st.get(1, b"h:7").is_none());
+        assert!(st.get(1, b"h:6").is_some());
+        assert!(
+            st.get(1, b"h:8").is_some(),
+            "field expiring after min emitted in-window field must NOT be purged"
         );
     }
 }
