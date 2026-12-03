@@ -16,6 +16,7 @@
 
 use crate::durability::{
     is_aof_wait_rewrite_eu, is_pubsub_only_eu, is_readonly_pfcount_eu, ExecutionUnit, NodeTimeline,
+    ReplSyncRecord,
 };
 use crate::kv_model::bitmap::{bitfield_is_plausible_unknown_noop, bitfield_is_pure_read};
 use crate::kv_model::hash::{
@@ -361,6 +362,7 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                 }
                 SideEffectKind::KeyspaceNotify { db, key, event, .. } => {
                     check_keyspace_notify(
+                        ctx,
                         node_id,
                         se,
                         *db,
@@ -378,6 +380,7 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                     ..
                 } => {
                     check_tracking_invalidation(
+                        ctx,
                         node_id,
                         se,
                         keys,
@@ -1926,8 +1929,77 @@ fn eu_ready_for_notify(eu: &ExecutionUnit, recv_us: u64) -> bool {
         && eu.durable_us.is_some_and(|d| d > recv_us))
 }
 
+/// Returns `true` iff a `FULLRESYNC` (`ReplSync { full_sync: true }`) in `active_boot_id` on
+/// `node_id` covers an upstream primary-lineage mutation touching `(db, key)` (and matching
+/// `keyspace_event` when checking a `KeyspaceNotify`).
+///
+/// Valkey's forkless diskless replication embeds concurrent primary write commands inside the
+/// RDB stream via `RDB_OPCODE_UPDATE` (`src/rdb.c:rdbLoadRio` -> `loadCommandFromArgv`), which
+/// legitimately invokes `cmd->proc(fakeClient)` and fires `notifyKeyspaceEvent` /
+/// `signalModifiedKey` on the replica during `FULLRESYNC` while `dst_trace` folds the loaded RDB
+/// into a single `ReplSync { full_sync: true, primary_initial_offset }` record rather than
+/// emitting per-command `DST_TRACE_MUTATE` entries.
+#[allow(clippy::too_many_arguments)]
+fn corroborated_by_full_sync_inline_update(
+    ctx: &CheckContext<'_>,
+    node_id: &str,
+    tl: &NodeTimeline,
+    active_boot_id: Option<u32>,
+    recv_us: u64,
+    db: Option<DbId>,
+    key: &[u8],
+    keyspace_event: Option<&[u8]>,
+) -> bool {
+    let full_syncs: Vec<&ReplSyncRecord> = tl
+        .repl_syncs
+        .iter()
+        .filter(|rs| rs.full_sync && active_boot_id.is_none_or(|b| rs.boot_id == b))
+        .collect();
+    if full_syncs.is_empty() {
+        return false;
+    }
+
+    ctx.nodes.iter().any(|(other_id, other_tl)| {
+        other_tl.units.iter().any(|eu| {
+            if other_id == node_id && active_boot_id.is_none_or(|b| eu.id.boot_id == b) {
+                return false;
+            }
+            if eu.t_us > recv_us {
+                return false;
+            }
+            let Some(r) = eu.repl.as_ref() else {
+                return false;
+            };
+            let touches_target = match db {
+                Some(target_db) => eu
+                    .touched_keys
+                    .iter()
+                    .any(|(d, k)| *d == target_db && k == key),
+                None => eu.touched_keys.iter().any(|(_, k)| k == key),
+            };
+            if !touches_target {
+                return false;
+            }
+            if let (Some(target_db), Some(ev)) = (db, keyspace_event) {
+                if !eu_matches_hash_expiry_event(eu, target_db, key, ev) {
+                    return false;
+                }
+            }
+            full_syncs.iter().any(|rs| {
+                ctx.lineage.is_ancestor(
+                    &r.replid,
+                    r.end_off,
+                    &rs.primary_replid,
+                    rs.primary_initial_offset,
+                )
+            })
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_keyspace_notify(
+    ctx: &CheckContext<'_>,
     node_id: &str,
     se: &SideEffectRecord,
     db: DbId,
@@ -2028,7 +2100,18 @@ fn check_keyspace_notify(
                         && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
                         && hsetex_with_expiry_touches_key(op, key.as_bytes())
                 }));
-        if corroborated_unpropagated_notify {
+        if corroborated_unpropagated_notify
+            || corroborated_by_full_sync_inline_update(
+                ctx,
+                node_id,
+                tl,
+                active_boot_id,
+                se.recv_us,
+                Some(db),
+                key.as_bytes(),
+                Some(event.as_bytes()),
+            )
+        {
             return;
         }
 
@@ -2291,7 +2374,9 @@ fn eu_matches_hash_expiry_event(eu: &ExecutionUnit, db: DbId, key: &[u8], event:
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_tracking_invalidation(
+    ctx: &CheckContext<'_>,
     node_id: &str,
     se: &SideEffectRecord,
     keys: &[ByteStr],
@@ -2353,7 +2438,18 @@ fn check_tracking_invalidation(
                         active_boot_id,
                     )
             });
-            if corroborated_lazy_stream_consumer {
+            if corroborated_lazy_stream_consumer
+                || corroborated_by_full_sync_inline_update(
+                    ctx,
+                    node_id,
+                    tl,
+                    active_boot_id,
+                    se.recv_us,
+                    None,
+                    key.as_bytes(),
+                    None,
+                )
+            {
                 continue;
             }
             out.emit(Violation {

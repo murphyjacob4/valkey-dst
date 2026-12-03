@@ -4620,3 +4620,223 @@ fn tracking_abrupt_crash_excuses_invalidation_under_client_blackhole_partition()
         unpartitioned.violations
     );
 }
+
+#[test]
+fn no_lost_visibility_corroborates_replica_full_sync_inline_updates_and_rejects_phantoms() {
+    // Regression for wave2d replication_side_effects_completeness seed_470042:
+    // Forkless diskless FULLRESYNC embeds concurrent primary commands inside the RDB via
+    // `RDB_OPCODE_UPDATE`, emitting `KeyspaceNotify` and `TrackingInvalidation` on the replica
+    // without per-command `DST_TRACE_MUTATE` entries. The oracle must corroborate notifications
+    // covered by the FULLRESYNC primary lineage offset while still rejecting untouched phantom
+    // keys (even after FLUSHDB) and post-FULLRESYNC primary mutations.
+    let run_case = |extra_se: Option<SideEffectRecord>| {
+        let dir = TempDir::new().unwrap();
+        build_skeleton(
+            dir.path(),
+            TopologyMode::Replication,
+            &[
+                ("n1", InitialRole::Primary, None),
+                ("n2", InitialRole::Replica, Some("n1")),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    500_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["FLUSHDB"],
+                    Some((REPLID_1, 100)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    1_000_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["LPUSH", "l:3", "e1"],
+                    Some((REPLID_1, 46_222)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    4,
+                    1_100_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    0,
+                    &["LPUSH", "l:after", "e2"],
+                    Some((REPLID_1, 50_000)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 1_500_000, REPLID_1, 46_222, true),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    490_000,
+                    510_000,
+                    &["FLUSHDB"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    990_000,
+                    1_010_000,
+                    &["LPUSH", "l:3", "e1"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    0,
+                    1_090_000,
+                    1_110_000,
+                    &["LPUSH", "l:after", "e2"],
+                    resp_int(1),
+                ),
+            ],
+        );
+        let mut side_effects = vec![
+            se_rec(
+                1,
+                1_510_000,
+                "obs_ks",
+                "n2",
+                "obs1",
+                SideEffectKind::KeyspaceNotify {
+                    db: 0,
+                    channel: bs("__keyspace@0__:l:3"),
+                    key: bs("l:3"),
+                    event: bs("lpush"),
+                },
+            ),
+            se_rec(
+                2,
+                1_510_000,
+                "obs_trk",
+                "n2",
+                "obs2",
+                SideEffectKind::TrackingInvalidation {
+                    mode: TrackingInvalidationMode::Bcast,
+                    flush: false,
+                    keys: Some(vec![bs("l:3")]),
+                },
+            ),
+        ];
+        if let Some(se) = extra_se {
+            side_effects.push(se);
+        }
+        write_jsonl(&dir.path().join("side_effects.jsonl"), &side_effects);
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    let clean = run_case(None);
+    let clean_nlv: Vec<_> = clean
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "NoLostVisibility")
+        .collect();
+    assert!(
+        clean_nlv.is_empty(),
+        "RDB_OPCODE_UPDATE inline KeyspaceNotify/TrackingInvalidation covered by FULLRESYNC must pass: {:?}",
+        clean_nlv
+    );
+
+    // Negative control 1: untouched phantom key (must NOT be excused by primary FLUSHDB).
+    let phantom_ks = run_case(Some(se_rec(
+        3,
+        1_520_000,
+        "obs_ks",
+        "n2",
+        "obs1",
+        SideEffectKind::KeyspaceNotify {
+            db: 0,
+            channel: bs("__keyspace@0__:l:phantom"),
+            key: bs("l:phantom"),
+            event: bs("lpush"),
+        },
+    )));
+    assert!(
+        phantom_ks
+            .violations
+            .iter()
+            .any(|v| v.invariant == "NoLostVisibility" && v.message.contains("l:phantom")),
+        "phantom KeyspaceNotify must fail NoLostVisibility: {:?}",
+        phantom_ks.violations
+    );
+
+    // Negative control 2: key only mutated AFTER FULLRESYNC primary_initial_offset (50_000 > 46_222).
+    let after_sync = run_case(Some(se_rec(
+        3,
+        1_520_000,
+        "obs_ks",
+        "n2",
+        "obs1",
+        SideEffectKind::KeyspaceNotify {
+            db: 0,
+            channel: bs("__keyspace@0__:l:after"),
+            key: bs("l:after"),
+            event: bs("lpush"),
+        },
+    )));
+    assert!(
+        after_sync
+            .violations
+            .iter()
+            .any(|v| v.invariant == "NoLostVisibility" && v.message.contains("l:after")),
+        "post-FULLRESYNC primary mutation must NOT corroborate replica KeyspaceNotify: {:?}",
+        after_sync.violations
+    );
+
+    // Negative control 3: phantom TrackingInvalidation key.
+    let phantom_trk = run_case(Some(se_rec(
+        3,
+        1_520_000,
+        "obs_trk",
+        "n2",
+        "obs2",
+        SideEffectKind::TrackingInvalidation {
+            mode: TrackingInvalidationMode::Bcast,
+            flush: false,
+            keys: Some(vec![bs("l:phantom")]),
+        },
+    )));
+    assert!(
+        phantom_trk
+            .violations
+            .iter()
+            .any(|v| v.invariant == "NoLostVisibility" && v.message.contains("l:phantom")),
+        "phantom TrackingInvalidation must fail NoLostVisibility: {:?}",
+        phantom_trk.violations
+    );
+}
