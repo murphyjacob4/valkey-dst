@@ -3493,7 +3493,58 @@ fn compute_seq_snap_durable_us(
         let Some(node) = disk.inodes.get(&inode_s) else {
             continue;
         };
-        let min_sz = orig.size_at_close.unwrap_or(1).max(1);
+
+        let mut t_pub: Option<(u64, bool)> = None;
+        for pub_snap in &disk.pub_snapshots {
+            if pub_snap.crash_epoch != boot_epoch {
+                continue;
+            }
+            if !cfg.appendonly {
+                if pub_snap.root_durable_entries.get(&cfg.rdb_filename) == Some(&inode_s) {
+                    t_pub = Some((pub_snap.t_us, false));
+                    break;
+                }
+            } else if pub_snap.aof_dir_inode.is_some()
+                && pub_snap
+                    .manifest_fsync_t
+                    .is_some_and(|mf| mf >= node.first_seen_t_us)
+            {
+                if let Some((name, _)) =
+                    pub_snap
+                        .aof_dir_durable_entries
+                        .iter()
+                        .find(|(name, &child_ino)| {
+                            child_ino == inode_s
+                                && !name.starts_with("temp-")
+                                && name.contains(".base.")
+                        })
+                {
+                    let is_resp_base_aof = name.ends_with(".base.aof");
+                    t_pub = Some((
+                        pub_snap.t_us.max(pub_snap.manifest_fsync_t.unwrap_or(0)),
+                        is_resp_base_aof,
+                    ));
+                    break;
+                }
+            }
+        }
+
+        let Some((tp, is_resp_base_aof)) = t_pub else {
+            continue;
+        };
+        // A RESP-only AOF rewrite (`aof-use-rdb-preamble no`) of an empty DB legitimately writes
+        // and fsyncs a 0-byte `.base.aof` file; RDB files (`.rdb` / `.base.rdb`) always carry a
+        // non-empty header, so require `sz >= 1` for everything except an unwritten 0-byte `.base.aof`.
+        let empty_resp_base_ok = is_resp_base_aof
+            && orig.size_at_close == Some(0)
+            && node.write_ranges.is_empty()
+            && node.staged_size == 0
+            && !node.had_write_error;
+        let min_sz = if empty_resp_base_ok {
+            0
+        } else {
+            orig.size_at_close.unwrap_or(1).max(1)
+        };
         let Some(t_data) = node
             .fsync_milestones
             .iter()
@@ -3504,40 +3555,8 @@ fn compute_seq_snap_durable_us(
             continue;
         };
 
-        let mut t_pub: Option<u64> = None;
-        for pub_snap in &disk.pub_snapshots {
-            if pub_snap.crash_epoch != boot_epoch {
-                continue;
-            }
-            if !cfg.appendonly {
-                if pub_snap.root_durable_entries.get(&cfg.rdb_filename) == Some(&inode_s) {
-                    t_pub = Some(pub_snap.t_us);
-                    break;
-                }
-            } else {
-                let published_base = pub_snap.aof_dir_inode.is_some()
-                    && pub_snap
-                        .manifest_fsync_t
-                        .is_some_and(|mf| mf >= node.first_seen_t_us)
-                    && pub_snap
-                        .aof_dir_durable_entries
-                        .iter()
-                        .any(|(name, &child_ino)| {
-                            child_ino == inode_s
-                                && !name.starts_with("temp-")
-                                && name.contains(".base.")
-                        });
-                if published_base {
-                    t_pub = Some(pub_snap.t_us.max(pub_snap.manifest_fsync_t.unwrap_or(0)));
-                    break;
-                }
-            }
-        }
-
-        if let Some(tp) = t_pub {
-            let t_total = t_data.max(tp);
-            best = Some(best.map_or(t_total, |prev| prev.min(t_total)));
-        }
+        let t_total = t_data.max(tp);
+        best = Some(best.map_or(t_total, |prev| prev.min(t_total)));
     }
 
     best
@@ -7518,6 +7537,90 @@ mod tests {
                 .any(|i| i.node_id == "n2" && i.code == "unknown_rdb_origin"),
             "expected unknown_rdb_origin for fabricated replid, got {:?}",
             bad_res.integrity_issues
+        );
+    }
+
+    #[test]
+    fn empty_resp_base_aof_certifies_seq_snap_durability_while_empty_rdb_and_unfsynced_do_not() {
+        let cfg = NodeConfig {
+            appendonly: true,
+            ..Default::default()
+        };
+        let mut origins = BTreeMap::new();
+        origins.insert(
+            10u64,
+            SnapshotOrigin {
+                boot_id: 1,
+                cut_seq: 13,
+                size_at_close: Some(0),
+                override_state: None,
+            },
+        );
+
+        let mk_disk = |base_name: &str, inode: ReplayInode| -> DiskReplayState {
+            let mut inodes = BTreeMap::new();
+            inodes.insert(10u64, inode);
+            let mut aof_entries = BTreeMap::new();
+            aof_entries.insert(base_name.to_owned(), 10u64);
+            DiskReplayState {
+                has_events: true,
+                inodes,
+                path_timeline: BTreeMap::new(),
+                inode_paths: BTreeMap::new(),
+                pub_snapshots: vec![DirPubSnapshot {
+                    t_us: 2_478_000,
+                    crash_epoch: 0,
+                    root_durable_entries: BTreeMap::new(),
+                    aof_dir_inode: Some(2),
+                    aof_dir_durable_entries: aof_entries,
+                    manifest_fsync_t: Some(2_466_000),
+                }],
+                checkpoints: Vec::new(),
+                raw_errors: Vec::new(),
+            }
+        };
+
+        // 1. Legitimately empty 0-byte RESP `.base.aof` with genuine fsync certifies durability.
+        let valid_empty_resp = ReplayInode {
+            is_dir: false,
+            first_seen_t_us: 2_348_000,
+            staged_size: 0,
+            durable_size: 0,
+            fsync_milestones: vec![(0, 2_362_000, 0)],
+            write_ranges: Vec::new(),
+            had_write_error: false,
+            last_fsynced_size: Some(0),
+        };
+        let disk_ok = mk_disk("appendonly.aof.2.base.aof", valid_empty_resp.clone());
+        assert_eq!(
+            compute_seq_snap_durable_us(1, 13, 0, &cfg, &disk_ok, &origins),
+            Some(2_478_000)
+        );
+
+        // 2. 0-byte `.base.rdb` must NEVER be certified as durable.
+        let disk_rdb = mk_disk("appendonly.aof.2.base.rdb", valid_empty_resp.clone());
+        assert_eq!(
+            compute_seq_snap_durable_us(1, 13, 0, &cfg, &disk_rdb, &origins),
+            None
+        );
+
+        // 3. Un-fsynced 0-byte `.base.aof` (no fsync milestone) must NOT be certified.
+        let mut no_fsync = valid_empty_resp.clone();
+        no_fsync.fsync_milestones.clear();
+        let disk_no_fsync = mk_disk("appendonly.aof.2.base.aof", no_fsync);
+        assert_eq!(
+            compute_seq_snap_durable_us(1, 13, 0, &cfg, &disk_no_fsync, &origins),
+            None
+        );
+
+        // 4. `.base.aof` with staged writes after a size-0 fsync must NOT be certified.
+        let mut dirty = valid_empty_resp;
+        dirty.staged_size = 64;
+        dirty.write_ranges.push((0, 64));
+        let disk_dirty = mk_disk("appendonly.aof.2.base.aof", dirty);
+        assert_eq!(
+            compute_seq_snap_durable_us(1, 13, 0, &cfg, &disk_dirty, &origins),
+            None
         );
     }
 }
