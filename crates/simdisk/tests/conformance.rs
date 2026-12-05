@@ -506,6 +506,18 @@ impl ModelDriver {
         }
         self.state.ofds.values().any(|ofd| ofd.ino == ino)
     }
+
+    /// Returns `true` iff `slot` currently holds an open directory descriptor.
+    fn slot_is_dir(&self, slot: usize) -> bool {
+        let Some(&fd) = self.raw_fds.get(&slot) else {
+            return false;
+        };
+        self.state
+            .fstat(self.pid, fd)
+            .ok()
+            .and_then(|st| wire_stat_to_result(st).stat)
+            .is_some_and(|s| s.is_dir)
+    }
 }
 
 impl PosixFsDriver for ModelDriver {
@@ -4578,6 +4590,76 @@ fn arb_conformance_op() -> impl Strategy<Value = Op> {
     ]
 }
 
+fn sanitize_random_ops(ops: Vec<Op>) -> Vec<Op> {
+    // Avoid Linux's non-POSIX quirk where pwrite(2) ignores offset on O_APPEND FDs, and skip
+    // lseek(2) on open directory FDs whose offsets are filesystem-defined opaque cookies (e.g.
+    // ext4 returns i64::MAX for SEEK_END on a directory, differing across host filesystems).
+    let mut tracker = ModelDriver::new();
+    let mut sanitized = Vec::with_capacity(ops.len());
+    let mut is_append = [false; 4];
+    for op in ops {
+        match &op {
+            Op::Pwrite { slot, .. } if is_append[*slot] => continue,
+            Op::Lseek { slot, .. } if tracker.slot_is_dir(*slot) => continue,
+            _ => {}
+        }
+        let res = tracker.step(&op);
+        match &op {
+            Op::Open { slot, flags, .. } if res.errno == 0 => {
+                is_append[*slot] = (*flags & SIMDISK_O_APPEND) != 0;
+            }
+            Op::Dup { src_slot, dst_slot } if res.errno == 0 => {
+                is_append[*dst_slot] = is_append[*src_slot];
+            }
+            Op::Dup2 { old_slot, new_slot } if res.errno == 0 => {
+                is_append[*new_slot] = is_append[*old_slot];
+            }
+            Op::Close { slot } => {
+                is_append[*slot] = false;
+            }
+            _ => {}
+        }
+        sanitized.push(op);
+    }
+    sanitized
+}
+
+#[test]
+fn proptest_sanitizer_skips_dir_lseek_seek_end_and_preserves_file_lseek() {
+    let ops = vec![
+        Op::Mkdir {
+            path: "f2.dat".into(),
+            mode: 0o755,
+        },
+        Op::Open {
+            slot: 0,
+            path: "f2.dat".into(),
+            flags: 0,
+            mode: 0o644,
+        },
+        Op::Lseek {
+            slot: 0,
+            offset: 0,
+            whence: SeekWhence::End,
+        },
+        Op::Open {
+            slot: 0,
+            path: "f0.dat".into(),
+            flags: SIMDISK_O_RDWR | SIMDISK_O_CREAT,
+            mode: 0o644,
+        },
+        Op::Lseek {
+            slot: 0,
+            offset: 0,
+            whence: SeekWhence::End,
+        },
+    ];
+    let sanitized = sanitize_random_ops(ops);
+    assert_eq!(sanitized.len(), 4);
+    assert!(matches!(sanitized.last(), Some(Op::Lseek { slot: 0, .. })));
+    run_differential_trace("dir_lseek_sanitized", &sanitized);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 60,
@@ -4587,27 +4669,7 @@ proptest! {
 
     #[test]
     fn prop_random_posix_conformance(ops in prop::collection::vec(arb_conformance_op(), 5..30)) {
-        // Avoid Linux's non-POSIX quirk where pwrite(2) ignores offset on O_APPEND FDs.
-        let mut sanitized = Vec::with_capacity(ops.len());
-        let mut is_append = [false; 4];
-        for op in ops {
-            match &op {
-                Op::Open { slot, flags, .. } => {
-                    is_append[*slot] = (*flags & SIMDISK_O_APPEND) != 0;
-                    sanitized.push(op);
-                }
-                Op::Dup { src_slot, dst_slot } => {
-                    is_append[*dst_slot] = is_append[*src_slot];
-                    sanitized.push(op);
-                }
-                Op::Close { slot } => {
-                    is_append[*slot] = false;
-                    sanitized.push(op);
-                }
-                Op::Pwrite { slot, .. } if is_append[*slot] => {}
-                _ => sanitized.push(op),
-            }
-        }
+        let sanitized = sanitize_random_ops(ops);
         run_differential_trace("proptest_random", &sanitized);
     }
 }
