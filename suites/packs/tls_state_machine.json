@@ -73,11 +73,26 @@
       ]
     }
   ],
+  "keyspaces": [
+    {
+      "id": "ks_tls_big",
+      "data_type": "string",
+      "prefix": "tlb:",
+      "count": 5,
+      "hot_key_bias_pct": 50,
+      "activation": "required"
+    }
+  ],
   "value_generators": {
     "v_tls_large": {
       "kind": "tagged_ascii",
-      "min_bytes": 6144,
+      "min_bytes": 16384,
       "max_bytes": 16384
+    },
+    "v_tls_xl": {
+      "kind": "tagged_ascii",
+      "min_bytes": 18432,
+      "max_bytes": 28672
     }
   },
   "command_templates": [
@@ -85,7 +100,7 @@
       "id": "tls_set_large",
       "mode": "single",
       "mutates_state_hint": true,
-      "pipeline_eligible": true,
+      "pipeline_eligible": false,
       "argv": [
         {
           "kind": "lit",
@@ -97,11 +112,77 @@
         },
         {
           "kind": "val",
+          "gen": "v_tls_xl"
+        }
+      ],
+      "weights": {
+        "writer": 4
+      }
+    },
+    {
+      "id": "tls_big_set",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_tls_big"
+        },
+        {
+          "kind": "val",
           "gen": "v_tls_large"
         }
       ],
       "weights": {
-        "writer": 16
+        "writer": 12
+      }
+    },
+    {
+      "id": "tls_big_get",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "GET"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_tls_big"
+        }
+      ],
+      "weights": {
+        "writer": 4,
+        "reader": 6
+      }
+    },
+    {
+      "id": "tls_big_mget",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "MGET"
+        },
+        {
+          "kind": "key_list",
+          "keyspace": "ks_tls_big",
+          "min_count": 6,
+          "max_count": 10,
+          "same_slot": true
+        }
+      ],
+      "weights": {
+        "writer": 8,
+        "reader": 24
       }
     },
     {
@@ -154,6 +235,13 @@
         "pool_mixed_r3"
       ],
       "abrupt_disconnect_prob_pct": 3
+    },
+    {
+      "id": "tls_reader_disconnect_churn",
+      "match_pool_ids": [
+        "pool_readers"
+      ],
+      "abrupt_disconnect_prob_pct": 4
     }
   ],
   "tls": {
@@ -215,7 +303,7 @@
         "classes": [
           "socket_io_fault"
         ],
-        "prob_pct": 45
+        "prob_pct": 65
       }
     ],
     "director_actions": [

@@ -782,11 +782,15 @@
         "max_depth": 14
       },
       "abrupt_disconnect": {
-        "prob_pct": 0,
+        "prob_pct": {
+          "sample": "range",
+          "min": 4,
+          "max": 8
+        },
         "mechanism": "close_fin",
         "delay_after_send_us": {
-          "min": 0,
-          "max": 0
+          "min": 100,
+          "max": 3000
         }
       },
       "op_timeout_ms": 4000,

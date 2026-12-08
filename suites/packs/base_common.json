@@ -287,6 +287,50 @@
       ]
     },
     {
+      "id": "reply_copy_avoidance",
+      "skip_if_conf_overridden": [
+        "min-string-size-avoid-copy-reply",
+        "min-string-size-avoid-copy-reply-threaded",
+        "min-io-threads-avoid-copy-reply"
+      ],
+      "prob_pct": 100,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "default",
+          "weight": 30,
+          "conf": {}
+        },
+        {
+          "id": "low_threshold",
+          "weight": 40,
+          "conf": {
+            "min-string-size-avoid-copy-reply": [
+              "64"
+            ],
+            "min-string-size-avoid-copy-reply-threaded": [
+              "64"
+            ]
+          }
+        },
+        {
+          "id": "io_threads_always",
+          "weight": 30,
+          "conf": {
+            "min-string-size-avoid-copy-reply": [
+              "64"
+            ],
+            "min-string-size-avoid-copy-reply-threaded": [
+              "64"
+            ],
+            "min-io-threads-avoid-copy-reply": [
+              "2"
+            ]
+          }
+        }
+      ]
+    },
+    {
       "id": "standalone_forkless",
       "when": {
         "topology_in": [
@@ -2787,7 +2831,7 @@
         "mechanism": "close_fin",
         "delay_after_send_us": {
           "min": 0,
-          "max": 0
+          "max": 2000
         }
       },
       "weight_buckets": [

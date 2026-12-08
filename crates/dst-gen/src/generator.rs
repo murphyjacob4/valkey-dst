@@ -2761,7 +2761,23 @@ fn build_phase2_fault_plan(
                         SocketIoFaultMode::Epipe,
                     ],
                 );
-                let every_n = rng_range_u64(&mut rng, 2, 6) as u32;
+                // Half of EPIPE/ECONNRESET faults use a wider `every_n` (14..=30) so
+                // multi-iovec `connTLSWritev()` replies exceeding `NET_MAX_WRITES_PER_EVENT`
+                // (64 KiB, >= 13 TLS `write()` syscalls including RESP `$len\r\n`/`\r\n`
+                // framing) can cross 64 KiB before failing on a subsequent iovec (exercising
+                // mid-writev error handling / valkey#4953).
+                let every_n = match sio_mode {
+                    SocketIoFaultMode::Epipe | SocketIoFaultMode::Econnreset => {
+                        if rng_pct(&mut rng, 50) {
+                            rng_range_u64(&mut rng, 2, 6) as u32
+                        } else {
+                            rng_range_u64(&mut rng, 14, 30) as u32
+                        }
+                    }
+                    SocketIoFaultMode::ShortWrite | SocketIoFaultMode::Eagain => {
+                        rng_range_u64(&mut rng, 2, 6) as u32
+                    }
+                };
                 let short_bytes = (sio_mode == SocketIoFaultMode::ShortWrite)
                     .then(|| rng_range_u64(&mut rng, 7, 128) as u32);
                 let duration_ms = rng_range_u64(&mut rng, 400, 1200);

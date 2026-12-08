@@ -592,6 +592,10 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         loaded_regressions.get("stock_bug18_replica_aof_rewrite_drops_expired_hash_fields"),
         Some(&vec!["PersistenceIntegrity".to_owned()])
     );
+    assert_eq!(
+        loaded_regressions.get("stock_bug_pr4953_tls_mid_writev_leak"),
+        Some(&vec!["NoFdOrEventLoopLeak".to_owned()])
+    );
 
     // 3. Non-clustering negative controls.
     let negctl_files = json_files_in(&root.join("negative_controls"));
@@ -4649,6 +4653,8 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
     let mut saw_auth_opt = false;
     let mut saw_cert_rotate = false;
     let mut saw_sock_modes = std::collections::BTreeSet::new();
+    let mut saw_mid_writev_every_n = false;
+    let mut saw_copy_avoid_variants = std::collections::BTreeSet::new();
     for seed in 1u64..=250 {
         let run = generate_run(&GenOptions {
             seed,
@@ -4662,6 +4668,23 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
             .coverage
             .active_packs
             .contains("packs/tls_state_machine"));
+        assert!(
+            run.workload
+                .keyspaces
+                .iter()
+                .any(|ks| ks.id == "ks_tls_big"),
+            "expected ks_tls_big keyspace for large copy-avoided TLS replies"
+        );
+        assert!(
+            run.workload
+                .command_templates
+                .iter()
+                .any(|t| t.id == "tls_big_mget"),
+            "expected tls_big_mget command template"
+        );
+        if let Some(v) = run.coverage.axis_values.get("reply_copy_avoidance") {
+            saw_copy_avoid_variants.insert(v.clone());
+        }
 
         let n1 = &run.schedule.topology.nodes[0];
         assert_eq!(n1.valkey_config.get("tls-port"), Some(&vec!["6380".into()]));
@@ -4687,8 +4710,16 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
 
         for atom in &run.schedule.atoms {
             match &atom.action {
-                FaultAction::SocketIoFault { mode, .. } => {
+                FaultAction::SocketIoFault { mode, every_n, .. } => {
                     saw_sock_modes.insert(mode.as_wire_str());
+                    if matches!(
+                        mode,
+                        dst_schema::SocketIoFaultMode::Epipe
+                            | dst_schema::SocketIoFaultMode::Econnreset
+                    ) && *every_n >= 14
+                    {
+                        saw_mid_writev_every_n = true;
+                    }
                 }
                 FaultAction::ValkeyAdmin { pipeline, .. } => {
                     if pipeline
@@ -4711,6 +4742,15 @@ fn m8_tls_state_machine_and_replication_profiles_and_matrix() {
         saw_sock_modes.len(),
         4,
         "expected all 4 SocketIoFaultMode variants, saw {saw_sock_modes:?}"
+    );
+    assert!(
+        saw_mid_writev_every_n,
+        "expected Epipe/Econnreset SocketIoFault with every_n >= 14 for mid-writev coverage"
+    );
+    assert_eq!(
+        saw_copy_avoid_variants.len(),
+        3,
+        "expected all 3 reply_copy_avoidance variants (default/low_threshold/io_threads_always), saw {saw_copy_avoid_variants:?}"
     );
 
     let report_standalone =
