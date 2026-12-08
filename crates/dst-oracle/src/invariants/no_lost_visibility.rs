@@ -49,8 +49,32 @@ type TrackingCursor = BTreeMap<Vec<u8>, usize>;
 /// Per-observer active `WATCH` state tracked by `client_addr`: `(boot_id, watch_recv_us, keys)`.
 type MonitorWatchMap = BTreeMap<String, (Option<u32>, u64, Vec<Vec<u8>>)>;
 
-/// Per-observer `client_addr -> (boot_id, conn_id, saw_auth)` learned from `CLIENT SETNAME dst:<id>`.
-type MonitorAddrConnMap = BTreeMap<String, (Option<u32>, String, bool)>;
+/// Per-observer `client_addr` connection binding learned from `CLIENT SETNAME dst:<id>`.
+///
+/// On dual-port TLS nodes (plaintext `6379` + TLS `6380`), `sim-client`'s TLS workers (`c*` on
+/// port `6380`) and plaintext auxiliary connections (`obs*`/`pre*` on port `6379`) can legitimately
+/// share the same ephemeral source `ip:port` simultaneously, while `MONITOR` omits the server
+/// port. Tracking `worker_conn` and `aux_conn` separately preserves strict per-port pinning while
+/// preventing cross-port ephemeral collisions from clobbering a live worker's binding.
+#[derive(Debug, Default, Clone)]
+struct MonitorAddrBinding {
+    boot_id: Option<u32>,
+    worker_conn: Option<String>,
+    aux_conn: Option<String>,
+    saw_auth: bool,
+}
+
+impl MonitorAddrBinding {
+    fn has_any(&self) -> bool {
+        self.worker_conn.is_some() || self.aux_conn.is_some()
+    }
+
+    fn matches(&self, conn_id: &str) -> bool {
+        self.worker_conn.as_deref() == Some(conn_id) || self.aux_conn.as_deref() == Some(conn_id)
+    }
+}
+
+type MonitorAddrConnMap = BTreeMap<String, MonitorAddrBinding>;
 
 /// Per-observer active `MULTI` transaction tracked by `client_addr`: `(boot_id, matched_op_idx)`.
 type MonitorActiveMultiMap = BTreeMap<String, (Option<u32>, Option<usize>)>;
@@ -524,30 +548,56 @@ fn check_monitor_frame(
         {
             if let Some(cid) = argv[2].as_str().and_then(|s| s.strip_prefix("dst:")) {
                 if !cid.is_empty() {
-                    addr_to_conn.insert(
-                        client_addr.to_owned(),
-                        (active_boot_id, cid.to_owned(), false),
-                    );
-                    claimed_conns.insert((active_boot_id, cid.to_owned()));
-                    active_multi_by_addr.remove(client_addr);
+                    // Director admin connections (`adm*`) never emit `client_history` ops (their
+                    // commands are corroborated against `director_trace`), and on dual-port TLS
+                    // nodes an `adm*` socket on port 6379 can share an ephemeral `ip:port` with a
+                    // live TLS worker `c*` on port 6380 — do not let `adm*` clobber the binding.
+                    if !cid.starts_with("adm") {
+                        let is_aux = cid.starts_with("obs") || cid.starts_with("pre");
+                        let entry = addr_to_conn.entry(client_addr.to_owned()).or_default();
+                        if entry.boot_id != active_boot_id {
+                            *entry = MonitorAddrBinding {
+                                boot_id: active_boot_id,
+                                worker_conn: None,
+                                aux_conn: None,
+                                saw_auth: false,
+                            };
+                        }
+                        if is_aux {
+                            entry.aux_conn = Some(cid.to_owned());
+                        } else {
+                            entry.worker_conn = Some(cid.to_owned());
+                            entry.saw_auth = false;
+                            active_multi_by_addr.remove(client_addr);
+                        }
+                        claimed_conns.insert((active_boot_id, cid.to_owned()));
+                    }
                 }
             }
             return;
         }
         if cmd_upper == "AUTH" {
             let clear_stale = match addr_to_conn.get_mut(client_addr) {
-                Some((bid, _, saw_auth)) if *bid == active_boot_id => {
-                    if *saw_auth {
+                Some(binding)
+                    if binding.boot_id == active_boot_id && binding.worker_conn.is_some() =>
+                {
+                    if binding.saw_auth {
                         true
                     } else {
-                        *saw_auth = true;
+                        binding.saw_auth = true;
                         false
                     }
                 }
                 _ => false,
             };
             if clear_stale {
-                addr_to_conn.remove(client_addr);
+                if let Some(binding) = addr_to_conn.get_mut(client_addr) {
+                    binding.worker_conn = None;
+                    binding.saw_auth = false;
+                    if !binding.has_any() {
+                        addr_to_conn.remove(client_addr);
+                    }
+                }
                 active_multi_by_addr.remove(client_addr);
             }
             return;
@@ -606,8 +656,7 @@ fn check_monitor_frame(
     } else {
         addr_to_conn
             .get(client_addr)
-            .filter(|(bid, _, _)| *bid == active_boot_id)
-            .map(|(_, cid, _)| cid.as_str())
+            .filter(|b| b.boot_id == active_boot_id && b.has_any())
     };
     let mut record_active_multi = |op_idx: usize, sub_slot: Option<usize>| {
         if sub_slot.is_some() && !client_addr.is_empty() {
@@ -1556,12 +1605,12 @@ fn active_boot_at(timeline: &NodeTimeline, t_us: u64) -> Option<(u32, u64)> {
 
 fn conn_id_eligible(
     op: &ClientHistoryRecord,
-    known_conn_id: Option<&str>,
+    known_conn_id: Option<&MonitorAddrBinding>,
     active_boot_id: Option<u32>,
     claimed_conns: &BTreeSet<(Option<u32>, String)>,
 ) -> bool {
     match known_conn_id {
-        Some(cid) => op.conn_id == cid,
+        Some(binding) => binding.matches(&op.conn_id),
         None => !claimed_conns.contains(&(active_boot_id, op.conn_id.clone())),
     }
 }
@@ -1574,7 +1623,7 @@ fn find_matching_executed_client_op<'a>(
     argv: &[ByteStr],
     cmd_upper: &str,
     recv_us: u64,
-    known_conn_id: Option<&str>,
+    known_conn_id: Option<&MonitorAddrBinding>,
     claimed_conns: &BTreeSet<(Option<u32>, String)>,
     preferred_multi_op_idx: Option<usize>,
     node_ops: &[(usize, &'a ClientHistoryRecord)],

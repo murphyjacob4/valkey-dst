@@ -4993,3 +4993,163 @@ fn no_lost_visibility_monitor_preexisting_conn_cannot_steal_later_setname_conn_o
         phantom.violations
     );
 }
+
+#[test]
+fn dual_port_tls_addr_collision_does_not_clobber_worker_monitor_binding() {
+    // Regression for dual-port TLS runs (plaintext 6379 + TLS 6380): a director `adm*` or
+    // observer `obs*` socket on port 6379 can simultaneously share the exact same client
+    // ephemeral `ip:port` as an active TLS worker `c*` on port 6380. Because `MONITOR` omits
+    // the server port, `CLIENT SETNAME dst:adm2` / `dst:obs8` must not overwrite `c32`'s
+    // `client_addr` binding, while a genuine phantom frame from that address must still fail.
+    let run_case = |include_c32_op: bool| {
+        let dir = TempDir::new().unwrap();
+        build_skeleton(
+            dir.path(),
+            TopologyMode::Standalone,
+            &[("n1", InitialRole::Primary, None)],
+        );
+        let mut trace_recs = vec![boot_rec(
+            "n1",
+            1,
+            1,
+            100_000,
+            NodeRole::Primary,
+            REPLID_1,
+            0,
+        )];
+        if include_c32_op {
+            trace_recs.push(mutate_rec(
+                "n1",
+                1,
+                2,
+                7_740_000,
+                MutateCause::Client,
+                Some("c32"),
+                Some(35),
+                1,
+                &["SET", "s:3", "v3249"],
+                None,
+            ));
+        }
+        write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &trace_recs);
+        let mut ops = vec![ok_op(
+            3627,
+            "n1",
+            "obs8",
+            10,
+            1,
+            7_745_000,
+            7_755_000,
+            &["GET", "s:3"],
+            RespValue::Bulk { val: bs("v3249") },
+        )];
+        if include_c32_op {
+            ops.push(ok_op(
+                3249,
+                "n1",
+                "c32",
+                35,
+                1,
+                7_736_000,
+                7_750_000,
+                &["SET", "s:3", "v3249"],
+                status_ok(),
+            ));
+        }
+        write_jsonl(&dir.path().join("client_history.jsonl"), &ops);
+        write_jsonl(
+            &dir.path().join("side_effects.jsonl"),
+            &[
+                se_rec(
+                    4014,
+                    7_276_000,
+                    "obs_monitor",
+                    "n1",
+                    "obs6",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684807.276000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:31869".to_owned(),
+                        argv: vec![bs("CLIENT"), bs("SETNAME"), bs("dst:c32")],
+                    },
+                ),
+                // Director on port 6379 collides with c32's ephemeral port 31869.
+                se_rec(
+                    4545,
+                    7_709_000,
+                    "obs_monitor",
+                    "n1",
+                    "obs6",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684807.709000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:31869".to_owned(),
+                        argv: vec![bs("CLIENT"), bs("SETNAME"), bs("dst:adm2")],
+                    },
+                ),
+                // Auxiliary observer on port 6379 also collides with port 31869.
+                se_rec(
+                    4550,
+                    7_720_000,
+                    "obs_monitor",
+                    "n1",
+                    "obs6",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684807.720000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:31869".to_owned(),
+                        argv: vec![bs("CLIENT"), bs("SETNAME"), bs("dst:obs8")],
+                    },
+                ),
+                se_rec(
+                    4563,
+                    7_750_000,
+                    "obs_monitor",
+                    "n1",
+                    "obs6",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684807.750000".to_owned(),
+                        db: 1,
+                        client_addr: "11.0.0.10:31869".to_owned(),
+                        argv: vec![bs("SET"), bs("s:3"), bs("v3249")],
+                    },
+                ),
+                se_rec(
+                    4564,
+                    7_755_000,
+                    "obs_monitor",
+                    "n1",
+                    "obs6",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684807.755000".to_owned(),
+                        db: 1,
+                        client_addr: "11.0.0.10:31869".to_owned(),
+                        argv: vec![bs("GET"), bs("s:3")],
+                    },
+                ),
+            ],
+        );
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    let clean = run_case(true);
+    let clean_nlv: Vec<_> = clean
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "NoLostVisibility")
+        .collect();
+    assert!(
+        clean_nlv.is_empty(),
+        "concurrent adm*/obs* on same ephemeral port must not clobber TLS worker c32: {clean_nlv:?}"
+    );
+
+    let phantom = run_case(false);
+    assert!(
+        phantom
+            .violations
+            .iter()
+            .any(|v| v.invariant == "NoLostVisibility" && v.message.contains("seq=4563")),
+        "unmatched SET on collided addr must still fail when c32 never sent it: {:?}",
+        phantom.violations
+    );
+}
