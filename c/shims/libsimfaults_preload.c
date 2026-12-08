@@ -155,6 +155,7 @@ struct simfaultsSyms {
     dup2_fn dup2_f;
     dup3_fn dup3_f;
     fcntl_fn fcntl_f;
+    fcntl_fn fcntl64_f;
     close_fn close_f;
     connect_fn connect_f;
     bind_fn bind_f;
@@ -2031,6 +2032,7 @@ static void simfaults_init_impl(void) {
     simfaults.syms.dup2_f = (dup2_fn)dlsym(RTLD_NEXT, "dup2");
     simfaults.syms.dup3_f = (dup3_fn)dlsym(RTLD_NEXT, "dup3");
     simfaults.syms.fcntl_f = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl");
+    simfaults.syms.fcntl64_f = (fcntl_fn)dlsym(RTLD_NEXT, "fcntl64");
     simfaults.syms.connect_f = (connect_fn)dlsym(RTLD_NEXT, "connect");
     simfaults.syms.bind_f = (bind_fn)dlsym(RTLD_NEXT, "bind");
     simfaults.syms.listen_f = (listen_fn)dlsym(RTLD_NEXT, "listen");
@@ -3814,17 +3816,11 @@ int dup3(int oldfd, int newfd, int flags) {
     return rc;
 }
 
-int fcntl(int fd, int cmd, ...) {
-    simfaults_ensure_init();
-    va_list ap;
-    va_start(ap, cmd);
-    unsigned long arg = va_arg(ap, unsigned long);
-    va_end(ap);
-
-    if (tls_in_shim > 0) return simfaults.syms.fcntl_f(fd, cmd, arg);
+static int fcntl_impl(fcntl_fn fn, int fd, int cmd, unsigned long arg) {
+    if (tls_in_shim > 0) return fn(fd, cmd, arg);
 
     tls_in_shim++;
-    int rc = simfaults.syms.fcntl_f(fd, cmd, arg);
+    int rc = fn(fd, cmd, arg);
     if (rc >= 0) {
         if (cmd == F_SETFL && fd >= 0 && fd < SIMFAULTS_MAX_FDS && simfaults_is_inet_fd_fast(fd)) {
             pthread_mutex_lock(&simfaults.fd_lock);
@@ -3840,6 +3836,28 @@ int fcntl(int fd, int cmd, ...) {
     }
     tls_in_shim--;
     return rc;
+}
+
+int fcntl(int fd, int cmd, ...) {
+    simfaults_ensure_init();
+    va_list ap;
+    va_start(ap, cmd);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+    return fcntl_impl(simfaults.syms.fcntl_f, fd, cmd, arg);
+}
+
+/* Binaries built with -D_FILE_OFFSET_BITS=64 (including Valkey) bind fcntl()
+ * calls to glibc's fcntl64 symbol; hook it too so F_SETFL O_NONBLOCK toggles
+ * (e.g. anetBlock() before blocking TLS RDB sync reads) stay synchronized. */
+int fcntl64(int fd, int cmd, ...) {
+    simfaults_ensure_init();
+    va_list ap;
+    va_start(ap, cmd);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+    fcntl_fn fn = simfaults.syms.fcntl64_f ? simfaults.syms.fcntl64_f : simfaults.syms.fcntl_f;
+    return fcntl_impl(fn, fd, cmd, arg);
 }
 
 int close(int fd) {

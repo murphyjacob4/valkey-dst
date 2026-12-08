@@ -317,6 +317,20 @@ static void child_symmetric_blackhole_and_heal(void) {
     int64_t dt = now_mono_ms() - t0;
     CHECK(dt >= 35 && dt < 500);
 
+#if defined(__GLIBC__)
+    /* Binaries compiled with -D_FILE_OFFSET_BITS=64 (such as Valkey) call fcntl64()
+     * for F_SETFL; verify toggling O_NONBLOCK via fcntl64() updates shim tracking. */
+    set_nonblock(s, true);
+    int fl64 = fcntl64(s, F_GETFL, 0);
+    CHECK(fl64 >= 0 && (fl64 & O_NONBLOCK) != 0);
+    CHECK(fcntl64(s, F_SETFL, fl64 & ~O_NONBLOCK) == 0);
+    t0 = now_mono_ms();
+    errno = 0;
+    CHECK(recv(s, buf, 4, 0) == -1 && errno == EAGAIN);
+    dt = now_mono_ms() - t0;
+    CHECK(dt >= 35 && dt < 500);
+#endif
+
     /* Live HEAL restores epoll/poll/recv immediately! */
     append_file_str(live_path, "HEAL 0 n1 n2\n");
     CHECK(epoll_wait(ep, out_ev, 4, 300) >= 1);
