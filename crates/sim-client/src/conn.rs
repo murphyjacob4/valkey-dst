@@ -815,6 +815,22 @@ impl RespConn {
                                 if io_state.peer_has_closed() {
                                     peer_closed = true;
                                 }
+                                // Drain decrypted plaintext between `read_tls()` iterations so
+                                // replies exceeding rustls's 64 KiB internal plaintext buffer
+                                // (e.g. copy-avoided large `MGET` replies) never fail with
+                                // `received plaintext buffer full`.
+                                if io_state.plaintext_bytes_to_read() > 0 {
+                                    if let Some(err) = drain_tls_plaintext(
+                                        self.tls.as_mut().expect("tls present"),
+                                        &mut self.read_buf,
+                                        &mut tmp,
+                                    ) {
+                                        if eof_or_err.is_none() {
+                                            eof_or_err = Some(err);
+                                        }
+                                        break;
+                                    }
+                                }
                             }
                             Err(e) => {
                                 let _ = self.drain_tls_ciphertext(fd);
@@ -854,25 +870,11 @@ impl RespConn {
                 }
             }
 
-            // Drain decrypted plaintext from rustls into `self.read_buf`.
+            // Drain any remaining decrypted plaintext from rustls into `self.read_buf`.
             if let Some(tls) = self.tls.as_mut() {
-                loop {
-                    match tls.reader().read(&mut tmp) {
-                        Ok(0) => {
-                            if eof_or_err.is_none() {
-                                eof_or_err = Some("eof".into());
-                            }
-                            break;
-                        }
-                        Ok(n) => self.read_buf.extend_from_slice(&tmp[..n]),
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            if eof_or_err.is_none() {
-                                eof_or_err = Some(format!("tls_read_err:{e}"));
-                            }
-                            break;
-                        }
+                if let Some(err) = drain_tls_plaintext(tls, &mut self.read_buf, &mut tmp) {
+                    if eof_or_err.is_none() {
+                        eof_or_err = Some(err);
                     }
                 }
             }
@@ -1023,6 +1025,22 @@ impl RespConn {
         conn.conn_id = conn_id.to_owned();
         conn.state = ConnState::Ready;
         conn
+    }
+}
+
+fn drain_tls_plaintext(
+    tls: &mut rustls::ClientConnection,
+    read_buf: &mut Vec<u8>,
+    tmp: &mut [u8],
+) -> Option<String> {
+    loop {
+        match tls.reader().read(tmp) {
+            Ok(0) => return Some("eof".into()),
+            Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return None,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Some(format!("tls_read_err:{e}")),
+        }
     }
 }
 
@@ -1316,5 +1334,164 @@ mod tests {
         let mut received = [0u8; 32];
         let n = nonblocking_read(peer_fd.as_raw_fd(), &mut received).expect("peer read");
         assert_eq!(&received[..n], b"SET k:0 v1\r\n");
+    }
+
+    #[test]
+    fn tls_read_and_decode_drains_replies_exceeding_64k_rustls_plaintext_buffer() {
+        use std::fs::File;
+        use std::io::{BufReader, Write};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        let certs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../suites/certs");
+        let load_certs = |name: &str| {
+            let mut r = BufReader::new(File::open(certs_dir.join(name)).expect("open cert"));
+            rustls_pemfile::certs(&mut r)
+                .map(|c| c.expect("parse cert"))
+                .collect::<Vec<_>>()
+        };
+        let load_key = |name: &str| {
+            let mut r = BufReader::new(File::open(certs_dir.join(name)).expect("open key"));
+            rustls_pemfile::private_key(&mut r)
+                .expect("parse key")
+                .expect("key present")
+        };
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .expect("tls versions")
+                .with_no_client_auth()
+                .with_single_cert(load_certs("server.crt"), load_key("server.key"))
+                .expect("server cert"),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in load_certs("ca.crt") {
+            roots.add(cert).expect("add ca");
+        }
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("tls versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: valid 2-element array for socketpair(2).
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // Enlarge socket buffers so all >128 KiB of TLS ciphertext sit readable at once.
+        let big_buf: libc::c_int = 1024 * 1024;
+        for fd in fds {
+            // SAFETY: valid socket fd and libc::c_int buffer.
+            unsafe {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&big_buf as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&big_buf as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        // SAFETY: both fds returned by socketpair(2) are valid owned descriptors.
+        let client_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let server_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        let mut server = rustls::ServerConnection::new(server_cfg).expect("server conn");
+        let client = rustls::ClientConnection::new(
+            client_cfg,
+            rustls_pki_types::ServerName::try_from("localhost").expect("sni"),
+        )
+        .expect("client conn");
+
+        let mut conn = RespConn::from_ready_fd(client_fd, "c_tls_big");
+        conn.tls = Some(client);
+        conn.state = ConnState::TlsHandshake;
+
+        // Drive the TLS handshake to completion over the local socketpair.
+        let mut server_io = RawFdIo(server_fd.as_raw_fd());
+        for step in 0..32u64 {
+            let _ = conn.flush_writes(1_000 + step);
+            while let Ok(n) = server.read_tls(&mut server_io) {
+                if n == 0 {
+                    break;
+                }
+                server.process_new_packets().expect("server handshake");
+            }
+            while server.wants_write() {
+                if server.write_tls(&mut server_io).is_err() {
+                    break;
+                }
+            }
+            let r = conn.read_and_decode(1_000 + step);
+            assert_eq!(r.closed_err, None, "unexpected TLS handshake error: {r:?}");
+            if !server.is_handshaking() && !conn.tls.as_ref().expect("tls").is_handshaking() {
+                break;
+            }
+        }
+        assert!(!server.is_handshaking());
+        conn.state = ConnState::Ready;
+
+        // Push a single >128 KiB RESP bulk-string reply (>2x rustls's 64 KiB plaintext buffer)
+        // completely into the kernel socketpair BEFORE the client reads, then verify a single
+        // `read_and_decode()` drains and decodes it cleanly without tripping
+        // `received plaintext buffer full`.
+        let payload = vec![b'A'; 131_072];
+        let mut frame = format!("${}\r\n", payload.len()).into_bytes();
+        frame.extend_from_slice(&payload);
+        frame.extend_from_slice(b"\r\n");
+        let mut written = 0usize;
+        let mut ciphertext_sent = 0usize;
+        while written < frame.len() || server.wants_write() {
+            if written < frame.len() {
+                match server.writer().write(&frame[written..]) {
+                    Ok(n) if n > 0 => written += n,
+                    Ok(_) => {}
+                    Err(e) => panic!("server writer failed at {written}: {e}"),
+                }
+            }
+            while server.wants_write() {
+                match server.write_tls(&mut server_io) {
+                    Ok(n) if n > 0 => ciphertext_sent += n,
+                    Ok(_) => break,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("server write_tls failed after {ciphertext_sent} bytes: {e}"),
+                }
+            }
+        }
+        assert!(
+            ciphertext_sent > 131_072,
+            "expected >128 KiB TLS ciphertext queued in socket, got {ciphertext_sent}"
+        );
+
+        let out = conn.read_and_decode(3_000);
+        assert_eq!(
+            out.closed_err, None,
+            "large >64 KiB TLS reply must drain cleanly without plaintext buffer full"
+        );
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(
+            out.frames[0],
+            RespValue::Bulk {
+                val: ByteStr::from(payload)
+            }
+        );
     }
 }
