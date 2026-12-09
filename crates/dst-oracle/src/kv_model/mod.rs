@@ -3586,4 +3586,405 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn xclaim_propagated_force_justid_recreates_dangling_pel_entry() {
+        // Valkey PR #4973 (`src/t_stream.c:3419-3442`): AOF rewrite, `CLUSTER MIGRATESLOTS`
+        // (`cause=slot_import`), and replication replay deleted PEL entries as obeyed
+        // `XCLAIM ... TIME <ms> RETRYCOUNT <cnt> FORCE JUSTID` when `!exists && nack == NULL`.
+        let mut st = KvState::empty();
+        let wr = (2_500, 2_510);
+
+        // Simulate `slot_import` / AOF rebuild where `2000-0` was XDEL'd before migration.
+        apply(&mut st, 0, &["XADD", "st:0", "1000-0", "f", "v1"], 2_500);
+        apply(&mut st, 0, &["XADD", "st:0", "3000-0", "f", "v3"], 2_500);
+        apply(
+            &mut st,
+            0,
+            &[
+                "XSETID",
+                "st:0",
+                "3000-0",
+                "ENTRIESADDED",
+                "3",
+                "MAXDELETEDID",
+                "2000-0",
+            ],
+            2_500,
+        );
+        apply(
+            &mut st,
+            0,
+            &[
+                "XGROUP",
+                "CREATE",
+                "st:0",
+                "g0",
+                "3000-0",
+                "ENTRIESREAD",
+                "3",
+            ],
+            2_500,
+        );
+        apply(
+            &mut st,
+            0,
+            &[
+                "XCLAIM",
+                "st:0",
+                "g0",
+                "c0",
+                "0",
+                "1000-0",
+                "TIME",
+                "1500",
+                "RETRYCOUNT",
+                "1",
+                "FORCE",
+                "JUSTID",
+                "LASTID",
+                "3000-0",
+            ],
+            2_500,
+        );
+        apply(
+            &mut st,
+            0,
+            &[
+                "XCLAIM",
+                "st:0",
+                "g0",
+                "c0",
+                "0",
+                "2000-0",
+                "TIME",
+                "1750",
+                "RETRYCOUNT",
+                "3",
+                "FORCE",
+                "JUSTID",
+                "LASTID",
+                "3000-0",
+            ],
+            2_500,
+        );
+        apply(
+            &mut st,
+            0,
+            &[
+                "XCLAIM",
+                "st:0",
+                "g0",
+                "c0",
+                "0",
+                "3000-0",
+                "TIME",
+                "2100",
+                "RETRYCOUNT",
+                "1",
+                "FORCE",
+                "JUSTID",
+                "LASTID",
+                "3000-0",
+            ],
+            2_500,
+        );
+
+        let KvValue::Stream(stream) = &st.get(0, b"st:0").unwrap().value else {
+            panic!("expected stream");
+        };
+        let cg = stream.groups.get(b"g0".as_slice()).unwrap();
+        let id2 = StreamId::new(2000, 0);
+        assert_eq!(
+            cg.pel.get(&id2),
+            Some(&PelEntry {
+                consumer: b"c0".to_vec(),
+                delivery_time_ms: 1750,
+                delivery_count: 3,
+            })
+        );
+        assert!(cg.consumers.get(b"c0".as_slice()).unwrap().contains(&id2));
+        assert_eq!(cg.last_delivered_id, StreamId::new(3000, 0));
+
+        // XPENDING summary & extended must both observe the recreated dangling entry.
+        let summary_reply = RespValue::Array {
+            elements: vec![
+                RespValue::Int { val: 3 },
+                bulk("1000-0"),
+                bulk("3000-0"),
+                RespValue::Array {
+                    elements: vec![RespValue::Array {
+                        elements: vec![bulk("c0"), bulk("3")],
+                    }],
+                },
+            ],
+        };
+        assert!(check_read_reply(
+            &st,
+            0,
+            b"XPENDING",
+            &bs(&["st:0", "g0"]),
+            &summary_reply,
+            wr
+        )
+        .is_match());
+        let ext_reply = RespValue::Array {
+            elements: vec![
+                RespValue::Array {
+                    elements: vec![
+                        bulk("1000-0"),
+                        bulk("c0"),
+                        RespValue::Int { val: 1000 },
+                        RespValue::Int { val: 1 },
+                    ],
+                },
+                RespValue::Array {
+                    elements: vec![
+                        bulk("2000-0"),
+                        bulk("c0"),
+                        RespValue::Int { val: 750 },
+                        RespValue::Int { val: 3 },
+                    ],
+                },
+                RespValue::Array {
+                    elements: vec![
+                        bulk("3000-0"),
+                        bulk("c0"),
+                        RespValue::Int { val: 400 },
+                        RespValue::Int { val: 1 },
+                    ],
+                },
+            ],
+        };
+        assert!(check_read_reply(
+            &st,
+            0,
+            b"XPENDING",
+            &bs(&["st:0", "g0", "-", "+", "10"]),
+            &ext_reply,
+            wr
+        )
+        .is_match());
+
+        // First XAUTOCLAIM COUNT 1 claims `1000-0` and returns cursor `2000-0` (the dangling entry).
+        let prev1 = st.clone();
+        apply(
+            &mut st,
+            0,
+            &[
+                "XCLAIM",
+                "st:0",
+                "g0",
+                "c1",
+                "0",
+                "1000-0",
+                "TIME",
+                "2505",
+                "RETRYCOUNT",
+                "1",
+                "FORCE",
+                "JUSTID",
+                "LASTID",
+                "3000-0",
+            ],
+            2_505,
+        );
+        assert!(check_write_reply(
+            &prev1,
+            &st,
+            0,
+            b"XAUTOCLAIM",
+            &bs(&["st:0", "g0", "c1", "0", "0-0", "COUNT", "1", "JUSTID"]),
+            &RespValue::Array {
+                elements: vec![
+                    bulk("2000-0"),
+                    RespValue::Array {
+                        elements: vec![bulk("1000-0")],
+                    },
+                    RespValue::Array { elements: vec![] },
+                ],
+            },
+            wr
+        )
+        .is_match());
+
+        // Next XAUTOCLAIM starting at `2000-0` deletes the dangling NACK (now `nack != NULL`)
+        // and returns cursor `3000-0` with `2000-0` in the deleted list.
+        let prev2 = st.clone();
+        apply(
+            &mut st,
+            0,
+            &[
+                "XCLAIM",
+                "st:0",
+                "g0",
+                "c0",
+                "0",
+                "2000-0",
+                "TIME",
+                "1750",
+                "RETRYCOUNT",
+                "3",
+                "FORCE",
+                "JUSTID",
+                "LASTID",
+                "3000-0",
+            ],
+            2_506,
+        );
+        assert!(check_write_reply(
+            &prev2,
+            &st,
+            0,
+            b"XAUTOCLAIM",
+            &bs(&["st:0", "g0", "c1", "0", "2000-0", "COUNT", "1", "JUSTID"]),
+            &RespValue::Array {
+                elements: vec![
+                    bulk("3000-0"),
+                    RespValue::Array { elements: vec![] },
+                    RespValue::Array {
+                        elements: vec![bulk("2000-0")],
+                    },
+                ],
+            },
+            wr
+        )
+        .is_match());
+
+        let KvValue::Stream(stream_after) = &st.get(0, b"st:0").unwrap().value else {
+            panic!("expected stream");
+        };
+        let cg_after = stream_after.groups.get(b"g0".as_slice()).unwrap();
+        assert!(!cg_after.pel.contains_key(&id2));
+        assert!(!cg_after
+            .consumers
+            .get(b"c0".as_slice())
+            .unwrap()
+            .contains(&id2));
+
+        // Without explicit TIME/RETRYCOUNT, obeyed `FORCE JUSTID` on `!exists && nack == NULL`
+        // defaults `delivery_time_ms` to `wall_ms` and `delivery_count` to 1.
+        apply(
+            &mut st,
+            0,
+            &[
+                "XCLAIM", "st:0", "g0", "c2", "0", "2500-0", "FORCE", "JUSTID",
+            ],
+            2_600,
+        );
+        let KvValue::Stream(stream_def) = &st.get(0, b"st:0").unwrap().value else {
+            panic!("expected stream");
+        };
+        assert_eq!(
+            stream_def
+                .groups
+                .get(b"g0".as_slice())
+                .unwrap()
+                .pel
+                .get(&StreamId::new(2500, 0)),
+            Some(&PelEntry {
+                consumer: b"c2".to_vec(),
+                delivery_time_ms: 2_600,
+                delivery_count: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn xclaim_dangling_pel_existing_nack_deleted_and_without_force_justid_ignored() {
+        let mut st = KvState::empty();
+        let wr = (2_000, 2_010);
+
+        apply(&mut st, 0, &["XADD", "st:0", "1000-0", "f", "v1"], 1_000);
+        apply(&mut st, 0, &["XADD", "st:0", "2000-0", "f", "v2"], 1_000);
+        apply(&mut st, 0, &["XGROUP", "CREATE", "st:0", "g0", "0"], 1_000);
+        apply(
+            &mut st,
+            0,
+            &["XREADGROUP", "GROUP", "g0", "c0", "STREAMS", "st:0", ">"],
+            1_000,
+        );
+        apply(&mut st, 0, &["XDEL", "st:0", "2000-0"], 1_500);
+
+        // 1. Existing dangling NACK (`!exists && nack != NULL`) must be deleted even with
+        //    `FORCE JUSTID` (`src/t_stream.c:3422-3433`), regardless of target consumer.
+        let prev_del = st.clone();
+        apply(
+            &mut st,
+            0,
+            &[
+                "XCLAIM",
+                "st:0",
+                "g0",
+                "c0",
+                "0",
+                "2000-0",
+                "TIME",
+                "1000",
+                "RETRYCOUNT",
+                "1",
+                "FORCE",
+                "JUSTID",
+                "LASTID",
+                "2000-0",
+            ],
+            2_000,
+        );
+        let KvValue::Stream(stream) = &st.get(0, b"st:0").unwrap().value else {
+            panic!("expected stream");
+        };
+        let cg = stream.groups.get(b"g0".as_slice()).unwrap();
+        let id2 = StreamId::new(2000, 0);
+        assert!(!cg.pel.contains_key(&id2));
+        assert!(!cg.consumers.get(b"c0".as_slice()).unwrap().contains(&id2));
+
+        // Direct client `XCLAIM ... <deleted_id> FORCE JUSTID` (non-obeyed) must return `[]`
+        // and must NOT accept claiming the deleted entry in its reply.
+        assert!(check_write_reply(
+            &prev_del,
+            &st,
+            0,
+            b"XCLAIM",
+            &bs(&["st:0", "g0", "c1", "0", "2000-0", "FORCE", "JUSTID"]),
+            &RespValue::Array { elements: vec![] },
+            wr
+        )
+        .is_match());
+        assert!(!check_write_reply(
+            &prev_del,
+            &st,
+            0,
+            b"XCLAIM",
+            &bs(&["st:0", "g0", "c1", "0", "2000-0", "FORCE", "JUSTID"]),
+            &RespValue::Array {
+                elements: vec![bulk("2000-0")],
+            },
+            wr
+        )
+        .is_match());
+
+        // 2. When `!exists && nack == NULL`, missing either `FORCE` or `JUSTID` must NOT
+        //    recreate a dangling PEL entry (`src/t_stream.c:3434`).
+        for opts in [
+            &["TIME", "1500", "RETRYCOUNT", "2", "FORCE"][..],
+            &["TIME", "1500", "RETRYCOUNT", "2", "JUSTID"][..],
+            &["TIME", "1500", "RETRYCOUNT", "2"][..],
+        ] {
+            let mut argv = vec!["XCLAIM", "st:0", "g0", "c1", "0", "2000-0"];
+            argv.extend_from_slice(opts);
+            apply(&mut st, 0, &argv, 2_005);
+            let KvValue::Stream(s) = &st.get(0, b"st:0").unwrap().value else {
+                panic!("expected stream");
+            };
+            let g = s.groups.get(b"g0".as_slice()).unwrap();
+            assert!(
+                !g.pel.contains_key(&id2),
+                "XCLAIM without both FORCE and JUSTID must not recreate dangling NACK (opts={opts:?})"
+            );
+            assert!(
+                !g.consumers.get(b"c1".as_slice()).unwrap().contains(&id2),
+                "consumer PEL must stay empty without both FORCE and JUSTID (opts={opts:?})"
+            );
+        }
+    }
 }

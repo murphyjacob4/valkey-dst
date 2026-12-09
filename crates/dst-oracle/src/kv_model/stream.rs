@@ -1160,10 +1160,17 @@ fn apply_xclaim(
             let dtime = delivery_time_ms.unwrap_or(wall_ms);
             for id in ids {
                 if !existing_entries.contains_key(&id) {
-                    // `src/t_stream.c:3381-3395`: if an entry in the PEL was deleted via
-                    // `XDEL`/`XTRIM`, `XCLAIM` removes the dangling NACK from the PEL.
-                    cg.ack_id(id);
-                    continue;
+                    // Valkey PR #4973 (`src/t_stream.c:3419-3442`): if a dangling PEL entry
+                    // already exists (`nack != NULL`), `XCLAIM` removes it from the PEL.
+                    // Otherwise (`nack == NULL`), an obeyed propagated `FORCE JUSTID` replay
+                    // (AOF, `CLUSTER MIGRATESLOTS` `slot_import`, or replication) recreates
+                    // the dangling NACK instead of dropping it.
+                    if cg.ack_id(id) {
+                        continue;
+                    }
+                    if !(force && justid) {
+                        continue;
+                    }
                 }
                 if let Some(prev) = cg.pel.get(&id).cloned() {
                     let next_cnt = retry_count.unwrap_or(if justid {
@@ -1173,7 +1180,7 @@ fn apply_xclaim(
                     });
                     cg.upsert_pel(id, consumer.to_vec(), dtime, next_cnt);
                 } else if force {
-                    let next_cnt = retry_count.unwrap_or(1);
+                    let next_cnt = retry_count.unwrap_or(if justid { 1 } else { 2 });
                     cg.upsert_pel(id, consumer.to_vec(), dtime, next_cnt);
                 }
             }
