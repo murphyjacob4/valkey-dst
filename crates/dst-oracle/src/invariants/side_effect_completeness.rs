@@ -401,6 +401,21 @@ fn extract_eu_tracking_effects(
                     eff.modified_keys.insert(pair[0].as_bytes().to_vec());
                 }
             }
+            // `MSETEX numkeys k1 v1 ... [NX|XX] [EX|PX|EXAT|PXAT|KEEPTTL]`.
+            "MSETEX" => {
+                if let Some(n) = args
+                    .first()
+                    .and_then(|a| crate::kv_model::parse_valkey_i64(a.as_bytes()))
+                    .filter(|&n| n >= 1)
+                {
+                    let n = n as usize;
+                    for i in 0..n {
+                        if let Some(k) = args.get(1 + i * 2) {
+                            eff.modified_keys.insert(k.as_bytes().to_vec());
+                        }
+                    }
+                }
+            }
             // `XGROUP <subcmd> <key> ...` (`src/t_stream.c:2834-2879`).
             "XGROUP" => {
                 if let Some(k) = args.get(1) {
@@ -429,7 +444,7 @@ fn extract_eu_tracking_effects(
             | "HPEXPIREAT" | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "SADD" | "SREM" | "SPOP"
             | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZREMRANGEBYRANK"
             | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XADD" | "XDEL" | "XTRIM" | "XACK"
-            | "XCLAIM" | "XSETID" => {
+            | "XCLAIM" | "XAUTOCLAIM" | "XSETID" => {
                 if let Some(k) = args.first() {
                     eff.modified_keys.insert(k.as_bytes().to_vec());
                 }

@@ -1340,10 +1340,10 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                 }) => {
                     let mut cands = Vec::new();
                     if let Some(tf) = temp_file {
-                        push_snapshot_path_candidates(&mut cands, tf);
+                        push_snapshot_path_candidates(&mut cands, tf, &rec.node_id);
                     }
                     if let Some(ff) = final_file {
-                        push_snapshot_path_candidates(&mut cands, ff);
+                        push_snapshot_path_candidates(&mut cands, ff, &rec.node_id);
                     }
                     if !cands.is_empty() {
                         snapshots.push(RawLifecycleSnapshot {
@@ -1678,14 +1678,23 @@ fn normalize_rel_path(raw: &str) -> String {
 /// Pushes normalized relative path candidate(s) for a snapshot file reported by Valkey.
 /// Since Valkey #5106 (`src/forkless.c`), forkless disk saves resolve `temp_file` and
 /// `final_file` against `getcwd()` into absolute paths (`<dir>/temp-forkless-*.rdb`,
-/// `<dir>/dump.rdb`); also include the leaf basename so `simdisk_history.jsonl` relative
-/// paths match cleanly.
-fn push_snapshot_path_candidates(cands: &mut Vec<String>, raw: &str) {
+/// `<dir>/dump.rdb`). Strip `.../data/<node_id>/` when present so subdirectory saves after
+/// `CONFIG SET dir` match their exact `simdisk_history.jsonl` relative path (e.g.
+/// `altdir/temp-forkless-*.rdb`) instead of colliding with root-level basenames.
+fn push_snapshot_path_candidates(cands: &mut Vec<String>, raw: &str, node_id: &str) {
     let norm = normalize_rel_path(raw);
     if !norm.is_empty() && !cands.iter().any(|c| c == &norm) {
         cands.push(norm.clone());
     }
     if raw.starts_with('/') {
+        let marker = format!("data/{node_id}/");
+        if let Some(pos) = norm.find(&marker) {
+            let rel = &norm[pos + marker.len()..];
+            if !rel.is_empty() && !cands.iter().any(|c| c == rel) {
+                cands.push(rel.to_owned());
+            }
+            return;
+        }
         let (_, leaf) = split_parent_leaf(&norm);
         if !leaf.is_empty() && !cands.iter().any(|c| c == leaf) {
             cands.push(leaf.to_owned());
@@ -8372,6 +8381,43 @@ mod tests {
         assert_eq!(
             no_dc_rs.durable_us, None,
             "non-dual-channel pre-ReplSync AOF fork must NOT be promoted to cover later full sync"
+        );
+    }
+
+    #[test]
+    fn forkless_complete_altdir_paths_preserve_subdir_without_root_collision() {
+        let cfg = NodeConfig::default();
+        let boot = mk_boot(1, 100, BootMode::Empty, TraceAofState::Off, None, &[]);
+        let forkless = NodeTraceRecord {
+            node_id: "n1".into(),
+            boot_id: 1,
+            seq: 2,
+            t_us: 500,
+            wall_ms: 1_500,
+            payload: NodeTracePayload::Lifecycle(LifecycleEvent::ForklessComplete {
+                target: ForklessTarget::Disk,
+                ok: true,
+                cut_seq: 1,
+                repl_offset: 0,
+                temp_file: Some(
+                    "/dev/shm/valkey-dst-test/data/n1/altdir/temp-forkless-1001-1.rdb".into(),
+                ),
+                final_file: Some("/dev/shm/valkey-dst-test/data/n1/altdir/dump.rdb".into()),
+            }),
+        };
+        let parsed = parse_node_trace(&[boot, forkless], &cfg);
+        let cands = &parsed.boots[0].snapshots[0].candidate_paths;
+        assert!(
+            cands.iter().any(|c| c == "altdir/temp-forkless-1001-1.rdb"),
+            "expected subdir temp_file candidate: {cands:?}"
+        );
+        assert!(
+            cands.iter().any(|c| c == "altdir/dump.rdb"),
+            "expected subdir final_file candidate: {cands:?}"
+        );
+        assert!(
+            !cands.iter().any(|c| c == "dump.rdb"),
+            "altdir save must NOT collide with root dump.rdb candidate: {cands:?}"
         );
     }
 }

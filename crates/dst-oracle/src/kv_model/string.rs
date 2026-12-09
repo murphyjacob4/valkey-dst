@@ -27,7 +27,11 @@ struct SetOptions {
     has_abs_expiry: bool,
 }
 
-fn parse_set_options(args: &[ByteStr], wall_ms: i64) -> Result<SetOptions, ModelError> {
+fn parse_set_options(
+    args: &[ByteStr],
+    wall_ms: i64,
+    allow_get: bool,
+) -> Result<SetOptions, ModelError> {
     let mut opts = SetOptions::default();
     let mut i = 0;
     while i < args.len() {
@@ -40,7 +44,7 @@ fn parse_set_options(args: &[ByteStr], wall_ms: i64) -> Result<SetOptions, Model
         } else if tok.eq_ignore_ascii_case("XX") {
             opts.xx = true;
             i += 1;
-        } else if tok.eq_ignore_ascii_case("GET") {
+        } else if allow_get && tok.eq_ignore_ascii_case("GET") {
             opts.get = true;
             i += 1;
         } else if tok.eq_ignore_ascii_case("KEEPTTL") {
@@ -68,6 +72,11 @@ fn parse_set_options(args: &[ByteStr], wall_ms: i64) -> Result<SetOptions, Model
             let v = parse_valkey_i64(val_arg.as_bytes()).ok_or_else(|| {
                 ModelError::InvalidArgument("invalid integer expiry in SET".into())
             })?;
+            if v <= 0 {
+                return Err(ModelError::InvalidArgument(
+                    "non-positive expiry in SET/MSETEX".into(),
+                ));
+            }
             let exp_ms = if tok.eq_ignore_ascii_case("EX") {
                 wall_ms.saturating_add(v.saturating_mul(1_000))
             } else if tok.eq_ignore_ascii_case("PX") {
@@ -159,7 +168,7 @@ pub fn apply_propagated(
             }
             let key = args[0].as_bytes();
             let val = args[1].as_bytes().to_vec();
-            let opts = parse_set_options(&args[2..], wall_ms)?;
+            let opts = parse_set_options(&args[2..], wall_ms, true)?;
             let existing = state.get(db, key);
             if opts.nx && existing.is_some() {
                 return Ok(vec![key.to_vec()]);
@@ -328,7 +337,7 @@ pub fn apply_propagated(
                 return Err(ModelError::InvalidArity("MSETEX".into()));
             }
             let pairs = &args[1..pairs_end];
-            let opts = parse_set_options(&args[pairs_end..], wall_ms)?;
+            let opts = parse_set_options(&args[pairs_end..], wall_ms, false)?;
             let cond_ok = if opts.nx {
                 pairs
                     .chunks_exact(2)
@@ -785,7 +794,7 @@ pub fn is_valid_noop(
             if args.len() < 2 {
                 return false;
             }
-            let Ok(opts) = parse_set_options(&args[2..], wall_range_ms.0) else {
+            let Ok(opts) = parse_set_options(&args[2..], wall_range_ms.0, true) else {
                 return false;
             };
             let entry = state.get(db, args[0].as_bytes());
@@ -838,7 +847,7 @@ pub fn is_valid_noop(
             if args.len() < pairs_end || reply.as_int() != Some(0) {
                 return false;
             }
-            let Ok(opts) = parse_set_options(&args[pairs_end..], wall_range_ms.0) else {
+            let Ok(opts) = parse_set_options(&args[pairs_end..], wall_range_ms.0, false) else {
                 return false;
             };
             let pairs = &args[1..pairs_end];
@@ -970,7 +979,22 @@ pub fn is_valid_err(
             };
             !(0..=MAX_SETRANGE_OFFSET).contains(&off)
         }
-        "SET" => args.len() < 2 || parse_set_options(&args[2..], wall_range_ms.0).is_err(),
+        "SET" => args.len() < 2 || parse_set_options(&args[2..], wall_range_ms.0, true).is_err(),
+        "MSETEX" => {
+            let Some(numkeys) = args
+                .first()
+                .and_then(|a| parse_valkey_i64(a.as_bytes()))
+                .filter(|&n| n >= 1 && n <= i32::MAX as i64)
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                return true;
+            };
+            let Some(pairs_end) = numkeys.checked_mul(2).and_then(|p| p.checked_add(1)) else {
+                return true;
+            };
+            args.len() < pairs_end
+                || parse_set_options(&args[pairs_end..], wall_range_ms.0, false).is_err()
+        }
         "SETEX" | "PSETEX" => {
             args.len() != 3
                 || args

@@ -543,7 +543,7 @@ pub(crate) fn parse_xread<'a>(
                     "{cmd_upper} negative COUNT"
                 )));
             }
-            count = Some(n as usize);
+            count = if n == 0 { None } else { Some(n as usize) };
             i += 2;
         } else if tok.eq_ignore_ascii_case("BLOCK") {
             let Some(b_arg) = args.get(i + 1) else {
@@ -581,7 +581,18 @@ pub(crate) fn parse_xread<'a>(
     let half = rest.len() / 2;
     let mut streams = Vec::with_capacity(half);
     for k in 0..half {
-        streams.push((rest[k].as_bytes(), rest[half + k].as_bytes()));
+        let req_id = rest[half + k].as_bytes();
+        let valid_id = if cmd_upper == "XREADGROUP" {
+            req_id == b">" || StreamId::parse_strict(req_id).is_some()
+        } else {
+            req_id == b"$" || req_id == b"+" || StreamId::parse_strict(req_id).is_some()
+        };
+        if !valid_id {
+            return Err(ModelError::InvalidArgument(format!(
+                "{cmd_upper}: invalid stream ID"
+            )));
+        }
+        streams.push((rest[k].as_bytes(), req_id));
     }
     Ok(ParsedXRead {
         group_consumer,
@@ -589,6 +600,74 @@ pub(crate) fn parse_xread<'a>(
         block_ms,
         noack,
         streams,
+    })
+}
+
+pub(crate) struct ParsedXAutoClaim<'a> {
+    pub(crate) key: &'a [u8],
+    pub(crate) group: &'a [u8],
+    pub(crate) consumer: &'a [u8],
+    pub(crate) min_idle: i64,
+    pub(crate) start_id: StreamId,
+    pub(crate) count: usize,
+    pub(crate) justid: bool,
+}
+
+pub(crate) fn parse_xautoclaim<'a>(
+    args: &'a [ByteStr],
+) -> Result<ParsedXAutoClaim<'a>, ModelError> {
+    if args.len() < 5 {
+        return Err(ModelError::InvalidArity("XAUTOCLAIM".into()));
+    }
+    let key = args[0].as_bytes();
+    let group = args[1].as_bytes();
+    let consumer = args[2].as_bytes();
+    let raw_min_idle = parse_valkey_i64(args[3].as_bytes())
+        .ok_or_else(|| ModelError::InvalidArgument("XAUTOCLAIM invalid min-idle".into()))?;
+    let min_idle = raw_min_idle.max(0);
+    let start_id = StreamId::parse_range_start(args[4].as_bytes())
+        .ok_or_else(|| ModelError::InvalidArgument("XAUTOCLAIM invalid start ID".into()))?;
+
+    let mut count: usize = 100;
+    let mut justid = false;
+    let mut j = 5;
+    while j < args.len() {
+        let Some(opt) = args[j].as_str() else {
+            return Err(ModelError::InvalidArgument(
+                "XAUTOCLAIM non-UTF-8 option".into(),
+            ));
+        };
+        if opt.eq_ignore_ascii_case("COUNT") {
+            let Some(c_arg) = args.get(j + 1) else {
+                return Err(ModelError::InvalidArity("XAUTOCLAIM COUNT".into()));
+            };
+            let c = parse_valkey_i64(c_arg.as_bytes())
+                .ok_or_else(|| ModelError::InvalidArgument("XAUTOCLAIM invalid COUNT".into()))?;
+            if c <= 0 {
+                return Err(ModelError::InvalidArgument(
+                    "XAUTOCLAIM COUNT must be > 0".into(),
+                ));
+            }
+            count = c as usize;
+            j += 2;
+        } else if opt.eq_ignore_ascii_case("JUSTID") {
+            justid = true;
+            j += 1;
+        } else {
+            return Err(ModelError::InvalidArgument(format!(
+                "XAUTOCLAIM unknown option {opt}"
+            )));
+        }
+    }
+
+    Ok(ParsedXAutoClaim {
+        key,
+        group,
+        consumer,
+        min_idle,
+        start_id,
+        count,
+        justid,
     })
 }
 
@@ -601,11 +680,12 @@ pub fn extract_xread_keys(cmd_upper: &str, args: &[ByteStr]) -> Vec<Vec<u8>> {
 }
 
 /// Returns `true` iff `args` is a valid `XREAD ... BLOCK <ms> ... STREAMS ...` command with at
-/// least one `$` stream ID (which Valkey snapshots to `last_generated_id` at block time before
-/// waking on newly appended entries).
+/// least one `$` or `+` stream ID (which Valkey resolves at block time before waking on newly
+/// appended entries).
 pub(crate) fn xread_is_blocking_dollar(args: &[ByteStr]) -> bool {
-    parse_xread("XREAD", args)
-        .is_ok_and(|p| p.block_ms.is_some() && p.streams.iter().any(|(_, id)| *id == b"$"))
+    parse_xread("XREAD", args).is_ok_and(|p| {
+        p.block_ms.is_some() && p.streams.iter().any(|(_, id)| *id == b"$" || *id == b"+")
+    })
 }
 
 /// Fast pre-filter for `XREAD BLOCK ... $`: verifies that every stream entry returned in `reply`
@@ -709,6 +789,33 @@ pub(crate) fn check_xread_blocking_dollar_reply(
                         if !is_plausibly_expired(block_entry, wall_range_ms) {
                             return ReplyMatch::Mismatch(
                                 "XREAD BLOCK $: non-stream key at block time".into(),
+                            );
+                        }
+                    }
+                }
+            }
+            if is_plausibly_expired(block_entry, wall_range_ms)
+                && !candidate_after_ids.contains(&StreamId::ZERO)
+            {
+                candidate_after_ids.push(StreamId::ZERO);
+            }
+        } else if req_id == b"+" {
+            let block_entry = block_state.get(db, key);
+            if is_plausibly_alive(block_entry, wall_range_ms) {
+                match &block_entry.unwrap().value {
+                    KvValue::Stream(bs) => {
+                        if let Some((&last_id, _)) = bs.entries.iter().next_back() {
+                            if let Some(prev_id) = last_id.checked_dec() {
+                                candidate_after_ids.push(prev_id);
+                            }
+                        } else {
+                            candidate_after_ids.push(StreamId::ZERO);
+                        }
+                    }
+                    _ => {
+                        if !is_plausibly_expired(block_entry, wall_range_ms) {
+                            return ReplyMatch::Mismatch(
+                                "XREAD BLOCK +: non-stream key at block time".into(),
                             );
                         }
                     }
@@ -1497,21 +1604,33 @@ pub fn check_read_reply(
                 let KvValue::Stream(s) = &entry.unwrap().value else {
                     return ReplyMatch::Mismatch("XREAD: non-stream key".into());
                 };
-                let after_id = if *req_id == b"$" {
-                    s.last_generated_id
+                let items: Vec<ExpectedStreamEntry<'_>> = if *req_id == b"+" {
+                    if limit == 0 {
+                        Vec::new()
+                    } else {
+                        s.entries
+                            .iter()
+                            .next_back()
+                            .map(|(&id, fv)| (id, Some(fv.as_slice())))
+                            .into_iter()
+                            .collect()
+                    }
                 } else {
-                    let Some(id) = StreamId::parse_strict(req_id) else {
-                        return ReplyMatch::Mismatch("XREAD: invalid stream ID".into());
+                    let after_id = if *req_id == b"$" {
+                        s.last_generated_id
+                    } else {
+                        let Some(id) = StreamId::parse_strict(req_id) else {
+                            return ReplyMatch::Mismatch("XREAD: invalid stream ID".into());
+                        };
+                        id
                     };
-                    id
+                    s.entries
+                        .iter()
+                        .filter(|&(&id, _)| id > after_id)
+                        .take(limit)
+                        .map(|(&id, fv)| (id, Some(fv.as_slice())))
+                        .collect()
                 };
-                let items: Vec<ExpectedStreamEntry<'_>> = s
-                    .entries
-                    .iter()
-                    .filter(|&(&id, _)| id > after_id)
-                    .take(limit)
-                    .map(|(&id, fv)| (id, Some(fv.as_slice())))
-                    .collect();
                 if !items.is_empty() {
                     expected_streams.push((*key, items));
                 }
@@ -2150,6 +2269,253 @@ pub fn check_write_reply(
                 ReplyMatch::Match
             }
         }
+        "XAUTOCLAIM" => {
+            let Ok(parsed) = parse_xautoclaim(args) else {
+                return ReplyMatch::Mismatch("XAUTOCLAIM: invalid args".into());
+            };
+            let RespValue::Array { elements } = reply else {
+                return ReplyMatch::Mismatch(format!(
+                    "XAUTOCLAIM: expected 3-element Array, got {reply:?}"
+                ));
+            };
+            if elements.len() != 3 {
+                return ReplyMatch::Mismatch(format!(
+                    "XAUTOCLAIM: reply len {} != 3",
+                    elements.len()
+                ));
+            }
+            let Some(got_cursor) = elements[0]
+                .as_bulk()
+                .and_then(|b| StreamId::parse_strict(b.as_bytes()))
+            else {
+                return ReplyMatch::Mismatch(format!(
+                    "XAUTOCLAIM: invalid cursor {:?}",
+                    elements[0]
+                ));
+            };
+            let RespValue::Array {
+                elements: got_claimed_elems,
+            } = &elements[1]
+            else {
+                return ReplyMatch::Mismatch(format!(
+                    "XAUTOCLAIM: claimed list not Array: {:?}",
+                    elements[1]
+                ));
+            };
+            let RespValue::Array {
+                elements: got_deleted_elems,
+            } = &elements[2]
+            else {
+                return ReplyMatch::Mismatch(format!(
+                    "XAUTOCLAIM: deleted list not Array: {:?}",
+                    elements[2]
+                ));
+            };
+
+            let Some(KvEntry {
+                value: KvValue::Stream(prev_stream),
+                ..
+            }) = prev_state.get(db, parsed.key)
+            else {
+                return ReplyMatch::Mismatch("XAUTOCLAIM: prev key absent or non-stream".into());
+            };
+            let Some(prev_cg) = prev_stream.groups.get(parsed.group) else {
+                return ReplyMatch::Mismatch("XAUTOCLAIM: prev group missing".into());
+            };
+            let Some(KvEntry {
+                value: KvValue::Stream(next_stream),
+                ..
+            }) = next_state.get(db, parsed.key)
+            else {
+                return ReplyMatch::Mismatch("XAUTOCLAIM: next key absent or non-stream".into());
+            };
+            let Some(next_cg) = next_stream.groups.get(parsed.group) else {
+                return ReplyMatch::Mismatch("XAUTOCLAIM: next group missing".into());
+            };
+            if !next_cg.consumers.contains_key(parsed.consumer) {
+                return ReplyMatch::Mismatch(
+                    "XAUTOCLAIM: caller consumer missing from next group state".into(),
+                );
+            }
+
+            let mut got_deleted = Vec::with_capacity(got_deleted_elems.len());
+            for (i, item) in got_deleted_elems.iter().enumerate() {
+                let Some(id) = item
+                    .as_bulk()
+                    .and_then(|b| StreamId::parse_strict(b.as_bytes()))
+                else {
+                    return ReplyMatch::Mismatch(format!(
+                        "XAUTOCLAIM deleted[{i}]: invalid StreamId {item:?}"
+                    ));
+                };
+                if next_cg.pel.contains_key(&id) {
+                    return ReplyMatch::Mismatch(format!(
+                        "XAUTOCLAIM deleted[{i}]: {id} still present in next PEL"
+                    ));
+                }
+                got_deleted.push(id);
+            }
+
+            let mut got_claimed_ids = Vec::with_capacity(got_claimed_elems.len());
+            for (i, item) in got_claimed_elems.iter().enumerate() {
+                let id = if parsed.justid {
+                    let Some(id) = item
+                        .as_bulk()
+                        .and_then(|b| StreamId::parse_strict(b.as_bytes()))
+                    else {
+                        return ReplyMatch::Mismatch(format!(
+                            "XAUTOCLAIM JUSTID[{i}]: invalid StreamId {item:?}"
+                        ));
+                    };
+                    id
+                } else {
+                    let RespValue::Array { elements: pair } = item else {
+                        return ReplyMatch::Mismatch(format!(
+                            "XAUTOCLAIM claimed[{i}]: expected 2-element entry array"
+                        ));
+                    };
+                    let Some(id) = pair
+                        .first()
+                        .and_then(RespValue::as_bulk)
+                        .and_then(|b| StreamId::parse_strict(b.as_bytes()))
+                    else {
+                        return ReplyMatch::Mismatch(format!(
+                            "XAUTOCLAIM claimed[{i}]: invalid entry ID"
+                        ));
+                    };
+                    let Some(fields) = prev_stream.entries.get(&id) else {
+                        return ReplyMatch::Mismatch(format!(
+                            "XAUTOCLAIM claimed[{i}]: {id} absent from prev stream"
+                        ));
+                    };
+                    if let ReplyMatch::Mismatch(m) = check_stream_entry_list(
+                        "XAUTOCLAIM",
+                        &[(id, Some(fields.as_slice()))],
+                        std::slice::from_ref(item),
+                    ) {
+                        return ReplyMatch::Mismatch(m);
+                    }
+                    id
+                };
+                if next_cg
+                    .pel
+                    .get(&id)
+                    .is_none_or(|p| p.consumer.as_slice() != parsed.consumer)
+                {
+                    return ReplyMatch::Mismatch(format!(
+                        "XAUTOCLAIM claimed[{i}]: {id} not owned by caller consumer in next PEL"
+                    ));
+                }
+                got_claimed_ids.push(id);
+            }
+
+            if parsed.min_idle == 0 {
+                let mut exp_claimed = Vec::new();
+                let mut exp_deleted = Vec::new();
+                let mut rem = parsed.count;
+                let mut iter = prev_cg.pel.range(parsed.start_id..);
+                while rem > 0 {
+                    let Some((&id, _)) = iter.next() else {
+                        break;
+                    };
+                    if prev_stream.entries.contains_key(&id) {
+                        exp_claimed.push(id);
+                    } else {
+                        exp_deleted.push(id);
+                    }
+                    rem -= 1;
+                }
+                let exp_cursor = iter.next().map_or(StreamId::ZERO, |(&id, _)| id);
+                if got_cursor != exp_cursor {
+                    return ReplyMatch::Mismatch(format!(
+                        "XAUTOCLAIM (min_idle=0): cursor {got_cursor} != expected {exp_cursor}"
+                    ));
+                }
+                if got_deleted != exp_deleted {
+                    return ReplyMatch::Mismatch(format!(
+                        "XAUTOCLAIM (min_idle=0): deleted {got_deleted:?} != expected {exp_deleted:?}"
+                    ));
+                }
+                if got_claimed_ids != exp_claimed {
+                    return ReplyMatch::Mismatch(format!(
+                        "XAUTOCLAIM (min_idle=0): claimed {got_claimed_ids:?} != expected {exp_claimed:?}"
+                    ));
+                }
+                return ReplyMatch::Match;
+            }
+
+            // min_idle > 0: validate attempts/count bounds, exact dangling deletions in visited
+            // prefix, and subsequence membership of claimed live entries.
+            if got_claimed_ids.len() + got_deleted.len() > parsed.count {
+                return ReplyMatch::Mismatch(format!(
+                    "XAUTOCLAIM: claimed+deleted {} > count {}",
+                    got_claimed_ids.len() + got_deleted.len(),
+                    parsed.count
+                ));
+            }
+            let attempts = parsed.count.saturating_mul(10);
+            let visited: Vec<StreamId> = if got_cursor.is_zero() {
+                prev_cg
+                    .pel
+                    .range(parsed.start_id..)
+                    .map(|(&id, _)| id)
+                    .collect()
+            } else {
+                if !prev_cg.pel.contains_key(&got_cursor) || got_cursor < parsed.start_id {
+                    return ReplyMatch::Mismatch(format!(
+                        "XAUTOCLAIM: cursor {got_cursor} not in prev PEL >= {}",
+                        parsed.start_id
+                    ));
+                }
+                prev_cg
+                    .pel
+                    .range(parsed.start_id..got_cursor)
+                    .map(|(&id, _)| id)
+                    .collect()
+            };
+            if visited.len() > attempts {
+                return ReplyMatch::Mismatch(format!(
+                    "XAUTOCLAIM: visited {} > attempts {attempts}",
+                    visited.len()
+                ));
+            }
+            if !got_cursor.is_zero()
+                && visited.len() < attempts
+                && got_claimed_ids.len() + got_deleted.len() < parsed.count
+            {
+                return ReplyMatch::Mismatch(format!(
+                    "XAUTOCLAIM: stopped early at cursor {got_cursor} after {} visited (< {attempts}) and {} returned (< {})",
+                    visited.len(),
+                    got_claimed_ids.len() + got_deleted.len(),
+                    parsed.count
+                ));
+            }
+            let exp_deleted: Vec<StreamId> = visited
+                .iter()
+                .copied()
+                .filter(|id| !prev_stream.entries.contains_key(id))
+                .collect();
+            if got_deleted != exp_deleted {
+                return ReplyMatch::Mismatch(format!(
+                    "XAUTOCLAIM: deleted {got_deleted:?} != expected {exp_deleted:?}"
+                ));
+            }
+            let live_visited: Vec<StreamId> = visited
+                .iter()
+                .copied()
+                .filter(|id| prev_stream.entries.contains_key(id))
+                .collect();
+            let mut cur = 0usize;
+            for (i, &cid) in got_claimed_ids.iter().enumerate() {
+                let Some(rel) = live_visited[cur..].iter().position(|&id| id == cid) else {
+                    return ReplyMatch::Mismatch(format!(
+                        "XAUTOCLAIM claimed[{i}]: {cid} not in remaining visited live PEL entries"
+                    ));
+                };
+                cur += rel + 1;
+            }
+            ReplyMatch::Match
+        }
         _ => ReplyMatch::Mismatch(format!("unsupported stream write command {cmd_upper}")),
     }
 }
@@ -2334,6 +2700,66 @@ pub fn is_valid_noop(
             true
         }
         "XCLAIM" => matches!(reply, RespValue::Array { elements } if elements.is_empty()),
+        "XAUTOCLAIM" => {
+            let Ok(parsed) = parse_xautoclaim(args) else {
+                return false;
+            };
+            let RespValue::Array { elements } = reply else {
+                return false;
+            };
+            if elements.len() != 3 {
+                return false;
+            }
+            let Some(got_cursor) = elements[0]
+                .as_bulk()
+                .and_then(|b| StreamId::parse_strict(b.as_bytes()))
+            else {
+                return false;
+            };
+            let claimed_empty =
+                matches!(&elements[1], RespValue::Array { elements: e } if e.is_empty());
+            let deleted_empty =
+                matches!(&elements[2], RespValue::Array { elements: e } if e.is_empty());
+            if !claimed_empty || !deleted_empty {
+                return false;
+            }
+            let entry = state.get(db, parsed.key);
+            if !is_plausibly_alive(entry, wall_range_ms) {
+                return false;
+            }
+            let KvValue::Stream(s) = &entry.unwrap().value else {
+                return false;
+            };
+            let Some(cg) = s.groups.get(parsed.group) else {
+                return false;
+            };
+            if parsed.min_idle == 0 {
+                return got_cursor.is_zero() && cg.pel.range(parsed.start_id..).next().is_none();
+            }
+            let attempts = parsed.count.saturating_mul(10);
+            if got_cursor.is_zero() {
+                let mut visited = 0usize;
+                for (&id, _) in cg.pel.range(parsed.start_id..) {
+                    visited += 1;
+                    if visited > attempts || !s.entries.contains_key(&id) {
+                        return false;
+                    }
+                }
+                true
+            } else {
+                if !cg.pel.contains_key(&got_cursor) || got_cursor < parsed.start_id {
+                    return false;
+                }
+                let mut visited = 0usize;
+                for (&id, _) in cg.pel.range(parsed.start_id..got_cursor) {
+                    visited += 1;
+                    if !s.entries.contains_key(&id) {
+                        return false;
+                    }
+                }
+                visited == attempts
+            }
+        }
         _ => false,
     }
 }
@@ -2406,7 +2832,7 @@ pub fn is_valid_semantic_error(
                         )
                 })
             }
-            "XPENDING" | "XCLAIM" => {
+            "XPENDING" | "XCLAIM" | "XAUTOCLAIM" => {
                 if args.len() < 2 {
                     return false;
                 }
@@ -2510,6 +2936,53 @@ pub fn is_valid_semantic_error(
                     || StreamId::parse_range_end(args[2].as_bytes()).is_none()
             }
             "XREAD" | "XREADGROUP" => parse_xread(cmd_upper, args).is_err(),
+            "XAUTOCLAIM" => parse_xautoclaim(args).is_err(),
+            "XCLAIM" => {
+                if args.len() < 5 || parse_valkey_i64(args[3].as_bytes()).is_none() {
+                    return true;
+                }
+                let mut j = 4;
+                let mut id_count = 0usize;
+                while j < args.len() && StreamId::parse_strict(args[j].as_bytes()).is_some() {
+                    id_count += 1;
+                    j += 1;
+                }
+                if id_count == 0 {
+                    return true;
+                }
+                while j < args.len() {
+                    let Some(opt) = args[j].as_str() else {
+                        return true;
+                    };
+                    if opt.eq_ignore_ascii_case("FORCE") || opt.eq_ignore_ascii_case("JUSTID") {
+                        j += 1;
+                    } else if opt.eq_ignore_ascii_case("IDLE")
+                        || opt.eq_ignore_ascii_case("TIME")
+                        || opt.eq_ignore_ascii_case("RETRYCOUNT")
+                    {
+                        if args
+                            .get(j + 1)
+                            .and_then(|a| parse_valkey_i64(a.as_bytes()))
+                            .is_none()
+                        {
+                            return true;
+                        }
+                        j += 2;
+                    } else if opt.eq_ignore_ascii_case("LASTID") {
+                        if args
+                            .get(j + 1)
+                            .and_then(|a| StreamId::parse_strict(a.as_bytes()))
+                            .is_none()
+                        {
+                            return true;
+                        }
+                        j += 2;
+                    } else {
+                        return true;
+                    }
+                }
+                false
+            }
             "XPENDING" => {
                 if args.len() == 2 {
                     false

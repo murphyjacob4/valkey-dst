@@ -1479,7 +1479,19 @@ fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool
 
     if m_cmd == "MSETEX" {
         return match e_cmd.as_str() {
-            "MSETEX" => mon_argv.get(1) == eu_argv.get(1) && mon_argv.get(2) == eu_argv.get(2),
+            "MSETEX" => {
+                let prefix_len = mon_argv
+                    .get(1)
+                    .and_then(|a| crate::kv_model::parse_valkey_i64(a.as_bytes()))
+                    .filter(|&n| n >= 1)
+                    .and_then(|n| (n as usize).checked_mul(2)?.checked_add(1));
+                match prefix_len {
+                    Some(plen) if mon_argv.len() > plen && eu_argv.len() > plen => {
+                        mon_argv.get(1..1 + plen) == eu_argv.get(1..1 + plen)
+                    }
+                    _ => mon_argv.get(1) == eu_argv.get(1) && mon_argv.get(2) == eu_argv.get(2),
+                }
+            }
             "MSET" | "DEL" | "UNLINK" => {
                 mon_argv.get(2).is_some() && mon_argv.get(2) == eu_argv.get(1)
             }
@@ -1607,11 +1619,16 @@ fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool
         "SPOP" => matches!(e_cmd.as_str(), "SREM" | "DEL" | "UNLINK"),
         "XADD" => e_cmd == "XADD",
         "XTRIM" => e_cmd == "XTRIM",
-        "XCLAIM" | "XAUTOCLAIM" => {
+        "XCLAIM" => {
             e_cmd == "XCLAIM"
                 && mon_argv.get(2) == eu_argv.get(2)
-                && mon_argv.get(3) == eu_argv.get(3)
+                && (mon_argv.get(3) == eu_argv.get(3)
+                    || eu_argv
+                        .get(5)
+                        .is_some_and(|id| mon_argv.get(5..).is_some_and(|rest| rest.contains(id))))
         }
+        // Dangling PEL deletions in `XAUTOCLAIM` propagate `XCLAIM` with the old owner consumer (`t_stream.c:3618`).
+        "XAUTOCLAIM" => e_cmd == "XCLAIM" && mon_argv.get(2) == eu_argv.get(2),
         "PFADD" => e_cmd == "PFADD",
         _ => false,
     }
@@ -2749,6 +2766,13 @@ fn is_valid_non_mutating_sub_reply(sub_cmd: &str, sub_args: &[ByteStr], r: &Resp
             xreadgroup_args_history_only(sub_args)
                 && matches!(r, RespValue::Array { .. } | RespValue::Map { .. })
         }
+        "XAUTOCLAIM" => matches!(
+            r,
+            RespValue::Array { elements }
+                if elements.len() == 3
+                    && matches!(&elements[1], RespValue::Array { elements: e } if e.is_empty())
+                    && matches!(&elements[2], RespValue::Array { elements: e } if e.is_empty())
+        ),
         _ => false,
     }
 }
@@ -2982,6 +3006,21 @@ fn is_plausible_unknown_noop_cmd(
             ],
             "XCLAIM" => vec![
                 RespValue::Array { elements: vec![] },
+                RespValue::Error {
+                    code: "NOGROUP".to_owned(),
+                    val: ByteStr::from("NOGROUP"),
+                },
+            ],
+            "XAUTOCLAIM" => vec![
+                RespValue::Array {
+                    elements: vec![
+                        RespValue::Bulk {
+                            val: ByteStr::from("0-0"),
+                        },
+                        RespValue::Array { elements: vec![] },
+                        RespValue::Array { elements: vec![] },
+                    ],
+                },
                 RespValue::Error {
                     code: "NOGROUP".to_owned(),
                     val: ByteStr::from("NOGROUP"),

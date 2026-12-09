@@ -3728,10 +3728,12 @@ fn consume_xclaim_records(
             .first()
             .and_then(|a| cmd_to_upper(a.as_bytes()))
             .unwrap_or_default();
+        // Note: when `XCLAIM` removes a dangling PEL entry owned by another consumer, Valkey
+        // propagates `XCLAIM` with `nack->consumer` (the old owner, `t_stream.c:1587`), so we
+        // match `(key, group)` and rely on `req_ids.contains(rec_id)` + `consumed_ids`.
         if rcmd != "XCLAIM"
             || r.argv.get(1).map(ByteStr::as_bytes) != Some(key)
             || r.argv.get(2).map(ByteStr::as_bytes) != Some(group)
-            || r.argv.get(3).map(ByteStr::as_bytes) != Some(consumer)
         {
             break;
         }
@@ -3778,17 +3780,25 @@ fn consume_xautoclaim_records(
     ) else {
         return;
     };
-    let (claimed, deleted) = match sub_reply {
+    let (claimed, deleted, deleted_ids) = match sub_reply {
         RespValue::Array { elements } if elements.len() >= 2 => {
             let claimed = match &elements[1] {
                 RespValue::Array { elements: e } => e.len(),
                 _ => 0,
             };
+            let mut deleted_ids: BTreeSet<&[u8]> = BTreeSet::new();
             let deleted = match elements.get(2) {
-                Some(RespValue::Array { elements: d }) => d.len(),
+                Some(RespValue::Array { elements: d }) => {
+                    for elem in d {
+                        if let Some(b) = elem.as_bulk() {
+                            deleted_ids.insert(b.as_bytes());
+                        }
+                    }
+                    d.len()
+                }
                 _ => 0,
             };
-            (claimed, deleted)
+            (claimed, deleted, deleted_ids)
         }
         _ => return,
     };
@@ -3811,10 +3821,17 @@ fn consume_xautoclaim_records(
             .first()
             .and_then(|a| cmd_to_upper(a.as_bytes()))
             .unwrap_or_default();
+        // Valkey propagates dangling PEL deletions in `XAUTOCLAIM` with `nack->consumer` (the
+        // previous owner, `t_stream.c:3618`), whereas live claims carry the caller `consumer`.
+        let consumer_or_deleted_matches = r.argv.get(3).map(ByteStr::as_bytes) == Some(consumer)
+            || r.argv
+                .get(5)
+                .map(ByteStr::as_bytes)
+                .is_some_and(|id| deleted_ids.contains(id));
         if rcmd != "XCLAIM"
             || r.argv.get(1).map(ByteStr::as_bytes) != Some(key)
             || r.argv.get(2).map(ByteStr::as_bytes) != Some(group)
-            || r.argv.get(3).map(ByteStr::as_bytes) != Some(consumer)
+            || !consumer_or_deleted_matches
         {
             break;
         }
@@ -4209,7 +4226,23 @@ fn verify_mutating_batch_reply(
                 &sub_cmd,
                 &sub.args,
                 &eu.records[next_non_internal],
-            );
+            )
+            && !(sub_cmd == "XAUTOCLAIM"
+                && xautoclaim_reply_is_empty(sub_reply)
+                && !sub
+                    .args
+                    .first()
+                    .zip(sub.args.get(1))
+                    .zip(sub.args.get(2))
+                    .is_some_and(|((k, g), c)| {
+                        record_is_xgroup_createconsumer(
+                            &eu.records[next_non_internal],
+                            cur_db,
+                            k.as_bytes(),
+                            g.as_bytes(),
+                            c.as_bytes(),
+                        )
+                    }));
 
         if !has_matching_trace
             && is_valid_noop_write_reply(
@@ -4555,7 +4588,6 @@ fn aborted_sub_match_end_positions(
                     if rcmd != "XCLAIM"
                         || r.argv.get(1) != sub_args.first()
                         || r.argv.get(2) != sub_args.get(1)
-                        || r.argv.get(3) != sub_args.get(2)
                     {
                         break;
                     }
@@ -4597,10 +4629,10 @@ fn aborted_sub_match_end_positions(
                         .first()
                         .and_then(|a| cmd_to_upper(a.as_bytes()))
                         .unwrap_or_default();
+                    // Dangling PEL deletions propagate with the old owner consumer (`t_stream.c:3618`).
                     if rcmd != "XCLAIM"
                         || r.argv.get(1) != sub_args.first()
                         || r.argv.get(2) != sub_args.get(1)
-                        || r.argv.get(3) != sub_args.get(2)
                     {
                         break;
                     }
@@ -5371,7 +5403,10 @@ fn sub_matches_trace_record(
             "XCLAIM" => {
                 rec.argv.get(1) == sub_args.first()
                     && rec.argv.get(2) == sub_args.get(1)
-                    && rec.argv.get(3) == sub_args.get(2)
+                    && (rec.argv.get(3) == sub_args.get(2)
+                        || rec.argv.get(5).is_some_and(|id| {
+                            xclaim_requested_ids(sub_args).contains(id.as_bytes())
+                        }))
             }
             "XGROUP" => {
                 let sub_op = rec.argv.get(1).and_then(ByteStr::as_str).unwrap_or("");
@@ -5384,10 +5419,9 @@ fn sub_matches_trace_record(
             _ => false,
         },
         "XAUTOCLAIM" => match rec_cmd.as_str() {
+            // Dangling PEL deletions propagate `XCLAIM` carrying the previous consumer (`t_stream.c:3618`).
             "XCLAIM" | "XAUTOCLAIM" => {
-                rec.argv.get(1) == sub_args.first()
-                    && rec.argv.get(2) == sub_args.get(1)
-                    && rec.argv.get(3) == sub_args.get(2)
+                rec.argv.get(1) == sub_args.first() && rec.argv.get(2) == sub_args.get(1)
             }
             "XGROUP" => {
                 rec.argv
@@ -5418,7 +5452,19 @@ fn sub_matches_trace_record(
                 && rec.argv.get(2..) == sub_args.get(1..)
         }
         "MSETEX" => match rec_cmd.as_str() {
-            "MSETEX" => rec.argv.get(1) == sub_args.first() && rec.argv.get(2) == sub_args.get(1),
+            "MSETEX" => {
+                let prefix_len = sub_args
+                    .first()
+                    .and_then(|a| crate::kv_model::parse_valkey_i64(a.as_bytes()))
+                    .filter(|&n| n >= 1)
+                    .and_then(|n| (n as usize).checked_mul(2)?.checked_add(1));
+                match prefix_len {
+                    Some(plen) if sub_args.len() >= plen && rec.argv.len() > plen => {
+                        rec.argv.get(1..1 + plen) == sub_args.get(..plen)
+                    }
+                    _ => rec.argv.get(1) == sub_args.first() && rec.argv.get(2) == sub_args.get(1),
+                }
+            }
             "MSET" => rec.argv.get(1) == sub_args.get(1),
             "DEL" | "UNLINK" => rec.argv.get(1) == sub_args.get(1),
             _ => false,
@@ -5426,10 +5472,10 @@ fn sub_matches_trace_record(
         // Non-rewritten commands propagate verbatim arguments; comparing exact args prevents
         // same-key misattribution when a no-op precedes a mutating command on the same key.
         "PUBLISH" | "SPUBLISH" | "SETBIT" | "BITFIELD" | "ZADD" | "ZREM" | "SADD" | "SREM"
-        | "DEL" | "UNLINK" | "LTRIM" | "COPY" | "MOVE" | "RENAME" | "RENAMENX" | "PFMERGE"
-        | "GEOSEARCHSTORE" | "SORT" | "XDEL" | "XACK" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
-        | "ZREMRANGEBYLEX" | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" | "ZUNIONSTORE"
-        | "ZINTERSTORE" | "ZDIFFSTORE" => rec.argv.get(1..) == Some(sub_args),
+        | "DEL" | "UNLINK" | "LSET" | "LTRIM" | "COPY" | "MOVE" | "RENAME" | "RENAMENX"
+        | "PFMERGE" | "GEOSEARCHSTORE" | "SORT" | "XDEL" | "XACK" | "ZREMRANGEBYRANK"
+        | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE"
+        | "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE" => rec.argv.get(1..) == Some(sub_args),
         "SWAPDB" => rec.argv.get(1..) == Some(sub_args),
         _ => match (sub_args.first(), rec.argv.get(1)) {
             (Some(a), Some(b)) => a == b,
@@ -6057,6 +6103,16 @@ fn is_pure_read_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
     )
 }
 
+fn xautoclaim_reply_is_empty(reply: &RespValue) -> bool {
+    matches!(
+        reply,
+        RespValue::Array { elements }
+            if elements.len() == 3
+                && matches!(&elements[1], RespValue::Array { elements: e } if e.is_empty())
+                && matches!(&elements[2], RespValue::Array { elements: e } if e.is_empty())
+    )
+}
+
 fn is_potentially_noop_write_reply(cmd_upper: &str, args: &[ByteStr], reply: &RespValue) -> bool {
     match cmd_upper {
         "SET" => {
@@ -6111,6 +6167,7 @@ fn is_potentially_noop_write_reply(cmd_upper: &str, args: &[ByteStr], reply: &Re
         "ZPOPMIN" | "ZPOPMAX" | "XCLAIM" => {
             matches!(reply, RespValue::Array { elements } if elements.is_empty())
         }
+        "XAUTOCLAIM" => xautoclaim_reply_is_empty(reply),
         "HSETEX" => {
             reply.as_int() == Some(0) || (reply.as_int() == Some(1) && hsetex_has_expiry(args))
         }
@@ -9080,6 +9137,378 @@ mod tests {
                 .any(|v| v.message.contains("non-XREADGROUP")),
             "duplicate wire coords on non-XREADGROUP op must still fail: {:?}",
             bad_sol.violations
+        );
+    }
+
+    #[test]
+    fn xautoclaim_dangling_pel_cross_consumer_with_createconsumer_linearizes() {
+        // Exercises Valkey t_stream.c:3618 + #4961:
+        // c1 reads 1000-0 into PEL -> XDEL removes 1000-0 -> new consumer c2 calls XAUTOCLAIM.
+        // Valkey propagates:
+        //   1. XCLAIM st:0 g0 c1 0 1000-0 ... (carries OLD consumer c1!)
+        //   2. XGROUP CREATECONSUMER st:0 g0 c2 (since arraylen == 0 && consumer_created!)
+        let mut run = mk_run(None);
+        run.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                mk_trace_mutate(
+                    2,
+                    100,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    &["XADD", "st:0", "1000-0", "f", "v1"],
+                ),
+                mk_trace_mutate(
+                    3,
+                    200,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    &["XGROUP", "CREATE", "st:0", "g0", "0"],
+                ),
+                mk_trace_mutate(
+                    4,
+                    300,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &[
+                        "XCLAIM",
+                        "st:0",
+                        "g0",
+                        "c1",
+                        "0",
+                        "1000-0",
+                        "TIME",
+                        "1000",
+                        "RETRYCOUNT",
+                        "1",
+                        "FORCE",
+                        "JUSTID",
+                        "LASTID",
+                        "1000-0",
+                    ],
+                ),
+                mk_trace_mutate(
+                    5,
+                    400,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(4),
+                    &["XDEL", "st:0", "1000-0"],
+                ),
+                mk_trace_mutate(
+                    6,
+                    500,
+                    0,
+                    MutateCause::Client,
+                    Some("c2"),
+                    Some(1),
+                    &[
+                        "XCLAIM",
+                        "st:0",
+                        "g0",
+                        "c1",
+                        "0",
+                        "1000-0",
+                        "TIME",
+                        "1000",
+                        "RETRYCOUNT",
+                        "1",
+                        "FORCE",
+                        "JUSTID",
+                        "LASTID",
+                        "1000-0",
+                    ],
+                ),
+                mk_trace_mutate(
+                    7,
+                    500,
+                    1,
+                    MutateCause::Client,
+                    Some("c2"),
+                    Some(1),
+                    &["XGROUP", "CREATECONSUMER", "st:0", "g0", "c2"],
+                ),
+            ],
+        );
+        run.client_ops = vec![
+            mk_op(
+                1,
+                "c1",
+                1,
+                "XADD",
+                &["st:0", "1000-0", "f", "v1"],
+                ClientOutcome::Ok,
+                Some(bulk("1000-0")),
+                90,
+                Some(110),
+            ),
+            mk_op(
+                2,
+                "c1",
+                2,
+                "XGROUP",
+                &["CREATE", "st:0", "g0", "0"],
+                ClientOutcome::Ok,
+                Some(ok_status()),
+                190,
+                Some(210),
+            ),
+            mk_op(
+                3,
+                "c1",
+                3,
+                "XREADGROUP",
+                &["GROUP", "g0", "c1", "STREAMS", "st:0", ">"],
+                ClientOutcome::Ok,
+                Some(RespValue::Array {
+                    elements: vec![RespValue::Array {
+                        elements: vec![
+                            bulk("st:0"),
+                            RespValue::Array {
+                                elements: vec![RespValue::Array {
+                                    elements: vec![
+                                        bulk("1000-0"),
+                                        RespValue::Array {
+                                            elements: vec![bulk("f"), bulk("v1")],
+                                        },
+                                    ],
+                                }],
+                            },
+                        ],
+                    }],
+                }),
+                290,
+                Some(310),
+            ),
+            mk_op(
+                4,
+                "c1",
+                4,
+                "XDEL",
+                &["st:0", "1000-0"],
+                ClientOutcome::Ok,
+                Some(RespValue::Int { val: 1 }),
+                390,
+                Some(410),
+            ),
+            mk_op(
+                5,
+                "c2",
+                1,
+                "XAUTOCLAIM",
+                &["st:0", "g0", "c2", "0", "0-0", "COUNT", "2"],
+                ClientOutcome::Ok,
+                Some(RespValue::Array {
+                    elements: vec![
+                        bulk("0-0"),
+                        RespValue::Array { elements: vec![] },
+                        RespValue::Array {
+                            elements: vec![bulk("1000-0")],
+                        },
+                    ],
+                }),
+                490,
+                Some(510),
+            ),
+        ];
+        let sol = run_solver(&run);
+        assert!(
+            sol.violations.is_empty(),
+            "cross-consumer dangling PEL XAUTOCLAIM + #4961 CREATECONSUMER must linearize: {:?}",
+            sol.violations
+        );
+
+        // Regression for Stage A (seed_1 / seed_10 op=264):
+        // 1. Standalone no-op XAUTOCLAIM returning `["0-0", [], []]` for an existing consumer
+        //    propagates 0 trace records and must NOT trigger "acked write missing from node_trace".
+        // 2. Inside MULTI, a no-op XAUTOCLAIM followed by XREADGROUP on the same (key, group)
+        //    must NOT steal XREADGROUP's propagated `XCLAIM` trace record.
+        let mut run2 = mk_run(None);
+        run2.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                mk_trace_mutate(
+                    2,
+                    100,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    &["XADD", "st:0", "1000-0", "f", "v1"],
+                ),
+                mk_trace_mutate(
+                    3,
+                    200,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    &["XGROUP", "CREATE", "st:0", "g1", "0"],
+                ),
+                mk_trace_mutate(
+                    4,
+                    250,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &["XGROUP", "CREATECONSUMER", "st:0", "g1", "c1"],
+                ),
+                // MULTI op 5 emits ONLY XREADGROUP's XCLAIM (XAUTOCLAIM before it was a no-op).
+                mk_trace_mutate(
+                    5,
+                    400,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(5),
+                    &[
+                        "XCLAIM",
+                        "st:0",
+                        "g1",
+                        "c1",
+                        "0",
+                        "1000-0",
+                        "TIME",
+                        "1000",
+                        "RETRYCOUNT",
+                        "1",
+                        "FORCE",
+                        "JUSTID",
+                        "LASTID",
+                        "1000-0",
+                    ],
+                ),
+            ],
+        );
+        let empty_ac_reply = RespValue::Array {
+            elements: vec![
+                bulk("0-0"),
+                RespValue::Array { elements: vec![] },
+                RespValue::Array { elements: vec![] },
+            ],
+        };
+        let xrg_reply = RespValue::Array {
+            elements: vec![RespValue::Array {
+                elements: vec![
+                    bulk("st:0"),
+                    RespValue::Array {
+                        elements: vec![RespValue::Array {
+                            elements: vec![
+                                bulk("1000-0"),
+                                RespValue::Array {
+                                    elements: vec![bulk("f"), bulk("v1")],
+                                },
+                            ],
+                        }],
+                    },
+                ],
+            }],
+        };
+        run2.client_ops = vec![
+            mk_op(
+                1,
+                "c1",
+                1,
+                "XADD",
+                &["st:0", "1000-0", "f", "v1"],
+                ClientOutcome::Ok,
+                Some(bulk("1000-0")),
+                90,
+                Some(110),
+            ),
+            mk_op(
+                2,
+                "c1",
+                2,
+                "XGROUP",
+                &["CREATE", "st:0", "g1", "0"],
+                ClientOutcome::Ok,
+                Some(ok_status()),
+                190,
+                Some(210),
+            ),
+            mk_op(
+                3,
+                "c1",
+                3,
+                "XGROUP",
+                &["CREATECONSUMER", "st:0", "g1", "c1"],
+                ClientOutcome::Ok,
+                Some(RespValue::Int { val: 1 }),
+                240,
+                Some(260),
+            ),
+            // Standalone no-op XAUTOCLAIM (0 trace records).
+            mk_op(
+                4,
+                "c1",
+                4,
+                "XAUTOCLAIM",
+                &["st:0", "g1", "c1", "0", "0-0", "COUNT", "2"],
+                ClientOutcome::Ok,
+                Some(empty_ac_reply.clone()),
+                290,
+                Some(310),
+            ),
+            // MULTI: no-op XAUTOCLAIM followed by mutating XREADGROUP.
+            {
+                let mut multi_op = mk_op(
+                    5,
+                    "c1",
+                    5,
+                    "MULTI",
+                    &[],
+                    ClientOutcome::Ok,
+                    Some(RespValue::Array {
+                        elements: vec![empty_ac_reply, xrg_reply],
+                    }),
+                    390,
+                    Some(410),
+                );
+                multi_op.sub_ops = Some(vec![
+                    SubOpRecord {
+                        wire_seq: 6,
+                        cmd: ByteStr::from("XAUTOCLAIM"),
+                        args: ["st:0", "g1", "c1", "0", "0-0", "COUNT", "2"]
+                            .into_iter()
+                            .map(ByteStr::from)
+                            .collect(),
+                        slot: None,
+                        queue_reply: Some(RespValue::Status {
+                            val: ByteStr::from("QUEUED"),
+                        }),
+                    },
+                    SubOpRecord {
+                        wire_seq: 7,
+                        cmd: ByteStr::from("XREADGROUP"),
+                        args: ["GROUP", "g1", "c1", "COUNT", "2", "STREAMS", "st:0", ">"]
+                            .into_iter()
+                            .map(ByteStr::from)
+                            .collect(),
+                        slot: None,
+                        queue_reply: Some(RespValue::Status {
+                            val: ByteStr::from("QUEUED"),
+                        }),
+                    },
+                ]);
+                multi_op
+            },
+        ];
+        let sol2 = run_solver(&run2);
+        assert!(
+            sol2.violations.is_empty(),
+            "no-op XAUTOCLAIM standalone and inside MULTI before XREADGROUP must pass: {:?}",
+            sol2.violations
         );
     }
 }

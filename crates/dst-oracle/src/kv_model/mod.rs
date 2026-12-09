@@ -1369,7 +1369,9 @@ fn wrongtype_target_keys<'a>(
             }
         }
         "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK" | "XPENDING"
-        | "XCLAIM" | "XSETID" => args.first().map(|k| ("stream", vec![k.as_bytes()])),
+        | "XCLAIM" | "XAUTOCLAIM" | "XSETID" => {
+            args.first().map(|k| ("stream", vec![k.as_bytes()]))
+        }
         "XGROUP" => args.get(1).map(|k| ("stream", vec![k.as_bytes()])),
         "XREAD" | "XREADGROUP" => {
             let mut ks = Vec::new();
@@ -1546,8 +1548,10 @@ pub(crate) fn check_semantic_error(
             "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" => {
                 expiry::is_valid_err(cmd_upper, args)
             }
-            "SET" | "SETEX" | "PSETEX" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
-            | "SETRANGE" => string::is_valid_err(state, db, cmd_upper, args, wall_range_ms),
+            "SET" | "SETEX" | "PSETEX" | "MSETEX" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
+            | "INCRBYFLOAT" | "SETRANGE" => {
+                string::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
+            }
             "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITOP" | "BITFIELD" | "BITFIELD_RO" => {
                 bitmap::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
             }
@@ -1572,7 +1576,7 @@ pub(crate) fn check_semantic_error(
                 zset::is_valid_err(state, db, cmd_upper, args, wall_range_ms)
             }
             "XADD" | "XGROUP" | "XSETID" | "XTRIM" | "XDEL" | "XACK" | "XRANGE" | "XREVRANGE"
-            | "XREAD" | "XREADGROUP" | "XPENDING" => {
+            | "XREAD" | "XREADGROUP" | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" => {
                 stream::is_valid_semantic_error(state, db, cmd_upper, args, code, wall_range_ms)
             }
             _ => false,
@@ -2102,17 +2106,16 @@ pub fn check_write_reply(
                 wall_range_ms,
             )
         }
-        "XADD" | "XDEL" | "XTRIM" | "XACK" | "XSETID" | "XGROUP" | "XREADGROUP" | "XCLAIM" => {
-            stream::check_write_reply(
-                prev_state,
-                next_state,
-                db,
-                &cmd_upper,
-                args,
-                reply,
-                wall_range_ms,
-            )
-        }
+        "XADD" | "XDEL" | "XTRIM" | "XACK" | "XSETID" | "XGROUP" | "XREADGROUP" | "XCLAIM"
+        | "XAUTOCLAIM" => stream::check_write_reply(
+            prev_state,
+            next_state,
+            db,
+            &cmd_upper,
+            args,
+            reply,
+            wall_range_ms,
+        ),
         _ => ReplyMatch::Mismatch(format!("unsupported write command {cmd_upper}")),
     }
 }
@@ -2263,7 +2266,7 @@ pub fn is_valid_noop_write_reply(
         | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" => {
             zset::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
-        "XADD" | "XDEL" | "XTRIM" | "XACK" | "XGROUP" | "XREADGROUP" | "XCLAIM" => {
+        "XADD" | "XDEL" | "XTRIM" | "XACK" | "XGROUP" | "XREADGROUP" | "XCLAIM" | "XAUTOCLAIM" => {
             stream::is_valid_noop(state, db, &cmd_upper, args, reply, wall_range_ms)
         }
         _ => false,
@@ -3338,5 +3341,249 @@ mod tests {
             apply_propagated_argv(&mut mst, 1, &bs(&["MOVE", "k", "0", "BOGUS"]), 120, &[])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn milestone4_lset_msetex_xdel_xread_plus_xautoclaim_and_keyword_hash_keys() {
+        let wr = (1000, 1000);
+        let mut st = KvState::new(4);
+
+        // 1. LSET: positive, negative, OOB, missing key, WRONGTYPE.
+        apply(&mut st, 0, &["RPUSH", "l:0", "a", "b", "c"], 1000);
+        let prev = st.clone();
+        apply(&mut st, 0, &["LSET", "l:0", "-1", "z"], 1000);
+        assert!(check_write_reply(
+            &prev,
+            &st,
+            0,
+            b"LSET",
+            &bs(&["l:0", "-1", "z"]),
+            &RespValue::Status {
+                val: ByteStr::from("OK")
+            },
+            wr
+        )
+        .is_match());
+        assert!(check_read_reply(
+            &st,
+            0,
+            b"LRANGE",
+            &bs(&["l:0", "0", "-1"]),
+            &RespValue::Array {
+                elements: vec![bulk("a"), bulk("b"), bulk("z")]
+            },
+            wr
+        )
+        .is_match());
+        let err_reply = RespValue::Error {
+            code: "ERR".into(),
+            val: ByteStr::from("ERR index out of range"),
+        };
+        assert!(is_valid_noop_write_reply(
+            &st,
+            0,
+            b"LSET",
+            &bs(&["l:0", "99", "x"]),
+            &err_reply,
+            wr
+        ));
+        assert!(is_valid_noop_write_reply(
+            &st,
+            0,
+            b"LSET",
+            &bs(&["missing_l", "0", "x"]),
+            &err_reply,
+            wr
+        ));
+        assert!(!is_valid_noop_write_reply(
+            &st,
+            0,
+            b"LSET",
+            &bs(&["l:0", "1", "x"]),
+            &err_reply,
+            wr
+        ));
+
+        // 2. MSETEX: NX/XX/PX/KEEPTTL + invalid options.
+        let prev = st.clone();
+        apply(
+            &mut st,
+            0,
+            &["MSETEX", "2", "k1", "v1", "k2", "v2", "PXAT", "5000"],
+            1000,
+        );
+        assert!(check_write_reply(
+            &prev,
+            &st,
+            0,
+            b"MSETEX",
+            &bs(&["2", "k1", "v1", "k2", "v2", "PX", "4000"]),
+            &RespValue::Int { val: 1 },
+            wr
+        )
+        .is_match());
+        assert!(is_valid_noop_write_reply(
+            &st,
+            0,
+            b"MSETEX",
+            &bs(&["2", "k1", "x", "k3", "y", "NX", "EX", "5"]),
+            &RespValue::Int { val: 0 },
+            wr
+        ));
+        assert!(is_valid_noop_write_reply(
+            &st,
+            0,
+            b"MSETEX",
+            &bs(&["2", "k1", "x", "k3", "y", "XX", "EX", "5"]),
+            &RespValue::Int { val: 0 },
+            wr
+        ));
+        assert!(is_valid_noop_write_reply(
+            &st,
+            0,
+            b"MSETEX",
+            &bs(&["2", "k1", "x", "k2", "y", "PX", "0"]),
+            &RespValue::Error {
+                code: "ERR".into(),
+                val: ByteStr::from("ERR invalid expire time")
+            },
+            wr
+        ));
+
+        // 3. XDEL + XREAD + (including PR #4810 detection when last entry is deleted).
+        apply(&mut st, 0, &["XADD", "st:0", "1000-0", "f", "v1"], 1000);
+        apply(&mut st, 0, &["XADD", "st:0", "2000-0", "f", "v2"], 1000);
+        apply(&mut st, 0, &["XDEL", "st:0", "2000-0"], 1000);
+        // Spec requires returning the remaining last entry `1000-0`, NOT `Nil` (PR #4810 bug!).
+        assert!(check_read_reply(
+            &st,
+            0,
+            b"XREAD",
+            &bs(&["COUNT", "2", "STREAMS", "st:0", "+"]),
+            &RespValue::Array {
+                elements: vec![RespValue::Array {
+                    elements: vec![
+                        bulk("st:0"),
+                        RespValue::Array {
+                            elements: vec![RespValue::Array {
+                                elements: vec![
+                                    bulk("1000-0"),
+                                    RespValue::Array {
+                                        elements: vec![bulk("f"), bulk("v1")]
+                                    }
+                                ]
+                            }]
+                        }
+                    ]
+                }]
+            },
+            wr
+        )
+        .is_match());
+        assert!(!check_read_reply(
+            &st,
+            0,
+            b"XREAD",
+            &bs(&["COUNT", "2", "STREAMS", "st:0", "+"]),
+            &RespValue::Nil,
+            wr
+        )
+        .is_match());
+
+        // 4. XAUTOCLAIM: live claim, dangling PEL cleanup, noop, NOGROUP, WRONGTYPE.
+        apply(&mut st, 0, &["XGROUP", "CREATE", "st:0", "g0", "0"], 1000);
+        apply(&mut st, 0, &["XADD", "st:0", "3000-0", "f", "v3"], 1000);
+        apply(
+            &mut st,
+            0,
+            &["XREADGROUP", "GROUP", "g0", "c1", "STREAMS", "st:0", ">"],
+            1000,
+        );
+        // Delete 1000-0 so it becomes dangling in c1's PEL, leaving 3000-0 live.
+        apply(&mut st, 0, &["XDEL", "st:0", "1000-0"], 1000);
+        let prev = st.clone();
+        // Dangling deletion propagates XCLAIM with old owner c1; live claim propagates with c2.
+        apply(
+            &mut st,
+            0,
+            &[
+                "XCLAIM", "st:0", "g0", "c1", "0", "1000-0", "FORCE", "JUSTID",
+            ],
+            1000,
+        );
+        apply(
+            &mut st,
+            0,
+            &[
+                "XCLAIM", "st:0", "g0", "c2", "0", "3000-0", "FORCE", "JUSTID",
+            ],
+            1000,
+        );
+        assert!(check_write_reply(
+            &prev,
+            &st,
+            0,
+            b"XAUTOCLAIM",
+            &bs(&["st:0", "g0", "c2", "0", "0-0", "COUNT", "2", "JUSTID"]),
+            &RespValue::Array {
+                elements: vec![
+                    bulk("0-0"),
+                    RespValue::Array {
+                        elements: vec![bulk("3000-0")]
+                    },
+                    RespValue::Array {
+                        elements: vec![bulk("1000-0")]
+                    },
+                ]
+            },
+            wr
+        )
+        .is_match());
+        assert!(is_valid_noop_write_reply(
+            &st,
+            0,
+            b"XAUTOCLAIM",
+            &bs(&["st:0", "no_such_grp", "c2", "0", "0-0"]),
+            &RespValue::Error {
+                code: "NOGROUP".into(),
+                val: ByteStr::from("NOGROUP")
+            },
+            wr
+        ));
+        assert!(is_valid_noop_write_reply(
+            &st,
+            0,
+            b"XAUTOCLAIM",
+            &bs(&["l:0", "g0", "c2", "0", "0-0"]),
+            &RespValue::Error {
+                code: "WRONGTYPE".into(),
+                val: ByteStr::from("WRONGTYPE")
+            },
+            wr
+        ));
+
+        // 5. Keyword-colliding hash keys (`nx`, `fields`) with HSETEX/HGETEX/HGETDEL.
+        for kw in ["nx", "xx", "fnx", "fxx", "fields"] {
+            let prev = st.clone();
+            apply(
+                &mut st,
+                0,
+                &["HSETEX", kw, "PXAT", "5000", "FIELDS", "1", "f0", "val"],
+                1000,
+            );
+            assert!(check_write_reply(
+                &prev,
+                &st,
+                0,
+                b"HSETEX",
+                &bs(&[kw, "FNX", "PX", "4000", "FIELDS", "1", "f0", "val"]),
+                &RespValue::Int { val: 1 },
+                wr
+            )
+            .is_match());
+            assert!(
+                check_read_reply(&st, 0, b"HGET", &bs(&[kw, "f0"]), &bulk("val"), wr).is_match()
+            );
+        }
     }
 }
