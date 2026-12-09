@@ -1116,6 +1116,182 @@ static void child_sock_io_errnos(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * Preloaded sub-case 10: pthread_cancel() safety under SIMFAULTS_LIVE + PAUSE
+ * -------------------------------------------------------------------------- */
+
+struct cancelClockWorker {
+    atomic_bool started;
+    atomic_bool in_clock_query;
+    atomic_uint_fast64_t *spurious_cancels;
+};
+
+static void cancel_clock_cleanup(void *arg) {
+    struct cancelClockWorker *w = (struct cancelClockWorker *)arg;
+    if (atomic_load_explicit(&w->in_clock_query, memory_order_acquire)) {
+        atomic_fetch_add_explicit(w->spurious_cancels, 1, memory_order_acq_rel);
+    }
+}
+
+static void *cancel_clock_worker_fn(void *arg) {
+    struct cancelClockWorker *w = (struct cancelClockWorker *)arg;
+    pthread_cleanup_push(cancel_clock_cleanup, w);
+    atomic_store_explicit(&w->started, true, memory_order_release);
+
+    for (uint64_t iter = 0;; iter++) {
+        pthread_testcancel();
+
+        atomic_store_explicit(&w->in_clock_query, true, memory_order_release);
+        struct timespec ts_m = {0, 0};
+        struct timespec ts_r = {0, 0};
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &ts_m) == 0);
+        CHECK(clock_gettime(CLOCK_REALTIME, &ts_r) == 0);
+        if ((iter & 31u) == 0u) {
+            struct timeval tv = {0, 0};
+            struct timespec ut = {0, 0};
+            CHECK(gettimeofday(&tv, NULL) == 0);
+            CHECK(time(NULL) > 0);
+            CHECK(timespec_get(&ut, TIME_UTC) == TIME_UTC);
+        }
+        atomic_store_explicit(&w->in_clock_query, false, memory_order_release);
+    }
+
+    pthread_cleanup_pop(0);
+    return NULL;
+}
+
+static void *cancel_nanosleep_worker_fn(void *arg) {
+    atomic_bool *started = (atomic_bool *)arg;
+    atomic_store_explicit(started, true, memory_order_release);
+    struct timespec long_sleep = {10, 0};
+    (void)nanosleep(&long_sleep, NULL);
+    return NULL;
+}
+
+static void child_cancel_safety(void) {
+    const char *live_path = getenv("SIMFAULTS_LIVE");
+    CHECK(live_path != NULL && live_path[0] != '\0');
+
+    /* Negative check 1: caller's PTHREAD_CANCEL_DISABLE state is preserved across
+     * clock_gettime() and live-file reload (not blindly reset to ENABLE). */
+    {
+        int prev = PTHREAD_CANCEL_ENABLE;
+        CHECK(pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &prev) == 0);
+        struct timespec brief = {0, 2 * 1000000L};
+        (void)nanosleep(&brief, NULL);
+        struct timespec ts = {0, 0};
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+        int after = -1;
+        CHECK(pthread_setcancelstate(prev, &after) == 0);
+        CHECK(after == PTHREAD_CANCEL_DISABLE);
+    }
+
+    /* Negative check 2: repeatedly canceling workers hammering non-cancellation-point
+     * clock calls across 1ms SIMFAULTS_LIVE reloads and an active PAUSE must neither
+     * cancel inside the clock call nor orphan simfaults.lock / g_live_poll_busy /
+     * pause_active_threads. */
+    atomic_uint_fast64_t spurious_cancels;
+    atomic_init(&spurious_cancels, 0);
+
+    int64_t rt_base = now_rt_ms();
+    int64_t mono_base = now_mono_ms();
+    int64_t expected_step_ms = 0;
+
+    for (int wave = 0; wave < 16; wave++) {
+        if (wave == 8) {
+            /* Inject a brief live PAUSE (~40ms) right as the wave starts so workers
+             * enter simfaults_pause_and_read_clock()'s clock_nanosleep loop when canceled. */
+            int64_t cur_sim_ms = now_mono_ms() - mono_base;
+            if (cur_sim_ms < 0) cur_sim_ms = 0;
+            char rule[128];
+            snprintf(rule, sizeof(rule), "PAUSE %" PRId64 " %" PRId64 " 1\n", cur_sim_ms + 2, cur_sim_ms + 42);
+            append_file_str(live_path, rule);
+        }
+
+        struct cancelClockWorker workers[2];
+        pthread_t ths[2];
+        for (int i = 0; i < 2; i++) {
+            atomic_init(&workers[i].started, false);
+            atomic_init(&workers[i].in_clock_query, false);
+            workers[i].spurious_cancels = &spurious_cancels;
+            CHECK(pthread_create(&ths[i], NULL, cancel_clock_worker_fn, &workers[i]) == 0);
+        }
+        for (int i = 0; i < 2; i++) {
+            while (!atomic_load_explicit(&workers[i].started, memory_order_acquire)) {
+                struct timespec tiny = {0, 200000L};
+                (void)nanosleep(&tiny, NULL);
+            }
+        }
+
+        /* Let workers cross multiple 1ms SIMFAULTS_LIVE poll windows before canceling. */
+        struct timespec gap = {0, 3 * 1000000L};
+        (void)nanosleep(&gap, NULL);
+
+        for (int i = 0; i < 2; i++) {
+            CHECK(pthread_cancel(ths[i]) == 0);
+        }
+        for (int i = 0; i < 2; i++) {
+            void *ret = NULL;
+            CHECK(pthread_join(ths[i], &ret) == 0);
+            CHECK(ret == PTHREAD_CANCELED);
+        }
+
+        /* Append a live CLOCK_STEP and verify the main thread still acquires
+         * simfaults.lock and polls SIMFAULTS_LIVE cleanly (neither lock nor
+         * g_live_poll_busy is wedged). */
+        append_file_str(live_path, "CLOCK_STEP 0 100000 realtime\n");
+        expected_step_ms += 100;
+        bool observed = false;
+        for (int tries = 0; tries < 200; tries++) {
+            if (now_rt_ms() - rt_base >= expected_step_ms - 10) {
+                observed = true;
+                break;
+            }
+            struct timespec wait_poll = {0, 1000000L};
+            (void)nanosleep(&wait_poll, NULL);
+        }
+        CHECK(observed);
+    }
+    CHECK(atomic_load_explicit(&spurious_cancels, memory_order_acquire) == 0);
+
+    /* Positive check: genuine POSIX cancellation points (nanosleep) remain cancelable
+     * promptly under libsimfaults_preload without wedging shim state. */
+    {
+        atomic_bool sleeper_started;
+        atomic_init(&sleeper_started, false);
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, cancel_nanosleep_worker_fn, &sleeper_started) == 0);
+        while (!atomic_load_explicit(&sleeper_started, memory_order_acquire)) {
+            struct timespec tiny = {0, 200000L};
+            (void)nanosleep(&tiny, NULL);
+        }
+        struct timespec settle = {0, 10 * 1000000L};
+        (void)nanosleep(&settle, NULL);
+
+        int64_t cancel_t0 = now_mono_ms();
+        CHECK(pthread_cancel(th) == 0);
+        void *ret = NULL;
+        CHECK(pthread_join(th, &ret) == 0);
+        CHECK(ret == PTHREAD_CANCELED);
+        CHECK(now_mono_ms() - cancel_t0 < 1500);
+
+        append_file_str(live_path, "CLOCK_STEP 0 500000 realtime\n");
+        expected_step_ms += 500;
+        bool observed = false;
+        for (int tries = 0; tries < 200; tries++) {
+            if (now_rt_ms() - rt_base >= expected_step_ms - 10) {
+                observed = true;
+                break;
+            }
+            struct timespec wait_poll = {0, 1000000L};
+            (void)nanosleep(&wait_poll, NULL);
+        }
+        CHECK(observed);
+    }
+
+    printf("PASS: test_simfaults (pthread_cancel safety across SIMFAULTS_LIVE, PAUSE, and nanosleep)\n");
+}
+
+/* --------------------------------------------------------------------------
  * Parent test orchestrator
  * -------------------------------------------------------------------------- */
 
@@ -1383,6 +1559,10 @@ int main(int argc, char **argv) {
         }
         if (strcmp(mode, "sock_io_errnos") == 0) {
             child_sock_io_errnos();
+            return 0;
+        }
+        if (strcmp(mode, "cancel_safety") == 0) {
+            child_cancel_safety();
             return 0;
         }
         if (strcmp(mode, "noop") == 0) {
@@ -1695,6 +1875,31 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Case L: pthread_cancel() safety across SIMFAULTS_LIVE polling, PAUSE, and
+     * genuine cancellation points (nanosleep). */
+    {
+        char clive[PATH_MAX], ctrace[PATH_MAX];
+        snprintf(clive, sizeof(clive), "%s/cancel_safety.live", tmpdir);
+        snprintf(ctrace, sizeof(ctrace), "%s/cancel_safety_trace.jsonl", tmpdir);
+        (void)unlink(clive);
+        (void)unlink(ctrace);
+        write_file_str(clive, "");
+
+        struct childEnvSpec cancel_spec = {
+            .mode = "cancel_safety",
+            .node_id = "n_cancel",
+            .origin_ns = "now",
+            .live_path = clive,
+            .trace_path = ctrace,
+        };
+        CHECK(spawn_preloaded(argv[0], so_path, &cancel_spec, NULL, 0) == 0);
+
+        char ctrace_buf[8192];
+        CHECK(read_file_str(ctrace, ctrace_buf, sizeof(ctrace_buf)) > 0);
+        CHECK(count_substr(ctrace_buf, "\"event\":\"pause_enter\"") == 1);
+        CHECK(count_substr(ctrace_buf, "\"event\":\"pause_exit\"") == 1);
+    }
+
     /* Cleanup temporary files. */
     char clean_path[PATH_MAX];
     const char *tmp_files[] = {
@@ -1720,6 +1925,8 @@ int main(int argc, char **argv) {
         "sock_eagain.cfg",
         "sock_econnreset.cfg",
         "sock_epipe.cfg",
+        "cancel_safety.live",
+        "cancel_safety_trace.jsonl",
     };
     for (size_t i = 0; i < sizeof(tmp_files) / sizeof(tmp_files[0]); i++) {
         snprintf(clean_path, sizeof(clean_path), "%s/%s", tmpdir, tmp_files[i]);

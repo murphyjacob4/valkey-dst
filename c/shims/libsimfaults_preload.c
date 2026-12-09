@@ -109,6 +109,7 @@ typedef int (*getpeername_fn)(int, struct sockaddr *, socklen_t *);
 typedef int (*getsockname_fn)(int, struct sockaddr *, socklen_t *);
 typedef int (*getsockopt_fn)(int, int, int, void *, socklen_t *);
 typedef ssize_t (*read_fn)(int, void *, size_t);
+typedef ssize_t (*pread_fn)(int, void *, size_t, off_t);
 typedef ssize_t (*readv_fn)(int, const struct iovec *, int);
 typedef ssize_t (*recv_fn)(int, void *, size_t, int);
 typedef ssize_t (*recvfrom_fn)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
@@ -166,6 +167,7 @@ struct simfaultsSyms {
     getsockname_fn getsockname_f;
     getsockopt_fn getsockopt_f;
     read_fn read_f;
+    pread_fn pread_f;
     readv_fn readv_f;
     recv_fn recv_f;
     recvfrom_fn recvfrom_f;
@@ -393,23 +395,36 @@ static struct simfaultsClockSnap g_clock_snap;
 
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 static __thread int tls_in_shim = 0;
+static __thread int tls_state_lock_cancel_state = PTHREAD_CANCEL_ENABLE;
 
 /* --------------------------------------------------------------------------
  * Low-level helpers & fatal diagnostics
  * -------------------------------------------------------------------------- */
 
+static inline int simfaults_cancel_disable(void) {
+    int old_state = PTHREAD_CANCEL_ENABLE;
+    (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_state);
+    return old_state;
+}
+
+static inline void simfaults_cancel_restore(int old_state) {
+    (void)pthread_setcancelstate(old_state, NULL);
+}
+
 static void write_all_fd(int fd, const char *buf, size_t len) {
     if (fd < 0 || !buf || len == 0) return;
+    int old_cancel = simfaults_cancel_disable();
     size_t off = 0;
     while (off < len) {
         ssize_t n = simfaults.syms.write_f ? simfaults.syms.write_f(fd, buf + off, len - off)
                                            : (ssize_t)syscall(SYS_write, fd, buf + off, len - off);
         if (n < 0) {
             if (errno == EINTR) continue;
-            return;
+            break;
         }
         off += (size_t)n;
     }
+    simfaults_cancel_restore(old_cancel);
 }
 
 static int raw_open_ro(const char *path) {
@@ -425,6 +440,11 @@ static int raw_open_append(const char *path) {
 static ssize_t raw_read_fd(int fd, void *buf, size_t len) {
     if (simfaults.syms.read_f) return simfaults.syms.read_f(fd, buf, len);
     return (ssize_t)syscall(SYS_read, fd, buf, len);
+}
+
+static ssize_t raw_pread_fd(int fd, void *buf, size_t len, off_t off) {
+    if (simfaults.syms.pread_f) return simfaults.syms.pread_f(fd, buf, len, off);
+    return (ssize_t)syscall(SYS_pread64, fd, buf, len, off);
 }
 
 static int raw_close_fd(int fd) {
@@ -448,10 +468,17 @@ static inline void raw_futex_wake_all(_Atomic uint32_t *uaddr) {
     }
 }
 
+/* Disable thread cancellation while holding simfaults.lock so pthread_cancel()
+ * (e.g. Valkey dynamic CONFIG SET io-threads shrinking workers) can never unwind
+ * out of internal live-file/trace I/O and permanently wedge the ticket lock. */
 static void simfaults_state_lock(void) {
+    int old_cancel = simfaults_cancel_disable();
     uint32_t my_ticket = atomic_fetch_add_explicit(&simfaults.lock.next_ticket, 1u, memory_order_seq_cst);
     uint32_t cur = atomic_load_explicit(&simfaults.lock.now_serving, memory_order_seq_cst);
-    if (cur == my_ticket) return;
+    if (cur == my_ticket) {
+        tls_state_lock_cancel_state = old_cancel;
+        return;
+    }
 
     int saved_errno = errno;
     while (cur != my_ticket) {
@@ -459,9 +486,12 @@ static void simfaults_state_lock(void) {
         cur = atomic_load_explicit(&simfaults.lock.now_serving, memory_order_seq_cst);
     }
     errno = saved_errno;
+    tls_state_lock_cancel_state = old_cancel;
 }
 
 static void simfaults_state_unlock(void) {
+    int old_cancel = tls_state_lock_cancel_state;
+    tls_state_lock_cancel_state = PTHREAD_CANCEL_ENABLE;
     uint32_t next = atomic_fetch_add_explicit(&simfaults.lock.now_serving, 1u, memory_order_seq_cst) + 1u;
     uint32_t tail = atomic_load_explicit(&simfaults.lock.next_ticket, memory_order_seq_cst);
     if (tail != next) {
@@ -469,13 +499,17 @@ static void simfaults_state_unlock(void) {
         raw_futex_wake_all(&simfaults.lock.now_serving);
         errno = saved_errno;
     }
+    simfaults_cancel_restore(old_cancel);
 }
 
 /* Fork child inherits only the calling thread (which owned simfaults.lock across fork);
  * discard any ghost parent waiters so the child never stalls on parent ticket numbers. */
 static void simfaults_state_lock_reset_child(void) {
+    int old_cancel = tls_state_lock_cancel_state;
+    tls_state_lock_cancel_state = PTHREAD_CANCEL_ENABLE;
     atomic_store_explicit(&simfaults.lock.next_ticket, 0u, memory_order_relaxed);
     atomic_store_explicit(&simfaults.lock.now_serving, 0u, memory_order_release);
+    simfaults_cancel_restore(old_cancel);
 }
 
 static void simfaults_fatal(const char *msg) {
@@ -941,7 +975,7 @@ static void reload_live_locked(int64_t now_sim, bool force) {
 
     char buf[2048];
     for (;;) {
-        ssize_t n = pread(simfaults.live_fd, buf, sizeof(buf), simfaults.live_offset);
+        ssize_t n = raw_pread_fd(simfaults.live_fd, buf, sizeof(buf), simfaults.live_offset);
         if (n < 0) {
             if (errno == EINTR) continue;
             return;
@@ -1438,9 +1472,13 @@ static bool try_clock_fast_path(enum simfaultsClockQuery query,
 
 static int64_t simfaults_pause_and_read_clock(enum simfaultsClockQuery query) {
     int saved_errno = errno;
+    /* Keep non-cancellation-point clock queries and internal pause/live-poll
+     * state transitions atomic with respect to pthread_cancel(). */
+    int old_cancel = simfaults_cancel_disable();
     int64_t fast_ns = 0;
     bool we_own_live_poll = false;
     if (try_clock_fast_path(query, true, &fast_ns, &we_own_live_poll)) {
+        simfaults_cancel_restore(old_cancel);
         errno = saved_errno;
         return fast_ns;
     }
@@ -1480,6 +1518,7 @@ static int64_t simfaults_pause_and_read_clock(enum simfaultsClockQuery query) {
             int64_t result = read_query_locked(query);
             simfaults_state_unlock();
             maybe_emit_fd_epoll_summary(now_sim);
+            simfaults_cancel_restore(old_cancel);
             errno = saved_errno;
             return result;
         }
@@ -1528,9 +1567,11 @@ static int64_t simfaults_read_clock_no_pause(enum simfaultsClockQuery query) {
         return simfaults.fixed_rt_ns;
     }
     int saved_errno = errno;
+    int old_cancel = simfaults_cancel_disable();
     int64_t fast_ns = 0;
     bool we_own_live_poll = false;
     if (try_clock_fast_path(query, false, &fast_ns, &we_own_live_poll)) {
+        simfaults_cancel_restore(old_cancel);
         errno = saved_errno;
         return fast_ns;
     }
@@ -1546,6 +1587,7 @@ static int64_t simfaults_read_clock_no_pause(enum simfaultsClockQuery query) {
     int64_t result = read_query_locked(query);
     simfaults_state_unlock();
     maybe_emit_fd_epoll_summary(now_sim);
+    simfaults_cancel_restore(old_cancel);
     errno = saved_errno;
     return result;
 }
@@ -1989,6 +2031,7 @@ static bool maybe_rewrite_psync_offset(const void *buf,
 }
 
 static void simfaults_init_impl(void) {
+    int old_cancel = simfaults_cancel_disable();
     tls_in_shim++;
 
     /* Resolve syscall & basic FD ops first so internal helpers never recurse. */
@@ -2000,6 +2043,7 @@ static void simfaults_init_impl(void) {
     simfaults.syms.creat_f = (creat_fn)dlsym(RTLD_NEXT, "creat");
     simfaults.syms.creat64_f = (creat_fn)dlsym(RTLD_NEXT, "creat64");
     simfaults.syms.read_f = (read_fn)dlsym(RTLD_NEXT, "read");
+    simfaults.syms.pread_f = (pread_fn)dlsym(RTLD_NEXT, "pread");
     simfaults.syms.write_f = (write_fn)dlsym(RTLD_NEXT, "write");
     simfaults.syms.close_f = (close_fn)dlsym(RTLD_NEXT, "close");
 
@@ -2180,6 +2224,7 @@ static void simfaults_init_impl(void) {
     (void)pthread_atfork(simfaults_atfork_prepare, simfaults_atfork_parent, simfaults_atfork_child);
 
     tls_in_shim--;
+    simfaults_cancel_restore(old_cancel);
 }
 
 static inline void simfaults_ensure_init(void) {
@@ -2877,7 +2922,9 @@ static void maybe_complete_blackholed_connect(int fd, const struct simfaultsFdIn
 
     if (should_connect && simfaults.syms.connect_f) {
         int saved_errno = errno;
+        int old_cancel = simfaults_cancel_disable();
         (void)simfaults.syms.connect_f(fd, (const struct sockaddr *)&addr, addrlen);
+        simfaults_cancel_restore(old_cancel);
         errno = saved_errno;
     }
 }
@@ -4045,8 +4092,10 @@ static int handle_accepted_fd(int newfd, const struct sockaddr *addr, socklen_t 
         struct simfaultsBlockState st = query_peer_block_state(lip, lport, pip, pport);
         if ((st.block_in && st.in_mode == SIMFAULTS_PART_REJECT_ECONNRESET) ||
             (st.block_out && st.out_mode == SIMFAULTS_PART_REJECT_ECONNRESET)) {
+            int old_cancel = simfaults_cancel_disable();
             (void)simfaults.syms.close_f(newfd);
             fd_forget(newfd);
+            simfaults_cancel_restore(old_cancel);
             errno = ECONNABORTED;
             return -1;
         }
