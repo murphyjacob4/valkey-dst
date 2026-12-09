@@ -374,6 +374,8 @@ pub struct ConditionExpr {
     pub min_nodes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nodes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_io_threads: Option<u32>,
     #[serde(default)]
     pub persistence_in: Vec<PersistenceMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -454,6 +454,7 @@ fn has_conf_override(profile: &FeatureWorkloadProfile, key: &str) -> bool {
 struct EvalContext<'a> {
     profile: &'a FeatureWorkloadProfile,
     layout: TopologyLayout,
+    io_threads: u32,
     persistence_mode: PersistenceMode,
     appendonly: bool,
     appendfsync: String,
@@ -486,6 +487,11 @@ impl<'a> EvalContext<'a> {
         }
         if let Some(max_n) = cond.max_nodes {
             if nc > max_n {
+                return false;
+            }
+        }
+        if let Some(min_io) = cond.min_io_threads {
+            if self.io_threads < min_io {
                 return false;
             }
         }
@@ -867,6 +873,7 @@ fn build_phase1_topology<'a>(
     let mut ctx = EvalContext {
         profile,
         layout: layout.clone(),
+        io_threads,
         persistence_mode,
         appendonly: initial_appendonly,
         appendfsync: initial_appendfsync.clone(),

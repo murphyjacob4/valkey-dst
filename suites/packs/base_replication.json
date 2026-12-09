@@ -111,10 +111,22 @@
             ],
             "repl-diskless-sync": [
               "yes"
-            ],
-            "repl-diskless-load": [
-              "disabled"
             ]
+          },
+          "conf_sampled": {
+            "repl-diskless-load": {
+              "sample": "one_of",
+              "choices": [
+                {
+                  "value": "disabled",
+                  "weight": 50
+                },
+                {
+                  "value": "on-empty-db",
+                  "weight": 50
+                }
+              ]
+            }
           }
         },
         {

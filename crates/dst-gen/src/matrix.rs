@@ -92,6 +92,7 @@ fn reachable_axis_values(
     axis: &ConfigAxisSpec,
     has_aof_mode: bool,
     has_rdb_only: bool,
+    io_threads: &BTreeSet<u32>,
 ) -> BTreeSet<String> {
     if !axis.enabled {
         return BTreeSet::new();
@@ -112,8 +113,16 @@ fn reachable_axis_values(
         vals.insert("off".to_owned());
         return vals;
     }
+    let min_io_req = axis.when.as_ref().and_then(|w| w.min_io_threads);
+    if let Some(m) = min_io_req {
+        if !io_threads.iter().any(|&n| n >= m) {
+            vals.insert("off".to_owned());
+            return vals;
+        }
+    }
     let can_be_off = axis.prob_pct < 100
         || (requires_aof && has_rdb_only)
+        || min_io_req.is_some_and(|m| io_threads.iter().any(|&n| n < m))
         || axis.when.as_ref().is_some_and(|w| {
             !w.forbid_fault_classes.is_empty() || !w.require_fault_classes.is_empty()
         });
@@ -228,7 +237,7 @@ pub fn compute_pairwise_matrix(
         .iter()
         .filter(|a| a.enabled && a.track_in_matrix)
         .filter_map(|a| {
-            let vals = reachable_axis_values(profile, a, has_aof_mode, has_rdb_only);
+            let vals = reachable_axis_values(profile, a, has_aof_mode, has_rdb_only, &io_threads);
             (!vals.is_empty()).then_some((a, vals))
         })
         .collect();

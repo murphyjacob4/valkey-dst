@@ -5337,3 +5337,282 @@ fn l2_adversarial_load_profiles_and_pairwise_matrix() {
         }));
     }
 }
+
+#[test]
+fn io_threads_always_active_respects_min_io_threads_overrides_and_matrix() {
+    let base = builtin_profile("persistence_single").expect("persistence_single");
+    let mut saw_io1_off = false;
+    let mut saw_io2_no = false;
+    let mut saw_io2_yes = false;
+    let mut saw_io4_no = false;
+    let mut saw_io4_yes = false;
+
+    for seed in 1u64..=120 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: base.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("generate_run");
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+
+        let axis_val = run
+            .coverage
+            .axis_values
+            .get("io_threads_always_active")
+            .map(String::as_str);
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        let conf_val = cfg.get("io-threads-always-active");
+
+        if run.coverage.io_threads == 1 {
+            assert_eq!(
+                axis_val,
+                Some("off"),
+                "io_threads=1 must leave io_threads_always_active off (seed={seed})"
+            );
+            assert_eq!(
+                conf_val, None,
+                "io_threads=1 must not emit io-threads-always-active (seed={seed})"
+            );
+            saw_io1_off = true;
+        } else {
+            match axis_val {
+                Some("yes") => {
+                    assert_eq!(
+                        conf_val,
+                        Some(&vec!["yes".to_owned()]),
+                        "variant=yes must emit io-threads-always-active=yes (seed={seed})"
+                    );
+                    if run.coverage.io_threads == 2 {
+                        saw_io2_yes = true;
+                    } else if run.coverage.io_threads == 4 {
+                        saw_io4_yes = true;
+                    }
+                }
+                Some("no") => {
+                    assert_eq!(
+                        conf_val, None,
+                        "variant=no must not emit io-threads-always-active (seed={seed})"
+                    );
+                    if run.coverage.io_threads == 2 {
+                        saw_io2_no = true;
+                    } else if run.coverage.io_threads == 4 {
+                        saw_io4_no = true;
+                    }
+                }
+                other => panic!(
+                    "expected io_threads_always_active in {{no, yes}} when io_threads={}, got {other:?} (seed={seed})",
+                    run.coverage.io_threads
+                ),
+            }
+        }
+    }
+    assert!(saw_io1_off, "expected io_threads=1 -> off");
+    assert!(
+        saw_io2_no && saw_io2_yes,
+        "expected io_threads=2 -> both no and yes"
+    );
+    assert!(
+        saw_io4_no && saw_io4_yes,
+        "expected io_threads=4 -> both no and yes"
+    );
+
+    // io_threads_override=1 forces min_io_threads=2 predicate false even on seeds that sampled >=2.
+    for seed in 1u64..=20 {
+        let forced_io1 = generate_run(&GenOptions {
+            seed,
+            profile: base.clone(),
+            io_threads_override: Some(1),
+            duration_ms_override: None,
+        })
+        .expect("forced io1");
+        assert_eq!(
+            forced_io1
+                .coverage
+                .axis_values
+                .get("io_threads_always_active")
+                .map(String::as_str),
+            Some("off")
+        );
+        assert!(!forced_io1.schedule.topology.nodes[0]
+            .valkey_config
+            .contains_key("io-threads-always-active"));
+    }
+
+    // server_conf_overrides skip_if_conf_overridden suppresses the axis and preserves explicit config.
+    let mut overridden = base.clone();
+    overridden
+        .server_conf_overrides
+        .insert("io-threads-always-active".to_owned(), vec!["no".to_owned()]);
+    for seed in 1u64..=20 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: overridden.clone(),
+            io_threads_override: Some(2),
+            duration_ms_override: None,
+        })
+        .expect("overridden");
+        assert_eq!(
+            run.coverage
+                .axis_values
+                .get("io_threads_always_active")
+                .map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            run.schedule.topology.nodes[0]
+                .valkey_config
+                .get("io-threads-always-active"),
+            Some(&vec!["no".to_owned()])
+        );
+    }
+
+    // Matrix coverage edge cases: io_threads_choices=[1] (only "off") and [2, 4] (only "no"/"yes").
+    let seeds: Vec<u64> = (1..=250).collect();
+    let mut io1_only = base.clone();
+    io1_only.persistence.io_threads_choices = vec![1];
+    let rep_io1 = compute_pairwise_matrix(&io1_only, &seeds).expect("matrix io1");
+    assert!(
+        rep_io1.uncovered_pairs.is_empty(),
+        "io1_only uncovered pairs: {:?}",
+        rep_io1.uncovered_pairs
+    );
+
+    let mut io24_only = base;
+    io24_only.persistence.io_threads_choices = vec![2, 4];
+    let rep_io24 = compute_pairwise_matrix(&io24_only, &seeds).expect("matrix io24");
+    assert!(
+        rep_io24.uncovered_pairs.is_empty(),
+        "io24_only uncovered pairs: {:?}",
+        rep_io24.uncovered_pairs
+    );
+}
+
+#[test]
+fn forkless_diskless_samples_on_empty_db_and_standalone_forkless_broad() {
+    // 1. Replication and cluster profiles sample both disabled and on-empty-db under forkless_diskless.
+    for profile_name in ["replication_async", "cluster"] {
+        let prof = builtin_profile(profile_name).expect(profile_name);
+        let mut saw_disabled = false;
+        let mut saw_on_empty_db = false;
+        for seed in 1u64..=250 {
+            let run = generate_run(&GenOptions {
+                seed,
+                profile: prof.clone(),
+                io_threads_override: None,
+                duration_ms_override: None,
+            })
+            .expect("generate_run");
+            if run
+                .coverage
+                .axis_values
+                .get("repl_sync_mode")
+                .map(String::as_str)
+                != Some("forkless_diskless")
+            {
+                continue;
+            }
+            for node in &run.schedule.topology.nodes {
+                assert_eq!(
+                    node.valkey_config.get("forkless-infrastructure-enabled"),
+                    Some(&vec!["yes".to_owned()])
+                );
+                assert_eq!(
+                    node.valkey_config.get("forkless-policy"),
+                    Some(&vec!["prefer-forkless".to_owned()])
+                );
+                assert_eq!(
+                    node.valkey_config.get("repl-diskless-sync"),
+                    Some(&vec!["yes".to_owned()])
+                );
+                match node
+                    .valkey_config
+                    .get("repl-diskless-load")
+                    .and_then(|v| v.last())
+                    .map(String::as_str)
+                {
+                    Some("disabled") => saw_disabled = true,
+                    Some("on-empty-db") => saw_on_empty_db = true,
+                    other => panic!(
+                        "{profile_name} seed={seed}: unexpected repl-diskless-load={other:?} under forkless_diskless"
+                    ),
+                }
+            }
+        }
+        assert!(
+            saw_disabled,
+            "{profile_name}: expected forkless_diskless with repl-diskless-load=disabled"
+        );
+        assert!(
+            saw_on_empty_db,
+            "{profile_name}: expected forkless_diskless with repl-diskless-load=on-empty-db"
+        );
+    }
+
+    // 2. standalone_forkless fires broadly on standalone profiles even without encoding_churn=yes,
+    //    and respects skip_if_conf_overridden.
+    let single = builtin_profile("persistence_single").expect("persistence_single");
+    let mut saw_forkless_without_encoding_churn = false;
+    for seed in 1u64..=120 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: single.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("persistence_single");
+        let forkless = run
+            .coverage
+            .axis_values
+            .get("standalone_forkless")
+            .map(String::as_str)
+            == Some("prefer_forkless");
+        let enc_churn = run
+            .coverage
+            .axis_values
+            .get("encoding_churn")
+            .map(String::as_str)
+            == Some("yes");
+        if forkless && !enc_churn {
+            saw_forkless_without_encoding_churn = true;
+            assert_eq!(
+                run.schedule.topology.nodes[0]
+                    .valkey_config
+                    .get("forkless-policy"),
+                Some(&vec!["prefer-forkless".to_owned()])
+            );
+        }
+    }
+    assert!(
+        saw_forkless_without_encoding_churn,
+        "expected standalone_forkless to activate independently of encoding_churn"
+    );
+
+    let mut overridden = single;
+    overridden
+        .server_conf_overrides
+        .insert("forkless-policy".to_owned(), vec!["never".to_owned()]);
+    for seed in 1u64..=40 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: overridden.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("overridden standalone_forkless");
+        assert_eq!(
+            run.coverage
+                .axis_values
+                .get("standalone_forkless")
+                .map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(
+            run.schedule.topology.nodes[0]
+                .valkey_config
+                .get("forkless-policy"),
+            Some(&vec!["never".to_owned()])
+        );
+    }
+}

@@ -331,15 +331,43 @@
       ]
     },
     {
+      "id": "io_threads_always_active",
+      "when": {
+        "min_io_threads": 2
+      },
+      "skip_if_conf_overridden": [
+        "io-threads-always-active"
+      ],
+      "prob_pct": 100,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "no",
+          "weight": 40,
+          "conf": {}
+        },
+        {
+          "id": "yes",
+          "weight": 60,
+          "conf": {
+            "io-threads-always-active": [
+              "yes"
+            ]
+          }
+        }
+      ]
+    },
+    {
       "id": "standalone_forkless",
       "when": {
         "topology_in": [
           "standalone"
-        ],
-        "require_axes": [
-          "encoding_churn=yes"
         ]
       },
+      "skip_if_conf_overridden": [
+        "forkless-infrastructure-enabled",
+        "forkless-policy"
+      ],
       "prob_pct": 20,
       "variants": [
         {
