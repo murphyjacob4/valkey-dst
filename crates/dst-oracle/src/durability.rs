@@ -14,8 +14,8 @@
 
 use crate::clock::ClockModel;
 use crate::kv_model::{
-    apply_propagated_argv, parse_valkey_i64, CustomCommandModel, DbId, ExecutionUnitId, KvState,
-    KvValue, DEFAULT_DBNUM,
+    apply_propagated_argv, extract_op_keys, key_hash_slot, parse_valkey_i64, CustomCommandModel,
+    DbId, ExecutionUnitId, KeyAccess, KvState, KvValue, SlotId, DEFAULT_DBNUM,
 };
 use crate::loader::LoadedRun;
 use crate::snapshot_verifier::{parse_aof_manifest, scan_aof_bytes};
@@ -4452,9 +4452,16 @@ struct PreWriteInternalDeletes {
 fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDeletes {
     let mut keep_keys = BTreeSet::new();
     let mut keep_hash_fields = BTreeSet::new();
-    let mut touched_non_internal_whole_keys = BTreeSet::new();
+    // Whole keys touched by any non-internal mutation (including hash-field commands, which
+    // call `lookupKeyWrite` -> `expireIfNeeded` on the parent key before executing, so a
+    // pre-boot expired whole-key entry cannot survive past them).
+    let mut touched_non_internal_keys: BTreeSet<(DbId, Vec<u8>)> = BTreeSet::new();
+    // Whole keys mutated at key level (excluding hash-field-only commands and source keys
+    // of read-only copy sources, which do not invalidate sibling pre-boot expired hash fields).
+    let mut touched_non_internal_whole_keys: BTreeSet<(DbId, Vec<u8>)> = BTreeSet::new();
     let mut touched_non_internal_fields: BTreeSet<(DbId, Vec<u8>, Vec<u8>)> = BTreeSet::new();
     let mut flushed_dbs = BTreeSet::new();
+    let mut flushed_slots: BTreeSet<(DbId, SlotId)> = BTreeSet::new();
     let mut flushed_all = false;
     for eu in eus {
         for sub in &eu.records {
@@ -4465,17 +4472,21 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                 if (cmd.eq_ignore_ascii_case("DEL") || cmd.eq_ignore_ascii_case("UNLINK"))
                     && sub.argv.len() >= 2
                 {
-                    let key = sub.argv[1].as_bytes().to_vec();
-                    if !flushed_all
-                        && !flushed_dbs.contains(&sub.db)
-                        && !touched_non_internal_whole_keys.contains(&(sub.db, key.clone()))
-                    {
-                        keep_keys.insert((sub.db, key));
+                    for k in &sub.argv[1..] {
+                        let key = k.as_bytes().to_vec();
+                        if !flushed_all
+                            && !flushed_dbs.contains(&sub.db)
+                            && !flushed_slots.contains(&(sub.db, key_hash_slot(&key)))
+                            && !touched_non_internal_keys.contains(&(sub.db, key.clone()))
+                        {
+                            keep_keys.insert((sub.db, key));
+                        }
                     }
                 } else if cmd.eq_ignore_ascii_case("HDEL") && sub.argv.len() >= 3 {
                     let key = sub.argv[1].as_bytes().to_vec();
                     if !flushed_all
                         && !flushed_dbs.contains(&sub.db)
+                        && !flushed_slots.contains(&(sub.db, key_hash_slot(&key)))
                         && !touched_non_internal_whole_keys.contains(&(sub.db, key.clone()))
                     {
                         for f in &sub.argv[2..] {
@@ -4494,11 +4505,27 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                 flushed_all = true;
             } else if cmd.eq_ignore_ascii_case("FLUSHDB") {
                 flushed_dbs.insert(sub.db);
+            } else if cmd.eq_ignore_ascii_case("CLUSTER") {
+                if sub
+                    .argv
+                    .get(1)
+                    .and_then(ByteStr::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("FLUSHSLOT"))
+                {
+                    if let Some(slot_raw) =
+                        sub.argv.get(2).and_then(|a| parse_valkey_i64(a.as_bytes()))
+                    {
+                        if (0..16384).contains(&slot_raw) {
+                            flushed_slots.insert((sub.db, slot_raw as SlotId));
+                        }
+                    }
+                }
             } else if sub.argv.len() >= 2 {
                 let key = sub.argv[1].as_bytes().to_vec();
                 let upper = cmd.to_ascii_uppercase();
                 match upper.as_str() {
                     "HSET" | "HMSET" => {
+                        touched_non_internal_keys.insert((sub.db, key.clone()));
                         for pair in sub.argv[2..].chunks_exact(2) {
                             touched_non_internal_fields.insert((
                                 sub.db,
@@ -4508,6 +4535,7 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                         }
                     }
                     "HSETNX" | "HINCRBY" | "HINCRBYFLOAT" => {
+                        touched_non_internal_keys.insert((sub.db, key.clone()));
                         if let Some(f) = sub.argv.get(2) {
                             touched_non_internal_fields.insert((
                                 sub.db,
@@ -4517,6 +4545,7 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                         }
                     }
                     "HDEL" => {
+                        touched_non_internal_keys.insert((sub.db, key.clone()));
                         for f in &sub.argv[2..] {
                             touched_non_internal_fields.insert((
                                 sub.db,
@@ -4526,6 +4555,7 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                         }
                     }
                     "HSETEX" => {
+                        touched_non_internal_keys.insert((sub.db, key.clone()));
                         if let Some(pos) = sub.argv[2..]
                             .iter()
                             .position(|a| a.as_bytes().eq_ignore_ascii_case(b"FIELDS"))
@@ -4544,6 +4574,7 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                     }
                     "HGETDEL" | "HPERSIST" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT"
                     | "HPEXPIREAT" => {
+                        touched_non_internal_keys.insert((sub.db, key.clone()));
                         if let Some(pos) = sub.argv[2..]
                             .iter()
                             .position(|a| a.as_bytes().eq_ignore_ascii_case(b"FIELDS"))
@@ -4560,9 +4591,52 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                             }
                         }
                     }
-                    _ => {
-                        touched_non_internal_whole_keys.insert((sub.db, key));
+                    "COPY" => {
+                        touched_non_internal_keys.insert((sub.db, key));
+                        if let Some((dst_db, dst_key)) = parse_copy_dst(sub.db, &sub.argv[1..]) {
+                            touched_non_internal_keys.insert((dst_db, dst_key.clone()));
+                            touched_non_internal_whole_keys.insert((dst_db, dst_key));
+                        }
                     }
+                    "MOVE" => {
+                        touched_non_internal_keys.insert((sub.db, key.clone()));
+                        touched_non_internal_whole_keys.insert((sub.db, key));
+                        if let Some((dst_db, dst_key)) = parse_move_dst(&sub.argv[1..]) {
+                            touched_non_internal_keys.insert((dst_db, dst_key.clone()));
+                            touched_non_internal_whole_keys.insert((dst_db, dst_key));
+                        }
+                    }
+                    "SORT" => {
+                        touched_non_internal_keys.insert((sub.db, key));
+                        if let Some(pos) = sub.argv[2..]
+                            .iter()
+                            .rposition(|a| a.as_bytes().eq_ignore_ascii_case(b"STORE"))
+                        {
+                            if let Some(dst) = sub.argv.get(2 + pos + 1) {
+                                let dst_key = dst.as_bytes().to_vec();
+                                touched_non_internal_keys.insert((sub.db, dst_key.clone()));
+                                touched_non_internal_whole_keys.insert((sub.db, dst_key));
+                            }
+                        }
+                    }
+                    _ => match extract_op_keys(upper.as_bytes(), &sub.argv[1..]) {
+                        KeyAccess::WriteKeys(keys) | KeyAccess::ReadKeys(keys) => {
+                            for k in keys {
+                                touched_non_internal_keys.insert((sub.db, k.clone()));
+                                touched_non_internal_whole_keys.insert((sub.db, k));
+                            }
+                        }
+                        KeyAccess::AllKeysInDb => {
+                            flushed_dbs.insert(sub.db);
+                        }
+                        KeyAccess::AllDbs => {
+                            flushed_all = true;
+                        }
+                        KeyAccess::Keyless => {
+                            touched_non_internal_keys.insert((sub.db, key.clone()));
+                            touched_non_internal_whole_keys.insert((sub.db, key));
+                        }
+                    },
                 }
             }
         }
@@ -8418,6 +8492,343 @@ mod tests {
         assert!(
             !cands.iter().any(|c| c == "dump.rdb"),
             "altdir save must NOT collide with root dump.rdb candidate: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn pre_write_internal_deletes_tracks_multikey_crossdb_and_hash_commands() {
+        let mk_eu = |eu_idx: usize, cause: MutateCause, db: DbId, argv: &[&str]| RawEu {
+            eu_idx,
+            first_seq: eu_idx as u64 + 1,
+            last_seq: eu_idx as u64 + 1,
+            t_us: (eu_idx as u64 + 1) * 100,
+            wall_ms: 1_000_000 + eu_idx as i64,
+            cause,
+            conn_id: (cause == MutateCause::Client).then(|| "c1".into()),
+            wire_seq: (cause == MutateCause::Client).then_some(eu_idx as u64 + 1),
+            aof: None,
+            repl: None,
+            records: vec![MutateSubOp {
+                seq: eu_idx as u64 + 1,
+                tx_index: 0,
+                cause,
+                db,
+                slot: 0,
+                argv: argv.iter().map(|&s| ByteStr::from(s)).collect(),
+                aof: None,
+                repl: None,
+                migration_job: None,
+            }],
+        };
+
+        let slot_a = key_hash_slot(b"slot_a_key");
+        let slot_a_str = slot_a.to_string();
+        // Find a key that definitely hashes to a different slot than `slot_a`.
+        let other_slot_key = if key_hash_slot(b"other_slot_1") != slot_a {
+            "other_slot_1"
+        } else {
+            "other_slot_2"
+        };
+
+        let eus = vec![
+            // Negative #1: genuine pre-write internal delete before any client touch.
+            mk_eu(0, MutateCause::Internal, 1, &["DEL", "untouched"]),
+            // Positive #1: MSETEX (argv[1] is numkeys "2", keys are s:3 and s:0).
+            mk_eu(
+                1,
+                MutateCause::Client,
+                1,
+                &[
+                    "MSETEX", "2", "s:3", "v_new", "s:0", "v_other", "NX", "PXAT", "2000000",
+                ],
+            ),
+            mk_eu(2, MutateCause::Internal, 1, &["DEL", "s:3"]),
+            mk_eu(3, MutateCause::Internal, 1, &["DEL", "s:0"]),
+            // Positive #2: MSET second key k2.
+            mk_eu(4, MutateCause::Client, 0, &["MSET", "k1", "v1", "k2", "v2"]),
+            mk_eu(5, MutateCause::Internal, 0, &["DEL", "k2"]),
+            // Positive #3: RENAME destination key.
+            mk_eu(6, MutateCause::Client, 0, &["RENAME", "r_src", "r_dst"]),
+            mk_eu(7, MutateCause::Internal, 0, &["DEL", "r_dst"]),
+            // Positive #4 + Negative #3: COPY cross-DB marks dst on db 1, does NOT wipe
+            // untouched sibling hash fields on source hash `h_src` in db 0.
+            mk_eu(
+                8,
+                MutateCause::Client,
+                0,
+                &["COPY", "h_src", "c_dst", "DB", "1", "REPLACE"],
+            ),
+            mk_eu(9, MutateCause::Internal, 1, &["DEL", "c_dst"]),
+            mk_eu(10, MutateCause::Internal, 0, &["HDEL", "h_src", "f_exp"]),
+            // Positive #5: MOVE cross-DB marks key on db 1.
+            mk_eu(
+                11,
+                MutateCause::Client,
+                0,
+                &["MOVE", "m_key", "1", "REPLACE"],
+            ),
+            mk_eu(12, MutateCause::Internal, 1, &["DEL", "m_key"]),
+            // Positive #6: HSETEX followed by last-field expiry emitting HDEL + DEL.
+            mk_eu(
+                13,
+                MutateCause::Client,
+                0,
+                &[
+                    "HSETEX", "h_last", "PXAT", "2000000", "FIELDS", "1", "f1", "v1",
+                ],
+            ),
+            mk_eu(14, MutateCause::Internal, 0, &["HDEL", "h_last", "f1"]),
+            mk_eu(15, MutateCause::Internal, 0, &["DEL", "h_last"]),
+            // Negative #2: HSET touches only f1; sibling field f2's internal HDEL MUST be kept.
+            mk_eu(16, MutateCause::Client, 0, &["HSET", "h_keep", "f1", "v1"]),
+            mk_eu(17, MutateCause::Internal, 0, &["HDEL", "h_keep", "f2"]),
+            // Positive #7 + Negative #4: CLUSTER FLUSHSLOT suppresses only that slot.
+            mk_eu(
+                18,
+                MutateCause::Client,
+                0,
+                &["CLUSTER", "FLUSHSLOT", slot_a_str.as_str()],
+            ),
+            mk_eu(19, MutateCause::Internal, 0, &["DEL", "slot_a_key"]),
+            mk_eu(20, MutateCause::Internal, 0, &["DEL", other_slot_key]),
+        ];
+
+        let keep = collect_boot_pre_write_internal_deletes(&eus);
+
+        // Positives: NONE of these post-write internal deletes may falsely retain RDB keys.
+        assert!(!keep.keys.contains(&(1, b"s:3".to_vec())));
+        assert!(!keep.keys.contains(&(1, b"s:0".to_vec())));
+        assert!(!keep.keys.contains(&(0, b"k2".to_vec())));
+        assert!(!keep.keys.contains(&(0, b"r_dst".to_vec())));
+        assert!(!keep.keys.contains(&(1, b"c_dst".to_vec())));
+        assert!(!keep.keys.contains(&(1, b"m_key".to_vec())));
+        assert!(!keep.keys.contains(&(0, b"h_last".to_vec())));
+        assert!(!keep
+            .hash_fields
+            .contains(&(0, b"h_last".to_vec(), b"f1".to_vec())));
+        assert!(!keep.keys.contains(&(0, b"slot_a_key".to_vec())));
+
+        // Negatives: genuine pre-write internal deletes MUST still be retained.
+        assert!(keep.keys.contains(&(1, b"untouched".to_vec())));
+        assert!(keep
+            .hash_fields
+            .contains(&(0, b"h_keep".to_vec(), b"f2".to_vec())));
+        assert!(keep
+            .hash_fields
+            .contains(&(0, b"h_src".to_vec(), b"f_exp".to_vec())));
+        assert!(keep.keys.contains(&(0, other_slot_key.as_bytes().to_vec())));
+    }
+
+    #[test]
+    fn rdb_boot_msetex_nx_after_expired_rdb_key_not_blocked_by_later_internal_del() {
+        let mut run = base_loaded_run(false, &[]);
+
+        // Boot 1 (t=100us, wall=1_000_000ms): set s:3 (exp=1_000_200, long expired before boot 2)
+        // and s:near (exp=1_004_995, near-boundary key that survives rdbLoadRio at boot 2).
+        let b1 = mk_boot(1, 100, BootMode::Empty, TraceAofState::Off, None, &[]);
+        let mut set_s3 = mk_mutate(
+            1,
+            2,
+            150,
+            1,
+            &["SET", "s:3", "old_val", "PXAT", "1000200"],
+            None,
+        );
+        if let NodeTracePayload::Mutate(m) = &mut set_s3.payload {
+            m.db = 1;
+        }
+        let mut set_near = mk_mutate(
+            1,
+            3,
+            160,
+            2,
+            &["SET", "s:near", "near_val", "PXAT", "1004995"],
+            None,
+        );
+        if let NodeTracePayload::Mutate(m) = &mut set_near.payload {
+            m.db = 1;
+        }
+        let rdb_save = NodeTraceRecord {
+            node_id: "n1".into(),
+            boot_id: 1,
+            seq: 4,
+            t_us: 200_000,
+            wall_ms: 1_000_200,
+            payload: NodeTracePayload::Lifecycle(LifecycleEvent::RdbSave {
+                cut_seq: 3,
+                temp_file: "temp-1001.rdb".into(),
+                filename: "dump.rdb".into(),
+                req: 0,
+                rdbflags: 0,
+                repl_offset: 0,
+                ok: true,
+            }),
+        };
+
+        // Boot 2 (t=5_000_000us, wall=1_005_000ms): loads RDB.
+        // - s:near has a pre-write internal DEL -> kept at boot start, deleted at seq=2.
+        // - s:3 was expired in RDB (1_000_200 < 1_005_000), recreated by MSETEX ... NX at seq=3,
+        //   then expires internally at seq=4 -> MUST be purged at boot start so MSETEX NX succeeds.
+        let b2 = mk_boot(2, 5_000_000, BootMode::Rdb, TraceAofState::Off, None, &[]);
+        let mut del_near = mk_mutate(2, 2, 5_010_000, 0, &["DEL", "s:near"], None);
+        if let NodeTracePayload::Mutate(m) = &mut del_near.payload {
+            m.db = 1;
+            m.cause = MutateCause::Internal;
+            m.conn_id = None;
+            m.wire_seq = None;
+        }
+        let mut msetex = mk_mutate(
+            2,
+            3,
+            5_100_000,
+            1,
+            &[
+                "MSETEX",
+                "2",
+                "s:3",
+                "fresh_val",
+                "s:0",
+                "fresh_s0",
+                "NX",
+                "PXAT",
+                "1007100",
+            ],
+            None,
+        );
+        if let NodeTracePayload::Mutate(m) = &mut msetex.payload {
+            m.db = 1;
+        }
+        let mut del_s3 = mk_mutate(2, 4, 7_110_000, 0, &["DEL", "s:3"], None);
+        if let NodeTracePayload::Mutate(m) = &mut del_s3.payload {
+            m.db = 1;
+            m.cause = MutateCause::Internal;
+            m.conn_id = None;
+            m.wire_seq = None;
+        }
+
+        run.node_traces.insert(
+            "n1".into(),
+            vec![b1, set_s3, set_near, rdb_save, b2, del_near, msetex, del_s3],
+        );
+        run.simdisk_events = vec![
+            mk_disk(
+                1,
+                180_000,
+                180_000,
+                SimDiskPhase::Complete,
+                SimDiskOp::Open,
+                Some(2),
+                Some(1),
+                Some("temp-1001.rdb"),
+                None,
+                None,
+                None,
+                Some(0),
+                Some(0),
+                0,
+            ),
+            mk_disk(
+                2,
+                185_000,
+                185_000,
+                SimDiskPhase::Complete,
+                SimDiskOp::Write,
+                Some(2),
+                Some(1),
+                Some("temp-1001.rdb"),
+                None,
+                Some(0),
+                Some(128),
+                Some(128),
+                Some(0),
+                0,
+            ),
+            mk_disk(
+                3,
+                190_000,
+                190_000,
+                SimDiskPhase::Complete,
+                SimDiskOp::Fsync,
+                Some(2),
+                Some(1),
+                Some("temp-1001.rdb"),
+                None,
+                None,
+                None,
+                Some(128),
+                Some(128),
+                0,
+            ),
+            mk_disk(
+                4,
+                195_000,
+                195_000,
+                SimDiskPhase::Complete,
+                SimDiskOp::Rename,
+                Some(2),
+                Some(1),
+                Some("dump.rdb"),
+                Some("temp-1001.rdb"),
+                None,
+                None,
+                Some(128),
+                Some(128),
+                0,
+            ),
+            mk_disk(
+                5,
+                198_000,
+                198_000,
+                SimDiskPhase::Complete,
+                SimDiskOp::FsyncDir,
+                Some(1),
+                Some(1),
+                Some("."),
+                None,
+                None,
+                None,
+                None,
+                None,
+                0,
+            ),
+            mk_crash(6, 4_000_000, 1, CrashPolicy::Land, &[("dump.rdb", 2, 128)]),
+            mk_final(7, 8_000_000, &[("dump.rdb", 2, 128)]),
+        ];
+
+        let res = reconstruct_nodes(&run, &ClockModel::empty(), &[]);
+        assert!(
+            res.integrity_issues.is_empty(),
+            "unexpected integrity issues: {:?}",
+            res.integrity_issues
+        );
+        let tl = &res.nodes["n1"];
+        let boot2 = tl.boots.iter().find(|b| b.boot_id == 2).unwrap();
+        // s:3 MUST be purged on RDB load; s:near MUST be preserved until its pre-write DEL.
+        assert!(
+            boot2.start_state.get(1, b"s:3").is_none(),
+            "expired RDB key s:3 must be purged when later DEL s:3 follows MSETEX"
+        );
+        assert_eq!(
+            boot2.start_state.get(1, b"s:near").map(|e| &e.value),
+            Some(&KvValue::String(b"near_val".to_vec())),
+            "pre-write internal DEL key s:near must be preserved across RDB load"
+        );
+
+        // After MSETEX ... NX executes at boot 2 eu_idx=1, s:3 must hold `fresh_val` with PXAT 1007100.
+        let msetex_eu = tl
+            .units
+            .iter()
+            .find(|u| u.id.boot_id == 2 && u.first_seq == 3)
+            .expect("boot 2 MSETEX EU");
+        let after_msetex = tl.state_after(&msetex_eu.id).unwrap();
+        let s3_entry = after_msetex
+            .get(1, b"s:3")
+            .expect("MSETEX NX must set s:3 after stale RDB key is purged");
+        assert_eq!(s3_entry.value, KvValue::String(b"fresh_val".to_vec()));
+        assert_eq!(s3_entry.expire_at_ms, Some(1_007_100));
+        assert_eq!(
+            after_msetex.get(1, b"s:0").map(|e| &e.value),
+            Some(&KvValue::String(b"fresh_s0".to_vec()))
         );
     }
 }
