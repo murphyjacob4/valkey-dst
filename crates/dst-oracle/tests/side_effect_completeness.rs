@@ -5153,3 +5153,282 @@ fn dual_port_tls_addr_collision_does_not_clobber_worker_monitor_binding() {
         phantom.violations
     );
 }
+
+#[test]
+fn monitor_conn_id_change_resets_stale_addr_binding_and_preserves_same_segment_pinning() {
+    // Regression for Series 5 Batch 11 seed_10152:
+    // 1. When a MONITOR observer reconnects (`conn_id` changes from `obs34` -> `obs77`), any
+    //    `client_addr -> conn_id` binding learned on `obs34` (e.g. `11.0.0.10:36519 -> obs35` or
+    //    `c1`) becomes stale if the client socket closed and a new worker `c280` reused that
+    //    ephemeral port during the reconnect gap. Resetting segment state on `conn_id` change
+    //    (even when no explicit `ObserverDisconnect` was recorded) allows `c280` to match.
+    // 2. Within the same segment on a dual-port TLS server, an `aux_conn` binding (`obs35`) with
+    //    `worker_conn == None` must not block an unclaimed pre-existing TLS worker `c280`.
+    // 3. Negative controls: (a) a genuine phantom frame after reconnect MUST still fail, and
+    //    (b) within the SAME monitor segment, an explicit `worker_conn = c1` binding MUST still
+    //    prevent stealing an op executed by a different worker `c280`.
+    #[derive(Clone, Copy)]
+    enum Mode {
+        ReconnectAfterAuxReuse,
+        ReconnectAfterWorkerReuse,
+        SameSegmentAuxWithPreexistingWorker,
+        NegativePhantomAfterReconnect,
+        NegativeSameSegmentWrongWorkerPin,
+    }
+
+    let run_case = |mode: Mode| {
+        let dir = TempDir::new().unwrap();
+        build_skeleton(
+            dir.path(),
+            TopologyMode::Standalone,
+            &[("n1", InitialRole::Primary, None)],
+        );
+        let include_c280_op = !matches!(mode, Mode::NegativePhantomAfterReconnect);
+        let mut trace_recs = vec![boot_rec(
+            "n1",
+            1,
+            1,
+            100_000,
+            NodeRole::Primary,
+            REPLID_1,
+            0,
+        )];
+        if include_c280_op {
+            trace_recs.push(mutate_rec(
+                "n1",
+                1,
+                2,
+                6_763_000,
+                MutateCause::Client,
+                Some("c280"),
+                Some(3),
+                1,
+                &["SET", "s:0", "v280"],
+                None,
+            ));
+        }
+        write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &trace_recs);
+
+        let mut ops = Vec::new();
+        if include_c280_op {
+            ops.push(ok_op(
+                3797,
+                "n1",
+                "c280",
+                3,
+                1,
+                6_743_000,
+                6_775_000,
+                &["SET", "s:0", "v280"],
+                status_ok(),
+            ));
+        }
+        write_jsonl(&dir.path().join("client_history.jsonl"), &ops);
+
+        let first_mon_conn = match mode {
+            Mode::SameSegmentAuxWithPreexistingWorker | Mode::NegativeSameSegmentWrongWorkerPin => {
+                "obs77"
+            }
+            _ => "obs34",
+        };
+        let first_setname = match mode {
+            Mode::ReconnectAfterWorkerReuse | Mode::NegativeSameSegmentWrongWorkerPin => "dst:c1",
+            _ => "dst:obs35",
+        };
+        write_jsonl(
+            &dir.path().join("side_effects.jsonl"),
+            &[
+                se_rec(
+                    3656,
+                    5_713_000,
+                    "obs_monitor",
+                    "n1",
+                    first_mon_conn,
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684805.701000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:36519".to_owned(),
+                        argv: vec![bs("CLIENT"), bs("SETNAME"), bs(first_setname)],
+                    },
+                ),
+                se_rec(
+                    4263,
+                    6_775_000,
+                    "obs_monitor",
+                    "n1",
+                    "obs77",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684806.763000".to_owned(),
+                        db: 1,
+                        client_addr: "11.0.0.10:36519".to_owned(),
+                        argv: vec![bs("SET"), bs("s:0"), bs("v280")],
+                    },
+                ),
+            ],
+        );
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    for (label, mode) in [
+        (
+            "reconnect after aux port reuse",
+            Mode::ReconnectAfterAuxReuse,
+        ),
+        (
+            "reconnect after worker port reuse",
+            Mode::ReconnectAfterWorkerReuse,
+        ),
+        (
+            "same-segment aux_conn with unclaimed pre-existing TLS worker",
+            Mode::SameSegmentAuxWithPreexistingWorker,
+        ),
+    ] {
+        let rep = run_case(mode);
+        let nlv: Vec<_> = rep
+            .violations
+            .iter()
+            .filter(|v| v.invariant == "NoLostVisibility")
+            .collect();
+        assert!(nlv.is_empty(), "{label} must pass: {nlv:?}");
+    }
+
+    let phantom = run_case(Mode::NegativePhantomAfterReconnect);
+    assert!(
+        phantom
+            .violations
+            .iter()
+            .any(|v| v.invariant == "NoLostVisibility" && v.message.contains("seq=4263")),
+        "phantom MONITOR frame after reconnect must still fail: {:?}",
+        phantom.violations
+    );
+
+    let wrong_pin = run_case(Mode::NegativeSameSegmentWrongWorkerPin);
+    assert!(
+        wrong_pin
+            .violations
+            .iter()
+            .any(|v| v.invariant == "NoLostVisibility" && v.message.contains("seq=4263")),
+        "same-segment worker_conn pinning must still reject mismatched worker op: {:?}",
+        wrong_pin.violations
+    );
+
+    // Negative control / cross-steal regression (Series 5 Batch 11 seed_10152 follow-up):
+    // When `c298` is pinned (`worker_conn = Some("c298"), aux_conn = None`), it must NEVER
+    // steal an identical `GET bin:0` op belonging to an unclaimed pre-existing `ScanPttlReader`
+    // (`obs72`, which connected before `obs77`), leaving `obs72`'s own MONITOR frame unmatched.
+    {
+        let dir = TempDir::new().unwrap();
+        build_skeleton(
+            dir.path(),
+            TopologyMode::Standalone,
+            &[("n1", InitialRole::Primary, None)],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[boot_rec(
+                "n1",
+                1,
+                1,
+                100_000,
+                NodeRole::Primary,
+                REPLID_1,
+                0,
+            )],
+        );
+        // `obs72`'s op appears BEFORE `c298`'s op in `client_history.jsonl`.
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    9240,
+                    "n1",
+                    "obs72",
+                    1710,
+                    0,
+                    10_206_951,
+                    10_231_257,
+                    &["GET", "bin:0"],
+                    RespValue::Nil,
+                ),
+                ok_op(
+                    9197,
+                    "n1",
+                    "c298",
+                    44,
+                    0,
+                    10_197_846,
+                    11_838_829,
+                    &["GET", "bin:0"],
+                    RespValue::Nil,
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("side_effects.jsonl"),
+            &[
+                se_rec(
+                    4171,
+                    6_581_856,
+                    "obs_monitor",
+                    "n1",
+                    "obs71",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684806.580000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:15160".to_owned(),
+                        argv: vec![bs("CLIENT"), bs("SETNAME"), bs("dst:obs72")],
+                    },
+                ),
+                se_rec(
+                    5083,
+                    7_503_556,
+                    "obs_monitor",
+                    "n1",
+                    "obs77",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684807.503000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:30778".to_owned(),
+                        argv: vec![bs("CLIENT"), bs("SETNAME"), bs("dst:c298")],
+                    },
+                ),
+                se_rec(
+                    11056,
+                    10_220_455,
+                    "obs_monitor",
+                    "n1",
+                    "obs77",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684810.210000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:30778".to_owned(),
+                        argv: vec![bs("GET"), bs("bin:0")],
+                    },
+                ),
+                se_rec(
+                    11101,
+                    10_230_357,
+                    "obs_monitor",
+                    "n1",
+                    "obs77",
+                    SideEffectKind::Monitor {
+                        server_ts_raw: "946684810.218000".to_owned(),
+                        db: 0,
+                        client_addr: "11.0.0.10:15160".to_owned(),
+                        argv: vec![bs("GET"), bs("bin:0")],
+                    },
+                ),
+            ],
+        );
+        let rep = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        let nlv: Vec<_> = rep
+            .violations
+            .iter()
+            .filter(|v| v.invariant == "NoLostVisibility")
+            .collect();
+        assert!(
+            nlv.is_empty(),
+            "pinned worker c298 must not steal unclaimed obs72 GET op: {nlv:?}"
+        );
+    }
+}

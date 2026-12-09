@@ -2914,7 +2914,9 @@ impl Engine {
             && !old_conn_id.is_empty()
             && matches!(
                 self.observers[o_idx].kind,
-                ObserverKind::TrackingProbe { .. } | ObserverKind::PubSub { .. }
+                ObserverKind::Monitor { .. }
+                    | ObserverKind::TrackingProbe { .. }
+                    | ObserverKind::PubSub { .. }
             );
         self.observers[o_idx].queue.close_and_drain(
             disc_us,

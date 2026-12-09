@@ -74,6 +74,10 @@ impl MonitorAddrBinding {
     }
 }
 
+fn is_aux_conn_id(conn_id: &str) -> bool {
+    conn_id.starts_with("obs") || conn_id.starts_with("pre")
+}
+
 type MonitorAddrConnMap = BTreeMap<String, MonitorAddrBinding>;
 
 /// Per-observer active `MULTI` transaction tracked by `client_addr`: `(boot_id, matched_op_idx)`.
@@ -254,6 +258,8 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
     for ((node_id, observer_id), records) in grouped {
         let timeline = ctx.nodes.get(node_id);
         let node_ops = ops_by_node.get(node_id).map(Vec::as_slice).unwrap_or(&[]);
+        let node_ops_conns: BTreeSet<&str> =
+            node_ops.iter().map(|(_, op)| op.conn_id.as_str()).collect();
 
         // Per-observer 1-to-1 consumption tracking for MONITOR, KeyspaceNotify, and
         // TrackingInvalidation frames.
@@ -288,12 +294,26 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
         let mut script_has_only_read_lua = vec![false; records.len()];
         let mut rev_next_by_client: BTreeMap<&str, &[ByteStr]> = BTreeMap::new();
         let mut rev_exec_by_client: BTreeMap<&str, (Option<u32>, bool)> = BTreeMap::new();
+        let mut rev_conn_id: Option<&str> = None;
         let mut trailing_lua_count = 0usize;
         let mut trailing_lua_has_mutate = false;
         for (i, se) in records.iter().enumerate().rev() {
+            if !matches!(se.kind, SideEffectKind::ObserverDisconnect { .. })
+                && !se.conn_id.is_empty()
+            {
+                if rev_conn_id.is_some_and(|prev| prev != se.conn_id) {
+                    rev_next_by_client.clear();
+                    rev_exec_by_client.clear();
+                    trailing_lua_count = 0;
+                    trailing_lua_has_mutate = false;
+                }
+                rev_conn_id = Some(se.conn_id.as_str());
+            }
             match &se.kind {
                 SideEffectKind::ObserverDisconnect { .. } => {
+                    rev_next_by_client.clear();
                     rev_exec_by_client.clear();
+                    rev_conn_id = None;
                     trailing_lua_count = 0;
                     trailing_lua_has_mutate = false;
                 }
@@ -355,7 +375,20 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
             }
         }
 
+        let mut cur_conn_id: Option<&str> = None;
         for (rec_idx, se) in records.iter().enumerate() {
+            if !matches!(se.kind, SideEffectKind::ObserverDisconnect { .. })
+                && !se.conn_id.is_empty()
+            {
+                if cur_conn_id.is_some_and(|prev| prev != se.conn_id) {
+                    monitor_watches.clear();
+                    addr_to_conn.clear();
+                    claimed_conns = collect_segment_claimed_conns(&records[rec_idx..], timeline);
+                    active_multi_by_addr.clear();
+                    active_lua_ctx = None;
+                }
+                cur_conn_id = Some(se.conn_id.as_str());
+            }
             match &se.kind {
                 SideEffectKind::Monitor {
                     db,
@@ -379,6 +412,7 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                         only_read_lua_follows,
                         timeline,
                         node_ops,
+                        &node_ops_conns,
                         &matched_client_eus,
                         &mut used_op_slots,
                         &mut used_unattributed_subs,
@@ -427,6 +461,7 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                         collect_segment_claimed_conns(&records[rec_idx + 1..], timeline);
                     active_multi_by_addr.clear();
                     active_lua_ctx = None;
+                    cur_conn_id = None;
                 }
                 SideEffectKind::TrackingInvalidation { .. }
                 | SideEffectKind::PubSub { .. }
@@ -438,15 +473,25 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
 }
 
 /// Collects all `(boot_id, conn_id)` pairs introduced via `CLIENT SETNAME dst:<conn_id>` in the
-/// current observer segment (stopping at the next `ObserverDisconnect`).
+/// current observer segment (stopping at the next `ObserverDisconnect` or observer `conn_id` change).
 fn collect_segment_claimed_conns(
     records: &[&SideEffectRecord],
     timeline: Option<&NodeTimeline>,
 ) -> BTreeSet<(Option<u32>, String)> {
     let mut claimed = BTreeSet::new();
+    let mut seg_conn_id: Option<&str> = None;
     for se in records {
+        if matches!(se.kind, SideEffectKind::ObserverDisconnect { .. }) {
+            break;
+        }
+        if !se.conn_id.is_empty() {
+            match seg_conn_id {
+                Some(prev) if prev != se.conn_id => break,
+                None => seg_conn_id = Some(se.conn_id.as_str()),
+                _ => {}
+            }
+        }
         match &se.kind {
-            SideEffectKind::ObserverDisconnect { .. } => break,
             SideEffectKind::Monitor {
                 client_addr, argv, ..
             } if !client_addr.is_empty()
@@ -456,7 +501,7 @@ fn collect_segment_claimed_conns(
                 && argv[1].as_bytes().eq_ignore_ascii_case(b"SETNAME") =>
             {
                 if let Some(cid) = argv[2].as_str().and_then(|s| s.strip_prefix("dst:")) {
-                    if !cid.is_empty() {
+                    if !cid.is_empty() && !cid.starts_with("adm") {
                         let boot_id =
                             timeline.and_then(|tl| active_boot_at(tl, se.recv_us).map(|(b, _)| b));
                         claimed.insert((boot_id, cid.to_owned()));
@@ -483,6 +528,7 @@ fn check_monitor_frame(
     only_read_lua_follows: bool,
     timeline: Option<&NodeTimeline>,
     node_ops: &[(usize, &ClientHistoryRecord)],
+    node_ops_conns: &BTreeSet<&str>,
     matched_client_eus: &BTreeSet<&ExecutionUnitId>,
     used_op_slots: &mut BTreeSet<(usize, Option<usize>)>,
     used_unattributed_subs: &mut BTreeSet<(ExecutionUnitId, usize)>,
@@ -553,7 +599,7 @@ fn check_monitor_frame(
                     // nodes an `adm*` socket on port 6379 can share an ephemeral `ip:port` with a
                     // live TLS worker `c*` on port 6380 — do not let `adm*` clobber the binding.
                     if !cid.starts_with("adm") {
-                        let is_aux = cid.starts_with("obs") || cid.starts_with("pre");
+                        let is_aux = is_aux_conn_id(cid);
                         let entry = addr_to_conn.entry(client_addr.to_owned()).or_default();
                         if entry.boot_id != active_boot_id {
                             *entry = MonitorAddrBinding {
@@ -685,7 +731,13 @@ fn check_monitor_frame(
                 || op.db != db
                 || op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI")
                 || used_op_slots.contains(&(op_idx, None))
-                || !conn_id_eligible(op, known_conn_id, active_boot_id, claimed_conns)
+                || !conn_id_eligible(
+                    op,
+                    known_conn_id,
+                    active_boot_id,
+                    claimed_conns,
+                    node_ops_conns,
+                )
             {
                 continue;
             }
@@ -718,6 +770,7 @@ fn check_monitor_frame(
             se.recv_us,
             known_conn_id,
             claimed_conns,
+            node_ops_conns,
             preferred_multi_op_idx,
             node_ops,
             used_op_slots,
@@ -838,7 +891,13 @@ fn check_monitor_frame(
     for &(op_idx, op) in node_ops {
         if op.invoke_us > se.recv_us
             || op.db != db
-            || !conn_id_eligible(op, known_conn_id, active_boot_id, claimed_conns)
+            || !conn_id_eligible(
+                op,
+                known_conn_id,
+                active_boot_id,
+                claimed_conns,
+                node_ops_conns,
+            )
         {
             continue;
         }
@@ -1648,9 +1707,25 @@ fn conn_id_eligible(
     known_conn_id: Option<&MonitorAddrBinding>,
     active_boot_id: Option<u32>,
     claimed_conns: &BTreeSet<(Option<u32>, String)>,
+    node_ops_conns: &BTreeSet<&str>,
 ) -> bool {
     match known_conn_id {
-        Some(binding) => binding.matches(&op.conn_id),
+        Some(binding) => {
+            if binding.matches(&op.conn_id) {
+                return true;
+            }
+            // On dual-port TLS servers, a non-client-history auxiliary connection (`obs*` PubSub/
+            // Monitor/Tracking on port 6379) can collide with a pre-existing unmapped TLS worker
+            // (`c*` on port 6380 whose `CLIENT SETNAME` predated `MONITOR`). Allow an unclaimed
+            // worker op only when `worker_conn` is unset and `aux_conn` emits no client_history ops.
+            binding.worker_conn.is_none()
+                && !is_aux_conn_id(&op.conn_id)
+                && binding
+                    .aux_conn
+                    .as_deref()
+                    .is_some_and(|aid| !node_ops_conns.contains(aid))
+                && !claimed_conns.contains(&(active_boot_id, op.conn_id.clone()))
+        }
         None => !claimed_conns.contains(&(active_boot_id, op.conn_id.clone())),
     }
 }
@@ -1665,6 +1740,7 @@ fn find_matching_executed_client_op<'a>(
     recv_us: u64,
     known_conn_id: Option<&MonitorAddrBinding>,
     claimed_conns: &BTreeSet<(Option<u32>, String)>,
+    node_ops_conns: &BTreeSet<&str>,
     preferred_multi_op_idx: Option<usize>,
     node_ops: &[(usize, &'a ClientHistoryRecord)],
     used_op_slots: &BTreeSet<(usize, Option<usize>)>,
@@ -1685,7 +1761,13 @@ fn find_matching_executed_client_op<'a>(
         if op.outcome == ClientOutcome::Failed
             || op.invoke_us > recv_us
             || op.db != db
-            || !conn_id_eligible(op, known_conn_id, active_boot, claimed_conns)
+            || !conn_id_eligible(
+                op,
+                known_conn_id,
+                active_boot,
+                claimed_conns,
+                node_ops_conns,
+            )
         {
             return None;
         }
