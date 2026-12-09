@@ -413,25 +413,26 @@ pub fn solve_linearizability(
 
     // Index every ExecutionUnit that carries client wire coordinates `(node_id, conn_id, wire_seq)`.
     // Valkey #4961: a blocking `XREADGROUP BLOCK ... STREAMS <key> >` on a brand-new consumer
-    // propagates `XGROUP CREATECONSUMER` immediately before blocking (EU #1) and, if later
-    // unblocked by `XADD`, re-executes at the same `wire_seq` and propagates `XCLAIM`/`SETID`
-    // (EU #2). Allow a single `CREATECONSUMER`-only preamble EU before the delivery EU on the
-    // same `(node_id, conn_id, wire_seq)`; Phase A verifies that any such pair belongs to an
-    // `XREADGROUP` op and checks time bounds on both EUs.
+    // propagates `XGROUP CREATECONSUMER` immediately before blocking (EU #1), may re-probe and
+    // create the consumer again after `SWAPDB` wakes blocked stream clients on the swapped DB,
+    // and if later unblocked by `XADD`, re-executes at the same `wire_seq` and propagates
+    // `XCLAIM`/`SETID` (final EU). Allow `CREATECONSUMER`-only preamble EU(s) before the final
+    // EU on the same `(node_id, conn_id, wire_seq)`; Phase A verifies that every such EU belongs
+    // to an `XREADGROUP` op and checks time bounds on all of them.
     let mut trace_by_wire: BTreeMap<(String, String, u64), (usize, ExecutionUnitId)> =
         BTreeMap::new();
-    let mut preamble_by_wire: BTreeMap<(String, String, u64), (usize, ExecutionUnitId)> =
+    let mut preamble_by_wire: BTreeMap<(String, String, u64), Vec<(usize, ExecutionUnitId)>> =
         BTreeMap::new();
     for (node_id, timeline) in nodes {
         for (u_idx, eu) in timeline.units.iter().enumerate() {
             if let (Some(cid), Some(wseq)) = (&eu.conn_id, eu.wire_seq) {
                 let key = (node_id.clone(), cid.clone(), wseq);
                 if let Some((prev_u_idx, existing_id)) = trace_by_wire.get(&key).cloned() {
-                    if !preamble_by_wire.contains_key(&key)
-                        && is_createconsumer_only_eu(&timeline.units[prev_u_idx])
-                        && !is_createconsumer_only_eu(eu)
-                    {
-                        preamble_by_wire.insert(key.clone(), (prev_u_idx, existing_id));
+                    if is_createconsumer_only_eu(&timeline.units[prev_u_idx]) {
+                        preamble_by_wire
+                            .entry(key.clone())
+                            .or_default()
+                            .push((prev_u_idx, existing_id));
                         trace_by_wire.insert(key, (u_idx, eu.id.clone()));
                         continue;
                     }
@@ -491,8 +492,10 @@ pub fn solve_linearizability(
             });
 
             if op.outcome == ClientOutcome::Failed {
-                if let Some((_, pre_eu_id)) = preamble_match {
-                    matched_units.insert(pre_eu_id);
+                if let Some(preambles) = preamble_match {
+                    for (_, pre_eu_id) in preambles {
+                        matched_units.insert(pre_eu_id);
+                    }
                 }
                 if let Some((u_idx, eu_id)) = wire_match {
                     matched_units.insert(eu_id.clone());
@@ -527,45 +530,48 @@ pub fn solve_linearizability(
 
             if op.outcome == ClientOutcome::Unknown {
                 let cmd_upper = cmd_to_upper(op.cmd.as_bytes()).unwrap_or_default();
-                if let Some((pre_u_idx, pre_eu_id)) = preamble_match {
+                if let Some(preambles) = preamble_match {
                     if cmd_upper == "XREADGROUP" {
-                        matched_units.insert(pre_eu_id);
-                        let pre_eu = &timeline.units[pre_u_idx];
-                        if pre_eu.t_us < op.invoke_us {
-                            sol.violations.push(LinearizabilityViolation {
-                                invariant: "Linearizable",
-                                node_id: Some(node_id.clone()),
-                                op_id: Some(op.op_id),
-                                eu_id: Some(pre_eu.id.clone()),
-                                message: format!(
-                                    "unknown op_id={} preamble EU executed at t_us={} before invoke_us={}",
-                                    op.op_id, pre_eu.t_us, op.invoke_us
-                                ),
-                                evidence: serde_json::json!({
-                                    "invoke_us": op.invoke_us,
-                                    "eu_t_us": pre_eu.t_us,
-                                }),
-                            });
-                        }
-                        if let Some(comp_us) = op.complete_us {
-                            if pre_eu.t_us > comp_us {
+                        for (pre_u_idx, pre_eu_id) in preambles {
+                            matched_units.insert(pre_eu_id);
+                            let pre_eu = &timeline.units[pre_u_idx];
+                            if pre_eu.t_us < op.invoke_us {
                                 sol.violations.push(LinearizabilityViolation {
                                     invariant: "Linearizable",
                                     node_id: Some(node_id.clone()),
                                     op_id: Some(op.op_id),
                                     eu_id: Some(pre_eu.id.clone()),
                                     message: format!(
-                                        "unknown op_id={} preamble EU executed at t_us={} after complete_us={}",
-                                        op.op_id, pre_eu.t_us, comp_us
+                                        "unknown op_id={} preamble EU executed at t_us={} before invoke_us={}",
+                                        op.op_id, pre_eu.t_us, op.invoke_us
                                     ),
                                     evidence: serde_json::json!({
-                                        "complete_us": comp_us,
+                                        "invoke_us": op.invoke_us,
                                         "eu_t_us": pre_eu.t_us,
                                     }),
                                 });
                             }
+                            if let Some(comp_us) = op.complete_us {
+                                if pre_eu.t_us > comp_us {
+                                    sol.violations.push(LinearizabilityViolation {
+                                        invariant: "Linearizable",
+                                        node_id: Some(node_id.clone()),
+                                        op_id: Some(op.op_id),
+                                        eu_id: Some(pre_eu.id.clone()),
+                                        message: format!(
+                                            "unknown op_id={} preamble EU executed at t_us={} after complete_us={}",
+                                            op.op_id, pre_eu.t_us, comp_us
+                                        ),
+                                        evidence: serde_json::json!({
+                                            "complete_us": comp_us,
+                                            "eu_t_us": pre_eu.t_us,
+                                        }),
+                                    });
+                                }
+                            }
                         }
                     } else if let Some((_, ref eu_id)) = wire_match {
+                        let first_pre = preambles.first().map(|(_, id)| id);
                         sol.violations.push(LinearizabilityViolation {
                             invariant: "Linearizable",
                             node_id: Some(node_id.clone()),
@@ -578,7 +584,7 @@ pub fn solve_linearizability(
                             evidence: serde_json::json!({
                                 "conn_id": op.conn_id,
                                 "wire_seq": op.wire_seq,
-                                "first_eu": pre_eu_id,
+                                "first_eu": first_pre,
                                 "second_eu": eu_id,
                             }),
                         });
@@ -723,17 +729,20 @@ pub fn solve_linearizability(
             // ClientOutcome::Ok.
             let comp_us = op.complete_us.unwrap_or(op.invoke_us);
             let cmd_upper = cmd_to_upper(op.cmd.as_bytes()).unwrap_or_default();
-            if let Some((pre_u_idx, pre_eu_id)) = preamble_match {
+            if let Some(preambles) = preamble_match {
                 if cmd_upper == "XREADGROUP" {
-                    matched_units.insert(pre_eu_id);
-                    check_time_bounds(
-                        op,
-                        &timeline.units[pre_u_idx],
-                        comp_us,
-                        node_id,
-                        &mut sol.violations,
-                    );
+                    for (pre_u_idx, pre_eu_id) in preambles {
+                        matched_units.insert(pre_eu_id);
+                        check_time_bounds(
+                            op,
+                            &timeline.units[pre_u_idx],
+                            comp_us,
+                            node_id,
+                            &mut sol.violations,
+                        );
+                    }
                 } else if let Some((_, ref eu_id)) = wire_match {
+                    let first_pre = preambles.first().map(|(_, id)| id);
                     sol.violations.push(LinearizabilityViolation {
                         invariant: "Linearizable",
                         node_id: Some(node_id.clone()),
@@ -746,7 +755,7 @@ pub fn solve_linearizability(
                         evidence: serde_json::json!({
                             "conn_id": op.conn_id,
                             "wire_seq": op.wire_seq,
-                            "first_eu": pre_eu_id,
+                            "first_eu": first_pre,
                             "second_eu": eu_id,
                         }),
                     });
@@ -8879,6 +8888,198 @@ mod tests {
             sol.violations.is_empty(),
             "Valkey #4961 propagation orders (SETID->CREATECONSUMER, empty XREADGROUP/XCLAIM, and blocking preamble+wakeup) must pass: {:?}",
             sol.violations
+        );
+    }
+
+    #[test]
+    fn blocking_xreadgroup_swapdb_double_createconsumer_preamble_passes() {
+        // Regression for Stage B replication_dynamic_tx_lua seeds 121 & 124:
+        // A blocking `XREADGROUP GROUP g1 c_blk COUNT 1 BLOCK 300 STREAMS s1 >` creates `c_blk`
+        // before blocking on DB 0, then `SWAPDB 0 1` wakes blocked stream clients to re-probe on
+        // the swapped DB 0 (emitting a second `XGROUP CREATECONSUMER` EU with the same wire_seq),
+        // and then times out returning Nil.
+        let mut run = mk_run(None);
+        let mut db1_xadd = mk_trace_mutate(
+            3,
+            250,
+            0,
+            MutateCause::Client,
+            Some("c1"),
+            Some(3),
+            &["XADD", "s1", "1-0", "f", "v"],
+        );
+        if let NodeTracePayload::Mutate(m) = &mut db1_xadd.payload {
+            m.db = 1;
+        }
+        let mut db1_xgroup = mk_trace_mutate(
+            4,
+            260,
+            0,
+            MutateCause::Client,
+            Some("c1"),
+            Some(4),
+            &["XGROUP", "CREATE", "s1", "g1", "$"],
+        );
+        if let NodeTracePayload::Mutate(m) = &mut db1_xgroup.payload {
+            m.db = 1;
+        }
+        run.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                mk_trace_mutate(
+                    1,
+                    100,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    &["XADD", "s1", "1-0", "f", "v"],
+                ),
+                mk_trace_mutate(
+                    2,
+                    200,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    &["XGROUP", "CREATE", "s1", "g1", "$"],
+                ),
+                db1_xadd,
+                db1_xgroup,
+                // First CREATECONSUMER on DB 0 before blocking.
+                mk_trace_mutate(
+                    5,
+                    350,
+                    0,
+                    MutateCause::Client,
+                    Some("c2"),
+                    Some(1),
+                    &["XGROUP", "CREATECONSUMER", "s1", "g1", "c_blk"],
+                ),
+                // SWAPDB wakes blocked stream client c2 on the swapped DB 0.
+                mk_trace_mutate(
+                    6,
+                    400,
+                    0,
+                    MutateCause::Client,
+                    Some("c3"),
+                    Some(1),
+                    &["SWAPDB", "0", "1"],
+                ),
+                // Second CREATECONSUMER on the swapped DB 0 under the exact same (c2, wire_seq=1).
+                mk_trace_mutate(
+                    7,
+                    410,
+                    0,
+                    MutateCause::Client,
+                    Some("c2"),
+                    Some(1),
+                    &["XGROUP", "CREATECONSUMER", "s1", "g1", "c_blk"],
+                ),
+            ],
+        );
+
+        let mut op3 = mk_op(
+            3,
+            "c1",
+            3,
+            "XADD",
+            &["s1", "1-0", "f", "v"],
+            ClientOutcome::Ok,
+            Some(RespValue::Bulk {
+                val: ByteStr::from("1-0"),
+            }),
+            245,
+            Some(255),
+        );
+        op3.db = 1;
+        let mut op4 = mk_op(
+            4,
+            "c1",
+            4,
+            "XGROUP",
+            &["CREATE", "s1", "g1", "$"],
+            ClientOutcome::Ok,
+            Some(ok_status()),
+            258,
+            Some(265),
+        );
+        op4.db = 1;
+
+        run.client_ops = vec![
+            mk_op(
+                1,
+                "c1",
+                1,
+                "XADD",
+                &["s1", "1-0", "f", "v"],
+                ClientOutcome::Ok,
+                Some(RespValue::Bulk {
+                    val: ByteStr::from("1-0"),
+                }),
+                90,
+                Some(110),
+            ),
+            mk_op(
+                2,
+                "c1",
+                2,
+                "XGROUP",
+                &["CREATE", "s1", "g1", "$"],
+                ClientOutcome::Ok,
+                Some(ok_status()),
+                190,
+                Some(210),
+            ),
+            op3,
+            op4,
+            mk_op(
+                5,
+                "c2",
+                1,
+                "XREADGROUP",
+                &[
+                    "GROUP", "g1", "c_blk", "COUNT", "1", "BLOCK", "300", "STREAMS", "s1", ">",
+                ],
+                ClientOutcome::Ok,
+                Some(RespValue::Nil),
+                340,
+                Some(660),
+            ),
+            mk_op(
+                6,
+                "c3",
+                1,
+                "SWAPDB",
+                &["0", "1"],
+                ClientOutcome::Ok,
+                Some(ok_status()),
+                395,
+                Some(405),
+            ),
+        ];
+
+        let sol = run_solver(&run);
+        assert!(
+            sol.violations.is_empty(),
+            "double CREATECONSUMER from blocking XREADGROUP woken by SWAPDB must pass: {:?}",
+            sol.violations
+        );
+
+        // Negative control: if a non-XREADGROUP op carries duplicate CREATECONSUMER wire coords,
+        // it must STILL fail.
+        let mut bad_run = run;
+        bad_run.client_ops[4].cmd = ByteStr::from("SET");
+        bad_run.client_ops[4].args = vec![ByteStr::from("k"), ByteStr::from("v")];
+        let bad_sol = run_solver(&bad_run);
+        assert!(
+            bad_sol
+                .violations
+                .iter()
+                .any(|v| v.message.contains("non-XREADGROUP")),
+            "duplicate wire coords on non-XREADGROUP op must still fail: {:?}",
+            bad_sol.violations
         );
     }
 }

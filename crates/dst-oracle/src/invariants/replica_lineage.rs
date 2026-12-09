@@ -522,11 +522,33 @@ fn check_replica_eu_provenance(
         return;
     }
 
+    let allow_crash_prefix = ctx.nodes.get(node_id).is_some_and(|tl| {
+        let rebooted_later = tl.boots.iter().any(|b| b.boot_id > eu.id.boot_id);
+        let is_last_boot_eu = tl
+            .units
+            .iter()
+            .filter(|u| u.id.boot_id == eu.id.boot_id)
+            .map(|u| u.id.eu_idx)
+            .max()
+            == Some(eu.id.eu_idx);
+        let has_later_boot_lifecycle = tl
+            .role_changes
+            .iter()
+            .any(|rc| rc.boot_id == eu.id.boot_id && rc.seq > eu.last_seq)
+            || tl
+                .repl_syncs
+                .iter()
+                .any(|rs| rs.boot_id == eu.id.boot_id && rs.seq > eu.last_seq);
+        rebooted_later && is_last_boot_eu && !has_later_boot_lifecycle
+    });
+
     let payload_matched = cand_ids.iter().any(|prim_id| {
         ctx.nodes
             .get(&prim_id.node_id)
             .and_then(|ptl| ptl.unit(prim_id))
-            .is_some_and(|p_eu| replicated_eu_payload_matches(&eu.records, &p_eu.records))
+            .is_some_and(|p_eu| {
+                replicated_eu_payload_matches_inner(&eu.records, &p_eu.records, allow_crash_prefix)
+            })
     });
 
     if !payload_matched {
@@ -570,7 +592,16 @@ fn is_single_key_pfcount(sub: &MutateSubOp) -> bool {
     sub.argv.len() == 2 && sub.argv[0].as_bytes().eq_ignore_ascii_case(b"PFCOUNT")
 }
 
+#[cfg(test)]
 fn replicated_eu_payload_matches(repl_recs: &[MutateSubOp], prim_recs: &[MutateSubOp]) -> bool {
+    replicated_eu_payload_matches_inner(repl_recs, prim_recs, false)
+}
+
+fn replicated_eu_payload_matches_inner(
+    repl_recs: &[MutateSubOp],
+    prim_recs: &[MutateSubOp],
+    allow_crash_prefix: bool,
+) -> bool {
     let mut ri = 0;
     let mut pi = 0;
     while ri < repl_recs.len() && pi < prim_recs.len() {
@@ -603,6 +634,9 @@ fn replicated_eu_payload_matches(repl_recs: &[MutateSubOp], prim_recs: &[MutateS
     }
     while pi < prim_recs.len() && is_single_key_pfcount(&prim_recs[pi]) {
         pi += 1;
+    }
+    if allow_crash_prefix && !repl_recs.is_empty() && ri == repl_recs.len() {
+        return true;
     }
     ri == repl_recs.len() && pi == prim_recs.len()
 }
@@ -883,6 +917,27 @@ mod tests {
         assert!(!replicated_eu_payload_matches(
             std::slice::from_ref(&hdel),
             &[multi_pfcount, hdel.clone()]
+        ));
+
+        // Mid-EXEC SIGKILL prefix on the final EU of a crashed boot matches only when
+        // `allow_crash_prefix` is true and every emitted sub-op matches in order.
+        let set_a = mk_sub(MutateCause::Repl, &["SET", "s:15", "v1"]);
+        let set_b = mk_sub(MutateCause::Repl, &["SET", "s:7", "v2"]);
+        let set_wrong = mk_sub(MutateCause::Repl, &["SET", "s:99", "v9"]);
+        assert!(!replicated_eu_payload_matches_inner(
+            std::slice::from_ref(&set_a),
+            &[set_a.clone(), set_b.clone()],
+            false
+        ));
+        assert!(replicated_eu_payload_matches_inner(
+            std::slice::from_ref(&set_a),
+            &[set_a.clone(), set_b.clone()],
+            true
+        ));
+        assert!(!replicated_eu_payload_matches_inner(
+            std::slice::from_ref(&set_wrong),
+            &[set_a, set_b],
+            true
         ));
     }
 }

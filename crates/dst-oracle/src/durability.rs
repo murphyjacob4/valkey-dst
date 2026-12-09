@@ -305,6 +305,7 @@ struct NodeConfig {
     rdb_filename: String,
     maxmemory: u64,
     initial_appendfsync: String,
+    dual_channel_replication: bool,
 }
 
 impl Default for NodeConfig {
@@ -318,6 +319,7 @@ impl Default for NodeConfig {
             rdb_filename: "dump.rdb".to_owned(),
             maxmemory: 0,
             initial_appendfsync: "everysec".to_owned(),
+            dual_channel_replication: false,
         }
     }
 }
@@ -414,6 +416,7 @@ struct RawLifecycleSnapshot {
     candidate_paths: Vec<String>,
     before_t_us: bool,
     aof_rewrite_wall_window: Option<(i64, i64)>,
+    is_replica_aof_fork: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -884,6 +887,12 @@ fn extract_node_config(spec: Option<&ServerNodeSpec>) -> NodeConfig {
                     cfg.initial_appendfsync = mode;
                 }
             }
+            "dual-channel-replication-enabled" => {
+                cfg.dual_channel_replication = matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "yes" | "true" | "1"
+                );
+            }
             _ => {}
         }
     }
@@ -1295,6 +1304,8 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                             aof_rewrite_wall_window: (matches!(purpose, ForkPurpose::Aof)
                                 && cur_role == NodeRole::Primary)
                                 .then_some((prev_ms.min(rec.wall_ms), prev_ms.max(rec.wall_ms))),
+                            is_replica_aof_fork: matches!(purpose, ForkPurpose::Aof)
+                                && cur_role == NodeRole::Replica,
                         });
                     }
                 }
@@ -1316,6 +1327,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                         candidate_paths: cands,
                         before_t_us: true,
                         aof_rewrite_wall_window: None,
+                        is_replica_aof_fork: false,
                     });
                 }
                 NodeTracePayload::Lifecycle(LifecycleEvent::ForklessComplete {
@@ -1340,6 +1352,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                             candidate_paths: cands,
                             before_t_us: true,
                             aof_rewrite_wall_window: None,
+                            is_replica_aof_fork: false,
                         });
                     }
                 }
@@ -3050,6 +3063,7 @@ fn build_node_timeline(
             let norm_rdb_fs = normalize_rel_path(&cfg.rdb_filename);
             let boot_end_fs = boot_end_t_us.get(&rb.boot_id).copied().flatten();
             let mut prev_rs_t = rb.t_us;
+            let mut disk_rdb_full_sync_seqs: BTreeSet<u64> = BTreeSet::new();
             for rs in &boot_full_syncs {
                 let mut best_ino: Option<(u64, u64)> = None;
                 for (&ino, paths) in &disk.inode_paths {
@@ -3065,7 +3079,7 @@ fn build_node_timeline(
                         if *ev_t < prev_rs_t || boot_end_fs.is_some_and(|e| *ev_t > e) {
                             continue;
                         }
-                        if p.starts_with("temp-") && p.ends_with(".rdb") && *ev_t <= rs.t_us {
+                        if is_replica_sync_temp_rdb(p) && *ev_t <= rs.t_us {
                             saw_temp = true;
                         }
                         if saw_temp && *p == norm_rdb_fs && *ev_t <= rs.t_us {
@@ -3079,6 +3093,7 @@ fn build_node_timeline(
                     }
                 }
                 if let Some((_, ino)) = best_ino {
+                    disk_rdb_full_sync_seqs.insert(rs.seq);
                     let sz = disk.inodes.get(&ino).and_then(|n| {
                         n.fsync_milestones
                             .iter()
@@ -3105,6 +3120,48 @@ fn build_node_timeline(
                 if let Some(ino) =
                     resolve_snapshot_origin_inode(disk, snap, epoch, &snapshot_origins)
                 {
+                    let mut effective_cut_seq = snap.cut_seq;
+                    // Under dual-channel replication with diskless RDB load, when the RDB channel
+                    // finishes loading before the main PSYNC handshake completes
+                    // (`dualChannelSyncHandleRdbLoadCompletion` -> `server.repl_state < TRANSFER`),
+                    // `replicaAfterLoadPrimaryRDB` invokes `restartAOFAfterSYNC` (forking
+                    // `BGREWRITEAOF` on the newly loaded DB!) ~1 RTT before
+                    // `dualChannelSyncHandlePsync` -> `establishPrimaryConnection` emits
+                    // `DST_TRACE_REPL_SYNC(full_sync=true)`. Attribute that post-load AOF base
+                    // fork to the immediately following full-sync cut when no mutations, role
+                    // changes, or other syncs intervened.
+                    if cfg.dual_channel_replication && snap.is_replica_aof_fork {
+                        if let Some(rs) = boot_full_syncs
+                            .iter()
+                            .find(|rs| rs.seq > snap.cut_seq && rs.t_us >= snap.t_us)
+                        {
+                            let disk_rdb_reused = disk_rdb_full_sync_seqs.contains(&rs.seq);
+                            let has_later_aof_fork_before_rs = rb.snapshots.iter().any(|other| {
+                                other.is_replica_aof_fork
+                                    && other.cut_seq > snap.cut_seq
+                                    && other.cut_seq < rs.seq
+                            });
+                            let has_intervening_eu = units[eu_start..eu_end]
+                                .iter()
+                                .any(|eu| eu.first_seq > snap.cut_seq && eu.first_seq < rs.seq);
+                            let has_intervening_role = role_changes.iter().any(|rc| {
+                                rc.boot_id == rb.boot_id && rc.seq > snap.cut_seq && rc.seq < rs.seq
+                            });
+                            let has_intervening_sync = repl_syncs.iter().any(|other| {
+                                other.boot_id == rb.boot_id
+                                    && other.seq > snap.cut_seq
+                                    && other.seq < rs.seq
+                            });
+                            if !disk_rdb_reused
+                                && !has_later_aof_fork_before_rs
+                                && !has_intervening_eu
+                                && !has_intervening_role
+                                && !has_intervening_sync
+                            {
+                                effective_cut_seq = rs.seq;
+                            }
+                        }
+                    }
                     let sz = disk.inodes.get(&ino).and_then(|n| {
                         n.fsync_milestones
                             .iter()
@@ -3117,7 +3174,7 @@ fn build_node_timeline(
                         ino,
                         SnapshotOrigin {
                             boot_id: rb.boot_id,
-                            cut_seq: snap.cut_seq,
+                            cut_seq: effective_cut_seq,
                             size_at_close: sz,
                             override_state: None,
                             aof_rewrite_wall_window: snap.aof_rewrite_wall_window,
@@ -3477,7 +3534,13 @@ fn parse_copy_dst(src_db: DbId, args: &[ByteStr]) -> Option<(DbId, Vec<u8>)> {
 }
 
 fn parse_move_dst(args: &[ByteStr]) -> Option<(DbId, Vec<u8>)> {
-    if args.len() != 2 {
+    if args.len() < 2 || args.len() > 3 {
+        return None;
+    }
+    if args
+        .get(2)
+        .is_some_and(|t| !t.as_bytes().eq_ignore_ascii_case(b"REPLACE"))
+    {
         return None;
     }
     let dst_db = parse_valkey_i64(args[1].as_bytes()).and_then(|v| u32::try_from(v).ok())?;
@@ -7966,6 +8029,349 @@ mod tests {
         assert!(
             cands.iter().any(|c| c == "dump.rdb"),
             "expected leaf final_file candidate for #5106 absolute path: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn dual_channel_pre_repl_sync_aof_fork_marks_full_sync_durable_and_ignores_save_temp_rdb() {
+        // Regression for dual-channel replication with diskless load (Stage A seed=6):
+        // When the RDB channel finishes loading before main-channel PSYNC completes, Valkey runs
+        // `restartAOFAfterSYNC` (`SnapshotFork { purpose: Aof }`) ~1 RTT before
+        // `establishPrimaryConnection` emits `ReplSync { full_sync: true }`.
+        // Also verifies an earlier regular `SAVE` (`temp-1001.rdb -> dump.rdb`) is NOT misclassified
+        // as a disk-based replica sync RDB (`temp-<unixtime>.<pid>.rdb`).
+        let repl_p = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let repl_r = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let run_case = |dual_channel_enabled: bool| {
+            let mut run = base_loaded_run(true, &[]);
+            let mut n2_spec = run.schedule.topology.nodes[0].clone();
+            n2_spec.node_id = "n2".into();
+            n2_spec.ip = "11.0.0.2".into();
+            n2_spec.initial_role = InitialRole::Replica;
+            n2_spec.initial_primary_node = Some("n1".into());
+            if dual_channel_enabled {
+                n2_spec.valkey_config.insert(
+                    "dual-channel-replication-enabled".into(),
+                    vec!["yes".into()],
+                );
+            }
+            run.schedule.topology.nodes.push(n2_spec);
+            run.workload.nodes.push(ClientNodeEndpoint {
+                node_id: "n2".into(),
+                ip: "11.0.0.2".into(),
+                port: 6379,
+                tls_port: None,
+                role_hint: NodeRoleHint::Replica,
+            });
+
+            let mut n1_boot = mk_boot(1, 100, BootMode::Empty, TraceAofState::On, None, &[]);
+            if let NodeTracePayload::Lifecycle(LifecycleEvent::Boot {
+                role,
+                replid,
+                repl_offset,
+                ..
+            }) = &mut n1_boot.payload
+            {
+                *role = NodeRole::Primary;
+                *replid = repl_p.into();
+                *repl_offset = 0;
+            }
+            let mut n1_mut = mk_mutate(1, 2, 200, 1, &["SET", "k", "from_primary"], None);
+            if let NodeTracePayload::Mutate(m) = &mut n1_mut.payload {
+                m.repl = Some(dst_schema::ReplAnchor {
+                    replid: repl_p.into(),
+                    end_off: 40,
+                });
+            }
+            run.node_traces.insert("n1".into(), vec![n1_boot, n1_mut]);
+
+            let mut n2_boot = mk_boot(1, 100, BootMode::Empty, TraceAofState::On, None, &[]);
+            n2_boot.node_id = "n2".into();
+            if let NodeTracePayload::Lifecycle(LifecycleEvent::Boot {
+                role,
+                replid,
+                repl_offset,
+                ..
+            }) = &mut n2_boot.payload
+            {
+                *role = NodeRole::Replica;
+                *replid = repl_r.into();
+                *repl_offset = 0;
+            }
+            let n2_save = NodeTraceRecord {
+                node_id: "n2".into(),
+                boot_id: 1,
+                seq: 2,
+                t_us: 300,
+                wall_ms: 1_300,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::RdbSave {
+                    cut_seq: 1,
+                    temp_file: "temp-1001.rdb".into(),
+                    filename: "dump.rdb".into(),
+                    req: 0,
+                    rdbflags: 0,
+                    repl_offset: 0,
+                    ok: true,
+                }),
+            };
+            let n2_aof_fork = NodeTraceRecord {
+                node_id: "n2".into(),
+                boot_id: 1,
+                seq: 3,
+                t_us: 400,
+                wall_ms: 1_400,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
+                    purpose: ForkPurpose::Aof,
+                    child_pid: 1013,
+                    cut_seq: 2,
+                    repl_offset: 0,
+                    temp_file: Some("temp-rewriteaof-1013.aof".into()),
+                    final_file: None,
+                }),
+            };
+            let n2_sync = NodeTraceRecord {
+                node_id: "n2".into(),
+                boot_id: 1,
+                seq: 4,
+                t_us: 410,
+                wall_ms: 1_410,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::ReplSync {
+                    primary_replid: repl_p.into(),
+                    primary_initial_offset: 40,
+                    full_sync: true,
+                }),
+            };
+            run.node_traces
+                .insert("n2".into(), vec![n2_boot, n2_save, n2_aof_fork, n2_sync]);
+
+            let mk_n2_disk = |seq: u64,
+                              t_us: u64,
+                              op: SimDiskOp,
+                              ino: Option<u64>,
+                              parent: Option<u64>,
+                              path: Option<&str>,
+                              old_path: Option<&str>,
+                              staged: Option<u64>,
+                              dur: Option<u64>| {
+                let mut ev = mk_disk(
+                    seq,
+                    t_us,
+                    t_us,
+                    SimDiskPhase::Complete,
+                    op,
+                    ino,
+                    parent,
+                    path,
+                    old_path,
+                    None,
+                    None,
+                    staged,
+                    dur,
+                    0,
+                );
+                ev.node_id = "n2".into();
+                ev
+            };
+            let mut fin = mk_final(
+                20,
+                600,
+                &[
+                    ("dump.rdb", 3, 128),
+                    ("appendonlydir/appendonly.aof.2.base.rdb", 11, 256),
+                    ("appendonlydir/appendonly.aof.manifest", 12, 64),
+                ],
+            );
+            fin.node_id = "n2".into();
+
+            run.simdisk_events = vec![
+                // AOF dir created at boot, then durable via root FsyncDir after SAVE
+                mk_n2_disk(
+                    1,
+                    200,
+                    SimDiskOp::Mkdir,
+                    Some(10),
+                    Some(1),
+                    Some("appendonlydir"),
+                    None,
+                    None,
+                    None,
+                ),
+                // Earlier regular SAVE: temp-1001.rdb -> dump.rdb
+                mk_n2_disk(
+                    2,
+                    250,
+                    SimDiskOp::Open,
+                    Some(3),
+                    Some(1),
+                    Some("temp-1001.rdb"),
+                    None,
+                    Some(0),
+                    Some(0),
+                ),
+                mk_n2_disk(
+                    3,
+                    260,
+                    SimDiskOp::Write,
+                    Some(3),
+                    Some(1),
+                    Some("temp-1001.rdb"),
+                    None,
+                    Some(128),
+                    Some(0),
+                ),
+                mk_n2_disk(
+                    4,
+                    270,
+                    SimDiskOp::Fsync,
+                    Some(3),
+                    Some(1),
+                    Some("temp-1001.rdb"),
+                    None,
+                    Some(128),
+                    Some(128),
+                ),
+                mk_n2_disk(
+                    5,
+                    280,
+                    SimDiskOp::Rename,
+                    Some(3),
+                    Some(1),
+                    Some("dump.rdb"),
+                    Some("temp-1001.rdb"),
+                    Some(128),
+                    Some(128),
+                ),
+                mk_n2_disk(
+                    6,
+                    290,
+                    SimDiskOp::FsyncDir,
+                    Some(1),
+                    None,
+                    Some("."),
+                    None,
+                    None,
+                    None,
+                ),
+                // Post-load dual-channel AOFRW base (inode 11) + manifest (inode 12)
+                mk_n2_disk(
+                    7,
+                    405,
+                    SimDiskOp::Open,
+                    Some(11),
+                    Some(1),
+                    Some("temp-rewriteaof-1013.aof"),
+                    None,
+                    Some(0),
+                    Some(0),
+                ),
+                mk_n2_disk(
+                    8,
+                    420,
+                    SimDiskOp::Write,
+                    Some(11),
+                    Some(1),
+                    Some("temp-rewriteaof-1013.aof"),
+                    None,
+                    Some(256),
+                    Some(0),
+                ),
+                mk_n2_disk(
+                    9,
+                    430,
+                    SimDiskOp::Fsync,
+                    Some(11),
+                    Some(1),
+                    Some("temp-rewriteaof-1013.aof"),
+                    None,
+                    Some(256),
+                    Some(256),
+                ),
+                mk_n2_disk(
+                    10,
+                    440,
+                    SimDiskOp::Rename,
+                    Some(11),
+                    Some(10),
+                    Some("appendonlydir/appendonly.aof.2.base.rdb"),
+                    Some("temp-rewriteaof-1013.aof"),
+                    Some(256),
+                    Some(256),
+                ),
+                mk_n2_disk(
+                    11,
+                    445,
+                    SimDiskOp::Open,
+                    Some(12),
+                    Some(10),
+                    Some("appendonlydir/temp-appendonly.aof.manifest"),
+                    None,
+                    Some(0),
+                    Some(0),
+                ),
+                mk_n2_disk(
+                    12,
+                    450,
+                    SimDiskOp::Write,
+                    Some(12),
+                    Some(10),
+                    Some("appendonlydir/temp-appendonly.aof.manifest"),
+                    None,
+                    Some(64),
+                    Some(0),
+                ),
+                mk_n2_disk(
+                    13,
+                    455,
+                    SimDiskOp::Fsync,
+                    Some(12),
+                    Some(10),
+                    Some("appendonlydir/temp-appendonly.aof.manifest"),
+                    None,
+                    Some(64),
+                    Some(64),
+                ),
+                mk_n2_disk(
+                    14,
+                    460,
+                    SimDiskOp::Rename,
+                    Some(12),
+                    Some(10),
+                    Some("appendonlydir/appendonly.aof.manifest"),
+                    Some("appendonlydir/temp-appendonly.aof.manifest"),
+                    Some(64),
+                    Some(64),
+                ),
+                mk_n2_disk(
+                    15,
+                    465,
+                    SimDiskOp::FsyncDir,
+                    Some(10),
+                    None,
+                    Some("appendonlydir"),
+                    None,
+                    None,
+                    None,
+                ),
+                fin,
+            ];
+
+            reconstruct_nodes(&run, &ClockModel::empty(), &[])
+        };
+
+        let dc_res = run_case(true);
+        let dc_rs = &dc_res.nodes["n2"].repl_syncs[0];
+        assert_eq!(
+            dc_rs.durable_us,
+            Some(465),
+            "dual-channel pre-ReplSync AOF rewrite must certify full sync durable at manifest FsyncDir"
+        );
+
+        let no_dc_res = run_case(false);
+        let no_dc_rs = &no_dc_res.nodes["n2"].repl_syncs[0];
+        assert_eq!(
+            no_dc_rs.durable_us, None,
+            "non-dual-channel pre-ReplSync AOF fork must NOT be promoted to cover later full sync"
         );
     }
 }

@@ -865,9 +865,19 @@ pub fn apply_propagated_argv(
             Ok(vec![src.to_vec(), dst.to_vec()])
         }
         "MOVE" => {
-            if args.len() != 2 {
+            if args.len() < 2 || args.len() > 3 {
                 return Err(ModelError::InvalidArity("MOVE".into()));
             }
+            let replace = match args.get(2) {
+                None => false,
+                Some(tok) if tok.as_bytes().eq_ignore_ascii_case(b"REPLACE") => true,
+                Some(tok) => {
+                    return Err(ModelError::InvalidArgument(format!(
+                        "MOVE unsupported option {}",
+                        tok.to_lossy_string()
+                    )));
+                }
+            };
             let key = args[0].as_bytes();
             let dst_db = parse_valkey_i64(args[1].as_bytes())
                 .and_then(|v| u32::try_from(v).ok())
@@ -875,7 +885,7 @@ pub fn apply_propagated_argv(
             let dst_alive = state
                 .get(dst_db, key)
                 .is_some_and(|e| e.expire_at_ms.is_none_or(|exp| wall_ms <= exp));
-            if dst_db != db && !dst_alive {
+            if dst_db != db && (replace || !dst_alive) {
                 if let Some(entry) = state.remove_entry(db, key) {
                     state.set_entry(dst_db, key.to_vec(), entry);
                 }
@@ -1507,10 +1517,21 @@ pub(crate) fn check_semantic_error(
                     bad_arg || (dst_db == db && args[0] == args[1])
                 }
             }
-            "MOVE" => match args.get(1).and_then(|a| parse_valkey_i64(a.as_bytes())) {
-                Some(v) if v >= 0 && (v as u32) < state.dbnum() => (v as u32) == db,
-                _ => true,
-            },
+            "MOVE" => {
+                if args.len() < 2
+                    || args.len() > 3
+                    || args
+                        .get(2)
+                        .is_some_and(|t| !t.as_bytes().eq_ignore_ascii_case(b"REPLACE"))
+                {
+                    true
+                } else {
+                    match args.get(1).and_then(|a| parse_valkey_i64(a.as_bytes())) {
+                        Some(v) if v >= 0 && (v as u32) < state.dbnum() => (v as u32) == db,
+                        _ => true,
+                    }
+                }
+            }
             "SELECT" => match args.first().and_then(|a| parse_valkey_i64(a.as_bytes())) {
                 Some(v) => v < 0 || (v as u32) >= state.dbnum(),
                 None => true,
@@ -2189,9 +2210,14 @@ pub fn is_valid_noop_write_reply(
                 || (!replace && is_plausibly_alive(state.get(dst_db, dst), wall_range_ms))
         }
         "MOVE" => {
-            if args.len() != 2 || reply.as_int() != Some(0) {
+            if args.len() < 2 || args.len() > 3 || reply.as_int() != Some(0) {
                 return false;
             }
+            let replace = match args.get(2) {
+                None => false,
+                Some(tok) if tok.as_bytes().eq_ignore_ascii_case(b"REPLACE") => true,
+                Some(_) => return false,
+            };
             let Some(dst_db) =
                 parse_valkey_i64(args[1].as_bytes()).and_then(|n| u32::try_from(n).ok())
             else {
@@ -2202,7 +2228,7 @@ pub fn is_valid_noop_write_reply(
             }
             let key = args[0].as_bytes();
             is_plausibly_expired(state.get(db, key), wall_range_ms)
-                || is_plausibly_alive(state.get(dst_db, key), wall_range_ms)
+                || (!replace && is_plausibly_alive(state.get(dst_db, key), wall_range_ms))
         }
         "FLUSHDB" | "FLUSHALL" | "SWAPDB" => resp_is_ok(reply),
         "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" => {
@@ -3270,5 +3296,47 @@ mod tests {
         assert!(cst.get(0, b"{a}:k1").is_none());
         assert!(cst.get(0, b"{a}:k2").is_none());
         assert!(cst.get(0, b"{b}:k3").is_some());
+
+        // MOVE key dst_db [REPLACE]: overwrites existing destination when REPLACE is set,
+        // rejects overwrite without REPLACE, and validates no-op / arity / option errors.
+        let mut mst = KvState::new(4);
+        apply(&mut mst, 0, &["SET", "k", "from_db0"], 100);
+        apply(&mut mst, 1, &["SET", "k", "from_db1"], 100);
+        // Without REPLACE: no-op reply 0 is valid when dst already exists; apply preserves dst.
+        assert!(is_valid_noop_write_reply(
+            &mst,
+            0,
+            b"MOVE",
+            &bs(&["k", "1"]),
+            &RespValue::Int { val: 0 },
+            wr
+        ));
+        // With REPLACE: reply 0 is NOT a valid no-op when src exists and dst_db != db.
+        assert!(!is_valid_noop_write_reply(
+            &mst,
+            0,
+            b"MOVE",
+            &bs(&["k", "1", "REPLACE"]),
+            &RespValue::Int { val: 0 },
+            wr
+        ));
+        // With REPLACE: overwrites dst key and removes src key.
+        apply(&mut mst, 0, &["MOVE", "k", "1", "REPLACE"], 110);
+        assert!(mst.get(0, b"k").is_none());
+        assert!(check_read_reply(&mst, 1, b"GET", &bs(&["k"]), &bulk("from_db0"), wr).is_match());
+        // With REPLACE when src is missing: reply 0 IS a valid no-op.
+        assert!(is_valid_noop_write_reply(
+            &mst,
+            0,
+            b"MOVE",
+            &bs(&["k", "1", "REPLACE"]),
+            &RespValue::Int { val: 0 },
+            wr
+        ));
+        // Invalid 3rd option rejected by apply_propagated_argv.
+        assert!(
+            apply_propagated_argv(&mut mst, 1, &bs(&["MOVE", "k", "0", "BOGUS"]), 120, &[])
+                .is_err()
+        );
     }
 }

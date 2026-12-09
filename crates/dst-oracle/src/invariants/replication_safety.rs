@@ -977,6 +977,11 @@ struct ReplicaTruncationInfo {
     /// Per `boot_id`, sorted timestamps of legitimate divergent `FULLRESYNC` cuts (onto a
     /// non-ancestor primary lineage, excluding illegal same-replid regressions).
     divergent_cuts_by_boot: BTreeMap<u32, Vec<u64>>,
+    /// Per `boot_id`, sorted `tl.states` indices of legitimate divergent `FULLRESYNC` resets.
+    /// Used alongside timestamps so dual-channel reads served after RDB swap (`stopLoading`)
+    /// but before `DST_TRACE_REPL_SYNC` lands on the main PSYNC channel are classified into the
+    /// post-sync sub-epoch.
+    divergent_cut_state_indices_by_boot: BTreeMap<u32, Vec<usize>>,
     /// State indices in `tl.states` corresponding to forward (non-regressing) `FULLRESYNC` resets.
     forward_full_sync_indices: BTreeSet<usize>,
 }
@@ -1534,12 +1539,18 @@ impl Invariant for ReplicationReadMonotonicity {
                         .and_then(|t| t.divergent_cuts_by_boot.get(&r.boot_id))
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
+                    let idx_cuts = trunc
+                        .and_then(|t| t.divergent_cut_state_indices_by_boot.get(&r.boot_id))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
                     let ep_inv = cuts.partition_point(|&t| t <= r.invoke_us);
                     let ep_comp = cuts.partition_point(|&t| t <= r.complete_us);
                     if ep_inv != ep_comp {
                         continue;
                     }
-                    partitioned.entry((r.boot_id, ep_inv)).or_default().push(r);
+                    let idx_ep_lo = idx_cuts.partition_point(|&s| s <= r.min_match_idx);
+                    let ep = ep_inv.max(idx_ep_lo);
+                    partitioned.entry((r.boot_id, ep)).or_default().push(r);
                 }
 
                 for (_, ep_reads) in partitioned {
@@ -2021,6 +2032,7 @@ fn collect_replica_truncation_info(
     }
 
     let mut divergent_cuts_by_boot: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+    let mut divergent_cut_state_indices_by_boot: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let mut forward_full_sync_indices: BTreeSet<usize> = BTreeSet::new();
 
     for boot in &tl.boots {
@@ -2097,6 +2109,14 @@ fn collect_replica_truncation_info(
                                 .entry(boot.boot_id)
                                 .or_default()
                                 .push(rs.t_us);
+                            if let Some(&s_idx) =
+                                tl.full_sync_state_indices.get(&(boot.boot_id, rs.seq))
+                            {
+                                divergent_cut_state_indices_by_boot
+                                    .entry(boot.boot_id)
+                                    .or_default()
+                                    .push(s_idx);
+                            }
                         }
                         cur_state = Some((rs.primary_replid.clone(), rs.primary_initial_offset));
                         cur_parent = None;
@@ -2132,9 +2152,14 @@ fn collect_replica_truncation_info(
         cuts.sort_unstable();
         cuts.dedup();
     }
+    for idx_cuts in divergent_cut_state_indices_by_boot.values_mut() {
+        idx_cuts.sort_unstable();
+        idx_cuts.dedup();
+    }
 
     ReplicaTruncationInfo {
         divergent_cuts_by_boot,
+        divergent_cut_state_indices_by_boot,
         forward_full_sync_indices,
     }
 }

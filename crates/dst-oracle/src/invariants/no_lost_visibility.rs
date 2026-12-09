@@ -807,6 +807,27 @@ fn check_monitor_frame(
                 return;
             }
         }
+        // 2d. Replicated `PFCOUNT` cache-warming propagation (`src/hyperloglog.c:1805`):
+        //     When a primary recomputes a stale HLL cached cardinality, it propagates `PFCOUNT`
+        //     to replicas (`cause=internal`). If the replica already had a valid cached
+        //     cardinality for that key, `pfcountCommand()` feeds `MONITOR` on the replica from
+        //     the peer link without incrementing `server.dirty` or emitting a `cause=repl` EU.
+        //     Accept it only when corroborated by a peer node's `PFCOUNT` EU at `<= se.recv_us`.
+        if cmd_upper == "PFCOUNT" && is_peer {
+            let peer_corroborated = ctx.nodes.iter().any(|(peer_id, peer_tl)| {
+                peer_id != node_id
+                    && peer_tl.units.iter().any(|eu| {
+                        eu.t_us <= se.recv_us
+                            && eu
+                                .records
+                                .iter()
+                                .any(|sub| sub.db == db && argv_eq(&sub.argv, argv))
+                    })
+            });
+            if peer_corroborated {
+                return;
+            }
+        }
     }
 
     // 3. Check matching non-EU client ops (pure reads, valid 0-returning/noop writes, or Failed ops).

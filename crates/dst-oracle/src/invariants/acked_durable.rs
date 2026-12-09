@@ -184,6 +184,7 @@ fn check_preload_timeline(
         for item in &node_items {
             let preload_eu = item.eu_id.as_ref().and_then(|id| timeline.unit(id));
             let preload_order_key = preload_eu.map(|eu| (eu.id.boot_id, eu.id.eu_idx));
+            let preload_last_seq = preload_eu.map(|eu| (eu.id.boot_id, eu.last_seq));
 
             let preload_cut_t_us = preload_eu.map_or(item.complete_us, |eu| eu.t_us);
             for snap in &timeline.snapshots {
@@ -206,9 +207,13 @@ fn check_preload_timeline(
                     continue;
                 }
 
-                let Some(cur_db) =
-                    trace_preload_db_in_snapshot(timeline, snap, item, preload_order_key)
-                else {
+                let Some(cur_db) = trace_preload_db_in_snapshot(
+                    timeline,
+                    snap,
+                    item,
+                    preload_order_key,
+                    preload_last_seq,
+                ) else {
                     // Explicitly removed or mutated by a surviving EU before this snapshot.
                     continue;
                 };
@@ -341,7 +346,8 @@ fn matches_preload_prefix(key: &[u8], prefix: &[u8]) -> bool {
     false
 }
 
-/// Walks all surviving EUs in `snap` strictly after the preload write, following `SWAPDB`
+/// Walks all surviving EUs in `snap` strictly after the preload write (or after the latest
+/// covered `ReplSync { full_sync: true }` that replaced the node's DB state), following `SWAPDB`
 /// permutations and returning `Some(cur_db)` iff `(cur_db, key)` was never explicitly
 /// mutated or removed, or `None` if it was explicitly mutated/removed.
 fn trace_preload_db_in_snapshot(
@@ -349,16 +355,58 @@ fn trace_preload_db_in_snapshot(
     snap: &DurableSnapshot,
     item: &PreloadItem,
     preload_order_key: Option<(u32, usize)>,
+    preload_last_seq: Option<(u32, u64)>,
 ) -> Option<DbId> {
     let mut cur_db = item.initial_db;
+
+    // If a `FULLRESYNC` covered by `snap` replaced this node's DB strictly after the preload
+    // write (for example, after failover + demotion + crash + resync from a primary that ran
+    // `SWAPDB` while this node was offline), re-anchor `cur_db` from the reconstructed post-sync
+    // `KvState` and only replay surviving EUs strictly after that full sync.
+    let latest_post_preload_fs = timeline
+        .repl_syncs
+        .iter()
+        .filter(|rs| {
+            rs.full_sync
+                && snap.covered_full_syncs.contains(&(rs.boot_id, rs.seq))
+                && match preload_last_seq {
+                    Some((pb, pseq)) => (rs.boot_id, rs.seq) > (pb, pseq),
+                    None => rs.t_us > item.complete_us,
+                }
+        })
+        .max_by_key(|rs| (rs.boot_id, rs.seq));
+
+    let mut after_fs_cut: Option<(u32, u64)> = None;
+    if let Some(rs) = latest_post_preload_fs {
+        if let Some(&s_idx) = timeline.full_sync_state_indices.get(&(rs.boot_id, rs.seq)) {
+            if let Some(fs_state) = timeline.states.get(s_idx) {
+                let mut found_db: Option<DbId> = None;
+                for d in 0..timeline.dbnum {
+                    if let Some(entry) = fs_state.get(d, &item.key) {
+                        if matches!(&entry.value, KvValue::String(b) if b == &item.expected_bytes) {
+                            found_db = Some(d);
+                            break;
+                        }
+                    }
+                }
+                if let Some(d) = found_db {
+                    cur_db = d;
+                    after_fs_cut = Some((rs.boot_id, rs.seq));
+                }
+            }
+        }
+    }
 
     let mut surviving_units: Vec<&ExecutionUnit> = timeline
         .units
         .iter()
         .filter(|eu| snap.surviving_eus.contains(&eu.id))
-        .filter(|eu| match preload_order_key {
-            Some(pk) => (eu.id.boot_id, eu.id.eu_idx) > pk,
-            None => eu.t_us > item.complete_us,
+        .filter(|eu| match after_fs_cut {
+            Some((fb, fseq)) => (eu.id.boot_id, eu.first_seq) > (fb, fseq),
+            None => match preload_order_key {
+                Some(pk) => (eu.id.boot_id, eu.id.eu_idx) > pk,
+                None => eu.t_us > item.complete_us,
+            },
         })
         .collect();
     surviving_units.sort_by_key(|eu| (eu.id.boot_id, eu.id.eu_idx));
@@ -443,7 +491,7 @@ fn apply_sub_to_preload_key(sub: &MutateSubOp, cur_db: DbId, key: &[u8]) -> Prel
             PreloadTransition::Unaffected
         }
         "MOVE" => {
-            if args.len() == 2 && args[0].as_bytes() == key {
+            if (args.len() == 2 || args.len() == 3) && args[0].as_bytes() == key {
                 let dst_db =
                     parse_valkey_i64(args[1].as_bytes()).and_then(|v| u32::try_from(v).ok());
                 if sub.db == cur_db || dst_db == Some(cur_db) {

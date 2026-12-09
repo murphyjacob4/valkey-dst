@@ -2190,6 +2190,43 @@ impl Invariant for ClusterReplicaConvergence {
             }
         }
 
+        // Catch stale old primaries stuck as empty 0-slot primaries instead of demoting to
+        // replicas after failover (e.g. valkey#5419 under `cluster-allow-replica-migration no`).
+        // Legitimate slot-migration shard emptying leaves `live_primary_count <= initial_primary_count`,
+        // whereas an un-demoted failover primary leaves extra live primaries with 0 owned slots.
+        let initial_primary_count = ctx
+            .schedule
+            .topology
+            .nodes
+            .iter()
+            .filter(|n| n.initial_role == InitialRole::Primary)
+            .count();
+        let live_primary_count = primary_by_myself_id.len();
+        if initial_primary_count > 0 && live_primary_count > initial_primary_count {
+            for (nid, view) in &final_views {
+                if !down.contains(nid)
+                    && view.role == NodeRole::Primary
+                    && view.owned_slots.is_empty()
+                {
+                    out.emit(Violation {
+                        invariant: self.name(),
+                        category: self.category(),
+                        message: format!(
+                            "live primary `{nid}` is stuck as an empty 0-slot primary after quiesce (live_primaries={live_primary_count} > initial_primaries={initial_primary_count})"
+                        ),
+                        node_id: Some(nid.clone()),
+                        op_id: None,
+                        eu_id: None,
+                        evidence: serde_json::json!({
+                            "kind": "stuck_empty_primary",
+                            "live_primary_count": live_primary_count,
+                            "initial_primary_count": initial_primary_count,
+                        }),
+                    });
+                }
+            }
+        }
+
         for (replica_id, view) in &final_views {
             if down.contains(replica_id) || view.role != NodeRole::Replica {
                 continue;

@@ -2460,3 +2460,259 @@ fn cluster_read_monotonicity_allows_partial_internal_hdel() {
         report.violations
     );
 }
+
+#[test]
+fn cluster_replica_convergence_catches_stuck_empty_primary_after_failover() {
+    // Regression test for Valkey #5419: after failover promotes replica `n4` to own slots
+    // `0..=5460`, stale primary `n1` fails to demote and remains an empty 0-slot primary.
+    // Even if `n1` cleared its dirty keys, `ClusterReplicaConvergence` must flag it because
+    // live primaries (4) now exceed initial primaries (3) with an empty 0-slot primary.
+    let dir = TempDir::new().unwrap();
+    build_cluster_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None),
+            ("n2", InitialRole::Primary, None),
+            ("n3", InitialRole::Primary, None),
+            ("n4", InitialRole::Replica, Some("n1")),
+        ],
+    );
+    write_jsonl::<serde_json::Value>(&dir.path().join("client_history.jsonl"), &[]);
+
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1),
+            cc_rec(
+                "n1",
+                1,
+                2,
+                110_000,
+                CID_1,
+                NodeRole::Primary,
+                None,
+                3,
+                1,
+                vec![(0, 5460)],
+            ),
+            // After n4 takes over slots 0..=5460, n1 clears its slots but stays Primary (#5419).
+            cc_rec(
+                "n1",
+                1,
+                3,
+                3_100_000,
+                CID_1,
+                NodeRole::Primary,
+                None,
+                4,
+                1,
+                vec![],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n2",
+                1,
+                2,
+                110_000,
+                CID_2,
+                NodeRole::Primary,
+                None,
+                4,
+                2,
+                vec![(5461, 10922)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n3/node_trace.jsonl"),
+        &[
+            boot_rec("n3", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n3",
+                1,
+                2,
+                110_000,
+                CID_3,
+                NodeRole::Primary,
+                None,
+                4,
+                3,
+                vec![(10923, 16383)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n4/node_trace.jsonl"),
+        &[
+            boot_rec("n4", 1, 1, 100_000, NodeRole::Replica, REPLID_1),
+            cc_rec(
+                "n4",
+                1,
+                2,
+                110_000,
+                CID_4,
+                NodeRole::Replica,
+                Some(CID_1),
+                3,
+                0,
+                vec![],
+            ),
+            cc_rec(
+                "n4",
+                1,
+                3,
+                3_000_000,
+                CID_4,
+                NodeRole::Primary,
+                None,
+                4,
+                4,
+                vec![(0, 5460)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            cluster_sample(1, "n1", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(2, "n2", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(3, "n3", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(4, "n4", 8_500_000, "ok", "4", "16384", "0"),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        !report.ok,
+        "expected ClusterReplicaConvergence to catch stuck empty primary n1"
+    );
+    assert!(
+        report.violations.iter().any(|v| {
+            v.invariant == "ClusterReplicaConvergence"
+                && v.node_id.as_deref() == Some("n1")
+                && v.evidence.get("kind").and_then(|k| k.as_str()) == Some("stuck_empty_primary")
+        }),
+        "expected stuck_empty_primary violation for n1, got: {:?}",
+        report.violations
+    );
+
+    // Negative control: when n1 legitimately migrated all its slots to n2 (no extra primary:
+    // n4 still replicates n1, total primaries == initial_primary_count == 3), must NOT flag
+    // `stuck_empty_primary`.
+    let dir_ok = TempDir::new().unwrap();
+    build_cluster_skeleton(
+        dir_ok.path(),
+        &[
+            ("n1", InitialRole::Primary, None),
+            ("n2", InitialRole::Primary, None),
+            ("n3", InitialRole::Primary, None),
+            ("n4", InitialRole::Replica, Some("n1")),
+        ],
+    );
+    write_jsonl::<serde_json::Value>(&dir_ok.path().join("client_history.jsonl"), &[]);
+    write_jsonl(
+        &dir_ok.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1),
+            cc_rec(
+                "n1",
+                1,
+                2,
+                110_000,
+                CID_1,
+                NodeRole::Primary,
+                None,
+                3,
+                1,
+                vec![(0, 5460)],
+            ),
+            cc_rec(
+                "n1",
+                1,
+                3,
+                3_100_000,
+                CID_1,
+                NodeRole::Primary,
+                None,
+                4,
+                1,
+                vec![],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir_ok.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n2",
+                1,
+                2,
+                110_000,
+                CID_2,
+                NodeRole::Primary,
+                None,
+                4,
+                2,
+                vec![(0, 10922)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir_ok.path().join("traces/n3/node_trace.jsonl"),
+        &[
+            boot_rec("n3", 1, 1, 100_000, NodeRole::Primary, ZERO_REPLID),
+            cc_rec(
+                "n3",
+                1,
+                2,
+                110_000,
+                CID_3,
+                NodeRole::Primary,
+                None,
+                4,
+                3,
+                vec![(10923, 16383)],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir_ok.path().join("traces/n4/node_trace.jsonl"),
+        &[
+            boot_rec("n4", 1, 1, 100_000, NodeRole::Replica, REPLID_1),
+            cc_rec(
+                "n4",
+                1,
+                2,
+                110_000,
+                CID_4,
+                NodeRole::Replica,
+                Some(CID_1),
+                4,
+                0,
+                vec![],
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir_ok.path().join("node_samples.jsonl"),
+        &[
+            cluster_sample(1, "n1", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(2, "n2", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(3, "n3", 8_500_000, "ok", "4", "16384", "0"),
+            cluster_sample(4, "n4", 8_500_000, "ok", "4", "16384", "0"),
+        ],
+    );
+
+    let report_ok = check_run_dir(dir_ok.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        report_ok.ok,
+        "legitimately emptied shard primary (no excess primary count) must pass, got: {:?}",
+        report_ok.violations
+    );
+}

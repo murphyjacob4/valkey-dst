@@ -5970,3 +5970,479 @@ fn replica_lineage_allows_quiet_primary_backlog_init_replid_change_full_sync() {
         forged_with_post_mut.violations
     );
 }
+
+#[test]
+fn dual_channel_early_post_swap_read_classifies_into_post_sync_epoch() {
+    // Regression for Stage A replication_side_effects_completeness seed=6:
+    // Under dual-channel replication with `repl-diskless-load swapdb`, `n2` finishes loading/swapping
+    // the new primary lineage (`REPLID_2`) and serves `op_id=2` (`v_new`) BEFORE `DST_TRACE_REPL_SYNC`
+    // fires on the main PSYNC channel (~6ms later). `ReplicationReadMonotonicity` must classify
+    // `op_id=2` into the post-sync sub-epoch instead of flagging it as regressing behind pre-sync
+    // `op_id=1` (`v_old`).
+    let dir = TempDir::new().unwrap();
+    build_repl_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+        ],
+        &[],
+        vec![],
+        true,
+    );
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                500_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &["SET", "s:0", "v_old"],
+                Some((REPLID_1, 40)),
+            ),
+            // n1 crashes and reboots with divergent REPLID_2, writing `v_new`.
+            boot_rec("n1", 2, 1, 2_000_000, NodeRole::Primary, REPLID_2, 0),
+            mutate_rec(
+                "n1",
+                2,
+                2,
+                2_200_000,
+                MutateCause::Client,
+                Some("c2"),
+                Some(1),
+                0,
+                &["SET", "s:0", "v_new"],
+                Some((REPLID_2, 40)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                550_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "s:0", "v_old"],
+                Some((REPLID_1, 40)),
+            ),
+            // Divergent full sync lands in trace at 2_500_000us, 10ms after RDB swap served op_id=2.
+            repl_sync_rec("n2", 1, 4, 2_500_000, REPLID_2, 40, true),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            // Pre-sync read on n2 observes v_old.
+            ok_op(
+                1,
+                "n2",
+                "c_r",
+                1,
+                0,
+                1_000_000,
+                1_010_000,
+                &["GET", "s:0"],
+                RespValue::Bulk {
+                    val: ByteStr::from("v_old"),
+                },
+            ),
+            // Early post-swap dual-channel read completes at 2_490_000us (< 2_500_000us) observing v_new.
+            ok_op(
+                2,
+                "n2",
+                "c_r",
+                2,
+                0,
+                2_480_000,
+                2_490_000,
+                &["GET", "s:0"],
+                RespValue::Bulk {
+                    val: ByteStr::from("v_new"),
+                },
+            ),
+            // Post-sync read confirms v_new.
+            ok_op(
+                3,
+                "n2",
+                "c_r",
+                3,
+                0,
+                2_600_000,
+                2_610_000,
+                &["GET", "s:0"],
+                RespValue::Bulk {
+                    val: ByteStr::from("v_new"),
+                },
+            ),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    let mono_viols: Vec<_> = report
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "ReplicationReadMonotonicity")
+        .collect();
+    assert!(
+        mono_viols.is_empty(),
+        "dual-channel early post-swap read must classify into post-sync sub-epoch without false positive: {mono_viols:?}"
+    );
+}
+
+#[test]
+fn monitor_replicated_pfcount_cache_warm_corroborated_by_peer_passes_and_phantom_fails() {
+    // Regression for Stage B replication_dynamic_tx_lua seed=106:
+    // Primary `n2` propagates `PFCOUNT hll:0` (`cause=internal`) when recomputing a stale HLL
+    // cached cardinality. Replica `n1` already has a warm cache so `pfcountCommand()` feeds
+    // `MONITOR` from the peer link (`11.0.0.2:6379`) without emitting a `cause=repl` EU.
+    let run_case = |peer_has_pfcount: bool| {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Replica, Some("n2"), None),
+                ("n2", InitialRole::Primary, None, None),
+            ],
+            &[],
+            vec![],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n1", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    310_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["PFADD", "hll:0", "a"],
+                    Some((REPLID_1, 40)),
+                ),
+            ],
+        );
+        let mut n2_recs = vec![
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n2",
+                1,
+                2,
+                300_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                1,
+                &["PFADD", "hll:0", "a"],
+                Some((REPLID_1, 40)),
+            ),
+        ];
+        if peer_has_pfcount {
+            n2_recs.push(mutate_rec(
+                "n2",
+                1,
+                3,
+                500_000,
+                MutateCause::Internal,
+                None,
+                None,
+                1,
+                &["PFCOUNT", "hll:0"],
+                Some((REPLID_1, 70)),
+            ));
+        }
+        write_jsonl(&dir.path().join("traces/n2/node_trace.jsonl"), &n2_recs);
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[ok_op(
+                1,
+                "n2",
+                "c1",
+                1,
+                1,
+                290_000,
+                310_000,
+                &["PFADD", "hll:0", "a"],
+                RespValue::Int { val: 1 },
+            )],
+        );
+        write_jsonl(
+            &dir.path().join("side_effects.jsonl"),
+            &[SideEffectRecord {
+                seq: 1,
+                recv_us: 520_000,
+                observer_id: "obs_monitor".to_owned(),
+                node_id: "n1".to_owned(),
+                conn_id: "obs1".to_owned(),
+                kind: SideEffectKind::Monitor {
+                    server_ts_raw: "946684800.515000".to_owned(),
+                    db: 1,
+                    client_addr: "11.0.0.2:6379".to_owned(),
+                    argv: vec![ByteStr::from("PFCOUNT"), ByteStr::from("hll:0")],
+                },
+            }],
+        );
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    let ok_rep = run_case(true);
+    let ok_nlv: Vec<_> = ok_rep
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "NoLostVisibility")
+        .collect();
+    assert!(
+        ok_nlv.is_empty(),
+        "peer-corroborated replicated PFCOUNT on MONITOR must pass: {ok_nlv:?}"
+    );
+
+    let phantom_rep = run_case(false);
+    assert!(
+        phantom_rep
+            .violations
+            .iter()
+            .any(|v| v.invariant == "NoLostVisibility" && v.message.contains("PFCOUNT")),
+        "uncorroborated phantom PFCOUNT on MONITOR must still fail: {:?}",
+        phantom_rep.violations
+    );
+}
+
+#[test]
+fn acked_durable_preload_reanchors_cur_db_across_full_sync_swapdb() {
+    // Regression for Stage B replication_side_effects_completeness seed=106:
+    // `n1` preloads `p:0` in DB 0, runs `SWAPDB 0 1` (p:0 -> DB 1), demotes to replica of `n2`,
+    // crashes while `n2` runs another `SWAPDB 0 1` (p:0 -> DB 0), then `n1` reboots and completes
+    // a `FULLRESYNC` from `n2` followed by one more `SWAPDB 0 1` (p:0 -> DB 1).
+    // `AckedDurable` must re-anchor `cur_db` from the covered `FULLRESYNC` state instead of
+    // counting only local `SWAPDB` EUs on `n1` (which sees 2 local swaps instead of 3 total).
+    let dir = TempDir::new().unwrap();
+    build_repl_skeleton(
+        dir.path(),
+        &[
+            ("n1", InitialRole::Primary, None, None),
+            ("n2", InitialRole::Replica, Some("n1"), None),
+        ],
+        &[],
+        vec![],
+        true,
+    );
+    // Enable preload specification matching `p:0`.
+    let wl_path = dir.path().join("workload.json");
+    let mut wl: WorkloadSpec =
+        serde_json::from_str(&fs::read_to_string(&wl_path).unwrap()).unwrap();
+    wl.preload = PreloadSpec {
+        enabled: true,
+        target_node: "n1".to_owned(),
+        db: 0,
+        key_prefix: "p:".to_owned(),
+        key_count: 1,
+        hash_tag_mode: PreloadHashTagMode::None,
+        value_bytes: 12,
+        stop_on_oom: false,
+        trigger_bgrewriteaof_min_bytes: None,
+    };
+    fs::write(&wl_path, serde_json::to_vec_pretty(&wl).unwrap()).unwrap();
+
+    write_jsonl(
+        &dir.path().join("traces/n1/node_trace.jsonl"),
+        &[
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                500_000,
+                MutateCause::Client,
+                Some("c_pre"),
+                Some(1),
+                0,
+                &["SET", "p:0", "pre:0:abcdef"],
+                Some((REPLID_1, 40)),
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                3,
+                1_000_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &["SWAPDB", "0", "1"],
+                Some((REPLID_1, 70)),
+            ),
+            // n1 crashes and reboots as replica of n2, full-syncing AFTER n2's SWAPDB #2.
+            boot_rec("n1", 2, 1, 3_000_000, NodeRole::Replica, REPLID_1, 70),
+            repl_sync_rec("n1", 2, 2, 3_200_000, REPLID_2, 100, true),
+            // Post-sync SWAPDB #3 moves p:0 from DB 0 -> DB 1.
+            mutate_rec(
+                "n1",
+                2,
+                3,
+                3_500_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SWAPDB", "0", "1"],
+                Some((REPLID_2, 130)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &[
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                510_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SET", "p:0", "pre:0:abcdef"],
+                Some((REPLID_1, 40)),
+            ),
+            mutate_rec(
+                "n2",
+                1,
+                4,
+                1_010_000,
+                MutateCause::Repl,
+                None,
+                None,
+                0,
+                &["SWAPDB", "0", "1"],
+                Some((REPLID_1, 70)),
+            ),
+            role_change_rec(
+                "n2",
+                1,
+                5,
+                2_000_000,
+                NodeRole::Primary,
+                REPLID_2,
+                70,
+                REPLID_1,
+                71,
+                None,
+                None,
+            ),
+            // SWAPDB #2 while n1 is crashed moves p:0 from DB 1 -> DB 0.
+            mutate_rec(
+                "n2",
+                1,
+                6,
+                2_500_000,
+                MutateCause::Client,
+                Some("c2"),
+                Some(1),
+                0,
+                &["SWAPDB", "0", "1"],
+                Some((REPLID_2, 100)),
+            ),
+            // SWAPDB #3 moves p:0 from DB 0 -> DB 1.
+            mutate_rec(
+                "n2",
+                1,
+                7,
+                3_490_000,
+                MutateCause::Client,
+                Some("c2"),
+                Some(2),
+                0,
+                &["SWAPDB", "0", "1"],
+                Some((REPLID_2, 130)),
+            ),
+        ],
+    );
+    write_jsonl(
+        &dir.path().join("client_history.jsonl"),
+        &[
+            ok_op(
+                1,
+                "n1",
+                "c_pre",
+                1,
+                0,
+                490_000,
+                510_000,
+                &["SET", "p:0", "pre:0:abcdef"],
+                RespValue::Status {
+                    val: ByteStr::from("OK"),
+                },
+            ),
+            ok_op(
+                2,
+                "n1",
+                "c1",
+                1,
+                0,
+                990_000,
+                1_010_000,
+                &["SWAPDB", "0", "1"],
+                RespValue::Status {
+                    val: ByteStr::from("OK"),
+                },
+            ),
+            ok_op(
+                3,
+                "n2",
+                "c2",
+                1,
+                0,
+                2_490_000,
+                2_510_000,
+                &["SWAPDB", "0", "1"],
+                RespValue::Status {
+                    val: ByteStr::from("OK"),
+                },
+            ),
+            ok_op(
+                4,
+                "n2",
+                "c2",
+                2,
+                0,
+                3_480_000,
+                3_500_000,
+                &["SWAPDB", "0", "1"],
+                RespValue::Status {
+                    val: ByteStr::from("OK"),
+                },
+            ),
+        ],
+    );
+
+    let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    let ack_viols: Vec<_> = report
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "AckedDurable")
+        .collect();
+    assert!(
+        ack_viols.is_empty(),
+        "AckedDurable must re-anchor preload cur_db across FULLRESYNC + SWAPDB: {ack_viols:?}"
+    );
+}
