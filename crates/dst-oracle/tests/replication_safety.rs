@@ -6661,3 +6661,263 @@ fn dual_channel_aba_early_post_swap_read_passes_and_pre_lineage_rollback_fails()
         "pre-lineage ABA rollback strictly before divergent primary existed must still trip ReplicationReadMonotonicity: {neg_viols:?}"
     );
 }
+
+#[test]
+fn dual_channel_wait_synced_post_swap_aba_read_passes_and_negatives_fail() {
+    // Regression for Series 5 Batch 6 `replication_acl_durability` seed=10015:
+    // Under dual-channel replication (`dual-channel-replication-enabled yes` +
+    // `repl-diskless-load swapdb`), primary `n1` writes `v0 -> DEL (nil) -> v2`, acks `WAIT 1`,
+    // then crashes losing `v2` and reboots on divergent `REPLID_2` with `s:6 = nil` (ABA, without
+    // any new write to `s:6` in boot 2). Replica `n2` swaps its active DB to `n1`'s RDB before
+    // `DST_TRACE_REPL_SYNC` lands on the main PSYNC channel and serves `GET s:6 -> nil` in that
+    // post-swap window (`r.complete_us < rs.t_us`).
+    // - Positive: dual-channel enabled, read completes after `n1`'s divergent lineage origin and
+    //   matches `tl.states[s_idx]` (`nil`) -> `0` `ReplicationReadMonotonicity` violations.
+    // - Negative 1 (pre-lineage): dual-channel enabled, read completes BEFORE `n1` boot 2 origin
+    //   -> must fail `wait_synced_stale_replica_read`.
+    // - Negative 2 (single-channel): `dual-channel-replication-enabled` off, same post-lineage
+    //   timing before `DST_TRACE_REPL_SYNC` -> must fail `wait_synced_stale_replica_read`.
+    // - Negative 3 (non-s_idx stale value): dual-channel enabled, post-lineage read before
+    //   `DST_TRACE_REPL_SYNC` returns `v0` (not in `tl.states[s_idx]`, only re-written later
+    //   after `rs.t_us`) -> must fail `wait_synced_stale_replica_read`.
+    let run_case = |dual_channel: bool, read_inv: u64, read_comp: u64, read_reply: RespValue| {
+        let dir = TempDir::new().unwrap();
+        let extra_conf: Vec<(&str, &str, &str)> = if dual_channel {
+            vec![("*", "dual-channel-replication-enabled", "yes")]
+        } else {
+            vec![]
+        };
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &extra_conf,
+            vec![],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    200_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    1,
+                    &["SET", "s:6", "v0"],
+                    Some((REPLID_1, 40)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    300_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    1,
+                    &["DEL", "s:6"],
+                    Some((REPLID_1, 80)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    4,
+                    400_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    1,
+                    &["SET", "s:6", "v2"],
+                    Some((REPLID_1, 120)),
+                ),
+                // n1 crashes losing v2, reboots empty on divergent REPLID_2 (s:6 = nil).
+                boot_rec("n1", 2, 1, 2_000_000, NodeRole::Primary, REPLID_2, 0),
+                // Post-sync write later re-introduces v0 at 3_000_000us (after rs.t_us=2_500_000).
+                mutate_rec(
+                    "n1",
+                    2,
+                    2,
+                    3_000_000,
+                    MutateCause::Client,
+                    Some("c2"),
+                    Some(1),
+                    1,
+                    &["SET", "s:6", "v0"],
+                    Some((REPLID_2, 40)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 150_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    210_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["SET", "s:6", "v0"],
+                    Some((REPLID_1, 40)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    310_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["DEL", "s:6"],
+                    Some((REPLID_1, 80)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    5,
+                    410_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["SET", "s:6", "v2"],
+                    Some((REPLID_1, 120)),
+                ),
+                // Divergent FULLRESYNC lands on main PSYNC channel at 2_500_000us with s:6 = nil.
+                repl_sync_rec("n2", 1, 6, 2_500_000, REPLID_2, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    7,
+                    3_010_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    1,
+                    &["SET", "s:6", "v0"],
+                    Some((REPLID_2, 40)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    1,
+                    195_000,
+                    205_000,
+                    &["SET", "s:6", "v0"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    1,
+                    295_000,
+                    305_000,
+                    &["DEL", "s:6"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    1,
+                    395_000,
+                    405_000,
+                    &["SET", "s:6", "v2"],
+                    status_ok(),
+                ),
+                ok_op(
+                    4,
+                    "n1",
+                    "c1",
+                    4,
+                    1,
+                    420_000,
+                    430_000,
+                    &["WAIT", "1", "250"],
+                    resp_int(1),
+                ),
+                ok_op(
+                    5,
+                    "n2",
+                    "c_r",
+                    1,
+                    1,
+                    read_inv,
+                    read_comp,
+                    &["GET", "s:6"],
+                    read_reply,
+                ),
+            ],
+        );
+
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        report
+            .violations
+            .into_iter()
+            .filter(|v| v.invariant == "ReplicationReadMonotonicity")
+            .collect::<Vec<_>>()
+    };
+
+    // Positive: dual-channel post-swap ABA read matching `s_idx` after `min_swap_t_us` passes.
+    let pos_viols = run_case(true, 2_480_000, 2_490_000, RespValue::Nil);
+    assert!(
+        pos_viols.is_empty(),
+        "dual-channel post-swap ABA read after WAIT must pass: {pos_viols:?}"
+    );
+
+    // Negative 1: pre-lineage stale read strictly before divergent primary origin must fail.
+    let pre_lineage_viols = run_case(true, 1_500_000, 1_510_000, RespValue::Nil);
+    assert!(
+        pre_lineage_viols
+            .iter()
+            .any(|v| v.evidence["kind"] == "wait_synced_stale_replica_read"),
+        "pre-lineage stale read before divergent primary existed must trip wait_synced_stale_replica_read: {pre_lineage_viols:?}"
+    );
+
+    // Negative 2: single-channel stale read before DST_TRACE_REPL_SYNC must fail.
+    let single_channel_viols = run_case(false, 2_480_000, 2_490_000, RespValue::Nil);
+    assert!(
+        single_channel_viols
+            .iter()
+            .any(|v| v.evidence["kind"] == "wait_synced_stale_replica_read"),
+        "non-dual-channel stale read before DST_TRACE_REPL_SYNC must trip wait_synced_stale_replica_read: {single_channel_viols:?}"
+    );
+
+    // Negative 3: dual-channel stale read returning `v0` (not in `tl.states[s_idx]`) must fail.
+    let wrong_val_viols = run_case(
+        true,
+        2_480_000,
+        2_490_000,
+        RespValue::Bulk {
+            val: ByteStr::from("v0"),
+        },
+    );
+    assert!(
+        wrong_val_viols
+            .iter()
+            .any(|v| v.evidence["kind"] == "wait_synced_stale_replica_read"),
+        "dual-channel read before DST_TRACE_REPL_SYNC whose value does not match s_idx must trip wait_synced_stale_replica_read: {wrong_val_viols:?}"
+    );
+}

@@ -958,6 +958,7 @@ struct ReplKeyReadOp {
     min_match_idx: usize,
     max_match_idx: usize,
     lin_idx: Option<usize>,
+    matched_full_sync_indices: Vec<usize>,
     feasible_entries: Vec<(Option<KvValue>, Option<i64>)>,
 }
 
@@ -986,6 +987,10 @@ struct ReplicaTruncationInfo {
     /// cut), while `min_swap_t_us` prevents pre-sync rollbacks that precede the divergent
     /// primary lineage from being falsely excused.
     divergent_cut_state_indices_by_boot: BTreeMap<u32, Vec<(usize, u64)>>,
+    /// Per `(boot_id, repl_sync.seq)`, earliest causal timestamp (`min_swap_t_us`) at which a
+    /// `FULLRESYNC` RDB swap could have occurred (max of prior local replication events in that
+    /// boot and the earliest primary lineage origin, clamped to `rs.t_us`).
+    full_sync_min_swap_t_us: BTreeMap<(u32, u64), u64>,
     /// State indices in `tl.states` corresponding to forward (non-regressing) `FULLRESYNC` resets.
     forward_full_sync_indices: BTreeSet<usize>,
 }
@@ -1210,6 +1215,14 @@ impl Invariant for ReplicationReadMonotonicity {
                 .copied()
                 .map(|idx| idx.min(max_idx))
                 .filter(|idx| matching_states.binary_search(idx).is_ok());
+            let mut matched_full_sync_indices: Vec<usize> = tl
+                .full_sync_state_indices
+                .values()
+                .copied()
+                .filter(|s_idx| matching_states.binary_search(s_idx).is_ok())
+                .collect();
+            matched_full_sync_indices.sort_unstable();
+            matched_full_sync_indices.dedup();
             let boot_id = boot_id_at(tl, op.invoke_us);
             let target_map = match role {
                 NodeRole::Primary => &mut primary_reads_by_key,
@@ -1246,6 +1259,7 @@ impl Invariant for ReplicationReadMonotonicity {
                         min_match_idx,
                         max_match_idx,
                         lin_idx,
+                        matched_full_sync_indices: matched_full_sync_indices.clone(),
                         feasible_entries,
                     });
             }
@@ -1432,6 +1446,7 @@ impl Invariant for ReplicationReadMonotonicity {
                     let Some(r_tl) = ctx.nodes.get(&r.node_id) else {
                         continue;
                     };
+                    let trunc = truncation_by_node.get(&r.node_id);
                     // Find the latest acknowledged primary write covered by a valid WAIT/WAITAOF
                     // barrier on `r.node_id` completing strictly before `r.invoke_us`.
                     let mut best_synced: Option<(&ReplKeyWrite, &WaitBarrier)> = None;
@@ -1442,7 +1457,7 @@ impl Invariant for ReplicationReadMonotonicity {
                         if !barrier_covers_replica(ctx, b, r_tl, total_other_nodes) {
                             continue;
                         }
-                        if replica_truncated_after_barrier(ctx, r_tl, b, r.complete_us) {
+                        if replica_truncated_after_barrier(ctx, r_tl, trunc, b, r) {
                             continue;
                         }
                         for w in writes {
@@ -2006,27 +2021,79 @@ fn barrier_covers_replica(
     }
 }
 
+fn node_dual_channel_enabled(ctx: &CheckContext<'_>, node_id: &str) -> bool {
+    ctx.schedule
+        .topology
+        .nodes
+        .iter()
+        .find(|n| n.node_id == node_id)
+        .and_then(|n| {
+            n.valkey_config
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("dual-channel-replication-enabled"))
+                .and_then(|(_, vals)| vals.last())
+        })
+        .is_some_and(|val| {
+            matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "yes" | "true" | "1"
+            )
+        })
+}
+
 fn replica_truncated_after_barrier(
     ctx: &CheckContext<'_>,
     r_tl: &NodeTimeline,
+    trunc: Option<&ReplicaTruncationInfo>,
     b: &WaitBarrier,
-    read_complete_us: u64,
+    r: &ReplKeyReadOp,
 ) -> bool {
+    let read_complete_us = r.complete_us;
+    let dual_channel = node_dual_channel_enabled(ctx, &r.node_id);
     // 1. Check whether `r_tl` ran a legitimate divergent FULLRESYNC onto a non-ancestor primary
-    //    lineage at any point in `(wait_invoke_us, read_complete_us]` (including mid-WAIT or while
-    //    an in-flight/pipelined read straddled the FULLRESYNC). Illegal same-replid offset
-    //    regressions are explicitly NOT treated as legitimate truncations.
+    //    lineage after `wait_invoke_us` that took effect by read `r`:
+    //    - Standard path: `DST_TRACE_REPL_SYNC` landed at `<= read_complete_us` (including
+    //      mid-WAIT or while an in-flight/pipelined read straddled the FULLRESYNC).
+    //    - Dual-channel post-swap window: under `dual-channel-replication-enabled yes`, the RDB
+    //      channel swaps/loads the new DB (`swapMainDbWithTempDb` / `rdbLoad`) before
+    //      `DST_TRACE_REPL_SYNC` lands on the main PSYNC channel. No post-sync replication
+    //      commands have been streamed yet during that window, so a post-swap read must match
+    //      `r_tl.states[s_idx]` itself in the same boot at `read_complete_us >= min_swap_t_us`.
+    //    Illegal same-replid offset regressions are explicitly NOT treated as legitimate
+    //    truncations.
     if let (Some(rid), Some(off)) = (b.replid.as_deref(), b.offset) {
         let had_divergent_resync = r_tl.repl_syncs.iter().any(|rs| {
             let same_replid_regression =
                 rs.primary_replid == rid && rs.primary_initial_offset < off;
-            rs.full_sync
-                && rs.t_us > b.wait_invoke_us
-                && rs.t_us <= read_complete_us
-                && !same_replid_regression
-                && !ctx
+            if !rs.full_sync
+                || rs.t_us <= b.wait_invoke_us
+                || same_replid_regression
+                || ctx
                     .lineage
                     .is_ancestor(rid, off, &rs.primary_replid, rs.primary_initial_offset)
+            {
+                return false;
+            }
+            if rs.t_us <= read_complete_us {
+                return true;
+            }
+            if !dual_channel || rs.boot_id != r.boot_id {
+                return false;
+            }
+            let Some(&s_idx) = r_tl.full_sync_state_indices.get(&(rs.boot_id, rs.seq)) else {
+                return false;
+            };
+            if r.matched_full_sync_indices.binary_search(&s_idx).is_err() {
+                return false;
+            }
+            let min_swap_t_us = trunc
+                .and_then(|t| {
+                    t.full_sync_min_swap_t_us
+                        .get(&(rs.boot_id, rs.seq))
+                        .copied()
+                })
+                .unwrap_or(rs.t_us);
+            read_complete_us >= min_swap_t_us
         });
         if had_divergent_resync {
             return true;
@@ -2134,6 +2201,7 @@ fn collect_replica_truncation_info(
 
     let mut divergent_cuts_by_boot: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
     let mut divergent_cut_state_indices_by_boot: BTreeMap<u32, Vec<(usize, u64)>> = BTreeMap::new();
+    let mut full_sync_min_swap_t_us: BTreeMap<(u32, u64), u64> = BTreeMap::new();
     let mut forward_full_sync_indices: BTreeSet<usize> = BTreeSet::new();
 
     for boot in &tl.boots {
@@ -2180,6 +2248,23 @@ fn collect_replica_truncation_info(
                         continue;
                     }
                     if rs.full_sync {
+                        let fs_state_and_min_swap = tl
+                            .full_sync_state_indices
+                            .get(&(boot.boot_id, rs.seq))
+                            .copied()
+                            .map(|s_idx| {
+                                let primary_origin = earliest_primary_lineage_origin_us(
+                                    ctx,
+                                    &rs.primary_replid,
+                                    rs.primary_initial_offset,
+                                    rs.t_us,
+                                );
+                                let min_swap_t_us =
+                                    local_prev_t_us.max(primary_origin).min(rs.t_us);
+                                full_sync_min_swap_t_us
+                                    .insert((boot.boot_id, rs.seq), min_swap_t_us);
+                                (s_idx, min_swap_t_us)
+                            });
                         let (is_forward, is_legit_trunc) = match &cur_state {
                             Some((cur_r, cur_off)) if *cur_off > 0 => {
                                 let anc = ctx.lineage.is_ancestor(
@@ -2203,9 +2288,7 @@ fn collect_replica_truncation_info(
                             _ => (true, false),
                         };
                         if is_forward {
-                            if let Some(&s_idx) =
-                                tl.full_sync_state_indices.get(&(boot.boot_id, rs.seq))
-                            {
+                            if let Some((s_idx, _)) = fs_state_and_min_swap {
                                 forward_full_sync_indices.insert(s_idx);
                             }
                         } else if is_legit_trunc {
@@ -2213,17 +2296,7 @@ fn collect_replica_truncation_info(
                                 .entry(boot.boot_id)
                                 .or_default()
                                 .push(rs.t_us);
-                            if let Some(&s_idx) =
-                                tl.full_sync_state_indices.get(&(boot.boot_id, rs.seq))
-                            {
-                                let primary_origin = earliest_primary_lineage_origin_us(
-                                    ctx,
-                                    &rs.primary_replid,
-                                    rs.primary_initial_offset,
-                                    rs.t_us,
-                                );
-                                let min_swap_t_us =
-                                    local_prev_t_us.max(primary_origin).min(rs.t_us);
+                            if let Some((s_idx, min_swap_t_us)) = fs_state_and_min_swap {
                                 divergent_cut_state_indices_by_boot
                                     .entry(boot.boot_id)
                                     .or_default()
@@ -2276,6 +2349,7 @@ fn collect_replica_truncation_info(
     ReplicaTruncationInfo {
         divergent_cuts_by_boot,
         divergent_cut_state_indices_by_boot,
+        full_sync_min_swap_t_us,
         forward_full_sync_indices,
     }
 }
