@@ -1,18 +1,10 @@
 {
   "schema_version": 1,
   "id": "stock_bug_u3_doomed_incr_case_b",
-  "description": "Regression for upstream Valkey 9.2.0 U3 Case B: BGREWRITEAOF while appendonly is off and aof-disable-auto-gc is yes keeps 1.incr.aof as history in the manifest; on restart with appendonly yes and aof-disable-auto-gc no, startup opens 1.incr.aof as active and then history GC immediately deletes it, causing the next restart to fail with FATAL_AOF_LOAD_ERROR.",
+  "description": "Regression for upstream Valkey 9.2.0 U3 Case B (fixed on unstable by valkey-io/valkey#5811, commit 06ac516cb): BGREWRITEAOF while appendonly is off and aof-disable-auto-gc is yes keeps 1.incr.aof as history in the manifest; on restart with appendonly yes and aof-disable-auto-gc no, startup previously opened 1.incr.aof as active and then history GC immediately deleted it, causing the next restart to fail with FATAL_AOF_LOAD_ERROR. Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "ProcessCrash",
-    "PersistenceIntegrity"
-  ],
-  "allowed_extra_violations": [
-    "AckedDurable",
-    "Linearizable",
-    "NoLostVisibility",
-    "RecoveryLiveness"
-  ],
+  "required_violations": [],
+  "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
     "seed": 70004,
@@ -224,10 +216,7 @@
       "stop_time_ms": 10800,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "ProcessCrash",
-      "PersistenceIntegrity"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {

@@ -15,7 +15,7 @@ use crate::generator::{generate_run, EVICTION_MODES};
 use crate::profile::{
     effective_fault_classes, effective_io_threads, effective_persistence_modes, validate_profile,
 };
-use crate::profile_schema::{known_bugs, ConfigAxisSpec};
+use crate::profile_schema::ConfigAxisSpec;
 use crate::{
     FaultClass, FeatureWorkloadProfile, GenOptions, PairwiseMatrixReport, PersistenceMode,
 };
@@ -233,15 +233,11 @@ pub fn compute_pairwise_matrix(
         })
         .collect();
 
-    let allow_bug3 = profile.allows_bug(known_bugs::BUG3_IO_THREADS_FSYNC_ALWAYS);
     let mut all_pairs: BTreeSet<String> = BTreeSet::new();
 
     // 1. (persistence_mode, io_threads)
     for &pm in &pmodes {
         for &io in &io_threads {
-            if !allow_bug3 && pm == PersistenceMode::AofAlways && io > 1 {
-                continue;
-            }
             all_pairs.insert(pair_key(
                 "persistence_mode",
                 persistence_label(pm),

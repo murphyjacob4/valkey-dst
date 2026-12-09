@@ -464,7 +464,6 @@ struct EvalContext<'a> {
     bg_op: Option<String>,
     active_fault_classes: BTreeSet<FaultClass>,
     may_toggle_fsync_non_always: bool,
-    resp_aof_rewrite_possible: bool,
     // Phase 3
     preload_allowed: Option<bool>,
     active_keyspaces: BTreeSet<String>,
@@ -509,11 +508,6 @@ impl<'a> EvalContext<'a> {
         }
         if let Some(v) = cond.may_toggle_fsync_non_always {
             if self.may_toggle_fsync_non_always != v {
-                return false;
-            }
-        }
-        if let Some(v) = cond.resp_aof_rewrite_possible {
-            if self.resp_aof_rewrite_possible != v {
                 return false;
             }
         }
@@ -728,11 +722,10 @@ fn build_phase1_topology<'a>(
 
     let modes = effective_persistence_modes(profile);
     let mut pm_rng = derive_keyed_rng(opts.seed, DOMAIN_TOPO, "core", "persistence");
-    let mut persistence_mode = *rng_choose(&mut pm_rng, &modes);
-    let allow_mt_always = profile.allows_bug(known_bugs::BUG3_IO_THREADS_FSYNC_ALWAYS);
+    let persistence_mode = *rng_choose(&mut pm_rng, &modes);
 
     let mut io_rng = derive_keyed_rng(opts.seed, DOMAIN_TOPO, "core", "io_threads");
-    let mut io_threads = match opts.io_threads_override {
+    let io_threads = match opts.io_threads_override {
         Some(n) if (1..=64).contains(&n) => n,
         Some(n) => {
             return Err(format!("invalid io_threads_override={n} (expected 1..=64)"));
@@ -742,22 +735,6 @@ fn build_phase1_topology<'a>(
             *rng_choose(&mut io_rng, &choices)
         }
     };
-
-    // Guard clean sweeps against upstream Valkey 9.2.0 Stock Bug 3.
-    if !allow_mt_always && io_threads > 1 && persistence_mode == PersistenceMode::AofAlways {
-        if opts.io_threads_override.is_none() {
-            io_threads = 1;
-        } else {
-            let non_always: Vec<PersistenceMode> = modes
-                .iter()
-                .copied()
-                .filter(|&m| m != PersistenceMode::AofAlways)
-                .collect();
-            if !non_always.is_empty() {
-                persistence_mode = *rng_choose(&mut pm_rng, &non_always);
-            }
-        }
-    }
 
     // Stratify eviction mode uniformly across consecutive seeds so short sweeps hit all policies evenly.
     let ev_pool: Vec<&str> = if profile.persistence.eviction_modes.is_empty() {
@@ -790,18 +767,13 @@ fn build_phase1_topology<'a>(
 
     let (initial_appendonly, initial_appendfsync) = match persistence_mode {
         PersistenceMode::AofAlways => {
-            let fsync = if !allow_mt_always && io_threads > 1 {
-                "everysec"
-            } else {
-                "always"
-            };
             cfg.insert("appendonly".to_owned(), vec!["yes".to_owned()]);
-            cfg.insert("appendfsync".to_owned(), vec![fsync.to_owned()]);
+            cfg.insert("appendfsync".to_owned(), vec!["always".to_owned()]);
             cfg.insert(
                 "aof-use-rdb-preamble".to_owned(),
                 vec![if preamble_yes { "yes" } else { "no" }.to_owned()],
             );
-            (true, fsync.to_owned())
+            (true, "always".to_owned())
         }
         PersistenceMode::AofEverysec => {
             cfg.insert("appendonly".to_owned(), vec!["yes".to_owned()]);
@@ -817,7 +789,7 @@ fn build_phase1_topology<'a>(
             (false, "everysec".to_owned())
         }
         PersistenceMode::HybridAofRdb => {
-            let fsync = if (allow_mt_always || io_threads == 1) && rng_pct(&mut pm_rng, 50) {
+            let fsync = if rng_pct(&mut pm_rng, 50) {
                 "always"
             } else {
                 "everysec"
@@ -828,7 +800,7 @@ fn build_phase1_topology<'a>(
             (true, fsync.to_owned())
         }
         PersistenceMode::DynamicToggle => {
-            let fsync = if (allow_mt_always || io_threads == 1) && rng_pct(&mut pm_rng, 50) {
+            let fsync = if rng_pct(&mut pm_rng, 50) {
                 "always"
             } else {
                 "everysec"
@@ -904,7 +876,6 @@ fn build_phase1_topology<'a>(
         bg_op: None,
         active_fault_classes: BTreeSet::new(),
         may_toggle_fsync_non_always: false,
-        resp_aof_rewrite_possible: false,
         preload_allowed: None,
         active_keyspaces: BTreeSet::new(),
     };
@@ -969,8 +940,6 @@ struct FaultPlan {
     active_fault_classes: Vec<FaultClass>,
     atoms: Vec<FaultAtom>,
     may_toggle_fsync_non_always: bool,
-    may_set_preamble_no: bool,
-    may_trigger_aof_rewrite: bool,
 }
 
 fn is_crash_class(fc: FaultClass) -> bool {
@@ -1366,9 +1335,6 @@ fn build_phase2_fault_plan(
     ctx.active_fault_classes = chosen_set.clone();
 
     let allow_bug2 = profile.allows_bug(known_bugs::BUG2_FSYNC_DIR_EIO_BGREWRITE);
-    let allow_bug3 = profile.allows_bug(known_bugs::BUG3_IO_THREADS_FSYNC_ALWAYS);
-    let allow_u1 = profile.allows_bug(known_bugs::U1_MANIFEST_STAT_EIO);
-    let allow_u3 = profile.allows_bug(known_bugs::U3_AOF_OFF_REWRITE_STALE_INCR);
     let allow_bug5 = profile.allows_bug(known_bugs::BUG5_EVERYSEC_FSYNC_DISCARD_DIRTY);
     let allow_bug6 = profile.allows_bug(known_bugs::BUG6_EVERYSEC_BGREWRITE_TORN_INCR);
     let allow_bug7 = profile.allows_bug(known_bugs::BUG7_EVERYSEC_FSYNC_MISCONF_DEADLOCK);
@@ -1423,8 +1389,6 @@ fn build_phase2_fault_plan(
 
     let mut atoms: Vec<FaultAtom> = Vec::with_capacity(chosen.len());
     let mut may_toggle_fsync_non_always = false;
-    let mut may_set_preamble_no = false;
-    let mut may_trigger_aof_rewrite = false;
     let mut bg_atom_id: Option<u32> = None;
     let mut unsynced_crash_before_bg_id: Option<u32> = None;
     let mut disk_stall_id: Option<u32> = None;
@@ -2073,16 +2037,8 @@ fn build_phase2_fault_plan(
                     } else {
                         (vec![DiskOpKind::Read], "dump.rdb".to_owned(), 1)
                     }
-                } else if allow_u1 && rng_pct(&mut rng, 50) {
-                    errno = InjectedErrno::Eio;
-                    let glob = if rng_pct(&mut rng, 50) {
-                        "appendonlydir/appendonly.aof.manifest"
-                    } else {
-                        "appendonlydir"
-                    };
-                    (vec![DiskOpKind::Stat], glob.to_owned(), 1)
                 } else {
-                    match rng_below(&mut rng, 5) {
+                    match rng_below(&mut rng, 7) {
                         0 => (
                             vec![DiskOpKind::Open],
                             "appendonlydir/appendonly.aof.manifest".to_owned(),
@@ -2103,11 +2059,23 @@ fn build_phase2_fault_plan(
                             "appendonlydir/*.incr.aof".to_owned(),
                             2,
                         ),
-                        _ => (
+                        4 => (
                             vec![DiskOpKind::Open],
                             "appendonlydir/*.base.*".to_owned(),
                             1,
                         ),
+                        5 => {
+                            errno = InjectedErrno::Eio;
+                            (
+                                vec![DiskOpKind::Stat],
+                                "appendonlydir/appendonly.aof.manifest".to_owned(),
+                                1,
+                            )
+                        }
+                        _ => {
+                            errno = InjectedErrno::Eio;
+                            (vec![DiskOpKind::Stat], "appendonlydir".to_owned(), 1)
+                        }
                     }
                 };
                 FaultAction::DiskErrno {
@@ -2206,20 +2174,6 @@ fn build_phase2_fault_plan(
                     if pipeline_may_set_fsync_non_always(&pipeline) {
                         may_toggle_fsync_non_always = true;
                     }
-                    if pipeline_may_set_preamble_no(&pipeline)
-                        || quiesce_undo
-                            .as_deref()
-                            .is_some_and(pipeline_may_set_preamble_no)
-                    {
-                        may_set_preamble_no = true;
-                    }
-                    if pipeline_may_trigger_aof_rewrite(&pipeline)
-                        || quiesce_undo
-                            .as_deref()
-                            .is_some_and(pipeline_may_trigger_aof_rewrite)
-                    {
-                        may_trigger_aof_rewrite = true;
-                    }
                     FaultAction::ValkeyAdmin {
                         target: target_ref,
                         settle_sensitive: extra.settle_sensitive,
@@ -2276,8 +2230,6 @@ fn build_phase2_fault_plan(
                         },
                     }
                 } else {
-                    let can_toggle_aof_off = bg_op != "bgrewriteaof" || allow_u3;
-                    let force_u3 = allow_u3 && bg_op == "bgrewriteaof" && rng_pct(&mut rng, 55);
                     let roll = rng_below(&mut rng, 100);
                     let aof_off_threshold =
                         if topo.persistence_mode == PersistenceMode::DynamicToggle {
@@ -2285,9 +2237,8 @@ fn build_phase2_fault_plan(
                         } else {
                             15
                         };
-                    if force_u3 || (can_toggle_aof_off && roll < aof_off_threshold) {
+                    if roll < aof_off_threshold {
                         may_toggle_fsync_non_always = true;
-                        may_trigger_aof_rewrite = true;
                         let undo_after_ms = if rng_pct(&mut rng, 55) {
                             Some(rng_range_u64(&mut rng, 700, 1500))
                         } else {
@@ -2343,9 +2294,6 @@ fn build_phase2_fault_plan(
                         } else {
                             "yes"
                         };
-                        if next_preamble == "no" {
-                            may_set_preamble_no = true;
-                        }
                         FaultAction::ValkeyAdmin {
                             target: target_ref,
                             settle_sensitive: false,
@@ -2366,7 +2314,6 @@ fn build_phase2_fault_plan(
                         }
                     } else {
                         let base = topo.initial_appendfsync.as_str();
-                        let can_set_always = allow_bug3 || topo.io_threads == 1;
                         let next_mode = if base == "always" {
                             may_toggle_fsync_non_always = true;
                             if rng_pct(&mut rng, 70) {
@@ -2374,7 +2321,7 @@ fn build_phase2_fault_plan(
                             } else {
                                 "no"
                             }
-                        } else if can_set_always && rng_pct(&mut rng, 65) {
+                        } else if rng_pct(&mut rng, 65) {
                             "always"
                         } else {
                             may_toggle_fsync_non_always = true;
@@ -2897,20 +2844,6 @@ fn build_phase2_fault_plan(
             if pipeline_may_set_fsync_non_always(&pipeline) {
                 may_toggle_fsync_non_always = true;
             }
-            if pipeline_may_set_preamble_no(&pipeline)
-                || quiesce_undo
-                    .as_deref()
-                    .is_some_and(pipeline_may_set_preamble_no)
-            {
-                may_set_preamble_no = true;
-            }
-            if pipeline_may_trigger_aof_rewrite(&pipeline)
-                || quiesce_undo
-                    .as_deref()
-                    .is_some_and(pipeline_may_trigger_aof_rewrite)
-            {
-                may_trigger_aof_rewrite = true;
-            }
 
             atoms.push(FaultAtom {
                 id: (atoms.len() + 1) as u32,
@@ -2945,8 +2878,6 @@ fn build_phase2_fault_plan(
         active_fault_classes,
         atoms,
         may_toggle_fsync_non_always,
-        may_set_preamble_no,
-        may_trigger_aof_rewrite,
     }
 }
 
@@ -2963,50 +2894,6 @@ fn pipeline_may_set_fsync_non_always(pipeline: &[Vec<String>]) -> bool {
                     || (cmd[i].eq_ignore_ascii_case("appendonly")
                         && cmd[i + 1].eq_ignore_ascii_case("no"))
                 {
-                    return true;
-                }
-                i += 2;
-            }
-        }
-    }
-    false
-}
-
-fn pipeline_may_set_preamble_no(pipeline: &[Vec<String>]) -> bool {
-    for cmd in pipeline {
-        if cmd.len() >= 4
-            && cmd[0].eq_ignore_ascii_case("CONFIG")
-            && cmd[1].eq_ignore_ascii_case("SET")
-        {
-            let mut i = 2;
-            while i + 1 < cmd.len() {
-                if cmd[i].eq_ignore_ascii_case("aof-use-rdb-preamble")
-                    && cmd[i + 1].eq_ignore_ascii_case("no")
-                {
-                    return true;
-                }
-                i += 2;
-            }
-        }
-    }
-    false
-}
-
-fn pipeline_may_trigger_aof_rewrite(pipeline: &[Vec<String>]) -> bool {
-    for cmd in pipeline {
-        if cmd
-            .first()
-            .is_some_and(|c| c.eq_ignore_ascii_case("BGREWRITEAOF"))
-        {
-            return true;
-        }
-        if cmd.len() >= 4
-            && cmd[0].eq_ignore_ascii_case("CONFIG")
-            && cmd[1].eq_ignore_ascii_case("SET")
-        {
-            let mut i = 2;
-            while i + 1 < cmd.len() {
-                if cmd[i].eq_ignore_ascii_case("appendonly") {
                     return true;
                 }
                 i += 2;
@@ -4022,19 +3909,6 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
     for (k, vals) in &opts.profile.server_conf_overrides {
         topo.valkey_config.insert(k.clone(), vals.clone());
     }
-
-    // Recompute effective RESP-AOF rewrite possibility for Bug #4 Stream guards.
-    let initial_preamble_no = config_last_value(&topo.valkey_config, "aof-use-rdb-preamble")
-        .is_some_and(|s| s.eq_ignore_ascii_case("no"));
-    let auto_rewrite_enabled =
-        config_last_value(&topo.valkey_config, "auto-aof-rewrite-percentage")
-            .is_some_and(|s| s != "0");
-    ctx.resp_aof_rewrite_possible = topo.initial_appendonly
-        && (initial_preamble_no || faults.may_set_preamble_no)
-        && (faults.bg_op == "bgrewriteaof"
-            || faults.may_trigger_aof_rewrite
-            || auto_rewrite_enabled
-            || topo.layout.node_count() > 1);
 
     // Phase 3 & 4: Keyspaces, commands, pools, observers, bootstrap, TLS.
     let workload = build_phase3_4_workload(opts, &topo, &mut faults, &timing, &mut ctx)?;

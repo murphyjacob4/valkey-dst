@@ -1,18 +1,10 @@
 {
   "schema_version": 1,
   "id": "stock_bug_u1_manifest_stat_eio",
-  "description": "Regression for upstream Valkey 9.2.0 U1: aofLoadManifestFromDisk() calls fileExist()/dirExists() which treat any stat() error (such as transient EIO) as ENOENT, silently starting with an empty database and overwriting the AOF manifest.",
+  "description": "Regression for upstream Valkey 9.2.0 U1 (fixed on unstable by valkey-io/valkey#5810, commit c027d14f4): aofLoadManifestFromDisk() previously called fileExist()/dirExists() which treated any stat()/fstat() error (such as transient EIO) as ENOENT, silently starting with an empty database and overwriting the AOF manifest. Now fails closed on non-ENOENT stat/fstat errors, auto-restarts cleanly once the one-shot EIO clears, and expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "Linearizable",
-    "PersistenceIntegrity"
-  ],
-  "allowed_extra_violations": [
-    "AckedDurable",
-    "NoLostVisibility",
-    "ProcessCrash",
-    "RecoveryLiveness"
-  ],
+  "required_violations": [],
+  "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
     "seed": 70001,
@@ -202,6 +194,7 @@
           "bandwidth_mbps": 1000,
           "initial_role": "primary",
           "simdisk_enabled": true,
+          "auto_restart_ms": 400,
           "valkey_config": {
             "aof-use-rdb-preamble": ["yes"],
             "appendfsync": ["always"],
@@ -223,10 +216,7 @@
       "stop_time_ms": 9200,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "Linearizable",
-      "PersistenceIntegrity"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {

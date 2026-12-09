@@ -1,16 +1,10 @@
 {
   "schema_version": 1,
   "id": "stock_bug3_io_threads_fsync_always",
-  "description": "Regression for upstream Valkey 9.2.0 Stock Bug 3: with io-threads > 1 and appendfsync always, processClientIOWriteDone() in beforeSleep() offloads pending client replies to IO threads before flushAppendOnlyFile() calls fdatasync(), acknowledging writes before they are durable.",
+  "description": "Regression for upstream Valkey 9.2.0 Stock Bug 3 (fixed on unstable by valkey-io/valkey#5803, commit ee7771725): with io-threads > 1 and appendfsync always, processClientIOWriteDone() in beforeSleep() previously offloaded pending client replies to IO threads before flushAppendOnlyFile() called fdatasync(), acknowledging writes before they were durable. Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "AckedDurable"
-  ],
-  "allowed_extra_violations": [
-    "Linearizable",
-    "NoLostVisibility",
-    "PersistenceIntegrity"
-  ],
+  "required_violations": [],
+  "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
     "seed": 70005,
@@ -255,9 +249,7 @@
       "stop_time_ms": 6000,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "AckedDurable"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {

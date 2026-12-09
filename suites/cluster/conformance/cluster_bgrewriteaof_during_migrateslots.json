@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "cluster_bgrewriteaof_during_migrateslots",
-  "description": "Cluster v2 conformance: running BGREWRITEAOF with aof-use-rdb-preamble=no on the target primary during online CLUSTER MIGRATESLOTS must NOT silently drop imported keys from base.aof (Stock Bug #13: src/aof.c:2640 rewriteAppendOnlyFileRio() omits HASHTABLE_ITER_INCLUDE_IMPORTING).",
+  "description": "Cluster v2 conformance: running BGREWRITEAOF with aof-use-rdb-preamble=no on the target primary during online CLUSTER MIGRATESLOTS must NOT silently drop imported keys from base.aof (Stock Bug #13, fixed on unstable by valkey-io/valkey#5804, commit d2066cb1b: rewriteAppendOnlyFileRio() previously omitted HASHTABLE_ITER_INCLUDE_IMPORTING and active slot import metadata).",
   "plugins": [],
   "required_violations": [],
   "allowed_extra_violations": [],

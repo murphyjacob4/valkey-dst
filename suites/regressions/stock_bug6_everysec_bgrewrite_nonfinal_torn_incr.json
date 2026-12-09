@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "stock_bug6_everysec_bgrewrite_nonfinal_torn_incr",
-  "description": "Regression for upstream Valkey 9.2.0 Bug #6 (zero disk errors): under appendfsync everysec, openNewIncrAofForAppend() (src/aof.c:810-829) persists a new appendonly.aof.manifest listing appendonly.aof.2.incr.aof before BIO_CLOSE_AOF fsyncs appendonly.aof.1.incr.aof. Power loss (UnsyncedPrefix) during that window leaves a torn tail in the non-final 1.incr.aof, so loadAppendOnlyFiles() (src/aof.c:2027-2031) truncates 1.incr.aof in place and aborts with 'Fatal error: the truncated file is not the last file' (excising mid-history commands on the next restart or crash-looping permanently).",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #6 (still open; valkey-io/valkey#5812, commit 4f651a88f, hardened loadSingleAppendOnlyFile() to fsync truncated final AOFs and refuse to mutate non-final files on disk, while the manifest-before-BIO_CLOSE_AOF-fsync race remains open): under appendfsync everysec, openNewIncrAofForAppend() (src/aof.c:810-829) persists a new appendonly.aof.manifest listing appendonly.aof.2.incr.aof before BIO_CLOSE_AOF fsyncs appendonly.aof.1.incr.aof. Power loss (UnsyncedPrefix) during that window leaves a torn tail in the non-final 1.incr.aof, so loadAppendOnlyFiles() aborts with 'Fatal error: the truncated file is not the last file' and crash-loops permanently.",
   "plugins": [],
   "required_violations": [
     "PersistenceIntegrity",

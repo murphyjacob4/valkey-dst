@@ -18,7 +18,7 @@ removed once upstream carries the seam.
 
 - Repository: `https://github.com/valkey-io/valkey`
 - Branch: `unstable`
-- Base commit: `4b41ec7fd6e6c4b6c4ab19bf111f5de3526899a0`
+- Base commit: `06ac516cb878b657bc866554b7391608e83fc25a`
 
 ## Applying & Building
 

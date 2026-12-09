@@ -519,10 +519,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     }
     assert_eq!(
         loaded_regressions.get("stock_bug_u1_manifest_stat_eio"),
-        Some(&vec![
-            "Linearizable".to_owned(),
-            "PersistenceIntegrity".to_owned()
-        ])
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug2_manifest_fsync_dir_eio"),
@@ -530,21 +527,15 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     );
     assert_eq!(
         loaded_regressions.get("stock_bug_u3_stale_incr_case_a"),
-        Some(&vec![
-            "Linearizable".to_owned(),
-            "PersistenceIntegrity".to_owned()
-        ])
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug_u3_doomed_incr_case_b"),
-        Some(&vec![
-            "ProcessCrash".to_owned(),
-            "PersistenceIntegrity".to_owned()
-        ])
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug3_io_threads_fsync_always"),
-        Some(&vec!["AckedDurable".to_owned()])
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug4_resp_aof_stream_pel_loss"),
@@ -590,7 +581,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     );
     assert_eq!(
         loaded_regressions.get("stock_bug18_replica_aof_rewrite_drops_expired_hash_fields"),
-        Some(&vec!["PersistenceIntegrity".to_owned()])
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug_pr4953_tls_mid_writev_leak"),
@@ -805,16 +796,14 @@ fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
                     short_write_bytes,
                     ..
                 } => {
-                    // Clean profile must never hit U1 (Stat/Fstat EIO on manifest or appendonlydir).
-                    assert!(
-                        !(ops.contains(&DiskOpKind::Stat) || ops.contains(&DiskOpKind::Fstat)),
-                        "clean sweep must not emit Stat/Fstat EIO (seed={seed})"
-                    );
                     if matches!(atom.trigger, AtomTrigger::AtomChain { .. })
-                        && (ops.contains(&DiskOpKind::Open) || ops.contains(&DiskOpKind::Read))
+                        && (ops.contains(&DiskOpKind::Open)
+                            || ops.contains(&DiskOpKind::Read)
+                            || ops.contains(&DiskOpKind::Stat))
                         && (path_glob.contains("manifest")
                             || path_glob.contains(".incr.aof")
                             || path_glob.contains(".base.")
+                            || path_glob == "appendonlydir"
                             || path_glob == "dump.rdb")
                     {
                         saw_recovery_io = true;
@@ -861,11 +850,7 @@ fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
                 _ => {}
             }
         }
-        // Clean profile must never hit U3 (CONFIG SET appendonly no + BGREWRITEAOF).
-        assert!(
-            !(has_bgrewrite && has_appendonly_off),
-            "clean sweep must not emit U3 (appendonly no + BGREWRITEAOF) (seed={seed})"
-        );
+        let _ = (has_bgrewrite, has_appendonly_off);
     }
 
     assert!(saw_recovery_io, "expected RecoveryIoError atoms");
@@ -888,12 +873,10 @@ fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
         "expected rdb-save-incremental-fsync no"
     );
 
-    // Opt-in U1 gate.
+    // U1 (#5810) is fixed upstream: clean profiles now naturally emit Stat EIO on
+    // manifest/appendonlydir without any `allow_known_bugs` opt-in.
     let mut u1_prof = builtin_profile("aof_crash").unwrap();
     u1_prof.faults.classes = vec![FaultClass::CrashDrop, FaultClass::RecoveryIoError];
-    u1_prof
-        .allow_known_bugs
-        .insert(known_bugs::U1_MANIFEST_STAT_EIO.to_owned());
     let mut saw_u1_stat = false;
     for seed in 1u64..=100 {
         let run = generate_run(&GenOptions {
@@ -919,10 +902,11 @@ fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
     }
     assert!(
         saw_u1_stat,
-        "expected allow_manifest_stat_eio_bug=true to emit Stat EIO on manifest/appendonlydir"
+        "expected clean profile to emit Stat EIO on manifest/appendonlydir post-#5810"
     );
 
-    // Opt-in U3 gate.
+    // U3 (#5811) is fixed upstream: clean profiles now naturally emit `appendonly no` + `BGREWRITEAOF`
+    // without any `allow_known_bugs` opt-in.
     let mut u3_prof = builtin_profile("aof_crash").unwrap();
     u3_prof.persistence.modes = vec![PersistenceMode::DynamicToggle];
     u3_prof.faults.classes = vec![
@@ -930,9 +914,6 @@ fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
         FaultClass::BackgroundRewrite,
         FaultClass::CrashDrop,
     ];
-    u3_prof
-        .allow_known_bugs
-        .insert(known_bugs::U3_AOF_OFF_REWRITE_STALE_INCR.to_owned());
     let mut saw_u3_combo = false;
     for seed in 1u64..=100 {
         let run = generate_run(&GenOptions {
@@ -964,7 +945,7 @@ fn s1_8_gap_closure_recovery_io_short_write_discard_dirty_and_bug_gates() {
     }
     assert!(
         saw_u3_combo,
-        "expected allow_aof_off_rewrite_stale_incr_bug=true to emit appendonly no + BGREWRITEAOF"
+        "expected clean profile to emit appendonly no + BGREWRITEAOF post-#5811"
     );
 }
 

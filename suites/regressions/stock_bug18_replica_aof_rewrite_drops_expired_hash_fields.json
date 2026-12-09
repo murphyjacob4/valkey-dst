@@ -1,11 +1,9 @@
 {
   "schema_version": 1,
   "id": "stock_bug18_replica_aof_rewrite_drops_expired_hash_fields",
-  "description": "Regression for upstream Valkey 9.2.0 Bug #18 (src/aof.c:2248): rewriteHashObject() filters volatile hash fields with `if (expiry > commandTimeSnapshot())` without checking `iAmPrimary()` (unlike expire.c:682 checkAlreadyExpired(), rdb.c:1031-1100 rdbSaveObject(), rdb.c:2567 rdbLoadObject(), and aof.c:2531-2571 rewriteObjectRio()). When a replica with `appendonly yes` and `aof-use-rdb-preamble no` runs `BGREWRITEAOF` after a hash field's TTL has passed on its local clock (e.g. replica clock skew or before primary active expiration propagates `HDEL`/`DEL`), `rewriteHashObject()` silently omits the field (and drops the entire hash key when all fields are volatile) from the rewritten base.aof. Restarting the replica from AOF permanently loses the live hash key and diverges from the primary.",
+  "description": "Regression for upstream Valkey 9.2.0 Bug #18 (fixed on unstable by valkey-io/valkey#5809, commit 2e072a813): rewriteHashObject() previously filtered volatile hash fields with `if (expiry > commandTimeSnapshot())` without checking `iAmPrimary()` (unlike checkAlreadyExpired(), rdbSaveObject(), rdbLoadObject(), and rewriteObjectRio()). When a replica with `appendonly yes` and `aof-use-rdb-preamble no` ran `BGREWRITEAOF` after a hash field's TTL had passed on its local clock, `rewriteHashObject()` silently omitted the field (or dropped the entire hash key) from the rewritten base.aof. Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "PersistenceIntegrity"
-  ],
+  "required_violations": [],
   "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
@@ -219,9 +217,7 @@
       "stop_time_ms": 6200,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "PersistenceIntegrity"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {

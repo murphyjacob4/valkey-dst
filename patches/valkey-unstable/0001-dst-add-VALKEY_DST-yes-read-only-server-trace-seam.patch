@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From a287e5cdcd70aee5141290af774af726c3d69a9a Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Tue, 1 Dec 2026 17:31:17 +0000
 Subject: [PATCH 1/5] dst: add VALKEY_DST=yes read-only server trace seam
@@ -1189,7 +1189,7 @@ index 000000000..318394d4d
 +#endif /* VALKEY_DST */
 +#endif /* VALKEY_DST_TRACE_H */
 diff --git a/src/forkless.c b/src/forkless.c
-index e9b8d7221..dd0701da1 100644
+index 7d7b4d218..f3f09187d 100644
 --- a/src/forkless.c
 +++ b/src/forkless.c
 @@ -672,6 +672,8 @@ static void forklessSaveComplete(bool terminated, void *privdata) {
@@ -1219,7 +1219,7 @@ index e9b8d7221..dd0701da1 100644
  
      rdbSaveInfo rsi, *rsiptr = NULL;
      /* A socket save's offset is only known at the cut and is emitted in the RDB
-@@ -951,6 +957,7 @@ static bool forklessDoneIteratingKeyspace(void *privdata) {
+@@ -960,6 +966,7 @@ static bool forklessDoneIteratingKeyspace(void *privdata) {
      } else {
          /* Move the cohort onto the shared backlog for post-cut-point writes. */
          pinForklessCohortToBacklog();
@@ -1275,10 +1275,10 @@ index 24b8b3744..13684e2c3 100644
          }
      }
 diff --git a/src/module.c b/src/module.c
-index 2103aecbd..cc1c5d2c2 100644
+index 807292515..6180dbf22 100644
 --- a/src/module.c
 +++ b/src/module.c
-@@ -14023,7 +14023,8 @@ int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loa
+@@ -14065,7 +14065,8 @@ int moduleLoad(const char *path, void **module_argv, int module_argc, int is_loa
      }
  
      int dlopen_flags = RTLD_NOW | RTLD_LOCAL;
@@ -1289,7 +1289,7 @@ index 2103aecbd..cc1c5d2c2 100644
       * same symbols, does not work with ASAN or TSAN. Therefore, we exclude
       * RTLD_DEEPBIND when doing test builds with sanitizers.
 diff --git a/src/networking.c b/src/networking.c
-index f5b24af47..5ed496036 100644
+index 23c533da2..6be89c2e9 100644
 --- a/src/networking.c
 +++ b/src/networking.c
 @@ -353,6 +353,7 @@ client *createClient(connection *conn) {
@@ -1300,7 +1300,7 @@ index f5b24af47..5ed496036 100644
      c->conn = conn;
      c->name = NULL;
      c->lib_name = NULL;
-@@ -3842,6 +3843,7 @@ void resetClient(client *c) {
+@@ -3847,6 +3848,7 @@ void resetClient(client *c) {
      serverCommandProc *prevcmd = c->cmd ? c->cmd->proc : NULL;
      serverCommandProc *prevParentCmd = c->cmd && c->cmd->parent ? c->cmd->parent->proc : NULL;
  
@@ -1309,7 +1309,7 @@ index f5b24af47..5ed496036 100644
      freeClientOriginalArgv(c);
      c->redact_arg_bitmap = 0;
 diff --git a/src/rdb.c b/src/rdb.c
-index d6adc54e0..4c8958893 100644
+index e883a1c5f..730915dca 100644
 --- a/src/rdb.c
 +++ b/src/rdb.c
 @@ -1840,6 +1840,7 @@ int rdbSave(int req, char *filename, rdbSaveInfo *rsi, int rdbflags) {
@@ -1328,7 +1328,7 @@ index d6adc54e0..4c8958893 100644
      if ((childpid = serverFork(CHILD_TYPE_RDB)) == 0) {
          int retval;
  
-@@ -4512,6 +4514,7 @@ int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSave
+@@ -4518,6 +4520,7 @@ int rdbSaveToReplicasSockets(int req, int rdbver, compressionAlgo compr, rdbSave
      }
  
      /* Create the child process. */
@@ -1337,10 +1337,10 @@ index d6adc54e0..4c8958893 100644
          /* Child */
          int retval, dummy;
 diff --git a/src/replication.c b/src/replication.c
-index 6478f2e82..b02ec8350 100644
+index d88582ecd..a8a9a65c9 100644
 --- a/src/replication.c
 +++ b/src/replication.c
-@@ -2873,6 +2873,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
+@@ -2891,6 +2891,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
          server.primary_repl_offset = server.primary->repl_data->reploff;
      }
      clearReplicationId2();
@@ -1348,7 +1348,7 @@ index 6478f2e82..b02ec8350 100644
  
      /* Let's create the replication backlog if needed. Replicas need to
       * accumulate the backlog regardless of the fact they have sub-replicas
-@@ -5166,6 +5167,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
+@@ -5192,6 +5193,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
          moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_DOWN, NULL);
  
      server.repl_state = REPL_STATE_CONNECT;
@@ -1356,7 +1356,7 @@ index 6478f2e82..b02ec8350 100644
      /* Allow trying dual-channel-replication with the new primary. If new primary doesn't
       * support dual-channel-replication, we will set to 0 afterwards. */
      serverLog(LL_NOTICE, "Connecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
-@@ -5206,6 +5208,7 @@ void replicationUnsetPrimary(void) {
+@@ -5232,6 +5234,7 @@ void replicationUnsetPrimary(void) {
      disconnectReplicas();
      replFreeStreamReader();
      server.repl_state = REPL_STATE_NONE;
@@ -1364,7 +1364,7 @@ index 6478f2e82..b02ec8350 100644
  
      /* We need to make sure the new primary will start the replication stream
       * with a SELECT statement. This is forced after a full resync, but
-@@ -5552,6 +5555,7 @@ void establishPrimaryConnection(void) {
+@@ -5578,6 +5581,7 @@ void establishPrimaryConnection(void) {
  
      /* Fire the primary link modules event. */
      moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
@@ -1373,7 +1373,7 @@ index 6478f2e82..b02ec8350 100644
  
  /* Replication: Replica side.
 diff --git a/src/server.c b/src/server.c
-index 073d6d9ef..cda72df52 100644
+index a392b7cc0..1c2affdfe 100644
 --- a/src/server.c
 +++ b/src/server.c
 @@ -3723,6 +3723,7 @@ void serverOpArrayFree(serverOpArray *oa) {
@@ -1518,7 +1518,7 @@ index 073d6d9ef..cda72df52 100644
          if (server.cluster_enabled) {
              serverAssert(verifyClusterConfigWithData() == C_OK);
 diff --git a/src/server.h b/src/server.h
-index 2e19ea6ad..dff7f7056 100644
+index b72f2cdc6..960e35606 100644
 --- a/src/server.h
 +++ b/src/server.h
 @@ -1537,8 +1537,13 @@ typedef struct client {

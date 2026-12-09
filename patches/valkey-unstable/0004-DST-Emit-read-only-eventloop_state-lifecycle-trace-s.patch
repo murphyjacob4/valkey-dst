@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 5e29c896c66a07658d2da89b08f39847141c0e59 Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Mon, 30 Nov 2026 12:23:44 +0000
 Subject: [PATCH 4/5] DST: Emit read-only eventloop_state lifecycle trace
@@ -145,7 +145,7 @@ index 0c78db5f3..1cc744cc3 100644
  
  #endif /* VALKEY_DST */
 diff --git a/src/server.c b/src/server.c
-index cda72df52..ca191e6e3 100644
+index 1c2affdfe..285b0c674 100644
 --- a/src/server.c
 +++ b/src/server.c
 @@ -1833,6 +1833,10 @@ long long serverCron(struct aeEventLoop *eventLoop, long long id, void *clientDa
@@ -176,10 +176,10 @@ index cda72df52..ca191e6e3 100644
          if (server.cluster_enabled) {
              serverAssert(verifyClusterConfigWithData() == C_OK);
 diff --git a/src/tls.c b/src/tls.c
-index 304113725..d24d3dc8f 100644
+index cad58ff41..6e415d8ad 100644
 --- a/src/tls.c
 +++ b/src/tls.c
-@@ -2186,6 +2186,12 @@ int RedisRegisterConnectionTypeTLS(void) {
+@@ -2199,6 +2199,12 @@ int RedisRegisterConnectionTypeTLS(void) {
      return connTypeRegister(&CT_TLS);
  }
  
@@ -192,7 +192,7 @@ index 304113725..d24d3dc8f 100644
  #else /* USE_OPENSSL */
  
  static void tlsClearAllCertInfo(void);
-@@ -2200,6 +2206,12 @@ int RedisRegisterConnectionTypeTLS(void) {
+@@ -2213,6 +2219,12 @@ int RedisRegisterConnectionTypeTLS(void) {
      return C_ERR;
  }
  

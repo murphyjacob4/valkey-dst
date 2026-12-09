@@ -1,18 +1,10 @@
 {
   "schema_version": 1,
   "id": "stock_bug_u3_stale_incr_case_a",
-  "description": "Regression for upstream Valkey 9.2.0 U3 Case A: BGREWRITEAOF while appendonly is off followed by failed unlink of appendonly.aof.1.incr.aof causes the next startup with appendonly yes to reuse the stale 1.incr.aof without O_TRUNC, resurrecting deleted keys after a second restart.",
+  "description": "Regression for upstream Valkey 9.2.0 U3 Case A (fixed on unstable by valkey-io/valkey#5811, commit 06ac516cb): BGREWRITEAOF while appendonly is off followed by failed unlink of appendonly.aof.1.incr.aof previously caused the next startup with appendonly yes to reuse the stale 1.incr.aof without O_TRUNC, resurrecting deleted keys after a second restart. Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "Linearizable",
-    "PersistenceIntegrity"
-  ],
-  "allowed_extra_violations": [
-    "AckedDurable",
-    "NoLostVisibility",
-    "ProcessCrash",
-    "RecoveryLiveness"
-  ],
+  "required_violations": [],
+  "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
     "seed": 70003,
@@ -250,10 +242,7 @@
       "stop_time_ms": 10800,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "Linearizable",
-      "PersistenceIntegrity"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {

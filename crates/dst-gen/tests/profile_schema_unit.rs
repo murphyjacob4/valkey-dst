@@ -503,28 +503,64 @@ fn known_bug_gates_are_string_based_and_functional() {
         .iter()
         .any(|t| t.id == "bm_bitfield_overflow_fail_all"));
 
-    // 2. Built-in active gate (Bug #3: io-threads > 1 + appendfsync=always) toggles cleanly.
+    // 2. Bug #3 (#5803) is fixed upstream: io-threads > 1 + appendfsync=always is now unlocked by default.
     let mut b3_prof = builtin_profile("aof_crash").expect("aof_crash");
     b3_prof.persistence.modes = vec![dst_gen::PersistenceMode::AofAlways];
     b3_prof.persistence.io_threads_choices = vec![2];
-    let b3_clean = generate_run(&GenOptions {
-        seed: 7,
-        profile: b3_prof.clone(),
-        io_threads_override: None,
-        duration_ms_override: None,
-    })
-    .expect("b3_clean");
-    assert_eq!(b3_clean.coverage.io_threads, 1);
-
-    b3_prof
-        .allow_known_bugs
-        .insert(known_bugs::BUG3_IO_THREADS_FSYNC_ALWAYS.to_owned());
-    let b3_opt_in = generate_run(&GenOptions {
+    let b3_unlocked = generate_run(&GenOptions {
         seed: 7,
         profile: b3_prof,
         io_threads_override: None,
         duration_ms_override: None,
     })
-    .expect("b3_opt_in");
-    assert_eq!(b3_opt_in.coverage.io_threads, 2);
+    .expect("b3_unlocked");
+    assert_eq!(b3_unlocked.coverage.io_threads, 2);
+
+    // 3. Built-in active gate (Bug #2: BGREWRITEAOF + FsyncDir EIO on appendonlydir) toggles cleanly.
+    let mut b2_prof = builtin_profile("aof_crash").expect("aof_crash");
+    b2_prof.persistence.modes = vec![dst_gen::PersistenceMode::AofAlways];
+    b2_prof.faults.classes = vec![
+        dst_gen::FaultClass::BackgroundRewrite,
+        dst_gen::FaultClass::DiskErrno,
+    ];
+    let has_fsync_dir = |run: &dst_gen::GeneratedRun| {
+        run.schedule.atoms.iter().any(|a| {
+            matches!(
+                &a.action,
+                dst_schema::FaultAction::DiskErrno { ops, path_glob, .. }
+                    if ops.contains(&dst_schema::DiskOpKind::FsyncDir)
+                        && path_glob == "appendonlydir"
+            )
+        })
+    };
+    for seed in 1u64..=100 {
+        let clean = generate_run(&GenOptions {
+            seed,
+            profile: b2_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("b2_clean");
+        assert!(
+            !has_fsync_dir(&clean),
+            "clean profile must not emit Bug #2 FsyncDir EIO (seed={seed})"
+        );
+    }
+    b2_prof
+        .allow_known_bugs
+        .insert(known_bugs::BUG2_FSYNC_DIR_EIO_BGREWRITE.to_owned());
+    let saw_b2_opt_in = (1u64..=100).any(|seed| {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: b2_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("b2_opt_in");
+        has_fsync_dir(&run)
+    });
+    assert!(
+        saw_b2_opt_in,
+        "expected BUG2_FSYNC_DIR_EIO_BGREWRITE opt-in to emit FsyncDir EIO"
+    );
 }

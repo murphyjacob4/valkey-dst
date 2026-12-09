@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From deed24fd7c1f3644f71a1c3ddee00f29a6fa374b Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Tue, 1 Dec 2026 15:03:27 +0000
 Subject: [PATCH 5/5] dst_trace: buffer and rebase RDBFLAGS_FEED_REPL boot-time
@@ -229,7 +229,7 @@ index 1cc744cc3..8bdb6145e 100644
  #define DST_TRACE_MUTATE(dbid, argv, argc, target, slot, paof, prepl) ((void)0)
  #define DST_SET_RDB_FORK_TARGET(target) ((void)0)
 diff --git a/src/rdb.c b/src/rdb.c
-index 4c8958893..4882390f7 100644
+index 730915dca..fc2fe11d9 100644
 --- a/src/rdb.c
 +++ b/src/rdb.c
 @@ -2467,7 +2467,9 @@ robj *rdbLoadObject(int rdbtype, rio *rdb, sds key, int dbid, int *error, int rd
@@ -252,7 +252,7 @@ index 4c8958893..4882390f7 100644
                  }
                  sdsfree(field);
                  sdsfree(value);
-@@ -4170,7 +4174,9 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
+@@ -4176,7 +4180,9 @@ static int rdbLoadRioInternal(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadi
                  robj *argv[2];
                  argv[0] = server.lazyfree_lazy_expire ? shared.unlink : shared.del;
                  argv[1] = &keyobj;

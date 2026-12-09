@@ -25,9 +25,6 @@ pub const PROFILE_SCHEMA_VERSION: u32 = 1;
 /// Canonical known-bug gate identifiers used in `allow_known_bugs` and `ConditionExpr`.
 pub mod known_bugs {
     pub const BUG2_FSYNC_DIR_EIO_BGREWRITE: &str = "bug2_fsync_dir_eio_bgrewrite";
-    pub const BUG3_IO_THREADS_FSYNC_ALWAYS: &str = "bug3_io_threads_fsync_always";
-    pub const U1_MANIFEST_STAT_EIO: &str = "u1_manifest_stat_eio";
-    pub const U3_AOF_OFF_REWRITE_STALE_INCR: &str = "u3_aof_off_rewrite_stale_incr";
     pub const BUG5_EVERYSEC_FSYNC_DISCARD_DIRTY: &str = "bug5_everysec_fsync_discard_dirty";
     pub const BUG6_EVERYSEC_BGREWRITE_TORN_INCR: &str = "bug6_everysec_bgrewrite_torn_incr";
     pub const BUG7_EVERYSEC_FSYNC_MISCONF_DEADLOCK: &str = "bug7_everysec_fsync_misconf_deadlock";
@@ -386,8 +383,6 @@ pub struct ConditionExpr {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub may_toggle_fsync_non_always: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resp_aof_rewrite_possible: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eviction_active: Option<bool>,
@@ -438,8 +433,7 @@ impl ConditionExpr {
             && (!self.bg_op_in.is_empty()
                 || !self.require_fault_classes.is_empty()
                 || !self.forbid_fault_classes.is_empty()
-                || self.may_toggle_fsync_non_always.is_some()
-                || self.resp_aof_rewrite_possible.is_some())
+                || self.may_toggle_fsync_non_always.is_some())
         {
             return Err(format!(
                 "{context}: condition references Phase-2 fault predicates during Phase 1"
