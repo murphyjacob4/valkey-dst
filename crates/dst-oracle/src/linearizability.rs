@@ -412,13 +412,29 @@ pub fn solve_linearizability(
     let mut sol = LinearizabilitySolution::default();
 
     // Index every ExecutionUnit that carries client wire coordinates `(node_id, conn_id, wire_seq)`.
+    // Valkey #4961: a blocking `XREADGROUP BLOCK ... STREAMS <key> >` on a brand-new consumer
+    // propagates `XGROUP CREATECONSUMER` immediately before blocking (EU #1) and, if later
+    // unblocked by `XADD`, re-executes at the same `wire_seq` and propagates `XCLAIM`/`SETID`
+    // (EU #2). Allow a single `CREATECONSUMER`-only preamble EU before the delivery EU on the
+    // same `(node_id, conn_id, wire_seq)`; Phase A verifies that any such pair belongs to an
+    // `XREADGROUP` op and checks time bounds on both EUs.
     let mut trace_by_wire: BTreeMap<(String, String, u64), (usize, ExecutionUnitId)> =
+        BTreeMap::new();
+    let mut preamble_by_wire: BTreeMap<(String, String, u64), (usize, ExecutionUnitId)> =
         BTreeMap::new();
     for (node_id, timeline) in nodes {
         for (u_idx, eu) in timeline.units.iter().enumerate() {
             if let (Some(cid), Some(wseq)) = (&eu.conn_id, eu.wire_seq) {
                 let key = (node_id.clone(), cid.clone(), wseq);
-                if let Some((_, existing_id)) = trace_by_wire.insert(key, (u_idx, eu.id.clone())) {
+                if let Some((prev_u_idx, existing_id)) = trace_by_wire.get(&key).cloned() {
+                    if !preamble_by_wire.contains_key(&key)
+                        && is_createconsumer_only_eu(&timeline.units[prev_u_idx])
+                        && !is_createconsumer_only_eu(eu)
+                    {
+                        preamble_by_wire.insert(key.clone(), (prev_u_idx, existing_id));
+                        trace_by_wire.insert(key, (u_idx, eu.id.clone()));
+                        continue;
+                    }
                     sol.violations.push(LinearizabilityViolation {
                         invariant: "Linearizable",
                         node_id: Some(node_id.clone()),
@@ -435,6 +451,8 @@ pub fn solve_linearizability(
                             "second_eu": eu.id,
                         }),
                     });
+                } else {
+                    trace_by_wire.insert(key, (u_idx, eu.id.clone()));
                 }
             }
         }
@@ -466,8 +484,16 @@ pub fn solve_linearizability(
                     .get(&(op.target_node.clone(), op.conn_id.clone(), wseq))
                     .cloned()
             });
+            let preamble_match = op.wire_seq.and_then(|wseq| {
+                preamble_by_wire
+                    .get(&(op.target_node.clone(), op.conn_id.clone(), wseq))
+                    .cloned()
+            });
 
             if op.outcome == ClientOutcome::Failed {
+                if let Some((_, pre_eu_id)) = preamble_match {
+                    matched_units.insert(pre_eu_id);
+                }
                 if let Some((u_idx, eu_id)) = wire_match {
                     matched_units.insert(eu_id.clone());
                     sol.matched_eu_by_attempt
@@ -501,6 +527,63 @@ pub fn solve_linearizability(
 
             if op.outcome == ClientOutcome::Unknown {
                 let cmd_upper = cmd_to_upper(op.cmd.as_bytes()).unwrap_or_default();
+                if let Some((pre_u_idx, pre_eu_id)) = preamble_match {
+                    if cmd_upper == "XREADGROUP" {
+                        matched_units.insert(pre_eu_id);
+                        let pre_eu = &timeline.units[pre_u_idx];
+                        if pre_eu.t_us < op.invoke_us {
+                            sol.violations.push(LinearizabilityViolation {
+                                invariant: "Linearizable",
+                                node_id: Some(node_id.clone()),
+                                op_id: Some(op.op_id),
+                                eu_id: Some(pre_eu.id.clone()),
+                                message: format!(
+                                    "unknown op_id={} preamble EU executed at t_us={} before invoke_us={}",
+                                    op.op_id, pre_eu.t_us, op.invoke_us
+                                ),
+                                evidence: serde_json::json!({
+                                    "invoke_us": op.invoke_us,
+                                    "eu_t_us": pre_eu.t_us,
+                                }),
+                            });
+                        }
+                        if let Some(comp_us) = op.complete_us {
+                            if pre_eu.t_us > comp_us {
+                                sol.violations.push(LinearizabilityViolation {
+                                    invariant: "Linearizable",
+                                    node_id: Some(node_id.clone()),
+                                    op_id: Some(op.op_id),
+                                    eu_id: Some(pre_eu.id.clone()),
+                                    message: format!(
+                                        "unknown op_id={} preamble EU executed at t_us={} after complete_us={}",
+                                        op.op_id, pre_eu.t_us, comp_us
+                                    ),
+                                    evidence: serde_json::json!({
+                                        "complete_us": comp_us,
+                                        "eu_t_us": pre_eu.t_us,
+                                    }),
+                                });
+                            }
+                        }
+                    } else if let Some((_, ref eu_id)) = wire_match {
+                        sol.violations.push(LinearizabilityViolation {
+                            invariant: "Linearizable",
+                            node_id: Some(node_id.clone()),
+                            op_id: Some(op.op_id),
+                            eu_id: Some(eu_id.clone()),
+                            message: format!(
+                                "duplicate node_trace wire coordinates ({node_id}, {}, {:?}) on non-XREADGROUP op ({cmd_upper})",
+                                op.conn_id, op.wire_seq
+                            ),
+                            evidence: serde_json::json!({
+                                "conn_id": op.conn_id,
+                                "wire_seq": op.wire_seq,
+                                "first_eu": pre_eu_id,
+                                "second_eu": eu_id,
+                            }),
+                        });
+                    }
+                }
                 if let Some((u_idx, eu_id)) = wire_match {
                     let eu = &timeline.units[u_idx];
                     matched_units.insert(eu_id.clone());
@@ -640,6 +723,35 @@ pub fn solve_linearizability(
             // ClientOutcome::Ok.
             let comp_us = op.complete_us.unwrap_or(op.invoke_us);
             let cmd_upper = cmd_to_upper(op.cmd.as_bytes()).unwrap_or_default();
+            if let Some((pre_u_idx, pre_eu_id)) = preamble_match {
+                if cmd_upper == "XREADGROUP" {
+                    matched_units.insert(pre_eu_id);
+                    check_time_bounds(
+                        op,
+                        &timeline.units[pre_u_idx],
+                        comp_us,
+                        node_id,
+                        &mut sol.violations,
+                    );
+                } else if let Some((_, ref eu_id)) = wire_match {
+                    sol.violations.push(LinearizabilityViolation {
+                        invariant: "Linearizable",
+                        node_id: Some(node_id.clone()),
+                        op_id: Some(op.op_id),
+                        eu_id: Some(eu_id.clone()),
+                        message: format!(
+                            "duplicate node_trace wire coordinates ({node_id}, {}, {:?}) on non-XREADGROUP op ({cmd_upper})",
+                            op.conn_id, op.wire_seq
+                        ),
+                        evidence: serde_json::json!({
+                            "conn_id": op.conn_id,
+                            "wire_seq": op.wire_seq,
+                            "first_eu": pre_eu_id,
+                            "second_eu": eu_id,
+                        }),
+                    });
+                }
+            }
 
             // Check CustomCommandModel classification first.
             if let Some(custom_behavior) = classify_custom_op(op, &cmd_upper, custom_models) {
@@ -1014,31 +1126,62 @@ pub fn solve_linearizability(
                         let wall_range = clock.wall_clock_range_ms(node_id, op.invoke_us, comp_us);
                         let prev_state = &timeline.states[eu.timeline_idx - 1];
                         let next_state = &timeline.states[eu.timeline_idx];
-                        if let ReplyMatch::Mismatch(msg) = check_write_reply(
-                            prev_state,
-                            next_state,
-                            op.db,
-                            op.cmd.as_bytes(),
-                            &op.args,
-                            reply,
-                            wall_range,
-                        ) {
-                            sol.violations.push(LinearizabilityViolation {
-                                invariant: "Linearizable",
-                                node_id: Some(node_id.clone()),
-                                op_id: Some(op.op_id),
-                                eu_id: Some(eu_id.clone()),
-                                message: format!(
-                                    "pinned write op_id={} ({cmd_upper}) reply mismatch: {msg}",
-                                    op.op_id
-                                ),
-                                evidence: serde_json::json!({
-                                    "cmd": cmd_upper,
-                                    "reply": reply,
-                                    "timeline_idx": eu.timeline_idx,
-                                    "wall_range_ms": [wall_range.0, wall_range.1],
-                                }),
-                            });
+                        let blocked_xreadgroup_post_create_err = cmd_upper == "XREADGROUP"
+                            && is_createconsumer_only_eu(eu)
+                            && parse_xread("XREADGROUP", &op.args)
+                                .is_ok_and(|p| p.block_ms.is_some())
+                            && matches!(
+                                reply,
+                                RespValue::Error { code, .. }
+                                    if code.eq_ignore_ascii_case("UNBLOCKED")
+                                        || (code.eq_ignore_ascii_case("NOGROUP")
+                                            && timeline
+                                                .units
+                                                .iter()
+                                                .filter(|u| {
+                                                    u.id.boot_id == eu.id.boot_id
+                                                        && u.timeline_idx >= eu.timeline_idx
+                                                        && u.t_us <= comp_us
+                                                })
+                                                .any(|u| {
+                                                    check_semantic_error(
+                                                        &timeline.states[u.timeline_idx],
+                                                        op.db,
+                                                        &cmd_upper,
+                                                        &op.args,
+                                                        code,
+                                                        wall_range,
+                                                    )
+                                                    .is_match()
+                                                }))
+                            );
+                        if !blocked_xreadgroup_post_create_err {
+                            if let ReplyMatch::Mismatch(msg) = check_write_reply(
+                                prev_state,
+                                next_state,
+                                op.db,
+                                op.cmd.as_bytes(),
+                                &op.args,
+                                reply,
+                                wall_range,
+                            ) {
+                                sol.violations.push(LinearizabilityViolation {
+                                    invariant: "Linearizable",
+                                    node_id: Some(node_id.clone()),
+                                    op_id: Some(op.op_id),
+                                    eu_id: Some(eu_id.clone()),
+                                    message: format!(
+                                        "pinned write op_id={} ({cmd_upper}) reply mismatch: {msg}",
+                                        op.op_id
+                                    ),
+                                    evidence: serde_json::json!({
+                                        "cmd": cmd_upper,
+                                        "reply": reply,
+                                        "timeline_idx": eu.timeline_idx,
+                                        "wall_range_ms": [wall_range.0, wall_range.1],
+                                    }),
+                                });
+                            }
                         }
                     }
 
@@ -2962,8 +3105,40 @@ fn internal_rec_touches_sub(
     }
 }
 
-fn xreadgroup_has_noack(args: &[ByteStr]) -> bool {
-    parse_xread("XREADGROUP", args).is_ok_and(|p| p.noack)
+fn is_createconsumer_only_eu(eu: &ExecutionUnit) -> bool {
+    !eu.records.is_empty()
+        && eu.records.iter().all(|r| {
+            r.argv
+                .first()
+                .and_then(ByteStr::as_str)
+                .is_some_and(|c| c.eq_ignore_ascii_case("XGROUP"))
+                && r.argv
+                    .get(1)
+                    .and_then(ByteStr::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("CREATECONSUMER"))
+        })
+}
+
+fn record_is_xgroup_createconsumer(
+    r: &crate::durability::MutateSubOp,
+    cur_db: DbId,
+    key: &[u8],
+    group: &[u8],
+    consumer: &[u8],
+) -> bool {
+    r.db == cur_db
+        && r.cause != MutateCause::Internal
+        && r.argv
+            .first()
+            .and_then(ByteStr::as_str)
+            .is_some_and(|c| c.eq_ignore_ascii_case("XGROUP"))
+        && r.argv
+            .get(1)
+            .and_then(ByteStr::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("CREATECONSUMER"))
+        && r.argv.get(2).map(ByteStr::as_bytes) == Some(key)
+        && r.argv.get(3).map(ByteStr::as_bytes) == Some(group)
+        && r.argv.get(4).map(ByteStr::as_bytes) == Some(consumer)
 }
 
 fn zadd_or_geoadd_has_ch_or_nx(cmd_upper: &str, args: &[ByteStr]) -> bool {
@@ -3331,13 +3506,6 @@ pub(crate) fn is_definitely_noop_write_reply(
                 s.eq_ignore_ascii_case("DESTROY") || s.eq_ignore_ascii_case("CREATECONSUMER")
             }) && reply.as_int() == Some(0)
         }
-        "XREADGROUP" => {
-            !xreadgroup_has_noack(args)
-                && (reply.is_nil()
-                    || matches!(reply, RespValue::Array { elements } if elements.is_empty())
-                    || (!args.iter().any(|a| a.as_bytes() == b">")
-                        && matches!(reply, RespValue::Array { .. } | RespValue::Map { .. })))
-        }
         _ => false,
     }
 }
@@ -3369,7 +3537,17 @@ fn consume_xreadgroup_records(
         }
     }
     let stream_set: BTreeSet<&[u8]> = parsed.streams.iter().map(|(k, _)| *k).collect();
+    let new_id_streams: BTreeSet<&[u8]> = parsed
+        .streams
+        .iter()
+        .filter(|(_, id)| *id == b">")
+        .map(|(k, _)| *k)
+        .collect();
     // Per stream: (saw_createconsumer, consumed_xclaims, saw_setid).
+    // Valkey #4961 (`src/t_stream.c:2555-2564`): `streamReplyWithRange()` propagates `XCLAIM`s
+    // (when `!noack && delivered > 0`) and `XGROUP SETID` (when `delivered > 0` on `>`), and then
+    // `streamPropagateConsumerCreation()` propagates `XGROUP CREATECONSUMER` *after* it whenever
+    // `consumer_created && (noack || delivered == 0)`.
     let mut progress: BTreeMap<&[u8], (bool, usize, bool)> = BTreeMap::new();
     let mut consumed = 0usize;
 
@@ -3390,19 +3568,21 @@ fn consume_xreadgroup_records(
                 let grp_b = r.argv.get(3).map(ByteStr::as_bytes);
                 if let (Some(k), Some(g)) = (key_b, grp_b) {
                     if g == group && stream_set.contains(k) {
+                        let delivered = delivered_by_stream.get(k).copied().unwrap_or(0);
                         let st = progress.entry(k).or_insert((false, 0, false));
                         if sub_op.eq_ignore_ascii_case("CREATECONSUMER")
-                            && parsed.noack
+                            && (parsed.noack || delivered == 0)
                             && r.argv.get(4).map(ByteStr::as_bytes) == Some(consumer)
                             && !st.0
                             && st.1 == 0
-                            && !st.2
                         {
                             st.0 = true;
                             true
                         } else if sub_op.eq_ignore_ascii_case("SETID")
+                            && !st.0
                             && !st.2
-                            && delivered_by_stream.get(k).copied().unwrap_or(0) > 0
+                            && new_id_streams.contains(k)
+                            && delivered > 0
                         {
                             st.2 = true;
                             true
@@ -3423,12 +3603,12 @@ fn consume_xreadgroup_records(
                 if !parsed.noack
                     && grp_b == Some(group)
                     && cons_b == Some(consumer)
-                    && key_b.is_some_and(|k| stream_set.contains(k))
+                    && key_b.is_some_and(|k| stream_set.contains(k) && new_id_streams.contains(k))
                 {
                     let k = key_b.unwrap();
                     let limit = delivered_by_stream.get(k).copied().unwrap_or(0);
                     let st = progress.entry(k).or_insert((false, 0, false));
-                    if !st.2 && st.1 < limit {
+                    if !st.0 && !st.2 && st.1 < limit {
                         st.1 += 1;
                         true
                     } else {
@@ -3478,6 +3658,7 @@ fn xclaim_requested_ids(sub_args: &[ByteStr]) -> BTreeSet<&[u8]> {
 fn consume_xclaim_records(
     cur_db: DbId,
     sub_args: &[ByteStr],
+    sub_reply: &RespValue,
     records: &[crate::durability::MutateSubOp],
     trace_pos: &mut usize,
     cur_state: &mut KvState,
@@ -3494,23 +3675,36 @@ fn consume_xclaim_records(
     ) else {
         return;
     };
+    let reply_empty = matches!(sub_reply, RespValue::Array { elements } if elements.is_empty());
     let req_ids = xclaim_requested_ids(sub_args);
     let mut consumed_ids: BTreeSet<&[u8]> = BTreeSet::new();
     // Record the first already-consumed record's ID if it was an XCLAIM.
     if *trace_pos > 0 {
         if let Some(prev) = records.get(*trace_pos - 1) {
-            if prev
-                .argv
-                .first()
-                .and_then(|a| cmd_to_upper(a.as_bytes()))
-                .as_deref()
-                == Some("XCLAIM")
-            {
+            let prev_cmd = prev.argv.first().and_then(|a| cmd_to_upper(a.as_bytes()));
+            if prev_cmd.as_deref() == Some("XCLAIM") {
                 if let Some(id_b) = prev.argv.get(5).map(ByteStr::as_bytes) {
                     consumed_ids.insert(id_b);
                 }
             } else {
-                // First record was XGROUP SETID; XCLAIM only emits SETID when 0 XCLAIMs ran.
+                // First record was `XGROUP SETID` (possibly followed by trailing
+                // `XGROUP CREATECONSUMER` when `consumer_created && arraylen == 0`, Valkey #4961)
+                // or standalone `XGROUP CREATECONSUMER`.
+                let prev_is_setid = prev_cmd.as_deref() == Some("XGROUP")
+                    && prev
+                        .argv
+                        .get(1)
+                        .and_then(ByteStr::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("SETID"));
+                if prev_is_setid && reply_empty && *trace_pos < records.len() {
+                    let r = &records[*trace_pos];
+                    if record_is_xgroup_createconsumer(r, cur_db, key, group, consumer) {
+                        record_mutated_keys(r, mutated_keys, mutated_dbs, mutated_all_dbs);
+                        let _ =
+                            apply_propagated_argv(cur_state, r.db, &r.argv, wall_ms, custom_models);
+                        *trace_pos += 1;
+                    }
+                }
                 return;
             }
         }
@@ -3542,6 +3736,16 @@ fn consume_xclaim_records(
         let _ = apply_propagated_argv(cur_state, r.db, &r.argv, wall_ms, custom_models);
         *trace_pos += 1;
     }
+    // Valkey #4961: if `XCLAIM` deleted dangling PEL entries without claiming any live entry
+    // (`arraylen == 0`), it appends `XGROUP CREATECONSUMER` for a newly created consumer.
+    if reply_empty && *trace_pos < records.len() {
+        let r = &records[*trace_pos];
+        if record_is_xgroup_createconsumer(r, cur_db, key, group, consumer) {
+            record_mutated_keys(r, mutated_keys, mutated_dbs, mutated_all_dbs);
+            let _ = apply_propagated_argv(cur_state, r.db, &r.argv, wall_ms, custom_models);
+            *trace_pos += 1;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3565,7 +3769,7 @@ fn consume_xautoclaim_records(
     ) else {
         return;
     };
-    let expected_total = match sub_reply {
+    let (claimed, deleted) = match sub_reply {
         RespValue::Array { elements } if elements.len() >= 2 => {
             let claimed = match &elements[1] {
                 RespValue::Array { elements: e } => e.len(),
@@ -3575,10 +3779,18 @@ fn consume_xautoclaim_records(
                 Some(RespValue::Array { elements: d }) => d.len(),
                 _ => 0,
             };
-            claimed + deleted
+            (claimed, deleted)
         }
         _ => return,
     };
+    let prev_was_createconsumer = *trace_pos > 0
+        && records.get(*trace_pos - 1).is_some_and(|prev| {
+            record_is_xgroup_createconsumer(prev, cur_db, key, group, consumer)
+        });
+    if prev_was_createconsumer {
+        return;
+    }
+    let expected_total = claimed + deleted;
     let mut consumed = 1usize;
     while consumed < expected_total && *trace_pos < records.len() {
         let r = &records[*trace_pos];
@@ -3601,6 +3813,16 @@ fn consume_xautoclaim_records(
         let _ = apply_propagated_argv(cur_state, r.db, &r.argv, wall_ms, custom_models);
         *trace_pos += 1;
         consumed += 1;
+    }
+    // Valkey #4961: when `XAUTOCLAIM` claims 0 live entries (e.g. only deleting dangling PEL
+    // entries) for a newly created consumer, it appends `XGROUP CREATECONSUMER`.
+    if claimed == 0 && *trace_pos < records.len() {
+        let r = &records[*trace_pos];
+        if record_is_xgroup_createconsumer(r, cur_db, key, group, consumer) {
+            record_mutated_keys(r, mutated_keys, mutated_dbs, mutated_all_dbs);
+            let _ = apply_propagated_argv(cur_state, r.db, &r.argv, wall_ms, custom_models);
+            *trace_pos += 1;
+        }
     }
 }
 
@@ -4076,6 +4298,7 @@ fn verify_mutating_batch_reply(
                 consume_xclaim_records(
                     cur_db,
                     &sub.args,
+                    sub_reply,
                     &eu.records,
                     &mut trace_pos,
                     &mut cur_state,
@@ -4262,8 +4485,7 @@ fn aborted_sub_match_end_positions(
                         let g_ok = r.argv.get(3).map(ByteStr::as_bytes) == Some(group);
                         k_ok && g_ok
                             && (sub_op.eq_ignore_ascii_case("SETID")
-                                || (parsed.noack
-                                    && sub_op.eq_ignore_ascii_case("CREATECONSUMER")
+                                || (sub_op.eq_ignore_ascii_case("CREATECONSUMER")
                                     && r.argv.get(4).map(ByteStr::as_bytes) == Some(consumer)))
                     }
                     "XREADGROUP" if p == start => true,
@@ -4287,8 +4509,28 @@ fn aborted_sub_match_end_positions(
                 .first()
                 .and_then(|a| cmd_to_upper(a.as_bytes()))
                 .unwrap_or_default();
+            let (key_b, grp_b, cons_b) = (
+                sub_args.first().map(ByteStr::as_bytes),
+                sub_args.get(1).map(ByteStr::as_bytes),
+                sub_args.get(2).map(ByteStr::as_bytes),
+            );
             if first_cmd != "XCLAIM" {
                 ends.push(start + 1);
+                let first_is_setid = first_cmd == "XGROUP"
+                    && records[start]
+                        .argv
+                        .get(1)
+                        .and_then(ByteStr::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("SETID"));
+                if first_is_setid {
+                    if let (Some(k), Some(g), Some(c), Some(next_r)) =
+                        (key_b, grp_b, cons_b, records.get(start + 1))
+                    {
+                        if record_is_xgroup_createconsumer(next_r, cur_db, k, g, c) {
+                            ends.push(start + 2);
+                        }
+                    }
+                }
             } else {
                 let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
                 while p < records.len() {
@@ -4317,29 +4559,55 @@ fn aborted_sub_match_end_positions(
                     p += 1;
                     ends.push(p);
                 }
+                if let (Some(k), Some(g), Some(c), Some(next_r)) =
+                    (key_b, grp_b, cons_b, records.get(p))
+                {
+                    if record_is_xgroup_createconsumer(next_r, cur_db, k, g, c) {
+                        ends.push(p + 1);
+                    }
+                }
             }
         }
         "XAUTOCLAIM" => {
             let mut p = start;
-            while p < records.len() {
-                let r = &records[p];
-                if r.db != cur_db || r.cause == MutateCause::Internal {
-                    break;
+            let first_cmd = records[start]
+                .argv
+                .first()
+                .and_then(|a| cmd_to_upper(a.as_bytes()))
+                .unwrap_or_default();
+            if first_cmd != "XCLAIM" {
+                ends.push(start + 1);
+            } else {
+                while p < records.len() {
+                    let r = &records[p];
+                    if r.db != cur_db || r.cause == MutateCause::Internal {
+                        break;
+                    }
+                    let rcmd = r
+                        .argv
+                        .first()
+                        .and_then(|a| cmd_to_upper(a.as_bytes()))
+                        .unwrap_or_default();
+                    if rcmd != "XCLAIM"
+                        || r.argv.get(1) != sub_args.first()
+                        || r.argv.get(2) != sub_args.get(1)
+                        || r.argv.get(3) != sub_args.get(2)
+                    {
+                        break;
+                    }
+                    p += 1;
+                    ends.push(p);
                 }
-                let rcmd = r
-                    .argv
-                    .first()
-                    .and_then(|a| cmd_to_upper(a.as_bytes()))
-                    .unwrap_or_default();
-                if rcmd != "XCLAIM"
-                    || r.argv.get(1) != sub_args.first()
-                    || r.argv.get(2) != sub_args.get(1)
-                    || r.argv.get(3) != sub_args.get(2)
-                {
-                    break;
+                if let (Some(k), Some(g), Some(c), Some(next_r)) = (
+                    sub_args.first().map(ByteStr::as_bytes),
+                    sub_args.get(1).map(ByteStr::as_bytes),
+                    sub_args.get(2).map(ByteStr::as_bytes),
+                    records.get(p),
+                ) {
+                    if record_is_xgroup_createconsumer(next_r, cur_db, k, g, c) {
+                        ends.push(p + 1);
+                    }
                 }
-                p += 1;
-                ends.push(p);
             }
         }
         "SPOP" => {
@@ -4962,7 +5230,7 @@ fn sub_matches_trace_record(
         "SPOP" => matches!(rec_cmd.as_str(), "SREM" | "DEL" | "UNLINK"),
         "MSETEX" => matches!(rec_cmd.as_str(), "MSETEX" | "MSET" | "DEL" | "UNLINK"),
         "XCLAIM" => matches!(rec_cmd.as_str(), "XCLAIM" | "XGROUP"),
-        "XAUTOCLAIM" => matches!(rec_cmd.as_str(), "XCLAIM" | "XAUTOCLAIM"),
+        "XAUTOCLAIM" => matches!(rec_cmd.as_str(), "XCLAIM" | "XGROUP" | "XAUTOCLAIM"),
         "XREADGROUP" => matches!(rec_cmd.as_str(), "XCLAIM" | "XGROUP" | "XREADGROUP"),
         _ => rec_cmd == sub_cmd,
     };
@@ -5083,8 +5351,7 @@ fn sub_matches_trace_record(
                     let g_ok = rec.argv.get(3).map(ByteStr::as_bytes) == Some(group);
                     k_ok && g_ok
                         && (sub_op.eq_ignore_ascii_case("SETID")
-                            || (parsed.noack
-                                && sub_op.eq_ignore_ascii_case("CREATECONSUMER")
+                            || (sub_op.eq_ignore_ascii_case("CREATECONSUMER")
                                 && rec.argv.get(4).map(ByteStr::as_bytes) == Some(consumer)))
                 }
                 "XREADGROUP" => true,
@@ -5098,20 +5365,32 @@ fn sub_matches_trace_record(
                     && rec.argv.get(3) == sub_args.get(2)
             }
             "XGROUP" => {
-                rec.argv
-                    .get(1)
-                    .and_then(ByteStr::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("SETID"))
-                    && rec.argv.get(2) == sub_args.first()
+                let sub_op = rec.argv.get(1).and_then(ByteStr::as_str).unwrap_or("");
+                rec.argv.get(2) == sub_args.first()
                     && rec.argv.get(3) == sub_args.get(1)
+                    && (sub_op.eq_ignore_ascii_case("SETID")
+                        || (sub_op.eq_ignore_ascii_case("CREATECONSUMER")
+                            && rec.argv.get(4) == sub_args.get(2)))
             }
             _ => false,
         },
-        "XAUTOCLAIM" => {
-            rec.argv.get(1) == sub_args.first()
-                && rec.argv.get(2) == sub_args.get(1)
-                && rec.argv.get(3) == sub_args.get(2)
-        }
+        "XAUTOCLAIM" => match rec_cmd.as_str() {
+            "XCLAIM" | "XAUTOCLAIM" => {
+                rec.argv.get(1) == sub_args.first()
+                    && rec.argv.get(2) == sub_args.get(1)
+                    && rec.argv.get(3) == sub_args.get(2)
+            }
+            "XGROUP" => {
+                rec.argv
+                    .get(1)
+                    .and_then(ByteStr::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("CREATECONSUMER"))
+                    && rec.argv.get(2) == sub_args.first()
+                    && rec.argv.get(3) == sub_args.get(1)
+                    && rec.argv.get(4) == sub_args.get(2)
+            }
+            _ => false,
+        },
         "XGROUP" => {
             rec.argv
                 .get(1)
@@ -8289,6 +8568,317 @@ mod tests {
                     && v.message.contains("unmatched cause=client")),
             "undeclared stream key must still trigger unmatched cause=client: {:?}",
             sol_bad.violations
+        );
+    }
+
+    #[test]
+    fn pr4961_stream_createconsumer_propagation_order_multi_and_blocking_wakeup() {
+        let mut run = mk_run(None);
+        run.node_traces.insert(
+            "n1".into(),
+            vec![
+                mk_boot(0),
+                // Setup: create stream `s1` with 1 entry and group `g1`.
+                mk_trace_mutate(
+                    1,
+                    100,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    &["XADD", "s1", "1-0", "f", "v"],
+                ),
+                mk_trace_mutate(
+                    2,
+                    200,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    &["XGROUP", "CREATE", "s1", "g1", "0"],
+                ),
+                // MULTI (wire_seq=3) covering all new Valkey #4961 propagation shapes:
+                // 0. XREADGROUP NOACK delivering 1-0 on new consumer `c_noack`:
+                //    `XGROUP SETID` FIRST, then `XGROUP CREATECONSUMER`!
+                mk_trace_mutate(
+                    3,
+                    300,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &["XGROUP", "SETID", "s1", "g1", "1-0", "ENTRIESREAD", "1"],
+                ),
+                mk_trace_mutate(
+                    4,
+                    300,
+                    1,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &["XGROUP", "CREATECONSUMER", "s1", "g1", "c_noack"],
+                ),
+                // 1. Non-NOACK XREADGROUP `>` returning Nil on new consumer `c_nil`:
+                //    `XGROUP CREATECONSUMER`.
+                mk_trace_mutate(
+                    5,
+                    300,
+                    2,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &["XGROUP", "CREATECONSUMER", "s1", "g1", "c_nil"],
+                ),
+                // 2. Non-NOACK XREADGROUP `0-0` history read on new consumer `c_hist`:
+                //    `XGROUP CREATECONSUMER`.
+                mk_trace_mutate(
+                    6,
+                    300,
+                    3,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &["XGROUP", "CREATECONSUMER", "s1", "g1", "c_hist"],
+                ),
+                // 3. Empty XCLAIM on new consumer `c_claim` -> `XGROUP CREATECONSUMER`.
+                mk_trace_mutate(
+                    7,
+                    300,
+                    4,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &["XGROUP", "CREATECONSUMER", "s1", "g1", "c_claim"],
+                ),
+                // 4. Empty XCLAIM with LASTID on new consumer `c_claim2` -> `SETID` then `CREATECONSUMER`.
+                mk_trace_mutate(
+                    8,
+                    300,
+                    5,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &["XGROUP", "SETID", "s1", "g1", "1-0", "ENTRIESREAD", "1"],
+                ),
+                mk_trace_mutate(
+                    9,
+                    300,
+                    6,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    &["XGROUP", "CREATECONSUMER", "s1", "g1", "c_claim2"],
+                ),
+                // 5. Standalone non-NOACK empty XREADGROUP -> Nil on new consumer `c_solo`.
+                mk_trace_mutate(
+                    10,
+                    400,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(4),
+                    &["XGROUP", "CREATECONSUMER", "s1", "g1", "c_solo"],
+                ),
+                // 6. Blocking XREADGROUP BLOCK 500 on new consumer `c_blk` (c2, wire_seq=1):
+                //    EU #1 at block-entry emits `XGROUP CREATECONSUMER`, then c1 runs XADD 2-0,
+                //    then EU #2 at unblock re-execution emits `XCLAIM` + `XGROUP SETID` at the
+                //    SAME `(c2, wire_seq=1)`!
+                mk_trace_mutate(
+                    11,
+                    510,
+                    0,
+                    MutateCause::Client,
+                    Some("c2"),
+                    Some(1),
+                    &["XGROUP", "CREATECONSUMER", "s1", "g1", "c_blk"],
+                ),
+                mk_trace_mutate(
+                    12,
+                    550,
+                    0,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(5),
+                    &["XADD", "s1", "2-0", "k", "w"],
+                ),
+                mk_trace_mutate(
+                    13,
+                    560,
+                    0,
+                    MutateCause::Client,
+                    Some("c2"),
+                    Some(1),
+                    &[
+                        "XCLAIM",
+                        "s1",
+                        "g1",
+                        "c_blk",
+                        "0",
+                        "2-0",
+                        "TIME",
+                        "1700000000560",
+                        "RETRYCOUNT",
+                        "1",
+                        "FORCE",
+                        "JUSTID",
+                        "LASTID",
+                        "2-0",
+                    ],
+                ),
+                mk_trace_mutate(
+                    14,
+                    560,
+                    1,
+                    MutateCause::Client,
+                    Some("c2"),
+                    Some(1),
+                    &["XGROUP", "SETID", "s1", "g1", "2-0", "ENTRIESREAD", "2"],
+                ),
+            ],
+        );
+
+        let mk_sub = |cmd: &str, args: &[&str]| dst_schema::SubOpRecord {
+            wire_seq: 0,
+            cmd: ByteStr::from(cmd),
+            args: args.iter().map(|&s| ByteStr::from(s)).collect(),
+            slot: None,
+            queue_reply: None,
+        };
+        let entry_arr = |id: &str, f: &str, v: &str| RespValue::Array {
+            elements: vec![
+                RespValue::Bulk {
+                    val: ByteStr::from(id),
+                },
+                RespValue::Array {
+                    elements: vec![
+                        RespValue::Bulk {
+                            val: ByteStr::from(f),
+                        },
+                        RespValue::Bulk {
+                            val: ByteStr::from(v),
+                        },
+                    ],
+                },
+            ],
+        };
+        let xread_stream_reply = |key: &str, entries: Vec<RespValue>| RespValue::Array {
+            elements: vec![RespValue::Array {
+                elements: vec![
+                    RespValue::Bulk {
+                        val: ByteStr::from(key),
+                    },
+                    RespValue::Array { elements: entries },
+                ],
+            }],
+        };
+
+        let mut multi_op = mk_op(
+            3,
+            "c1",
+            3,
+            "MULTI",
+            &[],
+            ClientOutcome::Ok,
+            Some(RespValue::Array {
+                elements: vec![
+                    xread_stream_reply("s1", vec![entry_arr("1-0", "f", "v")]),
+                    RespValue::Nil,
+                    xread_stream_reply("s1", vec![]),
+                    RespValue::Array { elements: vec![] },
+                    RespValue::Array { elements: vec![] },
+                ],
+            }),
+            290,
+            Some(310),
+        );
+        multi_op.sub_ops = Some(vec![
+            mk_sub(
+                "XREADGROUP",
+                &["GROUP", "g1", "c_noack", "NOACK", "STREAMS", "s1", ">"],
+            ),
+            mk_sub(
+                "XREADGROUP",
+                &["GROUP", "g1", "c_nil", "STREAMS", "s1", ">"],
+            ),
+            mk_sub(
+                "XREADGROUP",
+                &["GROUP", "g1", "c_hist", "STREAMS", "s1", "0-0"],
+            ),
+            mk_sub("XCLAIM", &["s1", "g1", "c_claim", "0", "9-0"]),
+            mk_sub(
+                "XCLAIM",
+                &["s1", "g1", "c_claim2", "0", "9-0", "LASTID", "1-0"],
+            ),
+        ]);
+
+        run.client_ops = vec![
+            mk_op(
+                1,
+                "c1",
+                1,
+                "XADD",
+                &["s1", "1-0", "f", "v"],
+                ClientOutcome::Ok,
+                Some(RespValue::Bulk {
+                    val: ByteStr::from("1-0"),
+                }),
+                90,
+                Some(110),
+            ),
+            mk_op(
+                2,
+                "c1",
+                2,
+                "XGROUP",
+                &["CREATE", "s1", "g1", "0"],
+                ClientOutcome::Ok,
+                Some(ok_status()),
+                190,
+                Some(210),
+            ),
+            multi_op,
+            mk_op(
+                4,
+                "c1",
+                4,
+                "XREADGROUP",
+                &["GROUP", "g1", "c_solo", "STREAMS", "s1", ">"],
+                ClientOutcome::Ok,
+                Some(RespValue::Nil),
+                390,
+                Some(410),
+            ),
+            mk_op(
+                5,
+                "c2",
+                1,
+                "XREADGROUP",
+                &["GROUP", "g1", "c_blk", "BLOCK", "500", "STREAMS", "s1", ">"],
+                ClientOutcome::Ok,
+                Some(xread_stream_reply("s1", vec![entry_arr("2-0", "k", "w")])),
+                500,
+                Some(570),
+            ),
+            mk_op(
+                6,
+                "c1",
+                5,
+                "XADD",
+                &["s1", "2-0", "k", "w"],
+                ClientOutcome::Ok,
+                Some(RespValue::Bulk {
+                    val: ByteStr::from("2-0"),
+                }),
+                540,
+                Some(555),
+            ),
+        ];
+
+        let sol = run_solver(&run);
+        assert!(
+            sol.violations.is_empty(),
+            "Valkey #4961 propagation orders (SETID->CREATECONSUMER, empty XREADGROUP/XCLAIM, and blocking preamble+wakeup) must pass: {:?}",
+            sol.violations
         );
     }
 }

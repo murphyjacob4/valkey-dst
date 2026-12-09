@@ -23,8 +23,8 @@
 //!    - After quiesce, verifies that there is a single live primary, every live replica has a
 //!      healthy replication link (`up`) following a live primary (directly or via chained
 //!      upstream replicas `P -> R1 -> R2`), and every live replica converges with the primary
-//!      across all databases (`0..dbnum`), all 6 data types, non-expiring TTLs, lazy zero-PEL
-//!      stream consumers, and Valkey Quirk Q9 clock-skewed `XCLAIM` delivery timestamps.
+//!      across all databases (`0..dbnum`), all 6 data types (including stream consumers),
+//!      non-expiring TTLs, and Valkey Quirk Q9 clock-skewed `XCLAIM` delivery timestamps.
 
 use crate::durability::{is_aof_wait_rewrite_eu, ExecutionUnit, NodeTimeline};
 use crate::invariants::cluster_safety::{
@@ -161,18 +161,10 @@ fn streams_converged(a: &StreamModel, b: &StreamModel) -> bool {
                 return false;
             }
         }
-        // Extra consumers with an empty PEL are permitted because Valkey's `XREADGROUP` on an
-        // empty stream lazily creates a 0-PEL consumer in memory without propagating
-        // `XGROUP CREATECONSUMER`.
-        let non_empty_consumers_match = ag
-            .consumers
-            .iter()
-            .all(|(cname, aids)| aids.is_empty() || bg.consumers.get(cname) == Some(aids))
-            && bg
-                .consumers
-                .iter()
-                .all(|(cname, bids)| bids.is_empty() || ag.consumers.get(cname) == Some(bids));
-        if !non_empty_consumers_match {
+        // Since Valkey #4961, empty `XREADGROUP`/`XCLAIM`/`XAUTOCLAIM` propagate
+        // `XGROUP CREATECONSUMER`, so primary and replica consumer maps (including 0-PEL
+        // consumers) must converge identically.
+        if ag.consumers != bg.consumers {
             return false;
         }
     }

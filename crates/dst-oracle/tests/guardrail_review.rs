@@ -2892,9 +2892,12 @@ fn regression_multi_plain_set_followed_by_pexpire_and_inline_ttl_set() {
 #[test]
 fn regression_unpropagated_ltrim_and_lazy_xreadgroup_notifications() {
     // 1. Positive: create `l:0` and `st:1` (with group `g0`) in Boot 1, reboot into Boot 2 so
-    //    Boot 2 has zero EUs on either key. Then 0-effect `LTRIM l:0 0 100 -> +OK` corroborates
-    //    both MONITOR and KeyspaceNotify("ltrim"), and empty `XREADGROUP -> Nil` corroborates
-    //    KeyspaceNotify("xgroup-createconsumer") and TrackingInvalidation("st:1").
+    //    Boot 2 has zero EUs on either key. Then:
+    //    - 0-effect `LTRIM l:0 0 100 -> +OK` corroborates both MONITOR and KeyspaceNotify("ltrim");
+    //    - empty `XREADGROUP ... STREAMS st:1 > -> Nil` (Valkey #4961) propagates
+    //      `XGROUP CREATECONSUMER` and corroborates `xgroup-createconsumer` + TrackingInvalidation;
+    //    - after another reboot (Boot 3, zero EUs on `st:1`), history `XREADGROUP ... STREAMS st:1 0-0`
+    //      on existing consumer `c0` corroborates unpropagated TrackingInvalidation (`src/t_stream.c:2556`).
     let mut ok = aof_always();
     w_sync(&mut ok, 0, &["LPUSH", "l:0", "a"], resp_int(1), 1_500_000);
     w_sync(
@@ -2915,8 +2918,7 @@ fn regression_unpropagated_ltrim_and_lazy_xreadgroup_notifications() {
     );
     ok.add_monitor("mon0", 0, &["LTRIM", "l:0", "0", "100"], 2_503_000);
     ok.add_keyspace_notify("ks0", 0, "l:0", "ltrim", 2_503_000);
-    rd(
-        &mut ok,
+    ok.exec_write_propagated(
         "c1",
         0,
         &[
@@ -2930,17 +2932,54 @@ fn regression_unpropagated_ltrim_and_lazy_xreadgroup_notifications() {
             "st:1",
             ">",
         ],
+        &["XGROUP", "CREATECONSUMER", "st:1", "g0", "c0"],
         RespValue::Nil,
         2_600_000,
+        2_601_000,
+        Some(2_602_000),
+        2_605_000,
     );
     ok.add_keyspace_notify("ks0", 0, "st:1", "xgroup-createconsumer", 2_603_000);
     ok.add_tracking("tr0", &["st:1"], 2_603_000);
+    crash_drop(&mut ok, 3_000_000);
+    rd(
+        &mut ok,
+        "c1",
+        0,
+        &[
+            "XREADGROUP",
+            "GROUP",
+            "g0",
+            "c0",
+            "COUNT",
+            "2",
+            "STREAMS",
+            "st:1",
+            "0-0",
+        ],
+        RespValue::Array {
+            elements: vec![RespValue::Array {
+                elements: vec![bulk("st:1"), RespValue::Array { elements: vec![] }],
+            }],
+        },
+        3_500_000,
+    );
+    ok.add_tracking("tr0", &["st:1"], 3_503_000);
     finish_aof(&mut ok);
     assert_ok(&ok.check_fast());
 
-    // 2. Negative: errored LTRIM (WRONGTYPE) / XREADGROUP (NOGROUP) must NOT excuse notifications.
+    // 2. Negative: post-#4961, an unpropagated `xgroup-createconsumer` or `>` TrackingInvalidation
+    //    without a matching EU must NOT be excused (even for a non-error `XREADGROUP -> Nil`),
+    //    and errored LTRIM (WRONGTYPE) / XREADGROUP (NOGROUP) must NOT excuse notifications.
     let mut bad = aof_always();
     set_ok(&mut bad, "l:0", "notalist", 1_500_000);
+    w_sync(
+        &mut bad,
+        0,
+        &["XGROUP", "CREATE", "st:1", "g0", "0", "MKSTREAM"],
+        status_ok(),
+        1_550_000,
+    );
     crash_drop(&mut bad, 2_000_000);
     rd(
         &mut bad,
@@ -2969,7 +3008,7 @@ fn regression_unpropagated_ltrim_and_lazy_xreadgroup_notifications() {
             "st:1",
             ">",
         ],
-        resp_err("NOGROUP", "NOGROUP No such key 'st:1'"),
+        RespValue::Nil,
         2_600_000,
     );
     bad.add_keyspace_notify("ks0", 0, "st:1", "xgroup-createconsumer", 2_603_000);
@@ -5275,26 +5314,64 @@ fn s4_sweep_monitor_and_keyspace_guardrails() {
     }
 
     // -------------------------------------------------------------------------
-    // Fix 9: Blocked `XREADGROUP BLOCK ... STREAMS st:0 >` returning `-NOGROUP`
-    // after stream eviction corroborates `xgroup-createconsumer`; without an
-    // intervening deletion/eviction EU, `-NOGROUP` must still fail!
+    // Fix 9 (updated for Valkey #4961): Blocked `XREADGROUP BLOCK ... STREAMS st:0 >`
+    // propagates `XGROUP CREATECONSUMER` before blocking, then wakes with `-NOGROUP`
+    // after stream eviction (`DEL st:0`). Both `NoLostVisibility` and `Linearizable`
+    // must pass when both EUs exist, while an unpropagated `xgroup-createconsumer`
+    // without a matching EU must fail `NoLostVisibility`.
     // -------------------------------------------------------------------------
     {
-        let make_xreadgroup_evict = |with_eviction_del: bool| {
+        let make_xreadgroup_evict = |with_create_and_eviction: bool| {
             let mut b = SyntheticRunBuilder::new_rdb_only();
             b.schedule.topology.nodes[0]
                 .valkey_config
                 .insert("maxmemory".to_owned(), vec!["4mb".to_owned()]);
             b.node_traces.push(mk_boot(1, 100_000));
-            if with_eviction_del {
+            if with_create_and_eviction {
                 b.node_traces.push(mk_mutate(
                     2,
+                    500_000,
+                    MutateCause::Client,
+                    Some("c0"),
+                    Some(1),
+                    &["XGROUP", "CREATE", "st:0", "g1", "0", "MKSTREAM"],
+                ));
+                b.node_traces.push(mk_mutate(
+                    3,
+                    1_010_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    &["XGROUP", "CREATECONSUMER", "st:0", "g1", "c2"],
+                ));
+                b.node_traces.push(mk_mutate(
+                    4,
                     1_200_000,
                     MutateCause::Internal,
                     None,
                     None,
                     &["DEL", "st:0"],
                 ));
+                b.client_ops.push(ClientHistoryRecord {
+                    op_id: 0,
+                    attempt: 1,
+                    worker_id: 0,
+                    pipe_id: None,
+                    target_node: NODE_ID.to_owned(),
+                    conn_id: "c0".to_owned(),
+                    wire_seq: Some(1),
+                    slot: None,
+                    db: 0,
+                    cmd: bs("XGROUP"),
+                    args: vec![bs("CREATE"), bs("st:0"), bs("g1"), bs("0"), bs("MKSTREAM")],
+                    sub_ops: None,
+                    outcome: ClientOutcome::Ok,
+                    error: None,
+                    reply: Some(status_ok()),
+                    invoke_us: 490_000,
+                    complete_us: Some(510_000),
+                    disconnect_us: None,
+                });
             }
             b.client_ops.push(ClientHistoryRecord {
                 op_id: 1,
@@ -5347,8 +5424,8 @@ fn s4_sweep_monitor_and_keyspace_guardrails() {
             !ok_evict
                 .violations
                 .iter()
-                .any(|v| v.invariant == "NoLostVisibility"),
-            "blocked XREADGROUP returning -NOGROUP after stream eviction must corroborate xgroup-createconsumer: {:?}",
+                .any(|v| matches!(v.invariant, "NoLostVisibility" | "Linearizable")),
+            "blocked XREADGROUP propagating CREATECONSUMER then returning -NOGROUP after eviction must pass: {:?}",
             ok_evict.violations
         );
         assert_has_violations(

@@ -578,7 +578,9 @@ fn replication_replica_convergence_passes_multidb_chained_stream_q9_and_ttl_marg
             Some((REPLID_1, 240)),
         ),
     ];
-    // Lazy 0-PEL consumer created on n1 only (not on replicas) must be tolerated.
+    // 0-PEL consumer created on n1 via XGROUP CREATECONSUMER (or empty XREADGROUP post-#4961)
+    // must replicate to n2 and n3; verify divergence is caught when missing on replicas, and
+    // convergence passes once replicated.
     n1_trace.push(mutate_rec(
         "n1",
         1,
@@ -592,8 +594,8 @@ fn replication_replica_convergence_passes_multidb_chained_stream_q9_and_ttl_marg
         Some((REPLID_1, 270)),
     ));
 
-    let make_replica_trace = |nid: &str, lag_us: u64| {
-        vec![
+    let make_replica_trace = |nid: &str, lag_us: u64, include_zero_pel_consumer: bool| {
+        let mut recs = vec![
             boot_rec(nid, 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
             repl_sync_rec(nid, 1, 2, 200_000, REPLID_1, 0, true),
             mutate_rec(
@@ -683,17 +685,32 @@ fn replication_replica_convergence_passes_multidb_chained_stream_q9_and_ttl_marg
                 ],
                 Some((REPLID_1, 240)),
             ),
-        ]
+        ];
+        if include_zero_pel_consumer {
+            recs.push(mutate_rec(
+                nid,
+                1,
+                9,
+                1_450_000 + lag_us,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &["XGROUP", "CREATECONSUMER", "st:1", "g0", "lazy_zero"],
+                Some((REPLID_1, 270)),
+            ));
+        }
+        recs
     };
 
     write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &n1_trace);
     write_jsonl(
         &dir.path().join("traces/n2/node_trace.jsonl"),
-        &make_replica_trace("n2", 10_000),
+        &make_replica_trace("n2", 10_000, false),
     );
     write_jsonl(
         &dir.path().join("traces/n3/node_trace.jsonl"),
-        &make_replica_trace("n3", 25_000),
+        &make_replica_trace("n3", 25_000, false),
     );
 
     write_jsonl(
@@ -842,6 +859,50 @@ fn replication_replica_convergence_passes_multidb_chained_stream_q9_and_ttl_marg
         ],
     );
 
+    // 1. Missing 0-PEL consumer on replicas must fail ReplicationReplicaConvergence post-#4961.
+    let diverged = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+    assert!(
+        diverged
+            .violations
+            .iter()
+            .any(|v| v.invariant == "ReplicationReplicaConvergence"),
+        "missing 0-PEL consumer on replicas must trigger ReplicationReplicaConvergence post-#4961, got: {:?}",
+        diverged.violations
+    );
+
+    // 2. Once replicas receive the propagated `XGROUP CREATECONSUMER`, convergence passes.
+    write_jsonl(
+        &dir.path().join("traces/n2/node_trace.jsonl"),
+        &make_replica_trace("n2", 10_000, true),
+    );
+    write_jsonl(
+        &dir.path().join("traces/n3/node_trace.jsonl"),
+        &make_replica_trace("n3", 25_000, true),
+    );
+    write_jsonl(
+        &dir.path().join("node_samples.jsonl"),
+        &[
+            info_sample(1, "n1", 8_500_000, "master", None, REPLID_1, 270),
+            info_sample(
+                2,
+                "n2",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.1", 6379, "up")),
+                REPLID_1,
+                270,
+            ),
+            info_sample(
+                3,
+                "n3",
+                8_500_000,
+                "slave",
+                Some(("11.0.0.2", 6379, "up")),
+                REPLID_1,
+                270,
+            ),
+        ],
+    );
     let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
     assert!(
         report.ok,

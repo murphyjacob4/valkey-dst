@@ -107,6 +107,7 @@ typedef int (*access_fn)(const char *, int);
 typedef int (*faccessat_fn)(int, const char *, int, int);
 typedef int (*chdir_fn)(const char *);
 typedef int (*fchdir_fn)(int);
+typedef char *(*getcwd_fn)(char *, size_t);
 typedef int (*stat_fn)(const char *, struct stat *);
 typedef int (*stat64_fn)(const char *, struct stat64 *);
 typedef int (*lstat_fn)(const char *, struct stat *);
@@ -187,6 +188,7 @@ struct simdiskRealSyms {
     faccessat_fn faccessat_f;
     chdir_fn chdir_f;
     fchdir_fn fchdir_f;
+    getcwd_fn getcwd_f;
     stat_fn stat_f;
     stat64_fn stat64_f;
     lstat_fn lstat_f;
@@ -387,6 +389,7 @@ static void simdisk_resolve_syms_once(void) {
     s->faccessat_f = (faccessat_fn)resolve_next_sym("faccessat");
     s->chdir_f = (chdir_fn)resolve_next_sym("chdir");
     s->fchdir_f = (fchdir_fn)resolve_next_sym("fchdir");
+    s->getcwd_f = (getcwd_fn)resolve_next_sym("getcwd");
     s->stat_f = (stat_fn)resolve_next_sym("stat");
     s->stat64_f = (stat64_fn)resolve_next_sym("stat64");
     s->lstat_f = (lstat_fn)resolve_next_sym("lstat");
@@ -477,7 +480,7 @@ static int simdisk_get_cwd(char *out, size_t out_cap) {
     pthread_mutex_lock(&simdisk_state.cwd_lock);
     if (!simdisk_state.tracked_cwd_valid) {
         char buf[PATH_MAX];
-        if (getcwd(buf, sizeof(buf)) != NULL &&
+        if (simdisk_state.syms.getcwd_f && simdisk_state.syms.getcwd_f(buf, sizeof(buf)) != NULL &&
             normalize_abs_path(buf, simdisk_state.tracked_cwd, sizeof(simdisk_state.tracked_cwd)) == 0) {
             simdisk_state.tracked_cwd_valid = 1;
         } else {
@@ -1134,7 +1137,7 @@ static void simdisk_init_once_fn(void) {
     } else {
         char cwd[PATH_MAX];
         char combined[PATH_MAX * 2];
-        if (getcwd(cwd, sizeof(cwd)) == NULL) {
+        if (!simdisk_state.syms.getcwd_f || simdisk_state.syms.getcwd_f(cwd, sizeof(cwd)) == NULL) {
             simdisk_state.enabled = 0;
             in_preload--;
             return;
@@ -1168,7 +1171,7 @@ static void simdisk_init_once_fn(void) {
     }
 
     char init_cwd[PATH_MAX];
-    if (getcwd(init_cwd, sizeof(init_cwd)) != NULL &&
+    if (simdisk_state.syms.getcwd_f && simdisk_state.syms.getcwd_f(init_cwd, sizeof(init_cwd)) != NULL &&
         normalize_abs_path(init_cwd, simdisk_state.tracked_cwd, sizeof(simdisk_state.tracked_cwd)) == 0) {
         simdisk_state.tracked_cwd_valid = 1;
     }
@@ -2749,7 +2752,7 @@ int chdir(const char *path) {
         int saved = errno;
         if (r == 0) {
             char cwd[PATH_MAX];
-            if (getcwd(cwd, sizeof(cwd)) != NULL) {
+            if (simdisk_state.syms.getcwd_f && simdisk_state.syms.getcwd_f(cwd, sizeof(cwd)) != NULL) {
                 char norm[PATH_MAX];
                 if (normalize_abs_path(cwd, norm, sizeof(norm)) == 0) {
                     simdisk_set_cwd(norm);
@@ -2812,7 +2815,7 @@ int fchdir(int fd) {
         int saved = errno;
         if (r == 0) {
             char cwd[PATH_MAX];
-            if (getcwd(cwd, sizeof(cwd)) != NULL) {
+            if (simdisk_state.syms.getcwd_f && simdisk_state.syms.getcwd_f(cwd, sizeof(cwd)) != NULL) {
                 char norm[PATH_MAX];
                 if (normalize_abs_path(cwd, norm, sizeof(norm)) == 0) {
                     simdisk_set_cwd(norm);
@@ -2830,6 +2833,56 @@ int fchdir(int fd) {
     }
     simdisk_set_cwd(target);
     return 0;
+}
+
+char *getcwd(char *buf, size_t size) {
+    simdisk_ensure_syms();
+    if (!simdisk_active()) return simdisk_state.syms.getcwd_f(buf, size);
+
+    if (buf != NULL && size == 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+
+    char cwd[PATH_MAX];
+    if (simdisk_get_cwd(cwd, sizeof(cwd)) != 0) {
+        errno = ERANGE;
+        return NULL;
+    }
+    size_t need = strlen(cwd) + 1;
+
+    if (buf == NULL) {
+        if (size != 0 && size < need) {
+            errno = ERANGE;
+            return NULL;
+        }
+        size_t alloc_sz = (size != 0) ? size : need;
+        char *out = (char *)malloc(alloc_sz);
+        if (out == NULL) {
+            errno = ENOMEM;
+            return NULL;
+        }
+        memcpy(out, cwd, need);
+        return out;
+    }
+
+    if (size < need) {
+        errno = ERANGE;
+        return NULL;
+    }
+    memcpy(buf, cwd, need);
+    return buf;
+}
+
+char *__getcwd_chk(char *buf, size_t size, size_t buflen) {
+    if (size > buflen) {
+        abort();
+    }
+    return getcwd(buf, size);
+}
+
+char *get_current_dir_name(void) {
+    return getcwd(NULL, 0);
 }
 
 /* --------------------------------------------------------------------------

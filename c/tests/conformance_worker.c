@@ -1044,6 +1044,21 @@ static int handle_command(const struct jsonVal *cmd) {
         return 0;
     }
 
+    if (strcmp(op, "getcwd") == 0) {
+        char buf[PATH_MAX];
+        errno = 0;
+        char *res = getcwd(buf, sizeof(buf));
+        int err = (res == NULL) ? errno : 0;
+        print_reply_prefix(res != NULL ? 0 : -1, err);
+        if (res != NULL) {
+            fputs(",\"data_hex\":", stdout);
+            print_hex_bytes((const uint8_t *)res, strlen(res));
+        }
+        fputs("}\n", stdout);
+        fflush(stdout);
+        return 0;
+    }
+
     if (strcmp(op, "fopen") == 0) {
         const char *path = obj_get_str(cmd, "path");
         const char *mode = obj_get_str(cmd, "mode");

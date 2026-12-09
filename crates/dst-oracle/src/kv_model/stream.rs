@@ -1931,15 +1931,15 @@ pub fn check_write_reply(
             let Ok(parsed) = parse_xread("XREADGROUP", args) else {
                 return ReplyMatch::Mismatch("XREADGROUP invalid args".into());
             };
-            // `XREADGROUP ... NOACK` on a brand-new consumer propagates `XGROUP CREATECONSUMER`
-            // (`t_stream.c:2492`) even when zero entries are delivered and the command times out
-            // with `Nil`.
-            if parsed.noack && reply.is_nil() {
+            // Valkey #4961 (`src/t_stream.c:2562`): `XREADGROUP` (both `NOACK` and non-`NOACK`)
+            // on a brand-new consumer propagates `XGROUP CREATECONSUMER` even when zero entries
+            // are delivered and the command returns or times out with `Nil`.
+            if reply.is_nil() {
                 return if is_valid_noop(prev_state, db, "XREADGROUP", args, reply, wall_range_ms) {
                     ReplyMatch::Match
                 } else {
                     ReplyMatch::Mismatch(
-                        "XREADGROUP NOACK: got Nil, but undelivered entries exist".into(),
+                        "XREADGROUP: got Nil, but undelivered entries exist".into(),
                     )
                 };
             }

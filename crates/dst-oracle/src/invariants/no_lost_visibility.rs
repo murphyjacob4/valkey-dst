@@ -1466,13 +1466,15 @@ fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool
         };
     }
 
-    if m_cmd == "XCLAIM" && e_cmd == "XGROUP" {
-        return eu_argv
-            .get(1)
-            .and_then(ByteStr::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("SETID"))
-            && mon_argv.get(1) == eu_argv.get(2)
-            && mon_argv.get(2) == eu_argv.get(3);
+    if (m_cmd == "XCLAIM" || m_cmd == "XAUTOCLAIM") && e_cmd == "XGROUP" {
+        let sub_op = eu_argv.get(1).and_then(ByteStr::as_str).unwrap_or("");
+        let same_key_group = mon_argv.get(1) == eu_argv.get(2) && mon_argv.get(2) == eu_argv.get(3);
+        if !same_key_group {
+            return false;
+        }
+        return (m_cmd == "XCLAIM" && sub_op.eq_ignore_ascii_case("SETID"))
+            || (sub_op.eq_ignore_ascii_case("CREATECONSUMER")
+                && mon_argv.get(3) == eu_argv.get(4));
     }
 
     let same_key = mon_argv.get(1).is_some() && mon_argv.get(1) == eu_argv.get(1);
@@ -2143,43 +2145,27 @@ fn check_keyspace_notify(
     if matching_eus.is_empty() {
         // Valkey commands that can emit a keyspace notification without propagating any mutation to
         // AOF/replication (and therefore without producing a `Mutate` EU in `node_trace.jsonl`):
-        // 1. `XREADGROUP` on an empty stream lazily creates a 0-PEL consumer in memory and emits
-        //    `xgroup-createconsumer` (`src/t_stream.c:streamCreateConsumer`).
-        // 2. `LTRIM` on an existing list calls `notifyKeyspaceEvent(NOTIFY_LIST, "ltrim", ...)`
+        // 1. `LTRIM` on an existing list calls `notifyKeyspaceEvent(NOTIFY_LIST, "ltrim", ...)`
         //    unconditionally even when `ltrim + rtrim == 0` (`src/t_list.c:ltrimCommand`).
-        // 3. `HSETEX` with an already-expired TTL (`set_expired`) where none of the target fields
+        // 2. `HSETEX` with an already-expired TTL (`set_expired`) where none of the target fields
         //    existed (`changes == 0`) emits `hset`/`hexpire`/`hexpired`/`del` with zero propagation
         //    (`src/t_hash.c:1986-1998`).
+        // (Since Valkey #4961, `XREADGROUP`/`XCLAIM`/`XAUTOCLAIM` propagate `XGROUP CREATECONSUMER`
+        // whenever a new consumer is created, so `xgroup-createconsumer` always has a matching EU.)
         // Corroborate strictly against a non-Failed, non-Error client op targeting `(db, key)`
         // during the active boot.
         let is_hsetex_unprop_event = event.as_bytes().eq_ignore_ascii_case(b"hset")
             || event.as_bytes().eq_ignore_ascii_case(b"hexpire")
             || event.as_bytes().eq_ignore_ascii_case(b"hexpired")
             || event.as_bytes().eq_ignore_ascii_case(b"del");
-        let corroborated_unpropagated_notify = (event
-            .as_bytes()
-            .eq_ignore_ascii_case(b"xgroup-createconsumer")
+        let corroborated_unpropagated_notify = (event.as_bytes().eq_ignore_ascii_case(b"ltrim")
             && node_ops.iter().any(|(_, op)| {
                 op.outcome != ClientOutcome::Failed
                     && op.db == db
                     && op.invoke_us <= se.recv_us
                     && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
-                    && stream_lazy_consumer_touches_key(
-                        op,
-                        key.as_bytes(),
-                        tl,
-                        Some(db),
-                        active_boot_id,
-                    )
+                    && ltrim_touches_key(op, key.as_bytes())
             }))
-            || (event.as_bytes().eq_ignore_ascii_case(b"ltrim")
-                && node_ops.iter().any(|(_, op)| {
-                    op.outcome != ClientOutcome::Failed
-                        && op.db == db
-                        && op.invoke_us <= se.recv_us
-                        && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
-                        && ltrim_touches_key(op, key.as_bytes())
-                }))
             || (is_hsetex_unprop_event
                 && node_ops.iter().any(|(_, op)| {
                     op.outcome != ClientOutcome::Failed
@@ -2297,54 +2283,47 @@ fn xreadgroup_args_touch_key(args: &[ByteStr], key: &[u8]) -> bool {
     tail[..key_count].iter().any(|k| k.as_bytes() == key)
 }
 
-fn stream_lazy_consumer_touches_key(
-    op: &ClientHistoryRecord,
-    key: &[u8],
-    timeline: &NodeTimeline,
-    db: Option<DbId>,
-    active_boot_id: Option<u32>,
-) -> bool {
+fn xreadgroup_args_history_only(args: &[ByteStr]) -> bool {
+    args.iter()
+        .position(|a| a.as_bytes().eq_ignore_ascii_case(b"STREAMS"))
+        .is_some_and(|pos| {
+            let tail = &args[pos + 1..];
+            tail.len() >= 2
+                && tail.len().is_multiple_of(2)
+                && !tail[tail.len() / 2..]
+                    .iter()
+                    .any(|id| id.as_bytes() == b">")
+        })
+}
+
+fn xreadgroup_history_args_touch_key(args: &[ByteStr], key: &[u8]) -> bool {
+    let Some(streams_idx) = args
+        .iter()
+        .position(|a| a.as_bytes().eq_ignore_ascii_case(b"STREAMS"))
+    else {
+        return false;
+    };
+    let tail = &args[streams_idx + 1..];
+    if tail.len() < 2 || !tail.len().is_multiple_of(2) {
+        return false;
+    }
+    let key_count = tail.len() / 2;
+    tail[..key_count]
+        .iter()
+        .zip(tail[key_count..].iter())
+        .any(|(k, id)| k.as_bytes() == key && id.as_bytes() != b">")
+}
+
+/// Returns `true` when `op` runs a non-error `XREADGROUP` reading history (ID != `>`) on `key`.
+/// On an existing consumer with pending entries, `xreadCommand()` calls `signalModifiedKey()`
+/// (`src/t_stream.c:2556-2566`) sending a tracking invalidation without propagating any mutation.
+fn xreadgroup_history_touches_key(op: &ClientHistoryRecord, key: &[u8]) -> bool {
     let sub_matches = |cmd: &ByteStr, args: &[ByteStr]| -> bool {
-        if cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP") {
-            return xreadgroup_args_touch_key(args, key);
-        }
-        if cmd.as_bytes().eq_ignore_ascii_case(b"XCLAIM")
-            || cmd.as_bytes().eq_ignore_ascii_case(b"XAUTOCLAIM")
-        {
-            return args.first().is_some_and(|k| k.as_bytes() == key);
-        }
-        false
+        cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP")
+            && xreadgroup_history_args_touch_key(args, key)
     };
     if sub_matches(&op.cmd, &op.args) {
-        if let Some(RespValue::Error { code, .. }) = &op.reply {
-            // A blocking `XREADGROUP BLOCK ... STREAMS <key> >` can lazily create its consumer
-            // (emitting `xgroup-createconsumer` / tracking invalidation) *before* blocking, and
-            // then wake up with `-NOGROUP` / `-UNBLOCKED` if the stream key or group is evicted
-            // or deleted while blocked.
-            let is_blocked_eviction_err = op.cmd.as_bytes().eq_ignore_ascii_case(b"XREADGROUP")
-                && is_blocking_monitor_cmd("XREADGROUP", &op.args)
-                && (code.eq_ignore_ascii_case("NOGROUP") || code.eq_ignore_ascii_case("UNBLOCKED"))
-                && timeline.units.iter().any(|eu| {
-                    active_boot_id.is_none_or(|b| eu.id.boot_id == b)
-                        && eu.t_us >= op.invoke_us
-                        && op.complete_us.is_none_or(|c| eu.t_us <= c)
-                        && (eu.touched_all_dbs
-                            || db.map_or(!eu.touched_all_in_db.is_empty(), |d| {
-                                eu.touched_all_in_db.contains(&d)
-                            })
-                            || eu.records.iter().any(|r| {
-                                db.is_none_or(|d| r.db == d)
-                                    && r.argv.first().is_some_and(|c| {
-                                        c.as_bytes().eq_ignore_ascii_case(b"DEL")
-                                            || c.as_bytes().eq_ignore_ascii_case(b"UNLINK")
-                                            || c.as_bytes().eq_ignore_ascii_case(b"XGROUP")
-                                    })
-                                    && r.argv.iter().skip(1).any(|a| a.as_bytes() == key)
-                            }))
-                });
-            return is_blocked_eviction_err;
-        }
-        return true;
+        return !matches!(op.reply, Some(RespValue::Error { .. }));
     }
     if op.cmd.as_bytes().eq_ignore_ascii_case(b"MULTI") {
         if let Some(sub_ops) = &op.sub_ops {
@@ -2510,23 +2489,17 @@ fn check_tracking_invalidation(
             .collect();
 
         if matching_eus.is_empty() {
-            // In Valkey (`src/t_stream.c:xreadCommand`, `xclaimCommand`, `xautoclaimCommand`),
-            // `XREADGROUP`/`XCLAIM`/`XAUTOCLAIM` lazily create a 0-PEL consumer and call
-            // `signalModifiedKey` (sending a tracking invalidation) even when no entries are
-            // delivered/claimed and nothing is propagated to AOF/replication.
-            let corroborated_lazy_stream_consumer = node_ops.iter().any(|(_, op)| {
+            // Since Valkey #4961, consumer creation in `XREADGROUP`/`XCLAIM`/`XAUTOCLAIM` always
+            // propagates an EU (`XGROUP CREATECONSUMER` or `XCLAIM`). The only remaining
+            // unpropagated stream `signalModifiedKey` is `XREADGROUP` reading history (ID != `>`)
+            // on an existing consumer with pending entries (`src/t_stream.c:2556-2566`).
+            let corroborated_stream_history_read = node_ops.iter().any(|(_, op)| {
                 op.outcome != ClientOutcome::Failed
                     && op.invoke_us <= se.recv_us
                     && op.complete_us.unwrap_or(op.invoke_us) >= active_boot_start
-                    && stream_lazy_consumer_touches_key(
-                        op,
-                        key.as_bytes(),
-                        tl,
-                        None,
-                        active_boot_id,
-                    )
+                    && xreadgroup_history_touches_key(op, key.as_bytes())
             });
-            if corroborated_lazy_stream_consumer
+            if corroborated_stream_history_read
                 || corroborated_by_full_sync_inline_update(
                     ctx,
                     node_id,
@@ -2653,18 +2626,6 @@ fn is_pure_read_command(cmd_upper: &str, args: &[ByteStr]) -> bool {
             crate::kv_model::script::identify_catalog_script(cmd_upper, args)
                 .is_some_and(crate::kv_model::script::CatalogScript::is_read_only)
         }
-        // `XREADGROUP` with non-`>` IDs reads PEL without mutating state.
-        "XREADGROUP" => args
-            .iter()
-            .position(|a| a.as_bytes().eq_ignore_ascii_case(b"STREAMS"))
-            .is_some_and(|pos| {
-                let tail = &args[pos + 1..];
-                tail.len() >= 2
-                    && tail.len().is_multiple_of(2)
-                    && !tail[tail.len() / 2..]
-                        .iter()
-                        .any(|id| id.as_bytes() == b">")
-            }),
         _ => false,
     }
 }
@@ -2763,6 +2724,10 @@ fn is_valid_non_mutating_sub_reply(sub_cmd: &str, sub_args: &[ByteStr], r: &Resp
         "RENAME" => sub_args.len() == 2 && sub_args[0] == sub_args[1],
         "GETEX" => r.as_bulk().is_some(),
         "SETRANGE" => sub_args.get(2).is_some_and(ByteStr::is_empty) && r.as_int().is_some(),
+        "XREADGROUP" => {
+            xreadgroup_args_history_only(sub_args)
+                && matches!(r, RespValue::Array { .. } | RespValue::Map { .. })
+        }
         _ => false,
     }
 }
@@ -2906,6 +2871,9 @@ fn is_plausible_unknown_noop_cmd(
     // value) can legitimately feed `MONITOR` and execute with 0 mutations when the client
     // abruptly disconnects before reading the reply (`outcome == Unknown`).
     if cmd_upper == "SETRANGE" && args.get(2).is_some_and(ByteStr::is_empty) {
+        return true;
+    }
+    if cmd_upper == "XREADGROUP" && xreadgroup_args_history_only(args) {
         return true;
     }
     let is_hash_array_noop_cmd = matches!(

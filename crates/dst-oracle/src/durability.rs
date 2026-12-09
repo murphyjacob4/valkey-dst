@@ -341,10 +341,12 @@ struct SnapshotOrigin {
     /// `DST_TRACE_REPL_SYNC(full_sync=true)` inside `rdbLoad()`.
     override_state: Option<KvState>,
     /// Wall-clock `(prev_trace_wall_ms, fork_wall_ms)` window bracketing `commandTimeSnapshot()`
-    /// for `ForkPurpose::Aof` rewrites (`src/aof.c:2932`). `BGREWRITEAOF` freezes
-    /// `server.cmd_time_snapshot` at command entry before `persistAofManifest()` I/O and
-    /// `valkeyFork()`, so pure-RESP `.base.aof` rewrites omit volatile hash fields with
-    /// `expiry <= commandTimeSnapshot()` where `lo <= commandTimeSnapshot() <= hi`.
+    /// for primary `ForkPurpose::Aof` rewrites (`src/aof.c:2929`, Valkey #5809). `BGREWRITEAOF`
+    /// freezes `server.cmd_time_snapshot` at command entry before `persistAofManifest()` I/O and
+    /// `valkeyFork()`, so primary pure-RESP `.base.aof` rewrites omit volatile hash fields with
+    /// `expiry <= commandTimeSnapshot()` where `lo <= commandTimeSnapshot() <= hi`. Replicas
+    /// preserve expired volatile hash fields during RESP AOF rewrites (`!iAmPrimary()`), so this
+    /// window is `None` for replica cuts.
     aof_rewrite_wall_window: Option<(i64, i64)>,
 }
 
@@ -1211,6 +1213,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
         let mut eus: Vec<RawEu> = Vec::new();
         let mut snapshots: Vec<RawLifecycleSnapshot> = Vec::new();
         let mut last_wall_ms: Option<i64> = None;
+        let mut cur_role = NodeRole::Primary;
 
         for rec in &recs {
             match &rec.payload {
@@ -1227,6 +1230,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                     aof_incr_files,
                     ..
                 }) => {
+                    cur_role = *role;
                     raw_boot = Some(RawBoot {
                         boot_id,
                         t_us: rec.t_us,
@@ -1288,7 +1292,8 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                             cut_seq: *cut_seq,
                             candidate_paths: cands,
                             before_t_us: false,
-                            aof_rewrite_wall_window: matches!(purpose, ForkPurpose::Aof)
+                            aof_rewrite_wall_window: (matches!(purpose, ForkPurpose::Aof)
+                                && cur_role == NodeRole::Primary)
                                 .then_some((prev_ms.min(rec.wall_ms), prev_ms.max(rec.wall_ms))),
                         });
                     }
@@ -1323,10 +1328,10 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                 }) => {
                     let mut cands = Vec::new();
                     if let Some(tf) = temp_file {
-                        cands.push(normalize_rel_path(tf));
+                        push_snapshot_path_candidates(&mut cands, tf);
                     }
                     if let Some(ff) = final_file {
-                        cands.push(normalize_rel_path(ff));
+                        push_snapshot_path_candidates(&mut cands, ff);
                     }
                     if !cands.is_empty() {
                         snapshots.push(RawLifecycleSnapshot {
@@ -1347,6 +1352,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                     primary_host,
                     primary_port,
                 }) => {
+                    cur_role = *role;
                     role_changes.push(RoleChangeRecord {
                         boot_id,
                         seq: rec.seq,
@@ -1654,6 +1660,24 @@ fn normalize_rel_path(raw: &str) -> String {
         parts.push(seg);
     }
     parts.join("/")
+}
+
+/// Pushes normalized relative path candidate(s) for a snapshot file reported by Valkey.
+/// Since Valkey #5106 (`src/forkless.c`), forkless disk saves resolve `temp_file` and
+/// `final_file` against `getcwd()` into absolute paths (`<dir>/temp-forkless-*.rdb`,
+/// `<dir>/dump.rdb`); also include the leaf basename so `simdisk_history.jsonl` relative
+/// paths match cleanly.
+fn push_snapshot_path_candidates(cands: &mut Vec<String>, raw: &str) {
+    let norm = normalize_rel_path(raw);
+    if !norm.is_empty() && !cands.iter().any(|c| c == &norm) {
+        cands.push(norm.clone());
+    }
+    if raw.starts_with('/') {
+        let (_, leaf) = split_parent_leaf(&norm);
+        if !leaf.is_empty() && !cands.iter().any(|c| c == leaf) {
+            cands.push(leaf.to_owned());
+        }
+    }
 }
 
 fn split_parent_leaf(norm_path: &str) -> (&str, &str) {
@@ -3990,6 +4014,10 @@ fn reconstruct_checkpoint_snapshot(
                                                     boot_covered_full_syncs,
                                                     boot_eu_ranges,
                                                 );
+                                                // Primary pure-RESP `.base.aof` rewrites filter volatile
+                                                // hash fields with `expiry <= commandTimeSnapshot()`;
+                                                // replicas preserve them (`#5809`), so
+                                                // `aof_rewrite_wall_window` is `Some` only on primary cuts.
                                                 if base_entry.file.ends_with(".base.aof") {
                                                     if let Some((lo, hi)) =
                                                         origin.aof_rewrite_wall_window
@@ -7810,6 +7838,134 @@ mod tests {
         assert!(
             st.get(1, b"h:8").is_some(),
             "field expiring after min emitted in-window field must NOT be purged"
+        );
+    }
+
+    #[test]
+    fn resp_base_aof_hash_expiry_window_only_set_on_primary_cuts() {
+        // Valkey #5809: replica RESP `.base.aof` rewrites preserve expired volatile hash fields
+        // (`!iAmPrimary()`), while primary RESP rewrites drop fields with
+        // `expiry <= commandTimeSnapshot()`. Verify `parse_node_trace` tracks active role across
+        // `Boot` and `RoleChange` and only populates `aof_rewrite_wall_window` on `Primary` cuts.
+        let cfg = NodeConfig {
+            appendonly: true,
+            appendonly_explicit: true,
+            ..NodeConfig::default()
+        };
+        let mk_aof_fork =
+            |boot_id: u32, seq: u64, t_us: u64, wall_ms: i64, pid: u32| NodeTraceRecord {
+                node_id: "n1".into(),
+                boot_id,
+                seq,
+                t_us,
+                wall_ms,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
+                    purpose: ForkPurpose::Aof,
+                    child_pid: pid,
+                    cut_seq: seq - 1,
+                    repl_offset: 0,
+                    temp_file: Some(format!("appendonlydir/temp-rewriteaof-bg-{pid}.aof")),
+                    final_file: Some("appendonlydir/appendonly.aof.2.base.aof".into()),
+                }),
+            };
+        let mk_role_change =
+            |boot_id: u32, seq: u64, t_us: u64, wall_ms: i64, role: NodeRole| NodeTraceRecord {
+                node_id: "n1".into(),
+                boot_id,
+                seq,
+                t_us,
+                wall_ms,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::RoleChange {
+                    role,
+                    replid: "0000000000000000000000000000000000000000".into(),
+                    repl_offset: 0,
+                    replid2: "0000000000000000000000000000000000000000".into(),
+                    second_replid_offset: -1,
+                    primary_host: None,
+                    primary_port: None,
+                }),
+            };
+
+        // Boot 1: starts Primary -> AOF fork gets window -> RoleChange(Replica) -> AOF fork gets None.
+        let mut b1_boot = mk_boot(1, 100, BootMode::Empty, TraceAofState::On, None, &[]);
+        b1_boot.wall_ms = 1_000;
+        let b1_fork_primary = mk_aof_fork(1, 2, 200, 1_200, 101);
+        let b1_demote = mk_role_change(1, 3, 300, 1_300, NodeRole::Replica);
+        let b1_fork_replica = mk_aof_fork(1, 4, 400, 1_500, 102);
+
+        // Boot 2: starts Replica -> AOF fork gets None -> RoleChange(Primary) -> AOF fork gets window.
+        let mut b2_boot = mk_boot(2, 500, BootMode::Aof, TraceAofState::On, None, &[]);
+        b2_boot.wall_ms = 2_000;
+        if let NodeTracePayload::Lifecycle(LifecycleEvent::Boot { role, .. }) = &mut b2_boot.payload
+        {
+            *role = NodeRole::Replica;
+        }
+        let b2_fork_replica = mk_aof_fork(2, 2, 600, 2_200, 201);
+        let b2_promote = mk_role_change(2, 3, 700, 2_300, NodeRole::Primary);
+        let b2_fork_primary = mk_aof_fork(2, 4, 800, 2_600, 202);
+
+        let parsed = parse_node_trace(
+            &[
+                b1_boot,
+                b1_fork_primary,
+                b1_demote,
+                b1_fork_replica,
+                b2_boot,
+                b2_fork_replica,
+                b2_promote,
+                b2_fork_primary,
+            ],
+            &cfg,
+        );
+        assert_eq!(parsed.boots.len(), 2);
+        assert_eq!(
+            parsed.boots[0].snapshots[0].aof_rewrite_wall_window,
+            Some((1_000, 1_200)),
+            "primary boot AOF fork must record hash-expiry window"
+        );
+        assert_eq!(
+            parsed.boots[0].snapshots[1].aof_rewrite_wall_window, None,
+            "demoted replica AOF fork must NOT purge expired hash fields"
+        );
+        assert_eq!(
+            parsed.boots[1].snapshots[0].aof_rewrite_wall_window, None,
+            "replica boot AOF fork must NOT purge expired hash fields"
+        );
+        assert_eq!(
+            parsed.boots[1].snapshots[1].aof_rewrite_wall_window,
+            Some((2_300, 2_600)),
+            "promoted primary AOF fork must record hash-expiry window"
+        );
+    }
+
+    #[test]
+    fn forkless_complete_absolute_paths_include_leaf_candidates_for_pr5106() {
+        let cfg = NodeConfig::default();
+        let boot = mk_boot(1, 100, BootMode::Empty, TraceAofState::Off, None, &[]);
+        let forkless = NodeTraceRecord {
+            node_id: "n1".into(),
+            boot_id: 1,
+            seq: 2,
+            t_us: 500,
+            wall_ms: 1_500,
+            payload: NodeTracePayload::Lifecycle(LifecycleEvent::ForklessComplete {
+                target: ForklessTarget::Disk,
+                ok: true,
+                cut_seq: 1,
+                repl_offset: 0,
+                temp_file: Some("/dev/shm/valkey-dst-test/data/n1/temp-forkless-1001-1.rdb".into()),
+                final_file: Some("/dev/shm/valkey-dst-test/data/n1/dump.rdb".into()),
+            }),
+        };
+        let parsed = parse_node_trace(&[boot, forkless], &cfg);
+        let cands = &parsed.boots[0].snapshots[0].candidate_paths;
+        assert!(
+            cands.iter().any(|c| c == "temp-forkless-1001-1.rdb"),
+            "expected leaf temp_file candidate for #5106 absolute path: {cands:?}"
+        );
+        assert!(
+            cands.iter().any(|c| c == "dump.rdb"),
+            "expected leaf final_file candidate for #5106 absolute path: {cands:?}"
         );
     }
 }

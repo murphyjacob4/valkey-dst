@@ -1036,16 +1036,10 @@ fn diff_stream(
                         (cname.clone(), ids.iter().map(ToString::to_string).collect())
                     })
                     .collect();
-                // Every expected consumer must exist with identical PEL ownership. Extra
-                // observed consumers with an empty PEL are permitted because Valkey's
-                // `XREADGROUP` on an empty stream lazily creates a 0-PEL consumer in memory
-                // (persisted by RDB snapshots) without propagating `XGROUP CREATECONSUMER`.
-                let consumers_match = exp_consumers
-                    .iter()
-                    .all(|(cname, exp_ids)| og.consumers.get(cname) == Some(exp_ids))
-                    && og.consumers.iter().all(|(cname, obs_ids)| {
-                        exp_consumers.contains_key(cname) || obs_ids.is_empty()
-                    });
+                // Since Valkey #4961, every consumer creation (including empty `XREADGROUP`,
+                // `XCLAIM`, and `XAUTOCLAIM`) propagates `XGROUP CREATECONSUMER`, so observed and
+                // expected consumer maps (including 0-PEL consumers) must match identically.
+                let consumers_match = og.consumers == exp_consumers;
                 if !consumers_match {
                     diffs.push(SnapshotStateDiff {
                         db,
@@ -1141,7 +1135,7 @@ mod tests {
     use crate::snapshot_verifier::{ObservedConsumerGroup, ObservedStream};
 
     #[test]
-    fn diff_stream_allows_lazy_zero_pel_consumer_but_rejects_non_empty_pel() {
+    fn diff_stream_requires_exact_consumer_match_including_zero_pel_consumers() {
         let mut exp = StreamModel::new();
         exp.groups.insert(
             b"g0".to_vec(),
@@ -1168,14 +1162,28 @@ mod tests {
         obs.groups.insert(b"g0".to_vec(), obs_group);
 
         let key = ByteStr::from("st:0");
+        // Post-#4961, an unexpected 0-PEL consumer missing from the expected model must fail.
         let mut diffs = Vec::new();
         diff_stream(0, &key, &obs, &exp, &mut diffs);
         assert!(
-            diffs.is_empty(),
-            "0-PEL lazy consumer from empty XREADGROUP must be accepted: {diffs:?}"
+            diffs.iter().any(|d| d.kind == "stream_consumers_mismatch"),
+            "unexpected 0-PEL consumer must be flagged post-#4961: {diffs:?}"
         );
 
-        // Non-empty PEL on an unexpected consumer must still fail PersistenceIntegrity.
+        // Once the model includes the propagated `XGROUP CREATECONSUMER` 0-PEL consumer, it matches.
+        exp.groups
+            .get_mut(b"g0".as_slice())
+            .unwrap()
+            .consumers
+            .insert(b"c_lazy".to_vec(), BTreeSet::new());
+        diffs.clear();
+        diff_stream(0, &key, &obs, &exp, &mut diffs);
+        assert!(
+            diffs.is_empty(),
+            "matching 0-PEL consumer must pass: {diffs:?}"
+        );
+
+        // Non-empty PEL mismatch on a consumer must still fail PersistenceIntegrity.
         obs.groups
             .get_mut(b"g0".as_slice())
             .unwrap()
@@ -1186,7 +1194,7 @@ mod tests {
         diff_stream(0, &key, &obs, &exp, &mut diffs);
         assert!(
             diffs.iter().any(|d| d.kind == "stream_consumers_mismatch"),
-            "unexpected consumer owning PEL entries must be flagged: {diffs:?}"
+            "consumer owning unexpected PEL entries must be flagged: {diffs:?}"
         );
     }
 }

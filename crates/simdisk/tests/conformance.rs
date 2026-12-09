@@ -4660,6 +4660,97 @@ fn proptest_sanitizer_skips_dir_lseek_seek_end_and_preserves_file_lseek() {
     run_differential_trace("dir_lseek_sanitized", &sanitized);
 }
 
+#[test]
+fn trace_21_getcwd_tracks_simdisk_chdir_and_fchdir() {
+    let (Some(worker_bin), Some(preload_so)) = resolve_c_artifacts() else {
+        return;
+    };
+    let mut drv = WorkerProcessDriver::spawn_preload(&worker_bin, &preload_so);
+    let root_dir = drv._tmp.path().join("data");
+    let canonical_root = fs::canonicalize(&root_dir)
+        .unwrap_or(root_dir)
+        .to_string_lossy()
+        .into_owned();
+
+    let getcwd = |d: &mut WorkerProcessDriver| -> String {
+        let resp = d.send_json(&serde_json::json!({ "op": "getcwd" }));
+        assert_eq!(resp.ret, 0, "getcwd failed: errno={}", resp.errno);
+        String::from_utf8(decode_hex(resp.data_hex.as_deref().unwrap())).unwrap()
+    };
+
+    // 1. After startup chdir(SIMDISK_DIR), getcwd() must return SIMDISK_DIR (not parent cwd).
+    assert_eq!(getcwd(&mut drv), canonical_root);
+
+    // 2. Open root dir FD, mkdir + chdir into subdir -> getcwd() reflects "<SIMDISK_DIR>/sub".
+    let root_open = drv.send_json(&serde_json::json!({
+        "op": "open",
+        "path": ".",
+        "flags": open_flags_to_strings(SIMDISK_O_RDONLY | SIMDISK_O_DIRECTORY),
+        "mode": 0
+    }));
+    assert!(
+        root_open.ret >= 0,
+        "open '.' failed: errno={}",
+        root_open.errno
+    );
+    let root_handle = root_open.handle.expect("root handle");
+    assert_eq!(
+        drv.send_json(&serde_json::json!({ "op": "mkdir", "path": "sub", "mode": 0o755 }))
+            .ret,
+        0
+    );
+    assert_eq!(
+        drv.send_json(&serde_json::json!({ "op": "chdir", "path": "sub" }))
+            .ret,
+        0
+    );
+    let sub_cwd = getcwd(&mut drv);
+    assert_eq!(sub_cwd, format!("{canonical_root}/sub"));
+
+    // 3. Valkey #5106 pattern: fopen/open relative temp file, then rename using getcwd()-resolved
+    //    absolute paths inside simdisk must succeed.
+    let tmp_open = drv.send_json(&serde_json::json!({
+        "op": "open",
+        "path": "temp-forkless-1.rdb",
+        "flags": open_flags_to_strings(SIMDISK_O_RDWR | SIMDISK_O_CREAT),
+        "mode": 0o644
+    }));
+    assert!(
+        tmp_open.ret >= 0,
+        "open temp file failed: errno={}",
+        tmp_open.errno
+    );
+    let tmp_handle = tmp_open.handle.expect("tmp handle");
+    assert_eq!(
+        drv.send_json(&serde_json::json!({ "op": "close", "handle": tmp_handle }))
+            .ret,
+        0
+    );
+    let ren = drv.send_json(&serde_json::json!({
+        "op": "rename",
+        "old_path": format!("{sub_cwd}/temp-forkless-1.rdb"),
+        "new_path": format!("{sub_cwd}/dump.rdb")
+    }));
+    assert_eq!(
+        ren.ret, 0,
+        "absolute rename via getcwd() must hit simdisk, got errno={}",
+        ren.errno
+    );
+
+    // 4. fchdir back to root dir FD -> getcwd() returns SIMDISK_DIR again.
+    assert_eq!(
+        drv.send_json(&serde_json::json!({ "op": "fchdir", "handle": root_handle }))
+            .ret,
+        0
+    );
+    assert_eq!(getcwd(&mut drv), canonical_root);
+    assert_eq!(
+        drv.send_json(&serde_json::json!({ "op": "close", "handle": root_handle }))
+            .ret,
+        0
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 60,
