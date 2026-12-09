@@ -615,6 +615,10 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             "NoLostVisibility".to_owned(),
         ])
     );
+    assert_eq!(
+        loaded_regressions.get("stock_bug_forkless_unblock_inuse_duplicate_monitor"),
+        Some(&vec!["NoLostVisibility".to_owned()])
+    );
 
     // 3. Non-clustering negative controls.
     let negctl_files = json_files_in(&root.join("negative_controls"));
