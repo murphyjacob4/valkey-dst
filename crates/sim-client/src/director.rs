@@ -101,6 +101,8 @@ struct AtomRuntime {
     end_at_us: u64,
     needs_quiesce_undo: bool,
     undo_dispatched: bool,
+    undo_quiesce_retries: u8,
+    undo_retry_at_us: Option<u64>,
     partition_heals: Vec<PartitionHealEntry>,
 }
 
@@ -241,10 +243,21 @@ impl SimDirector {
     /// expirations, and automatic quiesce cutoff.
     pub fn on_tick<E: DirectorEnv>(&mut self, env: &mut E) {
         self.arm_all(env);
+        let now_us = env.now_us();
         if self.quiescing {
+            if !self.quiesce_completed {
+                for idx in 0..self.atoms.len() {
+                    if let Some(retry_us) = self.atoms[idx].undo_retry_at_us {
+                        if now_us >= retry_us {
+                            self.atoms[idx].undo_retry_at_us = None;
+                            self.dispatch_admin_undo(idx, now_us, env);
+                        }
+                    }
+                }
+                self.maybe_finish_quiesce(now_us, env);
+            }
             return;
         }
-        let now_us = env.now_us();
         let now_ms = now_us / 1000;
 
         if !self.schedule.quiesce.no_quiesce {
@@ -533,6 +546,17 @@ impl SimDirector {
                     self.dispatch_admin_undo(pending.atom_idx, now_us, env);
                 }
             }
+        } else if pending.is_undo && !ok {
+            if !self.quiescing {
+                // Early `undo_after_ms` attempt failed transiently (e.g. concurrent process
+                // pause, partition, reboot, or maxmemory-clients eviction): re-arm so
+                // `quiesce()` reliably re-dispatches `quiesce_undo`.
+                self.atoms[pending.atom_idx].undo_dispatched = false;
+            } else if self.atoms[pending.atom_idx].undo_quiesce_retries < 4 {
+                self.atoms[pending.atom_idx].undo_quiesce_retries += 1;
+                self.atoms[pending.atom_idx].undo_retry_at_us =
+                    Some(now_us.saturating_add(100_000));
+            }
         }
         self.maybe_finish_quiesce(now_us, env);
     }
@@ -797,7 +821,7 @@ impl SimDirector {
                         ..
                     }
                 )
-        });
+        }) || self.atoms.iter().any(|a| a.undo_retry_at_us.is_some());
         if self.quiescing && !self.quiesce_completed && !pending_quiesce {
             self.quiesce_completed = true;
             self.emit_global_trace(env, now_us, DirectorEventKind::QuiesceComplete);

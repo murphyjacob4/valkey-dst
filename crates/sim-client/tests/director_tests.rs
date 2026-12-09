@@ -1317,3 +1317,83 @@ fn disk_errno_skip_hits_forwards_and_tracks_remaining_skips_across_sibling_resyn
     dir.quiesce(&mut env);
     assert!(dir.is_quiesced());
 }
+
+#[test]
+fn failed_early_and_quiesce_admin_undos_retry_until_ok() {
+    let sched = make_schedule(
+        vec![node_spec(
+            "n1",
+            "11.0.0.1",
+            InitialRole::Primary,
+            true,
+            None,
+        )],
+        vec![atom(
+            1,
+            7,
+            AtomTrigger::Time { at_ms: 1500 },
+            FaultAction::ValkeyAdmin {
+                target: node_ref("n1"),
+                settle_sensitive: false,
+                bind_to_current_run_id: false,
+                pipeline: vec![vec![
+                    "CONFIG".into(),
+                    "SET".into(),
+                    "maxmemory-clients".into(),
+                    "256kb".into(),
+                ]],
+                undo_after_ms: Some(300),
+                quiesce_undo: Some(vec![vec![
+                    "CONFIG".into(),
+                    "SET".into(),
+                    "maxmemory-clients".into(),
+                    "0".into(),
+                ]]),
+            },
+        )],
+    );
+    let mut env = MockEnv::new(1500);
+    let mut dir = SimDirector::new_with_env(sched, &mut env).unwrap();
+
+    // 1. Fire initial CONFIG SET maxmemory-clients 256kb -> ok=true.
+    dir.on_tick(&mut env);
+    assert_eq!(env.actions.len(), 1);
+    let MockAction::Admin { req_id: r1, .. } = env.actions[0] else {
+        panic!("expected initial Admin");
+    };
+    dir.on_admin_done(r1, true, true, &mut env);
+
+    // 2. Early undo_after_ms fires at 1800ms, but fails transiently (ok=false, e.g. client eviction).
+    env.actions.clear();
+    env.set_ms(1800);
+    dir.on_tick(&mut env);
+    assert_eq!(env.actions.len(), 1);
+    let MockAction::Admin { req_id: r2, .. } = env.actions[0] else {
+        panic!("expected early undo Admin");
+    };
+    dir.on_admin_done(r2, true, false, &mut env);
+
+    // 3. Quiesce at 2500ms MUST re-dispatch quiesce_undo because early undo failed.
+    env.actions.clear();
+    env.set_ms(2500);
+    dir.quiesce(&mut env);
+    assert!(!dir.is_quiesced());
+    assert_eq!(env.actions.len(), 1);
+    let MockAction::Admin { req_id: r3, .. } = env.actions[0] else {
+        panic!("expected quiesce retry Admin");
+    };
+
+    // 4. First quiesce retry also fails transiently -> schedules a delayed retry at +100ms.
+    env.actions.clear();
+    dir.on_admin_done(r3, true, false, &mut env);
+    assert!(!dir.is_quiesced());
+
+    env.set_ms(2600);
+    dir.on_tick(&mut env);
+    assert_eq!(env.actions.len(), 1);
+    let MockAction::Admin { req_id: r4, .. } = env.actions[0] else {
+        panic!("expected delayed quiesce retry Admin");
+    };
+    dir.on_admin_done(r4, true, true, &mut env);
+    assert!(dir.is_quiesced());
+}
