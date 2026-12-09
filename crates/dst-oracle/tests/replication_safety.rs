@@ -6446,3 +6446,218 @@ fn acked_durable_preload_reanchors_cur_db_across_full_sync_swapdb() {
         "AckedDurable must re-anchor preload cur_db across FULLRESYNC + SWAPDB: {ack_viols:?}"
     );
 }
+
+#[test]
+fn dual_channel_aba_early_post_swap_read_passes_and_pre_lineage_rollback_fails() {
+    // Regression for Series 5 Batch 1 `replication_async` seed=10015:
+    // Under dual-channel replication (`repl-diskless-load swapdb`), primary `n1` crashes and
+    // loses a trailing `SET s:0 v_b`, reverting `s:0` to `nil` (an ABA state that previously
+    // existed after `UNLINK s:0` in `n2`'s pre-sync timeline). When `n2` serves `op_id=2`
+    // (`MGET s:2 s:0 -> ["v_keep", nil]`) after `swapMainDbWithTempDb` and before
+    // `DST_TRACE_REPL_SYNC` lands on the main PSYNC channel, `min_match_idx` points to the
+    // pre-sync ABA state while `lin_idx` advances to the post-sync state.
+    // - Positive: `op_id=2` completes after `n1`'s divergent lineage origin -> classified into
+    //   post-sync sub-epoch (`0` violations).
+    // - Negative: `op_id=2` completes BEFORE `n1` even produced the divergent lineage -> real
+    //   pre-sync rollback must still fail `ReplicationReadMonotonicity`.
+    let run_case = |read_after_primary_origin: bool| {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            true,
+        );
+        write_jsonl(
+            &dir.path().join("traces/n1/node_trace.jsonl"),
+            &[
+                boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+                mutate_rec(
+                    "n1",
+                    1,
+                    2,
+                    300_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(1),
+                    0,
+                    &["SET", "s:2", "v_keep"],
+                    Some((REPLID_1, 40)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    3,
+                    400_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(2),
+                    0,
+                    &["SET", "s:0", "v_a"],
+                    Some((REPLID_1, 80)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    4,
+                    500_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(3),
+                    0,
+                    &["UNLINK", "s:0"],
+                    Some((REPLID_1, 110)),
+                ),
+                mutate_rec(
+                    "n1",
+                    1,
+                    5,
+                    600_000,
+                    MutateCause::Client,
+                    Some("c1"),
+                    Some(4),
+                    0,
+                    &["SET", "s:0", "v_b"],
+                    Some((REPLID_1, 150)),
+                ),
+                // n1 crashes and reboots with divergent REPLID_2 where s:2=v_keep and s:0=nil.
+                boot_rec("n1", 2, 1, 2_000_000, NodeRole::Primary, REPLID_2, 0),
+                mutate_rec(
+                    "n1",
+                    2,
+                    2,
+                    2_200_000,
+                    MutateCause::Client,
+                    Some("c2"),
+                    Some(1),
+                    0,
+                    &["SET", "s:2", "v_keep"],
+                    Some((REPLID_2, 40)),
+                ),
+            ],
+        );
+        write_jsonl(
+            &dir.path().join("traces/n2/node_trace.jsonl"),
+            &[
+                boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+                repl_sync_rec("n2", 1, 2, 200_000, REPLID_1, 0, true),
+                mutate_rec(
+                    "n2",
+                    1,
+                    3,
+                    350_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "s:2", "v_keep"],
+                    Some((REPLID_1, 40)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    4,
+                    450_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "s:0", "v_a"],
+                    Some((REPLID_1, 80)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    5,
+                    550_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["UNLINK", "s:0"],
+                    Some((REPLID_1, 110)),
+                ),
+                mutate_rec(
+                    "n2",
+                    1,
+                    6,
+                    650_000,
+                    MutateCause::Repl,
+                    None,
+                    None,
+                    0,
+                    &["SET", "s:0", "v_b"],
+                    Some((REPLID_1, 150)),
+                ),
+                // Divergent dual-channel full sync lands in trace at 2_500_000us.
+                repl_sync_rec("n2", 1, 7, 2_500_000, REPLID_2, 40, true),
+            ],
+        );
+        let (r2_inv, r2_comp) = if read_after_primary_origin {
+            (2_480_000, 2_490_000)
+        } else {
+            (1_500_000, 1_510_000)
+        };
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n2",
+                    "c_r",
+                    1,
+                    0,
+                    1_000_000,
+                    1_010_000,
+                    &["GET", "s:0"],
+                    RespValue::Bulk {
+                        val: ByteStr::from("v_b"),
+                    },
+                ),
+                ok_op(
+                    2,
+                    "n2",
+                    "c_r",
+                    2,
+                    0,
+                    r2_inv,
+                    r2_comp,
+                    &["MGET", "s:2", "s:0"],
+                    RespValue::Array {
+                        elements: vec![
+                            RespValue::Bulk {
+                                val: ByteStr::from("v_keep"),
+                            },
+                            RespValue::Nil,
+                        ],
+                    },
+                ),
+            ],
+        );
+
+        let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
+        report
+            .violations
+            .into_iter()
+            .filter(|v| v.invariant == "ReplicationReadMonotonicity")
+            .collect::<Vec<_>>()
+    };
+
+    let pos_viols = run_case(true);
+    assert!(
+        pos_viols.is_empty(),
+        "post-swap ABA dual-channel read after primary lineage origin must classify into post-sync sub-epoch: {pos_viols:?}"
+    );
+
+    let neg_viols = run_case(false);
+    assert!(
+        neg_viols
+            .iter()
+            .any(|v| v.evidence["kind"] == "replica_non_monotonic_read"),
+        "pre-lineage ABA rollback strictly before divergent primary existed must still trip ReplicationReadMonotonicity: {neg_viols:?}"
+    );
+}
