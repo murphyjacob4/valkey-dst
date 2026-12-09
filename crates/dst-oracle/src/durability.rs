@@ -411,12 +411,27 @@ struct DiskReplayState {
 
 #[derive(Debug, Clone)]
 struct RawLifecycleSnapshot {
+    seq: u64,
     t_us: u64,
+    wall_ms: i64,
     cut_seq: u64,
+    repl_offset: Option<i64>,
     candidate_paths: Vec<String>,
     before_t_us: bool,
     aof_rewrite_wall_window: Option<(i64, i64)>,
     is_replica_aof_fork: bool,
+}
+
+struct PreparedNode {
+    cfg: NodeConfig,
+    fsync_changes: Vec<(u64, u64, String)>,
+    aof_changes: Vec<(u64, u64, bool)>,
+    raw_boots: Vec<RawBoot>,
+    role_changes: Vec<RoleChangeRecord>,
+    repl_syncs: Vec<ReplSyncRecord>,
+    cluster_configs: Vec<ClusterConfigRecord>,
+    eventloop_states: Vec<EventLoopStateSample>,
+    disk: DiskReplayState,
 }
 
 #[derive(Debug, Clone)]
@@ -487,18 +502,6 @@ pub fn reconstruct_nodes(
     }
     for evs in simdisk_by_node.values_mut() {
         evs.sort_by_key(|ev| ev.seq);
-    }
-
-    struct PreparedNode {
-        cfg: NodeConfig,
-        fsync_changes: Vec<(u64, u64, String)>,
-        aof_changes: Vec<(u64, u64, bool)>,
-        raw_boots: Vec<RawBoot>,
-        role_changes: Vec<RoleChangeRecord>,
-        repl_syncs: Vec<ReplSyncRecord>,
-        cluster_configs: Vec<ClusterConfigRecord>,
-        eventloop_states: Vec<EventLoopStateSample>,
-        disk: DiskReplayState,
     }
 
     let mut prepared: BTreeMap<String, PreparedNode> = BTreeMap::new();
@@ -579,6 +582,18 @@ pub fn reconstruct_nodes(
                 disk,
             },
         );
+    }
+
+    // Under dual-channel replication (`dual-channel-replication-enabled yes`), a replica's RDB
+    // channel can finish `rdbLoad` + `swapMainDbWithTempDb` + `replicaSetupAfterRdbLoad` (updating
+    // `server.replid`/`server.primary_repl_offset` and forking `BGREWRITEAOF`) before the main
+    // channel's `PSYNC` fails (e.g. `PSYNC_TRY_LATER` after primary client eviction or TCP reset),
+    // aborting dual-channel sync without calling `establishPrimaryConnection()` /
+    // `DST_TRACE_REPL_SYNC(true)`. Reconstruct those unlogged DB swaps from direct on-replica
+    // evidence (`SnapshotFork { purpose: Aof }` and/or `INFO replication` `node_samples`) when
+    // corroborated by an actual peer RDB sync at the same `(replid, repl_offset)`.
+    if prepared.len() >= 2 {
+        synthesize_unlogged_dual_channel_swaps(run, &result.nodes, &mut prepared);
     }
 
     // Multi-node convergence pass: seed replica `ReplSync { full_sync: true }` states (and any
@@ -690,6 +705,484 @@ pub fn reconstruct_nodes(
     }
 
     result
+}
+
+struct PeerRdbSyncEvent {
+    node_id: String,
+    t_us: u64,
+    repl_offset: i64,
+    replid: Option<String>,
+}
+
+fn is_valid_replid(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().all(|b| b == b'0')
+}
+
+fn collect_peer_rdb_sync_events(
+    run: &LoadedRun,
+    nodes: &BTreeMap<String, NodeTimeline>,
+) -> Vec<PeerRdbSyncEvent> {
+    let mut out = Vec::new();
+    for (peer_id, recs) in &run.node_traces {
+        let tl = nodes.get(peer_id);
+        for rec in recs {
+            let repl_offset = match &rec.payload {
+                NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
+                    purpose: ForkPurpose::Rdb,
+                    repl_offset,
+                    ..
+                }) => *repl_offset,
+                NodeTracePayload::Lifecycle(LifecycleEvent::ForklessComplete {
+                    target: ForklessTarget::Socket,
+                    repl_offset,
+                    ok: true,
+                    ..
+                }) => *repl_offset,
+                _ => continue,
+            };
+            if repl_offset < 0 {
+                continue;
+            }
+            let replid = tl.and_then(|peer_tl| {
+                // 1. Prefer the latest EU in the same boot at `end_off <= repl_offset`.
+                let best_le = peer_tl
+                    .units
+                    .iter()
+                    .filter(|eu| eu.id.boot_id == rec.boot_id)
+                    .filter_map(|eu| {
+                        let r = eu.repl.as_ref()?;
+                        if !is_valid_replid(&r.replid) || r.end_off > repl_offset {
+                            return None;
+                        }
+                        let before_cut = u8::from(eu.last_seq <= rec.seq);
+                        Some((r.end_off, before_cut, eu.last_seq, r.replid.clone()))
+                    })
+                    .max_by_key(|(off, before_cut, seq, _)| (*off, *before_cut, *seq))
+                    .map(|(_, _, _, rid)| rid);
+                if best_le.is_some() {
+                    return best_le;
+                }
+                // 2. Next, first EU in the same boot with `end_off > repl_offset` (handles
+                //    `syncCommand()` `changeReplicationId()` right before the fork).
+                let first_gt = peer_tl
+                    .units
+                    .iter()
+                    .filter(|eu| eu.id.boot_id == rec.boot_id)
+                    .filter_map(|eu| {
+                        let r = eu.repl.as_ref()?;
+                        if !is_valid_replid(&r.replid) || r.end_off <= repl_offset {
+                            return None;
+                        }
+                        Some((eu.last_seq, r.replid.clone()))
+                    })
+                    .min_by_key(|(seq, _)| *seq)
+                    .map(|(_, rid)| rid);
+                if first_gt.is_some() {
+                    return first_gt;
+                }
+                // 3. Fallback to latest RoleChange / ReplSync / Boot in the same boot.
+                let mut best_meta: Option<(u64, String)> = None;
+                for b in &peer_tl.boots {
+                    if b.boot_id == rec.boot_id && is_valid_replid(&b.replid) {
+                        best_meta = Some((1, b.replid.clone()));
+                    }
+                }
+                for rc in &peer_tl.role_changes {
+                    if rc.boot_id == rec.boot_id
+                        && rc.seq <= rec.seq
+                        && is_valid_replid(&rc.replid)
+                        && best_meta.as_ref().is_none_or(|(s, _)| rc.seq >= *s)
+                    {
+                        best_meta = Some((rc.seq, rc.replid.clone()));
+                    }
+                }
+                for rs in &peer_tl.repl_syncs {
+                    if rs.boot_id == rec.boot_id
+                        && rs.seq <= rec.seq
+                        && is_valid_replid(&rs.primary_replid)
+                        && best_meta.as_ref().is_none_or(|(s, _)| rs.seq >= *s)
+                    {
+                        best_meta = Some((rs.seq, rs.primary_replid.clone()));
+                    }
+                }
+                best_meta.map(|(_, rid)| rid)
+            });
+            out.push(PeerRdbSyncEvent {
+                node_id: peer_id.clone(),
+                t_us: rec.t_us,
+                repl_offset,
+                replid,
+            });
+        }
+    }
+    out
+}
+
+/// Reconstructs unlogged dual-channel replica DB swaps (`replicaLoadPrimaryRDBFromSocket` +
+/// `replicaSetupAfterRdbLoad`) where the main PSYNC channel subsequently failed before
+/// `establishPrimaryConnection()` could emit `DST_TRACE_REPL_SYNC(true)`.
+fn synthesize_unlogged_dual_channel_swaps(
+    run: &LoadedRun,
+    nodes: &BTreeMap<String, NodeTimeline>,
+    prepared: &mut BTreeMap<String, PreparedNode>,
+) {
+    let peer_rdb_syncs = collect_peer_rdb_sync_events(run, nodes);
+    if peer_rdb_syncs.is_empty() {
+        return;
+    }
+
+    let node_keys: Vec<String> = prepared.keys().cloned().collect();
+    for node_id in node_keys {
+        if !prepared[&node_id].cfg.dual_channel_replication {
+            continue;
+        }
+        let samples = run
+            .node_samples
+            .get(&node_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut added: Vec<ReplSyncRecord> = Vec::new();
+        {
+            let p = &prepared[&node_id];
+            let mut used_rs_seqs_by_boot: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+            for rs in &p.repl_syncs {
+                used_rs_seqs_by_boot
+                    .entry(rs.boot_id)
+                    .or_default()
+                    .insert(rs.seq);
+            }
+
+            for (b_idx, rb) in p.raw_boots.iter().enumerate() {
+                let boot_end = p.raw_boots.get(b_idx + 1).map_or(u64::MAX, |nb| nb.t_us);
+                let used_rs_seqs = used_rs_seqs_by_boot.entry(rb.boot_id).or_default();
+
+                let already_accounted = |replid: &str,
+                                         off: i64,
+                                         at_t_us: u64,
+                                         added_so_far: &[ReplSyncRecord]|
+                 -> bool {
+                    if rb.replid == replid && rb.repl_offset == off {
+                        return true;
+                    }
+                    if p.role_changes.iter().any(|rc| {
+                        rc.boot_id == rb.boot_id
+                            && rc.t_us <= at_t_us
+                            && rc.replid == replid
+                            && rc.repl_offset == off
+                    }) {
+                        return true;
+                    }
+                    if p.repl_syncs.iter().chain(added_so_far.iter()).any(|rs| {
+                        rs.boot_id == rb.boot_id
+                            && rs.primary_replid == replid
+                            && rs.primary_initial_offset == off
+                    }) {
+                        return true;
+                    }
+                    rb.eus.iter().any(|eu| {
+                        eu.t_us <= at_t_us
+                            && eu
+                                .repl
+                                .as_ref()
+                                .is_some_and(|r| r.replid == replid && r.end_off == off)
+                    })
+                };
+
+                let has_peer_rdb_sync = |off: i64, at_t_us: u64| -> bool {
+                    peer_rdb_syncs.iter().any(|ev| {
+                        ev.node_id != node_id && ev.repl_offset == off && ev.t_us <= at_t_us
+                    })
+                };
+
+                // Pass 1: Direct replica `SnapshotFork { purpose: Aof }` emitted inside
+                // `replicaSetupAfterRdbLoad -> restartAOFAfterSYNC` carrying the swapped primary
+                // offset without a matching logged `ReplSync`.
+                for snap in &rb.snapshots {
+                    if !snap.is_replica_aof_fork {
+                        continue;
+                    }
+                    let Some(off) = snap.repl_offset.filter(|&o| o >= 0) else {
+                        continue;
+                    };
+                    if used_rs_seqs.contains(&snap.seq) || !has_peer_rdb_sync(off, snap.t_us) {
+                        continue;
+                    }
+                    // Skip if this fork belongs to an immediately following logged `ReplSync` at
+                    // the same offset (normal non-aborted dual-channel sync).
+                    let followed_by_matching_logged_rs = p
+                        .repl_syncs
+                        .iter()
+                        .filter(|rs| {
+                            rs.boot_id == rb.boot_id
+                                && rs.full_sync
+                                && rs.seq > snap.cut_seq
+                                && rs.t_us >= snap.t_us
+                        })
+                        .min_by_key(|rs| rs.seq)
+                        .is_some_and(|rs| {
+                            let has_later_aof_fork = rb.snapshots.iter().any(|other| {
+                                other.is_replica_aof_fork
+                                    && other.cut_seq > snap.cut_seq
+                                    && other.cut_seq < rs.seq
+                            });
+                            let has_intervening_eu = rb
+                                .eus
+                                .iter()
+                                .any(|eu| eu.first_seq > snap.cut_seq && eu.first_seq < rs.seq);
+                            let has_intervening_role = p.role_changes.iter().any(|rc| {
+                                rc.boot_id == rb.boot_id && rc.seq > snap.cut_seq && rc.seq < rs.seq
+                            });
+                            let has_intervening_sync = p.repl_syncs.iter().any(|other| {
+                                other.boot_id == rb.boot_id
+                                    && other.seq > snap.cut_seq
+                                    && other.seq < rs.seq
+                            });
+                            !has_later_aof_fork
+                                && !has_intervening_eu
+                                && !has_intervening_role
+                                && !has_intervening_sync
+                                && rs.primary_initial_offset == off
+                        });
+                    if followed_by_matching_logged_rs {
+                        continue;
+                    }
+
+                    // Determine the replica's current offset right before `snap.cut_seq`.
+                    let mut cur_seq = 1u64;
+                    let mut cur_off = rb.repl_offset;
+                    for rc in &p.role_changes {
+                        if rc.boot_id == rb.boot_id && rc.seq <= snap.cut_seq && rc.seq >= cur_seq {
+                            cur_seq = rc.seq;
+                            cur_off = rc.repl_offset;
+                        }
+                    }
+                    for rs in p.repl_syncs.iter().chain(added.iter()) {
+                        if rs.boot_id == rb.boot_id && rs.seq <= snap.cut_seq && rs.seq >= cur_seq {
+                            cur_seq = rs.seq;
+                            cur_off = rs.primary_initial_offset;
+                        }
+                    }
+                    for eu in &rb.eus {
+                        if eu.last_seq <= snap.cut_seq && eu.last_seq >= cur_seq {
+                            if let Some(ref r) = eu.repl {
+                                cur_seq = eu.last_seq;
+                                cur_off = r.end_off;
+                            }
+                        }
+                    }
+
+                    // Upper time bound before the next replication transition on this boot.
+                    let next_event_t = p
+                        .repl_syncs
+                        .iter()
+                        .filter(|rs| rs.boot_id == rb.boot_id && rs.t_us > snap.t_us)
+                        .map(|rs| rs.t_us)
+                        .chain(
+                            p.role_changes
+                                .iter()
+                                .filter(|rc| rc.boot_id == rb.boot_id && rc.t_us > snap.t_us)
+                                .map(|rc| rc.t_us),
+                        )
+                        .chain(
+                            rb.eus
+                                .iter()
+                                .filter(|eu| eu.t_us > snap.t_us)
+                                .map(|eu| eu.t_us),
+                        )
+                        .chain(
+                            rb.snapshots
+                                .iter()
+                                .filter(|other| other.is_replica_aof_fork && other.t_us > snap.t_us)
+                                .map(|other| other.t_us),
+                        )
+                        .min()
+                        .unwrap_or(boot_end)
+                        .min(boot_end);
+
+                    // Prefer exact `master_replid` from an on-node `INFO replication` sample in
+                    // `[snap.t_us, next_event_t)`, then fall back to the latest corroborating peer
+                    // RDB sync when `off != cur_off` (so routine AOF rewrites at `cur_off` without
+                    // a replid jump are never misclassified).
+                    let sample_replid = samples
+                        .iter()
+                        .filter(|s| s.reachable && s.t_us >= snap.t_us && s.t_us < next_event_t)
+                        .filter(|s| s.fields.get("role").map(String::as_str) == Some("slave"))
+                        .filter(|s| {
+                            s.fields.get("master_link_status").map(String::as_str) == Some("down")
+                        })
+                        .filter(|s| {
+                            s.fields
+                                .get("master_repl_offset")
+                                .and_then(|v| v.parse::<i64>().ok())
+                                == Some(off)
+                        })
+                        .find_map(|s| {
+                            let rid = s.fields.get("master_replid")?;
+                            if !is_valid_replid(rid)
+                                || already_accounted(rid, off, snap.t_us, &added)
+                            {
+                                return None;
+                            }
+                            resolve_full_sync_state(
+                                nodes, prepared, &node_id, rid, off, snap.t_us, false,
+                            )
+                            .map(|_| rid.clone())
+                        });
+
+                    let chosen_replid = sample_replid.or_else(|| {
+                        if cur_off == off {
+                            return None;
+                        }
+                        peer_rdb_syncs
+                            .iter()
+                            .filter(|ev| {
+                                ev.node_id != node_id
+                                    && ev.repl_offset == off
+                                    && ev.t_us <= snap.t_us
+                            })
+                            .max_by_key(|ev| ev.t_us)
+                            .and_then(|ev| {
+                                let rid = ev.replid.as_deref()?;
+                                if !is_valid_replid(rid)
+                                    || already_accounted(rid, off, snap.t_us, &added)
+                                {
+                                    return None;
+                                }
+                                resolve_full_sync_state(
+                                    nodes, prepared, &node_id, rid, off, snap.t_us, false,
+                                )
+                                .map(|_| rid.to_owned())
+                            })
+                    });
+
+                    if let Some(primary_replid) = chosen_replid {
+                        used_rs_seqs.insert(snap.seq);
+                        added.push(ReplSyncRecord {
+                            boot_id: rb.boot_id,
+                            seq: snap.seq,
+                            t_us: snap.t_us,
+                            wall_ms: snap.wall_ms,
+                            primary_replid,
+                            primary_initial_offset: off,
+                            full_sync: true,
+                            durable_us: None,
+                        });
+                    }
+                }
+
+                // Pass 2: Direct on-replica `INFO replication` (`node_samples`) showing
+                // `role=slave`, `master_link_status=down`, and an unlogged `(master_replid,
+                // master_repl_offset)` (covers AOF-off replicas where no `SnapshotFork(Aof)` runs).
+                for s in samples {
+                    if !s.reachable || s.t_us < rb.t_us || s.t_us >= boot_end {
+                        continue;
+                    }
+                    if s.fields.get("role").map(String::as_str) != Some("slave")
+                        || s.fields.get("master_link_status").map(String::as_str) != Some("down")
+                    {
+                        continue;
+                    }
+                    let Some(rid) = s.fields.get("master_replid").filter(|r| is_valid_replid(r))
+                    else {
+                        continue;
+                    };
+                    let Some(off) = s
+                        .fields
+                        .get("master_repl_offset")
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .filter(|&o| o >= 0)
+                    else {
+                        continue;
+                    };
+                    if already_accounted(rid, off, s.t_us, &added)
+                        || !has_peer_rdb_sync(off, s.t_us)
+                        || resolve_full_sync_state(
+                            nodes, prepared, &node_id, rid, off, s.t_us, false,
+                        )
+                        .is_none()
+                    {
+                        continue;
+                    }
+
+                    let prev_seq = std::iter::once(1u64)
+                        .chain(
+                            p.role_changes
+                                .iter()
+                                .filter(|rc| rc.boot_id == rb.boot_id && rc.t_us <= s.t_us)
+                                .map(|rc| rc.seq),
+                        )
+                        .chain(
+                            p.repl_syncs
+                                .iter()
+                                .chain(added.iter())
+                                .filter(|rs| rs.boot_id == rb.boot_id && rs.t_us <= s.t_us)
+                                .map(|rs| rs.seq),
+                        )
+                        .chain(
+                            rb.eus
+                                .iter()
+                                .filter(|eu| eu.t_us <= s.t_us)
+                                .map(|eu| eu.last_seq),
+                        )
+                        .max()
+                        .unwrap_or(1);
+                    let next_seq = p
+                        .role_changes
+                        .iter()
+                        .filter(|rc| rc.boot_id == rb.boot_id && rc.t_us > s.t_us)
+                        .map(|rc| rc.seq)
+                        .chain(
+                            p.repl_syncs
+                                .iter()
+                                .chain(added.iter())
+                                .filter(|rs| rs.boot_id == rb.boot_id && rs.t_us > s.t_us)
+                                .map(|rs| rs.seq),
+                        )
+                        .chain(
+                            rb.eus
+                                .iter()
+                                .filter(|eu| eu.t_us > s.t_us)
+                                .map(|eu| eu.first_seq),
+                        )
+                        .min()
+                        .unwrap_or(u64::MAX);
+
+                    let cand_seq = if prev_seq.saturating_add(1) < next_seq
+                        && !used_rs_seqs.contains(&(prev_seq + 1))
+                    {
+                        Some(prev_seq + 1)
+                    } else if prev_seq > 1 && !used_rs_seqs.contains(&prev_seq) {
+                        Some(prev_seq)
+                    } else {
+                        None
+                    };
+                    let Some(seq) = cand_seq else {
+                        continue;
+                    };
+
+                    let wall_ms = rb.wall_ms + (s.t_us.saturating_sub(rb.t_us) / 1_000) as i64;
+                    used_rs_seqs.insert(seq);
+                    added.push(ReplSyncRecord {
+                        boot_id: rb.boot_id,
+                        seq,
+                        t_us: s.t_us,
+                        wall_ms,
+                        primary_replid: rid.clone(),
+                        primary_initial_offset: off,
+                        full_sync: true,
+                        durable_us: None,
+                    });
+                }
+            }
+        }
+
+        if !added.is_empty() {
+            let p = prepared.get_mut(&node_id).unwrap();
+            p.repl_syncs.extend(added);
+            p.repl_syncs.sort_by_key(|rs| (rs.boot_id, rs.seq, rs.t_us));
+        }
+    }
 }
 
 /// Resolves the originating primary's exact [`KvState`] at `(primary_replid, primary_initial_offset)`
@@ -1262,9 +1755,9 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                     purpose,
                     child_pid,
                     cut_seq,
+                    repl_offset,
                     temp_file,
                     final_file: _,
-                    ..
                 }) => {
                     // Forked BGSAVE / BGREWRITEAOF children always write a fresh temp file and
                     // rename that exact inode to `final_file`. Never add `final_file` (e.g.
@@ -1297,8 +1790,11 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                     if !cands.is_empty() {
                         let prev_ms = last_wall_ms.unwrap_or(rec.wall_ms);
                         snapshots.push(RawLifecycleSnapshot {
+                            seq: rec.seq,
                             t_us: rec.t_us,
+                            wall_ms: rec.wall_ms,
                             cut_seq: *cut_seq,
+                            repl_offset: Some(*repl_offset),
                             candidate_paths: cands,
                             before_t_us: false,
                             aof_rewrite_wall_window: (matches!(purpose, ForkPurpose::Aof)
@@ -1313,6 +1809,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                     cut_seq,
                     temp_file,
                     filename,
+                    repl_offset,
                     ok: true,
                     ..
                 }) => {
@@ -1322,8 +1819,11 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                         cands.push(norm_fn);
                     }
                     snapshots.push(RawLifecycleSnapshot {
+                        seq: rec.seq,
                         t_us: rec.t_us,
+                        wall_ms: rec.wall_ms,
                         cut_seq: *cut_seq,
+                        repl_offset: Some(*repl_offset),
                         candidate_paths: cands,
                         before_t_us: true,
                         aof_rewrite_wall_window: None,
@@ -1335,8 +1835,8 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                     cut_seq,
                     temp_file,
                     final_file,
+                    repl_offset,
                     ok: true,
-                    ..
                 }) => {
                     let mut cands = Vec::new();
                     if let Some(tf) = temp_file {
@@ -1347,8 +1847,11 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                     }
                     if !cands.is_empty() {
                         snapshots.push(RawLifecycleSnapshot {
+                            seq: rec.seq,
                             t_us: rec.t_us,
+                            wall_ms: rec.wall_ms,
                             cut_seq: *cut_seq,
+                            repl_offset: Some(*repl_offset),
                             candidate_paths: cands,
                             before_t_us: true,
                             aof_rewrite_wall_window: None,

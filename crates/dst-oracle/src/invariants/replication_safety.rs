@@ -2219,14 +2219,14 @@ fn collect_replica_truncation_info(
                 events.push((rc.seq, 0, Ev::RoleChange(i)));
             }
         }
-        for (i, rs) in tl.repl_syncs.iter().enumerate() {
-            if rs.boot_id == boot.boot_id {
-                events.push((rs.seq, 1, Ev::ReplSync(i)));
-            }
-        }
         for (i, eu) in tl.units.iter().enumerate() {
             if eu.id.boot_id == boot.boot_id {
-                events.push((eu.first_seq, 2, Ev::Eu(i)));
+                events.push((eu.first_seq, 1, Ev::Eu(i)));
+            }
+        }
+        for (i, rs) in tl.repl_syncs.iter().enumerate() {
+            if rs.boot_id == boot.boot_id {
+                events.push((rs.seq, 2, Ev::ReplSync(i)));
             }
         }
         events.sort_by_key(|&(seq, ord, _)| (seq, ord));

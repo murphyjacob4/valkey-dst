@@ -13,12 +13,12 @@ use dst_oracle::{check_run_dir, OracleConfig, PluginRegistry};
 use dst_schema::{
     BootMode, BootstrapSpec, ByteStr, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
     ClientTrackingMode, ExplicitOpStep, ExplicitWorkerScript, FaultAction, FaultAtom, FaultNodeRef,
-    FaultSchedule, ForklessTarget, InitialRole, LifecycleEvent, MutateCause, MutateRecord,
-    NodeRole, NodeRoleHint, NodeSampleRecord, NodeTracePayload, NodeTraceRecord, PreExecErrorRules,
-    PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RedirectMode, RedirectPolicy, ReplAnchor,
-    RespProtocolVersion, RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord,
-    SimDiskEndpointSpec, SubOpRecord, TopologyMode, TopologySpec, TraceAofState, WorkloadSpec,
-    WorkloadTiming,
+    FaultSchedule, ForkPurpose, ForklessTarget, InitialRole, LifecycleEvent, MutateCause,
+    MutateRecord, NodeRole, NodeRoleHint, NodeSampleRecord, NodeTracePayload, NodeTraceRecord,
+    PreExecErrorRules, PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RedirectMode,
+    RedirectPolicy, ReplAnchor, RespProtocolVersion, RespValue, ServerNodeSpec, SideEffectKind,
+    SideEffectRecord, SimDiskEndpointSpec, SubOpRecord, TopologyMode, TopologySpec, TraceAofState,
+    WorkloadSpec, WorkloadTiming,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -6919,5 +6919,314 @@ fn dual_channel_wait_synced_post_swap_aba_read_passes_and_negatives_fail() {
             .iter()
             .any(|v| v.evidence["kind"] == "wait_synced_stale_replica_read"),
         "dual-channel read before DST_TRACE_REPL_SYNC whose value does not match s_idx must trip wait_synced_stale_replica_read: {wrong_val_viols:?}"
+    );
+}
+
+#[test]
+fn dual_channel_aborted_post_swap_rdb_reconstructs_atomic_eval_ro_state() {
+    // Regression for Series 5 Batch 11 replication_adversarial_load/seed_10128:
+    // Under `dual-channel-replication-enabled yes`, replica `n2` finishes loading & swapping the
+    // primary's RDB at `(REPLID_2, 100)` (`replicaLoadPrimaryRDBFromSocket` +
+    // `replicaSetupAfterRdbLoad`), forks `BGREWRITEAOF` (`SnapshotFork { purpose: Aof,
+    // repl_offset: 100 }`), and then aborts main-channel `PSYNC` (`PSYNC_TRY_LATER`) WITHOUT
+    // emitting `DST_TRACE_REPL_SYNC(true)`. While disconnected, `n2` serves atomic read-only
+    // `EVAL_RO` queries from `(REPLID_2, 100)` until a later dual-channel sync completes at
+    // `(REPLID_2, 200)`.
+    //
+    // Positive cases:
+    //  1. AOF-on (`SnapshotFork(Aof)` + `node_samples`): passes with 0 violations.
+    //  2. AOF-off (`node_samples` only): passes with 0 violations.
+    //  3. Short window missed by `node_samples` (`SnapshotFork(Aof)` only): passes with 0 violations.
+    // Negative controls:
+    //  4. Torn `EVAL_RO` mixing pre-swap (`old`) and post-swap (`mid`) keys MUST fail `MultiAtomic`.
+    //  5. Non-dual-channel replica (`dual-channel-replication-enabled no`) MUST NOT synthesize.
+    //  6. Missing peer RDB sync (`SnapshotFork(Rdb, 100)`) MUST NOT synthesize.
+    #[derive(Clone, Copy)]
+    enum Mode {
+        AofAndSamples,
+        SamplesOnlyAofOff,
+        AofOnlyNoSamples,
+        NegativeTornEvalRo,
+        NegativeSingleChannel,
+        NegativeNoPeerRdbFork,
+    }
+
+    let run_case = |mode: Mode| {
+        let dir = TempDir::new().unwrap();
+        build_repl_skeleton(
+            dir.path(),
+            &[
+                ("n1", InitialRole::Primary, None, None),
+                ("n2", InitialRole::Replica, Some("n1"), None),
+            ],
+            &[],
+            vec![],
+            true,
+        );
+        if !matches!(mode, Mode::NegativeSingleChannel) {
+            let fs_path = dir.path().join("fault_schedule.json");
+            let mut fs_spec: FaultSchedule =
+                serde_json::from_str(&fs::read_to_string(&fs_path).unwrap()).unwrap();
+            for node in &mut fs_spec.topology.nodes {
+                node.valkey_config.insert(
+                    "dual-channel-replication-enabled".to_owned(),
+                    vec!["yes".to_owned()],
+                );
+            }
+            fs::write(&fs_path, serde_json::to_string_pretty(&fs_spec).unwrap()).unwrap();
+        }
+
+        // Primary `n1`:
+        //  - boot 1 (REPLID_1): sets a="old", b="old" (off=40), then crashes.
+        //  - boot 2 (REPLID_2): sets a="mid", b="mid" (off=100), forks RDB at off=100,
+        //    then sets a="late", b="late" (off=200) and forks RDB at off=200.
+        let mut n1_recs = vec![
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                200_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                1,
+                &["MSET", "a", "old", "b", "old"],
+                Some((REPLID_1, 40)),
+            ),
+            boot_rec("n1", 2, 1, 1_000_000, NodeRole::Primary, REPLID_2, 0),
+            mutate_rec(
+                "n1",
+                2,
+                2,
+                1_200_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(2),
+                1,
+                &["MSET", "a", "mid", "b", "mid"],
+                Some((REPLID_2, 100)),
+            ),
+        ];
+        if !matches!(mode, Mode::NegativeNoPeerRdbFork) {
+            n1_recs.push(NodeTraceRecord {
+                node_id: "n1".to_owned(),
+                boot_id: 2,
+                seq: 3,
+                t_us: 1_500_000,
+                wall_ms: 946_684_801_500,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
+                    purpose: ForkPurpose::Rdb,
+                    child_pid: 1025,
+                    cut_seq: 2,
+                    repl_offset: 100,
+                    temp_file: Some("temp-1025.rdb".to_owned()),
+                    final_file: None,
+                }),
+            });
+        }
+        n1_recs.push(mutate_rec(
+            "n1",
+            2,
+            4,
+            1_800_000,
+            MutateCause::Client,
+            Some("c1"),
+            Some(3),
+            1,
+            &["MSET", "a", "late", "b", "late"],
+            Some((REPLID_2, 200)),
+        ));
+        n1_recs.push(NodeTraceRecord {
+            node_id: "n1".to_owned(),
+            boot_id: 2,
+            seq: 5,
+            t_us: 1_900_000,
+            wall_ms: 946_684_801_900,
+            payload: NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
+                purpose: ForkPurpose::Rdb,
+                child_pid: 1027,
+                cut_seq: 4,
+                repl_offset: 200,
+                temp_file: Some("temp-1027.rdb".to_owned()),
+                final_file: None,
+            }),
+        });
+        write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &n1_recs);
+
+        // Replica `n2`: synced to boot 1 (a="old", b="old"), then swapped DB to boot 2 off=100
+        // without `ReplSync`, then later completed full sync at boot 2 off=200.
+        let mut n2_recs = vec![
+            boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
+            repl_sync_rec("n2", 1, 2, 150_000, REPLID_1, 0, true),
+            mutate_rec(
+                "n2",
+                1,
+                3,
+                210_000,
+                MutateCause::Repl,
+                None,
+                None,
+                1,
+                &["MSET", "a", "old", "b", "old"],
+                Some((REPLID_1, 40)),
+            ),
+        ];
+        if !matches!(mode, Mode::SamplesOnlyAofOff) {
+            n2_recs.push(NodeTraceRecord {
+                node_id: "n2".to_owned(),
+                boot_id: 1,
+                seq: 5,
+                t_us: 1_550_000,
+                wall_ms: 946_684_801_550,
+                payload: NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
+                    purpose: ForkPurpose::Aof,
+                    child_pid: 1011,
+                    cut_seq: 4,
+                    repl_offset: 100,
+                    temp_file: Some("temp-rewriteaof-1011.aof".to_owned()),
+                    final_file: None,
+                }),
+            });
+        }
+        n2_recs.push(repl_sync_rec("n2", 1, 8, 2_000_000, REPLID_2, 200, true));
+        write_jsonl(&dir.path().join("traces/n2/node_trace.jsonl"), &n2_recs);
+
+        if !matches!(mode, Mode::AofOnlyNoSamples) {
+            let mut fields = BTreeMap::new();
+            fields.insert("role".to_owned(), "slave".to_owned());
+            fields.insert("master_replid".to_owned(), REPLID_2.to_owned());
+            fields.insert("master_repl_offset".to_owned(), "100".to_owned());
+            fields.insert("master_link_status".to_owned(), "down".to_owned());
+            write_jsonl(
+                &dir.path().join("node_samples.jsonl"),
+                &[NodeSampleRecord {
+                    seq: 1,
+                    node_id: "n2".to_owned(),
+                    invoke_us: 1_600_000,
+                    t_us: 1_605_000,
+                    reachable: true,
+                    error: None,
+                    fields,
+                }],
+            );
+        }
+
+        // Dynamic read-only `EVAL_RO` reading both `a` and `b` in DB 1 during the aborted-sync window.
+        let eval_reply = if matches!(mode, Mode::NegativeTornEvalRo) {
+            RespValue::Array {
+                elements: vec![
+                    RespValue::Bulk {
+                        val: ByteStr::from("old"),
+                    },
+                    RespValue::Bulk {
+                        val: ByteStr::from("mid"),
+                    },
+                ],
+            }
+        } else {
+            RespValue::Array {
+                elements: vec![
+                    RespValue::Bulk {
+                        val: ByteStr::from("mid"),
+                    },
+                    RespValue::Bulk {
+                        val: ByteStr::from("mid"),
+                    },
+                ],
+            }
+        };
+        let script = "--dst_dyn:ro\nlocal out = {}\nout[1] = server.pcall('GET', KEYS[1])\nout[2] = server.pcall('GET', KEYS[2])\nreturn out";
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    1,
+                    195_000,
+                    205_000,
+                    &["MSET", "a", "old", "b", "old"],
+                    status_ok(),
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    1,
+                    1_195_000,
+                    1_205_000,
+                    &["MSET", "a", "mid", "b", "mid"],
+                    status_ok(),
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    1,
+                    1_795_000,
+                    1_805_000,
+                    &["MSET", "a", "late", "b", "late"],
+                    status_ok(),
+                ),
+                ok_op(
+                    4,
+                    "n2",
+                    "c_r",
+                    1,
+                    1,
+                    1_560_000,
+                    1_570_000,
+                    &["EVAL_RO", script, "2", "a", "b"],
+                    eval_reply,
+                ),
+            ],
+        );
+
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    for (label, mode) in [
+        ("AOF fork + node_samples", Mode::AofAndSamples),
+        ("AOF off (node_samples only)", Mode::SamplesOnlyAofOff),
+        ("short window (AOF fork only)", Mode::AofOnlyNoSamples),
+    ] {
+        let rep = run_case(mode);
+        assert!(
+            rep.violations.is_empty(),
+            "{label} aborted dual-channel post-swap EVAL_RO must pass with 0 violations: {:?}",
+            rep.violations
+        );
+    }
+
+    let torn = run_case(Mode::NegativeTornEvalRo);
+    assert!(
+        torn.violations.iter().any(|v| v.invariant == "MultiAtomic"),
+        "torn EVAL_RO mixing pre-swap (old) and post-swap (mid) keys must still fail MultiAtomic: {:?}",
+        torn.violations
+    );
+
+    let single_ch = run_case(Mode::NegativeSingleChannel);
+    assert!(
+        single_ch
+            .violations
+            .iter()
+            .any(|v| matches!(v.invariant, "Linearizable" | "MultiAtomic")),
+        "single-channel replica must not synthesize unlogged dual-channel swap: {:?}",
+        single_ch.violations
+    );
+
+    let no_peer_fork = run_case(Mode::NegativeNoPeerRdbFork);
+    assert!(
+        no_peer_fork
+            .violations
+            .iter()
+            .any(|v| matches!(v.invariant, "Linearizable" | "MultiAtomic")),
+        "uncorroborated swap without peer RDB SnapshotFork must not synthesize: {:?}",
+        no_peer_fork.violations
     );
 }

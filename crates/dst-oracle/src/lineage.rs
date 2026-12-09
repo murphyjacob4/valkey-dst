@@ -170,25 +170,25 @@ impl ReplicationLineageDag {
                     Eu(usize),
                 }
 
-                let mut events: Vec<(u64, BootEventRef)> = Vec::new();
+                let mut events: Vec<(u64, u8, BootEventRef)> = Vec::new();
                 for (i, rc) in timeline.role_changes.iter().enumerate() {
                     if rc.boot_id == boot.boot_id {
-                        events.push((rc.seq, BootEventRef::RoleChange(i)));
-                    }
-                }
-                for (i, rs) in timeline.repl_syncs.iter().enumerate() {
-                    if rs.boot_id == boot.boot_id {
-                        events.push((rs.seq, BootEventRef::ReplSync(i)));
+                        events.push((rc.seq, 0, BootEventRef::RoleChange(i)));
                     }
                 }
                 for (i, eu) in timeline.units.iter().enumerate() {
                     if eu.id.boot_id == boot.boot_id {
-                        events.push((eu.first_seq, BootEventRef::Eu(i)));
+                        events.push((eu.first_seq, 1, BootEventRef::Eu(i)));
                     }
                 }
-                events.sort_by_key(|(seq, _)| *seq);
+                for (i, rs) in timeline.repl_syncs.iter().enumerate() {
+                    if rs.boot_id == boot.boot_id {
+                        events.push((rs.seq, 2, BootEventRef::ReplSync(i)));
+                    }
+                }
+                events.sort_by_key(|(seq, ord, _)| (*seq, *ord));
 
-                for (_, ev) in events {
+                for (_, _, ev) in events {
                     match ev {
                         BootEventRef::RoleChange(idx) => {
                             let rc = &timeline.role_changes[idx];
