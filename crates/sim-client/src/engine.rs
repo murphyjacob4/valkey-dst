@@ -985,12 +985,30 @@ enum StreamClaimPhase {
         db: u32,
         entry_id: ByteStr,
     },
+    DeleteInFlight {
+        op_id: u64,
+        key: ByteStr,
+        slot: Option<u16>,
+        db: u32,
+    },
+    ReadyToAutoClaim {
+        key: ByteStr,
+        slot: Option<u16>,
+        db: u32,
+        dangling: bool,
+    },
     ClaimInFlight {
         op_id: u64,
         key: ByteStr,
         slot: Option<u16>,
         db: u32,
         entry_id: ByteStr,
+    },
+    AutoClaimInFlight {
+        op_id: u64,
+        key: ByteStr,
+        slot: Option<u16>,
+        db: u32,
     },
     ReadyToAck {
         key: ByteStr,
@@ -1463,13 +1481,41 @@ impl DirectorEnv for HostEnv<'_> {
         bound_run_id: Option<&str>,
         pipeline: &[Vec<String>],
     ) -> Result<(), String> {
+        let node_data_dir = self
+            .ctl_dir
+            .parent()
+            .map(|work_root| {
+                work_root
+                    .join("data")
+                    .join(node_id)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_default();
         self.pending_new_admins.push(NewAdminReq {
             req_id: Some(req_id),
             node_id: node_id.to_owned(),
             bound_run_id: bound_run_id.map(ToOwned::to_owned),
             pipeline: pipeline
                 .iter()
-                .map(|c| c.iter().map(|s| ByteStr::from(s.as_str())).collect())
+                .map(|c| {
+                    c.iter()
+                        .map(|s| {
+                            if !node_data_dir.is_empty()
+                                && s.contains(dst_schema::NODE_DATA_DIR_PLACEHOLDER)
+                            {
+                                ByteStr::from(
+                                    s.replace(
+                                        dst_schema::NODE_DATA_DIR_PLACEHOLDER,
+                                        &node_data_dir,
+                                    ),
+                                )
+                            } else {
+                                ByteStr::from(s.as_str())
+                            }
+                        })
+                        .collect()
+                })
                 .collect(),
         });
         Ok(())
@@ -1544,6 +1590,7 @@ struct Engine {
     extra_admin_addrs: BTreeMap<String, SocketAddr>,
     slot_owner: [Option<usize>; 16384],
     hot_keys: BTreeMap<String, ByteStr>,
+    recent_stream_ids: BTreeMap<(u32, ByteStr), Vec<ByteStr>>,
     template_by_id: BTreeMap<String, usize>,
     clock: SimClock,
     ctl_dir: PathBuf,
@@ -1736,6 +1783,7 @@ impl Engine {
             extra_admin_addrs,
             slot_owner,
             hot_keys,
+            recent_stream_ids: BTreeMap::new(),
             template_by_id,
             clock,
             ctl_dir: cfg.ctl_dir.clone(),
@@ -2397,6 +2445,7 @@ impl Engine {
                         self.workers[w_idx].node_conns[retry.target_node_idx].touched = true;
                         self.workers[w_idx].pending_retries.push_back(retry);
                     } else {
+                        self.record_recent_stream_id(&comp);
                         self.on_stateful_workflow_reply(w_idx, &comp);
                         if self.workers[w_idx]
                             .pending_dump_restore
@@ -2435,6 +2484,33 @@ impl Engine {
                 self.close_worker_conn(w_idx, n_idx, read_us, &err);
             } else if (rev & (libc::POLLERR | libc::POLLNVAL)) != 0 {
                 self.close_worker_conn(w_idx, n_idx, read_us, "poll_err");
+            }
+        }
+    }
+
+    fn record_recent_stream_id(&mut self, comp: &CompletedOp) {
+        if comp.op.cmd.as_bytes().eq_ignore_ascii_case(b"XADD") {
+            if let (Some(key), RespValue::Bulk { val }) = (comp.op.args.first(), &comp.reply) {
+                if !val.as_bytes().is_empty() && val.as_bytes().contains(&b'-') {
+                    let ids = self
+                        .recent_stream_ids
+                        .entry((comp.op.db, key.clone()))
+                        .or_default();
+                    if !ids.contains(val) {
+                        ids.push(val.clone());
+                        if ids.len() > 6 {
+                            ids.remove(0);
+                        }
+                    }
+                }
+            }
+        } else if comp.op.cmd.as_bytes().eq_ignore_ascii_case(b"XDEL") {
+            if let (Some(key), RespValue::Int { val }) = (comp.op.args.first(), &comp.reply) {
+                if *val > 0 {
+                    if let Some(ids) = self.recent_stream_ids.get_mut(&(comp.op.db, key.clone())) {
+                        ids.retain(|id| !comp.op.args[1..].contains(id));
+                    }
+                }
             }
         }
     }
@@ -2491,6 +2567,17 @@ impl Engine {
                     entry_id,
                 })
             }
+            Some(StreamClaimPhase::DeleteInFlight {
+                op_id,
+                key,
+                slot,
+                db,
+            }) if op_id == comp.op.op_id => Some(StreamClaimPhase::ReadyToAutoClaim {
+                key,
+                slot,
+                db,
+                dangling: true,
+            }),
             Some(StreamClaimPhase::ClaimInFlight {
                 op_id,
                 key,
@@ -2508,6 +2595,37 @@ impl Engine {
                 }
                 _ => None,
             },
+            Some(StreamClaimPhase::AutoClaimInFlight {
+                op_id,
+                key,
+                slot,
+                db,
+            }) if op_id == comp.op.op_id => {
+                let first_claimed = match &comp.reply {
+                    RespValue::Array { elements } if elements.len() >= 2 => match &elements[1] {
+                        RespValue::Array { elements: items } => {
+                            items.first().and_then(|item| match item {
+                                RespValue::Bulk { val } if !val.as_bytes().is_empty() => {
+                                    Some(val.clone())
+                                }
+                                RespValue::Array { elements: pair } => pair
+                                    .first()
+                                    .and_then(resp_bytes)
+                                    .filter(|id| !id.as_bytes().is_empty()),
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                first_claimed.map(|entry_id| StreamClaimPhase::ReadyToAck {
+                    key,
+                    slot,
+                    db,
+                    entry_id,
+                })
+            }
             other => other,
         };
         *stream_claim = next_claim;
@@ -4410,20 +4528,30 @@ impl Engine {
                 }
                 return Ok(Some(false));
             }
-            Some(StreamClaimPhase::ReadyToClaim {
+            Some(StreamClaimPhase::ReadyToAutoClaim {
                 key,
                 slot,
                 db,
-                entry_id,
+                dangling,
             }) => {
-                let argv = vec![
-                    ByteStr::from("XCLAIM"),
+                let consumer = if dangling && (rng.next_u64() & 1) == 0 {
+                    "c3"
+                } else {
+                    "c2"
+                };
+                let mut argv = vec![
+                    ByteStr::from("XAUTOCLAIM"),
                     key.clone(),
                     ByteStr::from("g1"),
-                    ByteStr::from("c2"),
+                    ByteStr::from(consumer),
                     ByteStr::from("0"),
-                    entry_id.clone(),
+                    ByteStr::from("0-0"),
+                    ByteStr::from("COUNT"),
+                    ByteStr::from("2"),
                 ];
+                if (rng.next_u64() & 1) == 0 {
+                    argv.push(ByteStr::from("JUSTID"));
+                }
                 let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
                     return Ok(Some(false));
                 };
@@ -4443,14 +4571,118 @@ impl Engine {
                 if let Some(op_id) =
                     self.submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
                 {
-                    *stream_claim = Some(StreamClaimPhase::ClaimInFlight {
+                    *stream_claim = Some(StreamClaimPhase::AutoClaimInFlight {
                         op_id,
                         key,
                         slot,
                         db,
-                        entry_id,
                     });
                     return Ok(Some(true));
+                }
+                return Ok(Some(false));
+            }
+            Some(StreamClaimPhase::ReadyToClaim {
+                key,
+                slot,
+                db,
+                entry_id,
+            }) => {
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                    return Ok(Some(false));
+                };
+                let frag = Self::roll_fragment_plan(
+                    wire_framing,
+                    op_timeout_us,
+                    now_us,
+                    self.drain_start_us,
+                    rng,
+                );
+                let opts = SubmitWireOpts {
+                    inline: false,
+                    fragment: frag,
+                    read_pause_until_us: None,
+                };
+                self.workers[w_idx].desired_db = db;
+                let mode = rng.range_u64(0, 99);
+                if mode < 35 {
+                    let argv = vec![
+                        ByteStr::from("XCLAIM"),
+                        key.clone(),
+                        ByteStr::from("g1"),
+                        ByteStr::from("c2"),
+                        ByteStr::from("0"),
+                        entry_id.clone(),
+                    ];
+                    if let Some(op_id) = self.submit_single_opts(
+                        w_idx,
+                        n_idx,
+                        slot,
+                        &argv,
+                        now_us,
+                        abrupt_delay,
+                        opts,
+                    ) {
+                        *stream_claim = Some(StreamClaimPhase::ClaimInFlight {
+                            op_id,
+                            key,
+                            slot,
+                            db,
+                            entry_id,
+                        });
+                        return Ok(Some(true));
+                    }
+                } else if mode < 70 {
+                    // Delete the pending entry first so the follow-up `XAUTOCLAIM` cleans up a
+                    // dangling PEL entry owned by another consumer (and exercises #4961).
+                    let argv = vec![ByteStr::from("XDEL"), key.clone(), entry_id.clone()];
+                    if let Some(op_id) = self.submit_single_opts(
+                        w_idx,
+                        n_idx,
+                        slot,
+                        &argv,
+                        now_us,
+                        abrupt_delay,
+                        opts,
+                    ) {
+                        *stream_claim = Some(StreamClaimPhase::DeleteInFlight {
+                            op_id,
+                            key,
+                            slot,
+                            db,
+                        });
+                        return Ok(Some(true));
+                    }
+                } else {
+                    let mut argv = vec![
+                        ByteStr::from("XAUTOCLAIM"),
+                        key.clone(),
+                        ByteStr::from("g1"),
+                        ByteStr::from("c2"),
+                        ByteStr::from("0"),
+                        ByteStr::from("0-0"),
+                        ByteStr::from("COUNT"),
+                        ByteStr::from("2"),
+                    ];
+                    if (rng.next_u64() & 1) == 0 {
+                        argv.push(ByteStr::from("JUSTID"));
+                    }
+                    if let Some(op_id) = self.submit_single_opts(
+                        w_idx,
+                        n_idx,
+                        slot,
+                        &argv,
+                        now_us,
+                        abrupt_delay,
+                        opts,
+                    ) {
+                        *stream_claim = Some(StreamClaimPhase::AutoClaimInFlight {
+                            op_id,
+                            key,
+                            slot,
+                            db,
+                        });
+                        return Ok(Some(true));
+                    }
                 }
                 return Ok(Some(false));
             }
@@ -4514,6 +4746,7 @@ impl Engine {
             allowed_dbs,
             hot_keys: &self.hot_keys,
             hash_tags,
+            recent_stream_ids: Some(&self.recent_stream_ids),
         };
 
         if sw.scan_prob_pct > 0 && roll < sw.scan_prob_pct as u64 {
@@ -4807,6 +5040,7 @@ impl Engine {
                     allowed_dbs: &allowed_dbs,
                     hot_keys: &self.hot_keys,
                     hash_tags,
+                    recent_stream_ids: Some(&self.recent_stream_ids),
                 };
                 batch.push(eval_argv(
                     &self.wl.command_templates[t_idx].argv,
@@ -4860,6 +5094,7 @@ impl Engine {
                     allowed_dbs: &allowed_dbs,
                     hot_keys: &self.hot_keys,
                     hash_tags,
+                    recent_stream_ids: Some(&self.recent_stream_ids),
                 };
                 if dm_prob > 0 && roll < dm_prob as u64 {
                     if let Some(dm) = dyn_multi {
@@ -5012,6 +5247,7 @@ impl Engine {
                     allowed_dbs: &allowed_dbs,
                     hot_keys: &self.hot_keys,
                     hash_tags,
+                    recent_stream_ids: Some(&self.recent_stream_ids),
                 };
                 let submitted = match tpl.mode {
                     TemplateMode::Single => {

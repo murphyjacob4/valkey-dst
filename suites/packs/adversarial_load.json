@@ -492,6 +492,54 @@
         "writer": 8,
         "stateful": 35
       }
+    },
+    {
+      "id": "adv_xautoclaim_g1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XAUTOCLAIM"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "g1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_stream_autoclaim_consumer"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "0-0"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "lit",
+          "val": "JUSTID"
+        }
+      ],
+      "weights": {
+        "writer": 5,
+        "stateful": 12
+      }
     }
   ],
   "weight_adjustments": [
@@ -1042,5 +1090,67 @@
       "client_key_path": "suites/certs/client.key"
     },
     "fault_pools": []
+  },
+  "faults": {
+    "director_actions": [
+      {
+        "id": "dyn_config_maxmemory_clients",
+        "schedule": {
+          "kind": "dedicated_window",
+          "prob_pct": 70,
+          "count": 1,
+          "min_gap_ms": 200
+        },
+        "target": {
+          "kind": "primary"
+        },
+        "settle_sensitive": false,
+        "bind_to_current_run_id": false,
+        "vars": {
+          "limit": {
+            "sample": "one_of",
+            "choices": [
+              {
+                "value": "256kb",
+                "weight": 35
+              },
+              {
+                "value": "512kb",
+                "weight": 35
+              },
+              {
+                "value": "1mb",
+                "weight": 15
+              },
+              {
+                "value": "5%",
+                "weight": 15
+              }
+            ]
+          }
+        },
+        "pipeline": [
+          [
+            "CONFIG",
+            "SET",
+            "maxmemory-clients",
+            "{var:limit}"
+          ]
+        ],
+        "undo_after_ms": {
+          "prob_pct": 85,
+          "min_ms": 700,
+          "max_ms": 1500
+        },
+        "quiesce_undo": [
+          [
+            "CONFIG",
+            "SET",
+            "maxmemory-clients",
+            "0"
+          ]
+        ]
+      }
+    ]
   }
 }

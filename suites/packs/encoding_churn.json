@@ -101,5 +101,180 @@
         "force_required": false
       }
     ]
+  },
+  "faults": {
+    "director_actions": [
+      {
+        "id": "dyn_config_prefetch_batch",
+        "schedule": {
+          "kind": "dedicated_window",
+          "prob_pct": 45,
+          "count": {
+            "sample": "range",
+            "min": 1,
+            "max": 2
+          },
+          "min_gap_ms": 250
+        },
+        "target": {
+          "kind": "primary"
+        },
+        "settle_sensitive": false,
+        "bind_to_current_run_id": false,
+        "vars": {
+          "batch_size": {
+            "sample": "one_of",
+            "choices": [
+              {
+                "value": "0",
+                "weight": 30
+              },
+              {
+                "value": "16",
+                "weight": 20
+              },
+              {
+                "value": "64",
+                "weight": 30
+              },
+              {
+                "value": "128",
+                "weight": 20
+              }
+            ],
+            "unique_across_atoms": true
+          }
+        },
+        "pipeline": [
+          [
+            "CONFIG",
+            "SET",
+            "prefetch-batch-max-size",
+            "{var:batch_size}"
+          ]
+        ],
+        "undo_after_ms": {
+          "prob_pct": 70,
+          "min_ms": 500,
+          "max_ms": 1200
+        },
+        "quiesce_undo": [
+          [
+            "CONFIG",
+            "SET",
+            "prefetch-batch-max-size",
+            "16"
+          ]
+        ]
+      },
+      {
+        "id": "dyn_config_io_threads",
+        "when": {
+          "min_io_threads": 2
+        },
+        "schedule": {
+          "kind": "dedicated_window",
+          "prob_pct": 55,
+          "count": {
+            "sample": "range",
+            "min": 1,
+            "max": 2
+          },
+          "min_gap_ms": 300
+        },
+        "target": {
+          "kind": "primary"
+        },
+        "settle_sensitive": false,
+        "bind_to_current_run_id": false,
+        "vars": {
+          "threads": {
+            "sample": "one_of",
+            "choices": [
+              {
+                "value": "1",
+                "weight": 35
+              },
+              {
+                "value": "2",
+                "weight": 30
+              },
+              {
+                "value": "4",
+                "weight": 35
+              }
+            ],
+            "unique_across_atoms": true
+          }
+        },
+        "pipeline": [
+          [
+            "CONFIG",
+            "SET",
+            "io-threads",
+            "{var:threads}"
+          ]
+        ],
+        "undo_after_ms": {
+          "prob_pct": 70,
+          "min_ms": 500,
+          "max_ms": 1200
+        },
+        "quiesce_undo": [
+          [
+            "CONFIG",
+            "SET",
+            "io-threads",
+            "2"
+          ]
+        ]
+      },
+      {
+        "id": "dyn_config_dir_bgsave",
+        "when": {
+          "topology_in": [
+            "standalone"
+          ],
+          "persistence_in": [
+            "rdb_only"
+          ]
+        },
+        "schedule": {
+          "kind": "dedicated_window",
+          "prob_pct": 80,
+          "count": 1,
+          "min_gap_ms": 250
+        },
+        "target": {
+          "kind": "primary"
+        },
+        "settle_sensitive": false,
+        "bind_to_current_run_id": false,
+        "pipeline": [
+          [
+            "BGSAVE"
+          ],
+          [
+            "CONFIG",
+            "SET",
+            "dir",
+            "__NODE_DATA_DIR__/altdir"
+          ]
+        ],
+        "undo_after_ms": {
+          "prob_pct": 100,
+          "min_ms": 200,
+          "max_ms": 400
+        },
+        "quiesce_undo": [
+          [
+            "CONFIG",
+            "SET",
+            "dir",
+            "__NODE_DATA_DIR__"
+          ]
+        ]
+      }
+    ]
   }
 }

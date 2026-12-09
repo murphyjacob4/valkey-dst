@@ -1,0 +1,216 @@
+{
+  "schema_version": 1,
+  "id": "stock_bug_pr4810_xread_plus_after_xdel",
+  "description": "Regression for open upstream Valkey PR #4810 (src/t_stream.c xreadCommand '+' handling): XREAD STREAMS k + computes the threshold from decr(s->last_id) instead of streamLastValidID(), so deleting the highest-ID entry via XDEL while earlier entries remain causes XREAD STREAMS k + to wrongly return Nil instead of the remaining last entry. Expected to trigger Linearizable on deed24fd7 until PR #4810 merges.",
+  "plugins": [],
+  "required_violations": [
+    "Linearizable"
+  ],
+  "allowed_extra_violations": [],
+  "workload": {
+    "schema_version": 1,
+    "seed": 84810,
+    "suite": "stock_bug_pr4810_xread_plus_after_xdel",
+    "timing": {
+      "start_ms": 1000,
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4000,
+      "stop_time_ms": 6000,
+      "drain_lead_ms": 300,
+      "op_timeout_ms": 1500,
+      "no_quiesce": false
+    },
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.1",
+        "port": 6379,
+        "role_hint": "primary"
+      }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 4000,
+      "wait_repl_connected": false,
+      "wait_cluster_ok": false,
+      "init_commands": []
+    },
+    "preload": {
+      "enabled": false,
+      "target_node": "n1",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 0,
+      "hash_tag_mode": {
+        "mode": "none"
+      },
+      "value_bytes": 16,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "none",
+      "max_hops": 0,
+      "update_slot_table_on_moved": false,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING",
+        "READONLY",
+        "MASTERDOWN",
+        "MOVED",
+        "ASK",
+        "TRYAGAIN",
+        "CROSSSLOT",
+        "CLUSTERDOWN",
+        "NOREPLICAS",
+        "MISCONF",
+        "BUSY",
+        "EXECABORT",
+        "NOSCRIPT",
+        "NOPERM",
+        "NOAUTH",
+        "WRONGPASS",
+        "UNBLOCKED"
+      ],
+      "single_command_codes": [
+        "OOM"
+      ]
+    },
+    "keyspaces": [],
+    "value_generators": {},
+    "command_templates": [],
+    "worker_pools": [],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": {
+          "kind": "all_nodes"
+        },
+        "interval_ms": 100,
+        "sections": [
+          "server",
+          "persistence",
+          "replication",
+          "stats"
+        ]
+      }
+    ],
+    "explicit_worker_ops": [
+      {
+        "worker_id": 0,
+        "target_node": "n1",
+        "protocol": "resp2",
+        "tracking": "off",
+        "steps": [
+          {
+            "step": "wait_until_us",
+            "t_us": 1400000
+          },
+          {
+            "step": "select_db",
+            "db": 0
+          },
+          {
+            "step": "single",
+            "argv": [
+              "XADD",
+              "st:0",
+              "1000-0",
+              "f",
+              "v1"
+            ],
+            "mutates_hint": true
+          },
+          {
+            "step": "single",
+            "argv": [
+              "XADD",
+              "st:0",
+              "2000-0",
+              "f",
+              "v2"
+            ],
+            "mutates_hint": true
+          },
+          {
+            "step": "single",
+            "argv": [
+              "XDEL",
+              "st:0",
+              "2000-0"
+            ],
+            "mutates_hint": true
+          },
+          {
+            "step": "single",
+            "argv": [
+              "XREAD",
+              "COUNT",
+              "2",
+              "STREAMS",
+              "st:0",
+              "+"
+            ],
+            "mutates_hint": false
+          }
+        ]
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 84810,
+    "scenario": "stock_bug_pr4810_xread_plus_after_xdel",
+    "topology": {
+      "mode": "standalone",
+      "switch_latency_us": 1000,
+      "simdisk": {
+        "ip": "11.0.0.100",
+        "data_port": 19001,
+        "ctrl_port": 19002
+      },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 300,
+          "valkey_config": {
+            "appendonly": [
+              "no"
+            ],
+            "databases": [
+              "4"
+            ],
+            "io-threads": [
+              "1"
+            ],
+            "save": [
+              ""
+            ]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4000,
+      "settle_ms": 400,
+      "quiesce_lead_ms": 300,
+      "liveness_bound_ms": 800,
+      "liveness_sustain_ms": 300,
+      "stop_time_ms": 6000,
+      "no_quiesce": false
+    },
+    "expected_violations": [
+      "Linearizable"
+    ],
+    "sometimes_assertions": [],
+    "atoms": []
+  }
+}

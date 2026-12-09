@@ -1340,6 +1340,22 @@ fn validate_arg_expr(
                 );
             }
         }
+        ArgExpr::RecentStreamId { bind, fallback } => {
+            if !bound_keys.contains_key(bind) {
+                return err(
+                    ValidationErrorKind::InvalidKeyBinding,
+                    format!(
+                        "template `{tpl_id}` RecentStreamId bind `{bind}` references unbound key"
+                    ),
+                );
+            }
+            if fallback.trim().is_empty() {
+                return err(
+                    ValidationErrorKind::InvalidTemplateConfig,
+                    format!("template `{tpl_id}` RecentStreamId requires non-empty fallback"),
+                );
+            }
+        }
         ArgExpr::OtherDb => {
             *uses_other_db = true;
         }

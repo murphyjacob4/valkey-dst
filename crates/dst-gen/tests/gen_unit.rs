@@ -3310,6 +3310,7 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
 
         // Templates: all 8 blocking commands present, all pipeline_eligible == false, valid BZMPOP.
         let mut seen_blocking: BTreeSet<String> = BTreeSet::new();
+        let mut blocking_tpl_ids: BTreeSet<String> = BTreeSet::new();
         let mut tpl_cmd_by_id: BTreeMap<String, String> = BTreeMap::new();
         for tpl in &run.workload.command_templates {
             let Some(ArgExpr::Lit { val: cmd }) = tpl.argv.first() else {
@@ -3319,7 +3320,7 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
             if !all_8_blocking_cmds.contains(cmd.as_str()) {
                 continue;
             }
-            let is_blocking_tpl = cmd != "XREADGROUP"
+            let is_blocking_tpl = (cmd != "XREADGROUP" && cmd != "XREAD")
                 || tpl
                     .argv
                     .iter()
@@ -3328,6 +3329,7 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
                 continue;
             }
             seen_blocking.insert(cmd.clone());
+            blocking_tpl_ids.insert(tpl.id.clone());
             assert!(
                 !tpl.pipeline_eligible,
                 "{prof_name} blocking template `{}` must have pipeline_eligible=false",
@@ -3374,13 +3376,12 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
         for pool in &run.workload.worker_pools {
             if pool.pool_id == "pool_readers" || pool.pool_id == "pool_replica_readers" {
                 for tw in &pool.weights {
-                    if let Some(cmd) = tpl_cmd_by_id.get(&tw.template_id) {
-                        assert!(
-                            !all_8_blocking_cmds.contains(cmd.as_str()),
-                            "{prof_name} reader pool `{}` must not issue blocking command {cmd}",
-                            pool.pool_id
-                        );
-                    }
+                    assert!(
+                        !blocking_tpl_ids.contains(&tw.template_id),
+                        "{prof_name} reader pool `{}` must not issue blocking template `{}`",
+                        pool.pool_id,
+                        tw.template_id
+                    );
                 }
             }
         }
@@ -3417,7 +3418,7 @@ fn m4_blocking_and_pause_and_replication_profiles_and_matrix() {
         for tpl in &run.workload.command_templates {
             if let Some(ArgExpr::Lit { val }) = tpl.argv.first() {
                 let is_blocking_tpl = all_8_blocking_cmds.contains(val.as_str())
-                    && (val != "XREADGROUP"
+                    && ((val != "XREADGROUP" && val != "XREAD")
                         || tpl
                             .argv
                             .iter()
@@ -6057,5 +6058,238 @@ fn m3_disk_errno_skip_hits_and_tail_of_rewrite_coverage() {
                 "{prof_name}: expected organic RESP BGREWRITEAOF + FUNCTION LOAD + temp-rewriteaof* Write DiskErrno for skip_hits==0 ({saw_resp_fn_bgrewrite_skip_zero}) and >0 ({saw_resp_fn_bgrewrite_skip_nonzero})"
             );
         }
+    }
+}
+
+#[test]
+fn milestone4_dynamic_config_keyword_keys_and_command_gaps() {
+    // 1. Dynamic CONFIG SET surface & safety invariants across feature profiles.
+    let mut saw_prefetch = false;
+    let mut saw_io_threads = false;
+    let mut saw_maxmemory_clients = false;
+    let mut saw_dir_bgsave = false;
+
+    for (prof_name, seeds) in [
+        ("engine_stress", 1u64..=80),
+        ("hash_expiry", 1u64..=60),
+        ("scripting_functions", 1u64..=40),
+        ("adversarial_load", 1u64..=60),
+        ("blocking_and_pause", 1u64..=40),
+    ] {
+        let profile = builtin_profile(prof_name).expect("profile");
+        for seed in seeds {
+            let run = generate_run(&GenOptions {
+                seed,
+                profile: profile.clone(),
+                io_threads_override: None,
+                duration_ms_override: None,
+            })
+            .unwrap();
+            validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+
+            let initial_io_threads: u32 = run.schedule.topology.nodes[0]
+                .valkey_config
+                .get("io-threads")
+                .and_then(|v| v.first())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1);
+            let mut has_dir_atom = false;
+
+            for atom in &run.schedule.atoms {
+                let FaultAction::ValkeyAdmin {
+                    pipeline,
+                    quiesce_undo,
+                    ..
+                } = &atom.action
+                else {
+                    continue;
+                };
+                for cmd in pipeline {
+                    if cmd.len() >= 4
+                        && cmd[0].eq_ignore_ascii_case("CONFIG")
+                        && cmd[1].eq_ignore_ascii_case("SET")
+                    {
+                        match cmd[2].as_str() {
+                            "prefetch-batch-max-size" => {
+                                saw_prefetch = true;
+                                assert!(quiesce_undo.is_some());
+                            }
+                            "io-threads" => {
+                                assert!(
+                                    initial_io_threads >= 2,
+                                    "{prof_name} seed={seed}: dynamic CONFIG SET io-threads must NEVER fire when initial io-threads={initial_io_threads} < 2"
+                                );
+                                saw_io_threads = true;
+                                assert!(quiesce_undo.is_some());
+                            }
+                            "maxmemory-clients" => {
+                                saw_maxmemory_clients = true;
+                                assert!(quiesce_undo.is_some());
+                            }
+                            "dir" => {
+                                has_dir_atom = true;
+                                saw_dir_bgsave = true;
+                                assert!(cmd[3].starts_with(dst_schema::NODE_DATA_DIR_PLACEHOLDER));
+                                assert!(quiesce_undo.is_some());
+                                assert_eq!(
+                                    run.schedule.topology.nodes[0]
+                                        .valkey_config
+                                        .get("appendonly"),
+                                    Some(&vec!["no".to_owned()]),
+                                    "{prof_name} seed={seed}: CONFIG SET dir must only fire in rdb_only mode"
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if has_dir_atom {
+                assert_eq!(
+                    run.schedule.topology.nodes[0]
+                        .valkey_config
+                        .get("enable-protected-configs"),
+                    Some(&vec!["yes".to_owned()]),
+                    "{prof_name} seed={seed}: CONFIG SET dir requires enable-protected-configs yes"
+                );
+            }
+        }
+    }
+    assert!(
+        saw_prefetch,
+        "expected dynamic CONFIG SET prefetch-batch-max-size"
+    );
+    assert!(saw_io_threads, "expected dynamic CONFIG SET io-threads");
+    assert!(
+        saw_maxmemory_clients,
+        "expected dynamic CONFIG SET maxmemory-clients on adversarial_load"
+    );
+    assert!(saw_dir_bgsave, "expected dynamic BGSAVE + CONFIG SET dir");
+
+    // 2. Keyword-colliding hash keys in hash_expiry + replication_hash_expiry.
+    for prof_name in ["hash_expiry", "replication_hash_expiry"] {
+        let profile = builtin_profile(prof_name).expect("profile");
+        let run = generate_run(&GenOptions {
+            seed: 7,
+            profile,
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap();
+        let kw_gen = run
+            .workload
+            .value_generators
+            .get("v_kw_hash_key")
+            .expect("v_kw_hash_key generator");
+        let dst_schema::ValueGenSpec::EnumSet { values } = kw_gen else {
+            panic!("expected EnumSet for v_kw_hash_key");
+        };
+        for kw in ["nx", "xx", "fnx", "fxx", "fields"] {
+            assert!(values.iter().any(|v| v == kw), "missing keyword key `{kw}`");
+        }
+        assert!(
+            run.workload
+                .command_templates
+                .iter()
+                .any(|t| t.id == "hash_kw_hsetex_px_cond"),
+            "{prof_name} missing hash_kw_hsetex_px_cond template"
+        );
+    }
+
+    // 3. New command templates (`LSET`, `MSETEX`, `XDEL`, `XREAD +`, `XAUTOCLAIM`) across
+    //    standalone, replication, and cluster (verifying same-slot routing for MSETEX in cluster).
+    for prof_name in [
+        "engine_stress",
+        "adversarial_load",
+        "blocking_and_pause",
+        "cluster",
+    ] {
+        let profile = builtin_profile(prof_name).expect("profile");
+        let mut saw_lset = false;
+        let mut saw_msetex = false;
+        let mut saw_xdel = false;
+        let mut saw_xread_plus = false;
+        let mut saw_xautoclaim = false;
+        for seed in 1u64..=30 {
+            let run = generate_run(&GenOptions {
+                seed,
+                profile: profile.clone(),
+                io_threads_override: None,
+                duration_ms_override: None,
+            })
+            .unwrap();
+            validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+            for tpl in &run.workload.command_templates {
+                let Some(ArgExpr::Lit { val: cmd }) = tpl.argv.first() else {
+                    continue;
+                };
+                match cmd.as_str() {
+                    "LSET" => saw_lset = true,
+                    "MSETEX" => {
+                        saw_msetex = true;
+                        if prof_name == "cluster" {
+                            // Every subsequent key in MSETEX must bind same_slot_as in cluster mode.
+                            assert!(
+                                tpl.argv.iter().any(|a| matches!(
+                                    a,
+                                    ArgExpr::Key {
+                                        same_slot_as: Some(_),
+                                        ..
+                                    }
+                                )),
+                                "cluster MSETEX template `{}` must use same_slot_as",
+                                tpl.id
+                            );
+                        }
+                    }
+                    "XDEL" => saw_xdel = true,
+                    "XREAD"
+                        if tpl
+                            .argv
+                            .last()
+                            .is_some_and(|a| matches!(a, ArgExpr::Lit { val } if val == "+")) =>
+                    {
+                        saw_xread_plus = true;
+                    }
+                    "XAUTOCLAIM" => saw_xautoclaim = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_lset, "{prof_name} missing LSET");
+        assert!(saw_msetex, "{prof_name} missing MSETEX");
+        assert!(saw_xdel, "{prof_name} missing XDEL");
+        assert!(
+            !saw_xread_plus,
+            "{prof_name} must gate XREAD + behind known_bugs::PR4810_XREAD_PLUS_AFTER_XDEL by default"
+        );
+        assert!(saw_xautoclaim, "{prof_name} missing XAUTOCLAIM");
+
+        // Opting into PR4810_XREAD_PLUS_AFTER_XDEL enables `XREAD +` immediately.
+        let mut opt_in = profile.clone();
+        opt_in
+            .allow_known_bugs
+            .insert(dst_gen::known_bugs::PR4810_XREAD_PLUS_AFTER_XDEL.to_owned());
+        let mut opt_in_saw_xread_plus = false;
+        for seed in 1u64..=30 {
+            let run = generate_run(&GenOptions {
+                seed,
+                profile: opt_in.clone(),
+                io_threads_override: None,
+                duration_ms_override: None,
+            })
+            .unwrap();
+            if run.workload.command_templates.iter().any(|tpl| {
+                matches!(tpl.argv.first(), Some(ArgExpr::Lit { val }) if val == "XREAD")
+                    && matches!(tpl.argv.last(), Some(ArgExpr::Lit { val }) if val == "+")
+            }) {
+                opt_in_saw_xread_plus = true;
+                break;
+            }
+        }
+        assert!(
+            opt_in_saw_xread_plus,
+            "{prof_name} with PR4810_XREAD_PLUS_AFTER_XDEL opt-in must emit XREAD +"
+        );
     }
 }

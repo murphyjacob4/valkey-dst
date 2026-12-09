@@ -9,8 +9,9 @@
 use crate::determinism::{hash_run_tree, RunTreeDigest};
 use crate::paths::{RunnerPaths, ValidatedShadowBins};
 use crate::shadow_yaml::{
-    configured_aclfile, render_shadow_yaml, render_valkey_conf_for_topology,
-    resolve_tls_paths_for_staging, ShadowRunSpec, DEFAULT_INITIAL_ACLFILE_CONTENT,
+    collect_admin_seeded_subdirs, configured_aclfile, render_shadow_yaml,
+    render_valkey_conf_for_topology, resolve_tls_paths_for_staging, ShadowRunSpec,
+    DEFAULT_INITIAL_ACLFILE_CONTENT,
 };
 use crate::sometimes::{evaluate_run_observations, RunSometimesInput, StoredOracleReport};
 use dst_minimise::{CandidateEvaluator, EvalOutcome};
@@ -421,6 +422,7 @@ fn stage_run_dir(
             .map_err(|e| format!("failed to create `{}`: {e}", dir.display()))?;
     }
 
+    let admin_seeded_subdirs = collect_admin_seeded_subdirs(&staged_schedule);
     for node in &staged_schedule.topology.nodes {
         for sub in ["traces", "data", "scratch"] {
             let dir = work_root.join(sub).join(&node.node_id);
@@ -428,6 +430,11 @@ fn stage_run_dir(
                 .map_err(|e| format!("failed to create `{}`: {e}", dir.display()))?;
         }
         let data_dir = work_root.join("data").join(&node.node_id);
+        for sub in &admin_seeded_subdirs {
+            let sub_dir = data_dir.join(sub);
+            fs::create_dir_all(&sub_dir)
+                .map_err(|e| format!("failed to create `{}`: {e}", sub_dir.display()))?;
+        }
         if let Some(acl_rel) = configured_aclfile(node) {
             let acl_path = if Path::new(acl_rel).is_absolute() {
                 PathBuf::from(acl_rel)

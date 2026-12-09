@@ -280,6 +280,11 @@ pub enum FaultAction {
     },
 }
 
+/// Placeholder token expanded at runtime by `sim-client` to `<work_root>/data/<node_id>`
+/// inside `FaultAction::ValkeyAdmin` pipelines / `quiesce_undo` (e.g., `CONFIG SET dir`),
+/// keeping generated `fault_schedule.json` portable and byte-identical across scratch runs.
+pub const NODE_DATA_DIR_PLACEHOLDER: &str = "__NODE_DATA_DIR__";
+
 /// Socket I/O fault mode injected by `libsimfaults_preload.so` on non-simdisk TCP FDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

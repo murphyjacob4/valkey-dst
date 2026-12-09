@@ -371,6 +371,12 @@ pub enum ArgExpr {
     Seq {
         prefix: String,
     },
+    /// Evaluates deterministically to a recently observed `XADD` stream entry ID for the bound key
+    /// `bind` (on the current DB), or `fallback` when no `XADD` ID has been recorded yet.
+    RecentStreamId {
+        bind: String,
+        fallback: String,
+    },
     OtherDb,
 }
 

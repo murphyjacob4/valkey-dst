@@ -28,6 +28,7 @@ pub mod known_bugs {
     pub const BUG5_EVERYSEC_FSYNC_DISCARD_DIRTY: &str = "bug5_everysec_fsync_discard_dirty";
     pub const BUG6_EVERYSEC_BGREWRITE_TORN_INCR: &str = "bug6_everysec_bgrewrite_torn_incr";
     pub const BUG7_EVERYSEC_FSYNC_MISCONF_DEADLOCK: &str = "bug7_everysec_fsync_misconf_deadlock";
+    pub const PR4810_XREAD_PLUS_AFTER_XDEL: &str = "pr4810_xread_plus_after_xdel";
 }
 
 fn default_true() -> bool {
@@ -1667,7 +1668,8 @@ impl ProfileResolver {
             | ArgExpr::Int { .. }
             | ArgExpr::Field { .. }
             | ArgExpr::Seq { .. }
-            | ArgExpr::OtherDb => {}
+            | ArgExpr::OtherDb
+            | ArgExpr::RecentStreamId { .. } => {}
         }
         Ok(())
     }

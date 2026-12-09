@@ -255,6 +255,45 @@ pub fn quote_valkey_conf_value(val: &str) -> String {
     out
 }
 
+/// Collects sorted, deduplicated relative subdirectories referenced via
+/// `CONFIG SET dir __NODE_DATA_DIR__/<subdir>` in `schedule`'s `ValkeyAdmin` atoms.
+pub fn collect_admin_seeded_subdirs(schedule: &FaultSchedule) -> Vec<String> {
+    let prefix = format!("{}/", dst_schema::NODE_DATA_DIR_PLACEHOLDER);
+    let mut subdirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for atom in &schedule.atoms {
+        let dst_schema::FaultAction::ValkeyAdmin {
+            pipeline,
+            quiesce_undo,
+            ..
+        } = &atom.action
+        else {
+            continue;
+        };
+        let all_cmds = pipeline
+            .iter()
+            .chain(quiesce_undo.iter().flat_map(|v| v.iter()));
+        for cmd in all_cmds {
+            if cmd.len() >= 4
+                && cmd[0].eq_ignore_ascii_case("CONFIG")
+                && cmd[1].eq_ignore_ascii_case("SET")
+                && cmd[2].eq_ignore_ascii_case("dir")
+            {
+                if let Some(rest) = cmd[3].strip_prefix(&prefix) {
+                    let trimmed = rest.trim_matches('/');
+                    if !trimmed.is_empty()
+                        && !trimmed
+                            .split('/')
+                            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                    {
+                        subdirs.insert(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    subdirs.into_iter().collect()
+}
+
 /// Renders a deterministic `valkey.conf` for a single simulated server node.
 ///
 /// Equivalent to [`render_valkey_conf_for_topology`] with an empty peer list.
@@ -529,10 +568,12 @@ pub fn render_shadow_yaml(spec: &ShadowRunSpec) -> String {
         "--seed".to_owned(),
         spec.schedule.seed.to_string(),
     ];
-    if nodes
+    let has_seeded_files = nodes
         .iter()
         .any(|n| n.simdisk_enabled && configured_aclfile(n).is_some())
-    {
+        || (nodes.iter().any(|n| n.simdisk_enabled)
+            && !collect_admin_seeded_subdirs(&spec.schedule).is_empty());
+    if has_seeded_files {
         simdisk_args.push("--seed-dir".to_owned());
         simdisk_args.push(path_str(&spec.work_root.join("data")));
     }
@@ -1101,5 +1142,49 @@ mod tests {
         } else {
             panic!("expected ValkeyAdmin");
         }
+    }
+
+    #[test]
+    fn collect_admin_seeded_subdirs_enables_simdisk_seed_dir() {
+        let mut spec = sample_spec(None, None);
+        spec.schedule.atoms.push(dst_schema::FaultAtom {
+            id: 99,
+            rng_seed: 99,
+            trigger: dst_schema::AtomTrigger::Time { at_ms: 2000 },
+            window: dst_schema::AtomWindow {
+                after_ms: 1900,
+                until_ms: 2500,
+                delay_ms: 0,
+            },
+            action: FaultAction::ValkeyAdmin {
+                target: dst_schema::FaultNodeRef::Node {
+                    node_id: "n1".into(),
+                },
+                settle_sensitive: false,
+                bind_to_current_run_id: false,
+                pipeline: vec![
+                    vec!["BGSAVE".into()],
+                    vec![
+                        "CONFIG".into(),
+                        "SET".into(),
+                        "dir".into(),
+                        format!("{}/altdir", dst_schema::NODE_DATA_DIR_PLACEHOLDER),
+                    ],
+                ],
+                undo_after_ms: Some(300),
+                quiesce_undo: Some(vec![vec![
+                    "CONFIG".into(),
+                    "SET".into(),
+                    "dir".into(),
+                    dst_schema::NODE_DATA_DIR_PLACEHOLDER.to_owned(),
+                ]]),
+            },
+        });
+        assert_eq!(collect_admin_seeded_subdirs(&spec.schedule), vec!["altdir"]);
+        let yaml = render_shadow_yaml(&spec);
+        assert!(
+            yaml.contains("--seed-dir"),
+            "CONFIG SET dir into __NODE_DATA_DIR__/altdir must pass --seed-dir to simdisk_server"
+        );
     }
 }

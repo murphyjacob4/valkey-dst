@@ -3068,7 +3068,8 @@ fn collect_arg_refs(
         | ArgExpr::Int { .. }
         | ArgExpr::Field { .. }
         | ArgExpr::Seq { .. }
-        | ArgExpr::OtherDb => {}
+        | ArgExpr::OtherDb
+        | ArgExpr::RecentStreamId { .. } => {}
     }
 }
 
@@ -4053,6 +4054,35 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
     // Re-apply static overrides so they strictly win over PostFault axes as well.
     for (k, vals) in &opts.profile.server_conf_overrides {
         topo.valkey_config.insert(k.clone(), vals.clone());
+    }
+
+    // Dynamic `CONFIG SET dir` requires `enable-protected-configs yes` (Shadow client IP is
+    // non-loopback `11.0.0.10`, so `local` is insufficient). Auto-enable only when the generated
+    // schedule actually contains a `CONFIG SET dir` admin action and the profile did not override it.
+    let has_dynamic_config_dir = faults.atoms.iter().any(|atom| {
+        let FaultAction::ValkeyAdmin {
+            pipeline,
+            quiesce_undo,
+            ..
+        } = &atom.action
+        else {
+            return false;
+        };
+        pipeline
+            .iter()
+            .chain(quiesce_undo.iter().flat_map(|v| v.iter()))
+            .any(|cmd| {
+                cmd.len() >= 4
+                    && cmd[0].eq_ignore_ascii_case("CONFIG")
+                    && cmd[1].eq_ignore_ascii_case("SET")
+                    && cmd[2].eq_ignore_ascii_case("dir")
+            })
+    });
+    if has_dynamic_config_dir && !has_conf_override(&opts.profile, "enable-protected-configs") {
+        topo.valkey_config.insert(
+            "enable-protected-configs".to_owned(),
+            vec!["yes".to_owned()],
+        );
     }
 
     // Phase 3 & 4: Keyspaces, commands, pools, observers, bootstrap, TLS.

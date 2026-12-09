@@ -133,6 +133,8 @@ pub struct EvalContext<'a> {
     pub allowed_dbs: &'a [u32],
     pub hot_keys: &'a BTreeMap<String, ByteStr>,
     pub hash_tags: &'a HashTagTable,
+    /// Recently observed `XADD` entry IDs per `(db, stream_key)` for `ArgExpr::RecentStreamId`.
+    pub recent_stream_ids: Option<&'a BTreeMap<(u32, ByteStr), Vec<ByteStr>>>,
 }
 
 /// Result of evaluating a `TemplateMode::MultiExec` template.
@@ -984,6 +986,24 @@ fn eval_one(
             let pick = candidates[(rng.next_u64() as usize) % candidates.len()];
             argv.push(ByteStr::from(pick.to_string()));
         }
+        ArgExpr::RecentStreamId { bind, fallback } => {
+            let bound = bindings
+                .get(bind)
+                .ok_or_else(|| format!("recent_stream_id references unbound key `{bind}`"))?;
+            let picked = ctx
+                .recent_stream_ids
+                .and_then(|m| m.get(&(ctx.cur_db, bound.key.clone())))
+                .filter(|ids| !ids.is_empty())
+                .map(|ids| {
+                    if ids.len() == 1 || (rng.next_u64() & 1) == 0 {
+                        ids.last().expect("non-empty").clone()
+                    } else {
+                        ids[(rng.next_u64() as usize) % ids.len()].clone()
+                    }
+                })
+                .unwrap_or_else(|| ByteStr::from(fallback.as_str()));
+            argv.push(picked);
+        }
     }
     Ok(())
 }
@@ -1139,6 +1159,7 @@ mod tests {
             allowed_dbs: &dbs,
             hot_keys: &hot,
             hash_tags: HashTagTable::global(),
+            recent_stream_ids: None,
         };
 
         let copy_expr = vec![
@@ -1559,6 +1580,7 @@ mod tests {
             allowed_dbs: &dbs,
             hot_keys: &hot,
             hash_tags: HashTagTable::global(),
+            recent_stream_ids: None,
         };
         let mut rng = WorkerRng::new(777, 1);
 
@@ -1629,6 +1651,7 @@ mod tests {
             allowed_dbs: &dbs,
             hot_keys: &hot,
             hash_tags: HashTagTable::global(),
+            recent_stream_ids: None,
         };
 
         let bin_expr = vec![
@@ -1695,6 +1718,67 @@ mod tests {
             unique_in_hi.len() >= 20,
             "expected high-entropy segment, got only {} distinct bytes",
             unique_in_hi.len()
+        );
+    }
+
+    #[test]
+    fn eval_recent_stream_id_picks_recorded_id_or_fallback() {
+        let wl = sample_workload();
+        let hot = BTreeMap::new();
+        let dbs = [0u32];
+        let mut recent: BTreeMap<(u32, ByteStr), Vec<ByteStr>> = BTreeMap::new();
+        recent.insert(
+            (0, ByteStr::from("u:0")),
+            vec![ByteStr::from("1000-0"), ByteStr::from("2000-0")],
+        );
+        let xdel_expr = vec![
+            ArgExpr::Lit { val: "XDEL".into() },
+            ArgExpr::Key {
+                keyspace: "plain".into(),
+                bind: Some("st".into()),
+                same_slot_as: None,
+                distinct_from: None,
+            },
+            ArgExpr::RecentStreamId {
+                bind: "st".into(),
+                fallback: "1-0".into(),
+            },
+        ];
+
+        // With empty recent map -> uses fallback "1-0".
+        let ctx_empty = EvalContext {
+            workload: &wl,
+            worker_id: 1,
+            op_id: 10,
+            sub_idx: 0,
+            cur_db: 0,
+            allowed_dbs: &dbs,
+            hot_keys: &hot,
+            hash_tags: HashTagTable::global(),
+            recent_stream_ids: None,
+        };
+        let mut rng = WorkerRng::new(99, 1);
+        let (argv_fb, _) =
+            eval_argv(&xdel_expr, &ctx_empty, &mut rng, &mut BTreeMap::new()).unwrap();
+        assert_eq!(argv_fb[2].as_str(), Some("1-0"));
+
+        // With recorded IDs matching bound key -> returns one of the recorded IDs.
+        let ctx_hit = EvalContext {
+            recent_stream_ids: Some(&recent),
+            ..ctx_empty
+        };
+        let mut saw_recorded = false;
+        for _ in 0..32 {
+            let (argv, _) =
+                eval_argv(&xdel_expr, &ctx_hit, &mut rng, &mut BTreeMap::new()).unwrap();
+            if argv[1].as_str() == Some("u:0") {
+                assert!(matches!(argv[2].as_str(), Some("1000-0" | "2000-0")));
+                saw_recorded = true;
+            }
+        }
+        assert!(
+            saw_recorded,
+            "expected at least one hit on recorded stream key u:0"
         );
     }
 }

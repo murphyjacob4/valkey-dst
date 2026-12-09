@@ -333,8 +333,15 @@ fn hash_file_bytes(rel: &str, raw: &[u8], prefixes: &[Vec<u8>]) -> String {
 
     if rel.starts_with("shadow.data/")
         || rel.starts_with("conf/")
+        || rel.starts_with("traces/")
         || rel == "node_samples.jsonl"
         || rel == "client/node_samples.jsonl"
+        || rel == "side_effects.jsonl"
+        || rel == "client/side_effects.jsonl"
+        || rel == "client_history.jsonl"
+        || rel == "client/client_history.jsonl"
+        || rel == "director_trace.jsonl"
+        || rel == "client/director_trace.jsonl"
     {
         let normalized = normalize_prefixes(raw, prefixes);
         return sha256_hex(&normalized);

@@ -628,6 +628,96 @@
       "tags": [
         "blocking"
       ]
+    },
+    {
+      "id": "blk_xautoclaim_g1",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XAUTOCLAIM"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "g1"
+        },
+        {
+          "kind": "val",
+          "gen": "v_stream_autoclaim_consumer"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "0-0"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        }
+      ],
+      "weights": {
+        "writer": 5
+      },
+      "tags": [
+        "blocking"
+      ]
+    },
+    {
+      "id": "blk_xread_plus",
+      "mode": "single",
+      "mutates_state_hint": false,
+      "pipeline_eligible": true,
+      "when": {
+        "require_known_bugs": [
+          "pr4810_xread_plus_after_xdel"
+        ]
+      },
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "XREAD"
+        },
+        {
+          "kind": "lit",
+          "val": "COUNT"
+        },
+        {
+          "kind": "lit",
+          "val": "2"
+        },
+        {
+          "kind": "lit",
+          "val": "STREAMS"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_stream"
+        },
+        {
+          "kind": "lit",
+          "val": "+"
+        }
+      ],
+      "weights": {
+        "writer": 3,
+        "reader": 6
+      },
+      "tags": [
+        "blocking"
+      ]
     }
   ],
   "weight_adjustments": [
