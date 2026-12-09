@@ -54,6 +54,8 @@
 #define SIMDISK_MAX_INTERNAL_FDS 128
 #define SIMDISK_SYNTH_DEV ((dev_t)0x5344u)
 #define SIMDISK_STACK_IO_BUF 16384
+#define SIMDISK_STDIO_FLUSH_BYTES 512u
+#define SIMDISK_REMOTE_OFF_UNKNOWN UINT64_MAX
 
 /* --------------------------------------------------------------------------
  * Real libc function pointer table (resolved via dlsym(RTLD_NEXT, ...))
@@ -243,6 +245,7 @@ struct simdiskFdEntry {
     FILE *fp;
     uint64_t synced_off;
     uint64_t remote_size;
+    uint64_t remote_off;
     char *dir_rel_path; /* Non-NULL only when is_dir != 0 */
 };
 
@@ -1329,7 +1332,8 @@ static ssize_t simdisk_write_all_mode(int fd,
                                       const uint8_t *buf,
                                       size_t len,
                                       uint64_t offset,
-                                      int use_append_seq) {
+                                      int use_append_seq,
+                                      size_t *written_out) {
     size_t done = 0;
     uint32_t io_flags = use_append_seq ? SIMDISK_IO_SEQUENTIAL : SIMDISK_IO_AT_OFFSET;
     while (done < len) {
@@ -1340,14 +1344,17 @@ static ssize_t simdisk_write_all_mode(int fd,
         int64_t off_arg = use_append_seq ? 0 : (int64_t)(offset + done);
         if (simdisk_rpc(SIMDISK_OP_WRITE, io_flags, fd, off_arg, 0, buf + done, chunk, &resp, NULL,
                         0, NULL) != 0) {
+            if (written_out) *written_out = done;
             return -1;
         }
         if (resp.ret_val <= 0) {
+            if (written_out) *written_out = done;
             errno = EIO;
             return -1;
         }
         done += (size_t)resp.ret_val;
     }
+    if (written_out) *written_out = done;
     return (ssize_t)done;
 }
 
@@ -1510,6 +1517,9 @@ static int simdisk_stdio_sync(int fd, FILE *fp, int call_fflush) {
         return -1;
     }
 
+    int use_seq =
+        e.append || (!e.is_dir && e.remote_off != SIMDISK_REMOTE_OFF_UNKNOWN &&
+                     start_off == e.remote_off);
     uint64_t off = start_off;
     while (off < end_off) {
         size_t want = (size_t)(end_off - off);
@@ -1533,8 +1543,33 @@ static int simdisk_stdio_sync(int fd, FILE *fp, int call_fflush) {
         in_preload--;
 
         if (got == 0) break;
-        if (simdisk_write_all_mode(fd, buf, got, off, e.append) < 0) {
+        size_t chunk_written = 0;
+        if (simdisk_write_all_mode(fd, buf, got, off, use_seq, &chunk_written) < 0) {
             int saved = errno;
+            off += chunk_written;
+            uint64_t final_remote_size = e.remote_size;
+            pthread_mutex_lock(&simdisk_state.fd_table_lock);
+            struct simdiskFdEntry *slot = &simdisk_state.fd_table[fd];
+            if (slot->kind == FD_STDIO_BACKED) {
+                if (off > start_off) {
+                    slot->synced_off = off;
+                    if (off > slot->remote_size) slot->remote_size = off;
+                    if (use_seq) slot->remote_off = off;
+                }
+                final_remote_size = slot->remote_size;
+            }
+            pthread_mutex_unlock(&simdisk_state.fd_table_lock);
+            if (call_fflush && fp) {
+                /* Rewind local scratch stream and file length back to the last offset accepted
+                 * by simdisk_server so failed bytes are not silently re-sent if the caller
+                 * ignores the write error and continues writing (e.g. Valkey PR #5782). */
+                in_preload++;
+                (void)simdisk_state.syms.fseeko_f(fp, (off_t)off, SEEK_SET);
+                if (host_size > final_remote_size) {
+                    (void)simdisk_state.syms.ftruncate_f(fd, (off_t)final_remote_size);
+                }
+                in_preload--;
+            }
             free(buf);
             errno = saved;
             return -1;
@@ -1548,6 +1583,7 @@ static int simdisk_stdio_sync(int fd, FILE *fp, int call_fflush) {
     if (slot->kind == FD_STDIO_BACKED) {
         slot->synced_off = (uint64_t)cur_pos;
         if (off > slot->remote_size) slot->remote_size = off;
+        if (use_seq) slot->remote_off = off;
         if (call_fflush) slot->last_was_read = 0;
     }
     pthread_mutex_unlock(&simdisk_state.fd_table_lock);
@@ -2181,6 +2217,13 @@ static ssize_t simdisk_read_common(int fd, void *buf, size_t count, int position
     }
     if (e.kind == FD_STDIO_BACKED) {
         if (simdisk_stdio_sync(fd, e.fp, 0) != 0) return -1;
+        if (!positional) {
+            pthread_mutex_lock(&simdisk_state.fd_table_lock);
+            if (simdisk_state.fd_table[fd].kind == FD_STDIO_BACKED) {
+                simdisk_state.fd_table[fd].remote_off = SIMDISK_REMOTE_OFF_UNKNOWN;
+            }
+            pthread_mutex_unlock(&simdisk_state.fd_table_lock);
+        }
     }
 
     uint32_t io_flags = positional ? SIMDISK_IO_AT_OFFSET : SIMDISK_IO_SEQUENTIAL;
@@ -2303,6 +2346,13 @@ static ssize_t simdisk_write_common(int fd,
     }
     if (e.kind == FD_STDIO_BACKED) {
         if (simdisk_stdio_sync(fd, e.fp, 0) != 0) return -1;
+        if (!positional) {
+            pthread_mutex_lock(&simdisk_state.fd_table_lock);
+            if (simdisk_state.fd_table[fd].kind == FD_STDIO_BACKED) {
+                simdisk_state.fd_table[fd].remote_off = SIMDISK_REMOTE_OFF_UNKNOWN;
+            }
+            pthread_mutex_unlock(&simdisk_state.fd_table_lock);
+        }
     }
 
     uint32_t io_flags = positional ? SIMDISK_IO_AT_OFFSET : SIMDISK_IO_SEQUENTIAL;
@@ -2418,6 +2468,13 @@ static off64_t simdisk_lseek_common(int fd, off64_t offset, int whence) {
     if (simdisk_rpc(SIMDISK_OP_LSEEK, wwhence, fd, (int64_t)offset, 0, NULL, 0, &resp, NULL, 0,
                     NULL) != 0) {
         return (off64_t)-1;
+    }
+    if (e.kind == FD_STDIO_BACKED) {
+        pthread_mutex_lock(&simdisk_state.fd_table_lock);
+        if (simdisk_state.fd_table[fd].kind == FD_STDIO_BACKED) {
+            simdisk_state.fd_table[fd].remote_off = (uint64_t)resp.ret_val;
+        }
+        pthread_mutex_unlock(&simdisk_state.fd_table_lock);
     }
     return (off64_t)resp.ret_val;
 }
@@ -3604,6 +3661,7 @@ static FILE *simdisk_fopen_common(const char *path, const char *mode, int is_64)
     entry.fp = fp;
     entry.synced_off = (append && !strchr(clean_mode, '+')) ? initial_size : 0;
     entry.remote_size = initial_size;
+    entry.remote_off = (append && !strchr(clean_mode, '+')) ? initial_size : 0;
     fd_table_set(scratch_fd, &entry, is_dir ? rp.rel_path : NULL);
     return fp;
 }
@@ -3750,6 +3808,7 @@ FILE *fdopen(int fd, const char *mode) {
         slot->last_was_read = 0;
         slot->synced_off = (uint64_t)cur_off;
         slot->remote_size = remote_size;
+        slot->remote_off = (uint64_t)cur_off;
         pthread_mutex_unlock(&simdisk_state.fd_table_lock);
         return fp;
     }
@@ -3791,11 +3850,17 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     if (!simdisk_active()) return simdisk_state.syms.fwrite_f(ptr, size, nmemb, stream);
 
     int fd = fileno(stream);
+    int tracked = 0;
+    int writable = 0;
+    uint64_t base_off = 0;
     if (fd >= 0 && fd < SIMDISK_MAX_TRACKED_FDS) {
         pthread_mutex_lock(&simdisk_state.fd_table_lock);
         struct simdiskFdEntry *slot = &simdisk_state.fd_table[fd];
         if (slot->kind == FD_STDIO_BACKED && slot->fp == stream) {
             slot->last_was_read = 0;
+            tracked = 1;
+            writable = slot->writable;
+            base_off = slot->append ? slot->remote_size : slot->synced_off;
         }
         pthread_mutex_unlock(&simdisk_state.fd_table_lock);
     }
@@ -3804,6 +3869,19 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     size_t n = simdisk_state.syms.fwrite_f(ptr, size, nmemb, stream);
     int saved = errno;
     in_preload--;
+
+    if (tracked && writable && n == nmemb && size > 0 && nmemb > 0) {
+        in_preload++;
+        off_t cur_pos = simdisk_state.syms.ftello_f(stream);
+        in_preload--;
+        if (cur_pos >= 0 && (uint64_t)cur_pos > base_off &&
+            ((uint64_t)cur_pos - base_off) >= SIMDISK_STDIO_FLUSH_BYTES) {
+            if (simdisk_stdio_sync(fd, stream, 1) != 0) {
+                return 0;
+            }
+        }
+    }
+
     errno = saved;
     return n;
 }

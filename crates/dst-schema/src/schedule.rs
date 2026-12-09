@@ -6,6 +6,10 @@ use crate::workload::DisconnectMechanism;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Complete `fault_schedule.json` input specification (`schema_version: 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,6 +230,8 @@ pub enum FaultAction {
         path_glob: String,
         errno: InjectedErrno,
         count: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        skip_hits: u32,
         #[serde(default)]
         error_dirty_behavior: ErrorDirtyBehavior,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -783,6 +783,7 @@ fn phase_b_shrink_params<E: CandidateEvaluator>(
             }
             FaultAction::DiskErrno {
                 count,
+                skip_hits,
                 short_write_bytes,
                 ..
             } => {
@@ -799,6 +800,25 @@ fn phase_b_shrink_params<E: CandidateEvaluator>(
                 })?;
                 if new_count < u64::from(count) {
                     param_shrinks += 1;
+                }
+                if skip_hits > 0 {
+                    let new_skip =
+                        shrink_u64_param(u64::from(skip_hits), 0, session, |sess, val| {
+                            let mut s = best_schedule.clone();
+                            if let FaultAction::DiskErrno { skip_hits: sk, .. } =
+                                &mut s.atoms[idx].action
+                            {
+                                *sk = val as u32;
+                            }
+                            let matched = sess.evaluate_single(best_workload, &s)?;
+                            if matched {
+                                *best_schedule = s;
+                            }
+                            Ok(matched)
+                        })?;
+                    if new_skip < u64::from(skip_hits) {
+                        param_shrinks += 1;
+                    }
                 }
                 if let Some(sw) = short_write_bytes {
                     let new_sw = shrink_u64_param(u64::from(sw), 1, session, |sess, val| {

@@ -1376,6 +1376,7 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
                     path_glob: "*.aof".into(),
                     errno: InjectedErrno::Enospc,
                     count: 1,
+                    skip_hits: 0,
                     error_dirty_behavior: ErrorDirtyBehavior::RetainDirty,
                     short_write_bytes: Some(8),
                 },

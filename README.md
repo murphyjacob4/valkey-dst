@@ -62,7 +62,7 @@ VALKEY_DST_REQUIRE_LIVE_BINS=1 VALKEY_BIN_DIR=../valkey/src make test
 # 4. Run stock Valkey negative controls (must trip their required invariants)
 ./runtest-dst neg-controls
 
-# 5. Run curated regression reproducers (10 fixed on unstable, 6 open)
+# 5. Run curated regression reproducers (10 fixed on unstable, 9 open)
 ./runtest-dst regressions
 
 # 6. Run a parallel multi-seed sweep (retains failing run directories)

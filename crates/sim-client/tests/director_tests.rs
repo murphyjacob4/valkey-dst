@@ -514,6 +514,7 @@ fn short_write_bytes_and_sibling_disk_rule_preservation() {
                     path_glob: "*.aof".into(),
                     errno: InjectedErrno::Enospc,
                     count: 2,
+                    skip_hits: 0,
                     error_dirty_behavior: ErrorDirtyBehavior::RetainDirty,
                     short_write_bytes: Some(16),
                 },
@@ -541,6 +542,7 @@ fn short_write_bytes_and_sibling_disk_rule_preservation() {
                     path_glob: "*.aof".into(),
                     errno: InjectedErrno::Eio,
                     count: 3,
+                    skip_hits: 0,
                     error_dirty_behavior: ErrorDirtyBehavior::DiscardDirtyPages,
                     short_write_bytes: None,
                 },
@@ -1180,5 +1182,138 @@ fn socket_io_fault_emits_wire_rule_chains_on_end_and_clears_on_quiesce() {
             "SOCK_IO_CLEAR 3000".into(),
         )]
     );
+    assert!(dir.is_quiesced());
+}
+
+#[test]
+fn disk_errno_skip_hits_forwards_and_tracks_remaining_skips_across_sibling_resync() {
+    let sched = make_schedule(
+        vec![node_spec(
+            "n1",
+            "11.0.0.1",
+            InitialRole::Primary,
+            true,
+            None,
+        )],
+        vec![
+            atom(
+                1,
+                11,
+                AtomTrigger::Time { at_ms: 2000 },
+                FaultAction::DiskDelay {
+                    target: node_ref("n1"),
+                    ops: vec![DiskOpKind::Fsync],
+                    path_glob: "other.rdb".into(),
+                    min_us: 1000,
+                    max_us: 2000,
+                    duration_ms: 500,
+                },
+            ),
+            atom(
+                2,
+                22,
+                AtomTrigger::Time { at_ms: 2050 },
+                FaultAction::DiskErrno {
+                    target: node_ref("n1"),
+                    ops: vec![DiskOpKind::Write],
+                    path_glob: "temp-rewriteaof*".into(),
+                    errno: InjectedErrno::Eio,
+                    count: 2,
+                    skip_hits: 3,
+                    error_dirty_behavior: ErrorDirtyBehavior::RetainDirty,
+                    short_write_bytes: None,
+                },
+            ),
+        ],
+    );
+
+    let mut env = MockEnv::new(2000);
+    let mut dir = SimDirector::new_with_env(sched, &mut env).unwrap();
+    dir.on_tick(&mut env);
+
+    // Atom 2 installs rule with skip_hits=3, max_hits=Some(2).
+    env.actions.clear();
+    env.set_ms(2050);
+    dir.on_tick(&mut env);
+    let MockAction::SimDisk(SimDiskCtrlCmd::SetFault { ref rule, .. }) = env.actions[0] else {
+        panic!("expected SetFault");
+    };
+    assert_eq!(
+        (rule.rule_id, rule.skip_hits, rule.max_hits, rule.fail_errno),
+        (2, 3, Some(2), Some(InjectedErrno::Eio))
+    );
+
+    // Non-matching path does not consume skip_hits.
+    dir.on_disk_event(
+        &disk_event(
+            "n1",
+            SimDiskPhase::Complete,
+            SimDiskOp::Write,
+            "other.aof",
+            0,
+        ),
+        &mut env,
+    );
+    // 2 matching writes succeed -> skip_hits drops 3 -> 1, max_hits stays Some(2).
+    for _ in 0..2 {
+        dir.on_disk_event(
+            &disk_event(
+                "n1",
+                SimDiskPhase::Complete,
+                SimDiskOp::Write,
+                "temp-rewriteaof-42.aof",
+                0,
+            ),
+            &mut env,
+        );
+    }
+
+    // Sibling atom 1 (DiskDelay) ends at 2500ms -> ClearFaults + re-install atom 2 with skip_hits=1, max_hits=Some(2).
+    env.actions.clear();
+    env.set_ms(2500);
+    dir.on_tick(&mut env);
+    assert_eq!(env.actions.len(), 2);
+    assert_eq!(
+        env.actions[0],
+        MockAction::SimDisk(SimDiskCtrlCmd::ClearFaults {
+            node_id: "n1".into()
+        })
+    );
+    let MockAction::SimDisk(SimDiskCtrlCmd::SetFault { ref rule, .. }) = env.actions[1] else {
+        panic!("expected re-installed SetFault");
+    };
+    assert_eq!(
+        (rule.rule_id, rule.skip_hits, rule.max_hits),
+        (2, 1, Some(2))
+    );
+
+    // 3rd matching write consumes final skip_hit (1 -> 0); 4th and 5th return EIO (max_hits 2 -> 0).
+    dir.on_disk_event(
+        &disk_event(
+            "n1",
+            SimDiskPhase::Complete,
+            SimDiskOp::Write,
+            "temp-rewriteaof-42.aof",
+            0,
+        ),
+        &mut env,
+    );
+    for _ in 0..2 {
+        dir.on_disk_event(
+            &disk_event(
+                "n1",
+                SimDiskPhase::Complete,
+                SimDiskOp::Write,
+                "temp-rewriteaof-42.aof",
+                libc::EIO,
+            ),
+            &mut env,
+        );
+    }
+
+    // Rule 2 is now exhausted; quiesce clears cleanly with no active rules left to restore.
+    env.actions.clear();
+    env.set_ms(3000);
+    dir.quiesce(&mut env);
     assert!(dir.is_quiesced());
 }

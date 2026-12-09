@@ -1023,6 +1023,7 @@ impl SimDirector {
                 path_glob,
                 errno,
                 count,
+                skip_hits,
                 error_dirty_behavior,
                 short_write_bytes,
             } => {
@@ -1030,6 +1031,7 @@ impl SimDirector {
                 // Bug B2 fix: omit fail_errno when short_write_bytes is Some(n) so simdisk_server
                 // executes a real short write instead of failing immediately with -errno.
                 let mut rule = base_disk_rule(atom.id as u64, ops, path_glob, atom.rng_seed);
+                rule.skip_hits = *skip_hits;
                 rule.max_hits = Some(*count);
                 rule.error_dirty_behavior = *error_dirty_behavior;
                 match short_write_bytes {
@@ -1319,6 +1321,10 @@ impl SimDirector {
             {
                 continue;
             }
+            if rule.skip_hits > 0 {
+                rule.skip_hits -= 1;
+                continue;
+            }
             if rule.short_write_bytes.is_some() {
                 if ev.errno == 0 {
                     if let Some(rem) = rule.max_hits.as_mut() {
@@ -1524,6 +1530,7 @@ fn base_disk_rule(
         rule_id,
         ops: ops.to_vec(),
         path_glob: path_glob.to_owned(),
+        skip_hits: 0,
         max_hits: None,
         hold: false,
         delay_min_us: None,

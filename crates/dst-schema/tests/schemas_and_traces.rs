@@ -766,3 +766,47 @@ fn m8_eventloop_state_and_fd_epoll_wire_lines_roundtrip() {
         assert_eq!(serde_json::to_string(&sf).unwrap(), line);
     }
 }
+
+#[test]
+fn disk_errno_and_simdisk_rule_skip_hits_backwards_compatible() {
+    // Legacy JSON omitting `skip_hits` deserializes to skip_hits=0 and omits it on re-encode.
+    let legacy_action = r#"{"kind":"disk_errno","target":{"select":"node","node_id":"n1"},"ops":["write"],"path_glob":"temp-rewriteaof*","errno":"EIO","count":1,"error_dirty_behavior":"retain_dirty"}"#;
+    let act: FaultAction = serde_json::from_str(legacy_action).expect("legacy DiskErrno");
+    assert!(matches!(act, FaultAction::DiskErrno { skip_hits: 0, .. }));
+    assert_eq!(serde_json::to_string(&act).unwrap(), legacy_action);
+
+    let with_skip = r#"{"kind":"disk_errno","target":{"select":"node","node_id":"n1"},"ops":["write"],"path_glob":"temp-rewriteaof*","errno":"EIO","count":2,"skip_hits":5,"error_dirty_behavior":"retain_dirty"}"#;
+    let act2: FaultAction = serde_json::from_str(with_skip).expect("DiskErrno with skip_hits");
+    assert!(matches!(
+        act2,
+        FaultAction::DiskErrno {
+            count: 2,
+            skip_hits: 5,
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&act2).unwrap(), with_skip);
+
+    let legacy_cmd = r#"{"cmd":"set_fault","node_id":"n1","rule":{"rule_id":7,"ops":["write"],"path_glob":"temp-*.rdb","max_hits":1,"hold":false,"fail_errno":"ENOSPC","error_dirty_behavior":"retain_dirty"}}"#;
+    let cmd: SimDiskCtrlCmd = serde_json::from_str(legacy_cmd).expect("legacy SetFault");
+    assert!(matches!(
+        &cmd,
+        SimDiskCtrlCmd::SetFault {
+            rule: SimDiskFaultRule { skip_hits: 0, .. },
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&cmd).unwrap(), legacy_cmd);
+
+    let with_skip_cmd = r#"{"cmd":"set_fault","node_id":"n1","rule":{"rule_id":7,"ops":["write"],"path_glob":"temp-*.rdb","skip_hits":3,"max_hits":1,"hold":false,"fail_errno":"ENOSPC","error_dirty_behavior":"retain_dirty"}}"#;
+    let cmd2: SimDiskCtrlCmd =
+        serde_json::from_str(with_skip_cmd).expect("SetFault with skip_hits");
+    assert!(matches!(
+        &cmd2,
+        SimDiskCtrlCmd::SetFault {
+            rule: SimDiskFaultRule { skip_hits: 3, .. },
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_string(&cmd2).unwrap(), with_skip_cmd);
+}

@@ -601,6 +601,13 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             "ReplicationReplicaConvergence".to_owned(),
         ])
     );
+    assert_eq!(
+        loaded_regressions.get("stock_bug_pr5782_aof_rewrite_functions_write_err"),
+        Some(&vec![
+            "PersistenceIntegrity".to_owned(),
+            "Linearizable".to_owned(),
+        ])
+    );
 
     // 3. Non-clustering negative controls.
     let negctl_files = json_files_in(&root.join("negative_controls"));
@@ -5928,4 +5935,127 @@ fn milestone2_dual_channel_swapdb_cluster_migration_takeover_and_forkless_flushd
         "overridden cluster_allow_replica_migration had uncovered pairs: {:?}",
         rep_mig_ov.uncovered_pairs
     );
+}
+
+#[test]
+fn m3_disk_errno_skip_hits_and_tail_of_rewrite_coverage() {
+    for prof_name in [
+        "persistence_single",
+        "aof_crash",
+        "rdb_crash",
+        "scripting_functions",
+        "replication_scripting_functions",
+    ] {
+        let prof =
+            builtin_profile(prof_name).unwrap_or_else(|e| panic!("missing {prof_name}: {e}"));
+        let mut saw_skip_zero = false;
+        let mut saw_skip_nonzero = false;
+        let mut saw_temp_aof_write_skip_zero = false;
+        let mut saw_temp_aof_write_skip_nonzero = false;
+        let mut saw_temp_rdb_write_skip_zero = false;
+        let mut saw_temp_rdb_write_skip_nonzero = false;
+        let mut saw_resp_fn_bgrewrite_skip_zero = false;
+        let mut saw_resp_fn_bgrewrite_skip_nonzero = false;
+
+        for seed in 1u64..=300 {
+            let run = generate_run(&GenOptions {
+                seed,
+                profile: prof.clone(),
+                io_threads_override: None,
+                duration_ms_override: None,
+            })
+            .unwrap_or_else(|e| panic!("{prof_name} seed={seed} generate_run failed: {e}"));
+            validate_pair(&run.workload, &run.schedule)
+                .unwrap_or_else(|e| panic!("{prof_name} seed={seed} validate_pair failed: {e}"));
+
+            let cfg = &run.schedule.topology.nodes[0].valkey_config;
+            let resp_aof = cfg
+                .get("appendonly")
+                .and_then(|v| v.last())
+                .is_some_and(|s| s == "yes")
+                && cfg
+                    .get("aof-use-rdb-preamble")
+                    .and_then(|v| v.last())
+                    .is_some_and(|s| s == "no");
+            let has_fn_bootstrap = run.workload.bootstrap.init_commands.iter().any(|ic| {
+                ic.argv
+                    .first()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("FUNCTION"))
+            });
+            let has_bgrewrite = run.schedule.atoms.iter().any(|a| {
+                matches!(
+                    &a.action,
+                    FaultAction::ValkeyAdmin { pipeline, .. }
+                        if pipeline.iter().any(|c| c.first().is_some_and(|s| s == "BGREWRITEAOF"))
+                )
+            });
+
+            for atom in &run.schedule.atoms {
+                if let FaultAction::DiskErrno {
+                    ops,
+                    path_glob,
+                    skip_hits,
+                    ..
+                } = &atom.action
+                {
+                    if *skip_hits == 0 {
+                        saw_skip_zero = true;
+                    } else {
+                        assert!(
+                            (1..=12).contains(skip_hits),
+                            "{prof_name} seed={seed}: unexpected skip_hits={skip_hits}"
+                        );
+                        saw_skip_nonzero = true;
+                    }
+                    if path_glob == "temp-rewriteaof*" && ops.contains(&DiskOpKind::Write) {
+                        if *skip_hits == 0 {
+                            saw_temp_aof_write_skip_zero = true;
+                        } else {
+                            saw_temp_aof_write_skip_nonzero = true;
+                        }
+                        if resp_aof && has_fn_bootstrap && has_bgrewrite {
+                            if *skip_hits == 0 {
+                                saw_resp_fn_bgrewrite_skip_zero = true;
+                            } else {
+                                saw_resp_fn_bgrewrite_skip_nonzero = true;
+                            }
+                        }
+                    }
+                    if path_glob == "temp-*.rdb" && ops.contains(&DiskOpKind::Write) {
+                        if *skip_hits == 0 {
+                            saw_temp_rdb_write_skip_zero = true;
+                        } else {
+                            saw_temp_rdb_write_skip_nonzero = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            saw_skip_zero && saw_skip_nonzero,
+            "{prof_name}: expected both skip_hits==0 ({saw_skip_zero}) and skip_hits>0 ({saw_skip_nonzero})"
+        );
+        if prof_name != "rdb_crash" {
+            assert!(
+                saw_temp_aof_write_skip_zero && saw_temp_aof_write_skip_nonzero,
+                "{prof_name}: expected temp-rewriteaof* Write with both skip_hits==0 ({saw_temp_aof_write_skip_zero}) and >0 ({saw_temp_aof_write_skip_nonzero})"
+            );
+        }
+        if prof_name != "aof_crash" {
+            assert!(
+                saw_temp_rdb_write_skip_zero && saw_temp_rdb_write_skip_nonzero,
+                "{prof_name}: expected temp-*.rdb Write with both skip_hits==0 ({saw_temp_rdb_write_skip_zero}) and >0 ({saw_temp_rdb_write_skip_nonzero})"
+            );
+        }
+        if matches!(
+            prof_name,
+            "scripting_functions" | "replication_scripting_functions"
+        ) {
+            assert!(
+                saw_resp_fn_bgrewrite_skip_zero && saw_resp_fn_bgrewrite_skip_nonzero,
+                "{prof_name}: expected organic RESP BGREWRITEAOF + FUNCTION LOAD + temp-rewriteaof* Write DiskErrno for skip_hits==0 ({saw_resp_fn_bgrewrite_skip_zero}) and >0 ({saw_resp_fn_bgrewrite_skip_nonzero})"
+            );
+        }
+    }
 }

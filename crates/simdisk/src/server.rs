@@ -177,6 +177,7 @@ impl CtrlConn {
 
 struct ActiveFaultRule {
     rule: SimDiskFaultRule,
+    skipped: u32,
     hits: u32,
     rng: ChaCha8Rng,
 }
@@ -1229,6 +1230,10 @@ impl SimDiskServer {
                 if active.hits >= max_hits {
                     continue;
                 }
+            }
+            if active.skipped < active.rule.skip_hits {
+                active.skipped += 1;
+                continue;
             }
             active.hits += 1;
             let decision = FaultDecision {
@@ -2304,6 +2309,7 @@ impl SimDiskServer {
                 let active = ActiveFaultRule {
                     rng: derive_rng(rule_seed, &node_id, rule.rule_id as u32),
                     rule,
+                    skipped: 0,
                     hits: 0,
                 };
                 let list = self.fault_rules.entry(node_id).or_default();

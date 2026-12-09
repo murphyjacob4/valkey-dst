@@ -605,6 +605,10 @@ pub struct DurableFileEntry {
     pub sha256: String,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// Fault-rule payload installed on `simdisk_server` via `SimDiskCtrlCmd::SetFault`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -612,6 +616,8 @@ pub struct SimDiskFaultRule {
     pub rule_id: u64,
     pub ops: Vec<DiskOpKind>,
     pub path_glob: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub skip_hits: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_hits: Option<u32>,
     #[serde(default)]

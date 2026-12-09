@@ -1501,7 +1501,16 @@ fn build_phase2_fault_plan(
                     };
                 }
                 let mode_roll = rng_below(&mut rng, 100);
-                if mode_roll < 35 {
+                let bg_chain_pct = if fc == FaultClass::DiskErrno && bg_atom_id.is_some() {
+                    if bg_op == "bgsave" {
+                        85
+                    } else {
+                        65
+                    }
+                } else {
+                    35
+                };
+                if mode_roll < bg_chain_pct {
                     if let Some(parent_id) = bg_atom_id {
                         let bg_node_ref = if force_primary_disk_errno {
                             FaultNodeRef::CurrentRole {
@@ -1514,7 +1523,8 @@ fn build_phase2_fault_plan(
                                 node_id: NODE_ID.to_owned(),
                             }
                         };
-                        if bg_op == "bgsave" && rng_pct(&mut rng, 50) {
+                        let open_trigger_pct = if fc == FaultClass::DiskErrno { 25 } else { 50 };
+                        if bg_op == "bgsave" && rng_pct(&mut rng, open_trigger_pct) {
                             trigger = AtomTrigger::DiskEvent {
                                 node: bg_node_ref,
                                 ops: vec![DiskOpKind::Open],
@@ -1528,7 +1538,7 @@ fn build_phase2_fault_plan(
                             } else {
                                 FaultNodeRef::SameAsTrigger
                             };
-                        } else if bg_op == "bgrewriteaof" && rng_pct(&mut rng, 50) {
+                        } else if bg_op == "bgrewriteaof" && rng_pct(&mut rng, open_trigger_pct) {
                             trigger = AtomTrigger::DiskEvent {
                                 node: bg_node_ref,
                                 ops: vec![DiskOpKind::Open],
@@ -1554,10 +1564,14 @@ fn build_phase2_fault_plan(
                             } else {
                                 FaultNodeRef::SameAsAtom { ref_id: parent_id }
                             };
-                            delay_ms = rng_range_u64(&mut rng, 0, 120);
+                            delay_ms = if fc == FaultClass::DiskErrno {
+                                0
+                            } else {
+                                rng_range_u64(&mut rng, 0, 120)
+                            };
                         }
                     }
-                } else if mode_roll < 65 && topo.initial_appendonly {
+                } else if mode_roll < bg_chain_pct.max(65) && topo.initial_appendonly {
                     trigger = AtomTrigger::DiskEvent {
                         node: if force_primary_disk_errno {
                             FaultNodeRef::CurrentRole {
@@ -1929,6 +1943,21 @@ fn build_phase2_fault_plan(
                 } else {
                     InjectedErrno::Enospc
                 };
+                let triggered_on_temp_aof_open = matches!(
+                    &trigger,
+                    AtomTrigger::DiskEvent { ops, path_glob, .. }
+                        if path_glob == "temp-rewriteaof*" && ops.contains(&DiskOpKind::Open)
+                );
+                let triggered_on_bg_aof_chain = bg_op == "bgrewriteaof"
+                    && matches!(
+                        &trigger,
+                        AtomTrigger::AtomChain { ref_id, .. } if Some(*ref_id) == bg_atom_id
+                    );
+                let triggered_on_temp_rdb_open = matches!(
+                    &trigger,
+                    AtomTrigger::DiskEvent { ops, path_glob, .. }
+                        if path_glob == "temp-*.rdb" && ops.contains(&DiskOpKind::Open)
+                );
                 let (ops, path_glob) = if let Some((ops, glob, _)) =
                     try_custom_disk_target(seed, fc, ctx)
                 {
@@ -1937,7 +1966,15 @@ fn build_phase2_fault_plan(
                     (vec![DiskOpKind::FsyncDir], "appendonlydir".to_owned())
                 } else if !topo.initial_appendonly || bg_op == "bgsave" {
                     let roll = rng_below(&mut rng, 100);
-                    if roll < 35 {
+                    if triggered_on_temp_rdb_open {
+                        if roll < 60 {
+                            (vec![DiskOpKind::Write], "temp-*.rdb".to_owned())
+                        } else if roll < 85 {
+                            (vec![DiskOpKind::Fsync], "temp-*.rdb".to_owned())
+                        } else {
+                            (vec![DiskOpKind::Rename], "dump.rdb".to_owned())
+                        }
+                    } else if roll < 35 {
                         (vec![DiskOpKind::Write], "temp-*.rdb".to_owned())
                     } else if roll < 60 {
                         (vec![DiskOpKind::Fsync], "temp-*.rdb".to_owned())
@@ -1947,6 +1984,65 @@ fn build_phase2_fault_plan(
                         (vec![DiskOpKind::Rename], "dump.rdb".to_owned())
                     } else {
                         (vec![DiskOpKind::Read], "dump.rdb".to_owned())
+                    }
+                } else if triggered_on_temp_aof_open {
+                    if rng_pct(&mut rng, 75) {
+                        (vec![DiskOpKind::Write], "temp-rewriteaof*".to_owned())
+                    } else {
+                        (vec![DiskOpKind::Fsync], "temp-rewriteaof*".to_owned())
+                    }
+                } else if triggered_on_bg_aof_chain {
+                    let roll = rng_below(&mut rng, 100);
+                    if roll < 65 {
+                        (vec![DiskOpKind::Write], "temp-rewriteaof*".to_owned())
+                    } else if roll < 88 {
+                        (vec![DiskOpKind::Fsync], "temp-rewriteaof*".to_owned())
+                    } else {
+                        (vec![DiskOpKind::Open], "temp-rewriteaof*".to_owned())
+                    }
+                } else if bg_op == "bgrewriteaof" {
+                    let allow_aof_incr_fsync_errno = !may_be_non_always || allow_bug7 || allow_bug5;
+                    let roll = rng_below(&mut rng, 100);
+                    if roll < 35 {
+                        (vec![DiskOpKind::Write], "temp-rewriteaof*".to_owned())
+                    } else if roll < 45 {
+                        (vec![DiskOpKind::Fsync], "temp-rewriteaof*".to_owned())
+                    } else if roll < 60 {
+                        (
+                            vec![DiskOpKind::Write],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                        )
+                    } else if roll < 72 && allow_aof_incr_fsync_errno {
+                        (
+                            vec![DiskOpKind::Fdatasync],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                        )
+                    } else if roll < 72 {
+                        (
+                            vec![DiskOpKind::Write],
+                            "appendonlydir/*.incr.aof".to_owned(),
+                        )
+                    } else if roll < 82 {
+                        let glob = if rng_pct(&mut rng, 50) {
+                            "appendonlydir/*.incr.aof"
+                        } else {
+                            "appendonlydir/*.base.*"
+                        };
+                        (vec![DiskOpKind::Unlink], glob.to_owned())
+                    } else if roll < 92 {
+                        let glob = if rng_pct(&mut rng, 50) {
+                            "appendonlydir/*.base.*"
+                        } else {
+                            "appendonlydir/appendonly.aof.manifest"
+                        };
+                        (vec![DiskOpKind::Rename], glob.to_owned())
+                    } else {
+                        let glob = if rng_pct(&mut rng, 50) {
+                            "temp-rewriteaof*"
+                        } else {
+                            "appendonlydir/temp-*"
+                        };
+                        (vec![DiskOpKind::Open], glob.to_owned())
                     }
                 } else {
                     let allow_aof_incr_fsync_errno = !may_be_non_always || allow_bug7 || allow_bug5;
@@ -1989,6 +2085,37 @@ fn build_phase2_fault_plan(
                         (vec![DiskOpKind::Open], glob.to_owned())
                     }
                 };
+                let is_temp_rewrite_target =
+                    path_glob == "temp-rewriteaof*" || path_glob == "temp-*.rdb";
+                let is_temp_write_or_sync = is_temp_rewrite_target
+                    && ops.iter().any(|op| {
+                        matches!(
+                            op,
+                            DiskOpKind::Write
+                                | DiskOpKind::Pwrite
+                                | DiskOpKind::Fsync
+                                | DiskOpKind::Fdatasync
+                        )
+                    });
+                // 50% early failure (skip_hits=0) vs 50% mid/late rewrite failure (skip_hits in
+                // 1..=12 for writes, 1..=2 for fsync) to reach tail sections (rewriteFunctions,
+                // RDB_OPCODE_EOF, checksums, late key flushes).
+                let skip_hits = if is_temp_write_or_sync && rng_pct(&mut rng, 50) {
+                    if ops
+                        .iter()
+                        .any(|op| matches!(op, DiskOpKind::Write | DiskOpKind::Pwrite))
+                    {
+                        if rng_pct(&mut rng, 65) {
+                            rng_range_u64(&mut rng, 1, 6) as u32
+                        } else {
+                            rng_range_u64(&mut rng, 7, 12) as u32
+                        }
+                    } else {
+                        rng_range_u64(&mut rng, 1, 2) as u32
+                    }
+                } else {
+                    0
+                };
                 let short_write_bytes =
                     if ops.as_slice() == [DiskOpKind::Write] && rng_pct(&mut rng, 25) {
                         Some(rng_range_u64(&mut rng, 1, 64) as u32)
@@ -2028,6 +2155,7 @@ fn build_phase2_fault_plan(
                     path_glob,
                     errno,
                     count: 1,
+                    skip_hits,
                     error_dirty_behavior,
                     short_write_bytes,
                 }
@@ -2091,6 +2219,7 @@ fn build_phase2_fault_plan(
                     path_glob,
                     errno,
                     count,
+                    skip_hits: 0,
                     error_dirty_behavior: ErrorDirtyBehavior::RetainDirty,
                     short_write_bytes: None,
                 }

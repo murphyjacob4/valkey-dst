@@ -1021,6 +1021,7 @@ fn wire_stat_to_result(st: SimdiskWireStat) -> StepResult {
 
 struct ManagedServer {
     data_addr: SocketAddr,
+    ctrl_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
     _tmp: TempDir,
@@ -1040,6 +1041,7 @@ impl ManagedServer {
         };
         let mut srv = SimDiskServer::bind(cfg).expect("bind simdisk_server");
         let data_addr = srv.data_local_addr();
+        let ctrl_addr = srv.ctrl_local_addr();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::spawn(move || {
@@ -1047,6 +1049,7 @@ impl ManagedServer {
         });
         Self {
             data_addr,
+            ctrl_addr,
             stop,
             handle: Some(handle),
             _tmp: tmp,
@@ -4746,6 +4749,117 @@ fn trace_21_getcwd_tracks_simdisk_chdir_and_fchdir() {
     assert_eq!(getcwd(&mut drv), canonical_root);
     assert_eq!(
         drv.send_json(&serde_json::json!({ "op": "close", "handle": root_handle }))
+            .ret,
+        0
+    );
+}
+
+#[test]
+fn trace_22_stdio_fwrite_skip_hits_midstream_eio_rollback() {
+    let (Some(worker_bin), Some(preload_so)) = resolve_c_artifacts() else {
+        return;
+    };
+    let mut drv = WorkerProcessDriver::spawn_preload(&worker_bin, &preload_so);
+    let ctrl_addr = drv._server.as_ref().expect("managed server").ctrl_addr;
+
+    // Install Write EIO on temp-rewriteaof* with skip_hits=1, max_hits=1:
+    //   1st 600-byte fwrite flush succeeds,
+    //   2nd 600-byte fwrite flush fails with EIO (returning 0 and rolling back),
+    //   3rd 600-byte fwrite + fflush succeeds without resurrecting the failed 2nd block.
+    let mut ctrl = TcpStream::connect(ctrl_addr).expect("connect ctrl");
+    ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let cmd = dst_schema::SimDiskCtrlCmd::SetFault {
+        node_id: "n1".to_owned(),
+        rule: dst_schema::SimDiskFaultRule {
+            rule_id: 901,
+            ops: vec![dst_schema::DiskOpKind::Write],
+            path_glob: "temp-rewriteaof*".to_owned(),
+            skip_hits: 1,
+            max_hits: Some(1),
+            hold: false,
+            delay_min_us: None,
+            delay_max_us: None,
+            fail_errno: Some(dst_schema::InjectedErrno::Eio),
+            error_dirty_behavior: dst_schema::ErrorDirtyBehavior::RetainDirty,
+            short_write_bytes: None,
+            rng_seed: None,
+        },
+    };
+    writeln!(ctrl, "{}", serde_json::to_string(&cmd).unwrap()).unwrap();
+    ctrl.flush().unwrap();
+    let mut resp_line = String::new();
+    BufReader::new(ctrl).read_line(&mut resp_line).unwrap();
+    let ctrl_resp: dst_schema::SimDiskCtrlResp = serde_json::from_str(&resp_line).unwrap();
+    assert!(ctrl_resp.ok, "SetFault failed: {ctrl_resp:?}");
+
+    let open = drv.send_json(&serde_json::json!({
+        "op": "fopen",
+        "path": "temp-rewriteaof-77.aof",
+        "mode": "w"
+    }));
+    assert_eq!(open.ret, 0, "fopen failed: errno={}", open.errno);
+    let fh = open.handle.expect("fp handle");
+
+    let chunk_a = vec![b'A'; 600];
+    let chunk_b = vec![b'B'; 600];
+    let chunk_c = vec![b'C'; 600];
+
+    // Flush 1 (skipped by skip_hits=1): succeeds.
+    let w1 = drv.send_json(&serde_json::json!({
+        "op": "fwrite",
+        "handle": fh,
+        "data_hex": encode_hex(&chunk_a)
+    }));
+    assert_eq!(w1.ret, 600, "1st fwrite must succeed: {w1:?}");
+
+    // Flush 2 (injected EIO): fwrite returns 0 (short write error) and rolls back chunk_b.
+    let w2 = drv.send_json(&serde_json::json!({
+        "op": "fwrite",
+        "handle": fh,
+        "data_hex": encode_hex(&chunk_b)
+    }));
+    assert!(w2.ret <= 0, "2nd fwrite must fail on EIO, got {w2:?}");
+
+    // Flush 3 (after max_hits=1 exhausted): succeeds; chunk_c lands directly after chunk_a.
+    let w3 = drv.send_json(&serde_json::json!({
+        "op": "fwrite",
+        "handle": fh,
+        "data_hex": encode_hex(&chunk_c)
+    }));
+    assert_eq!(w3.ret, 600, "3rd fwrite must succeed: {w3:?}");
+    assert_eq!(
+        drv.send_json(&serde_json::json!({ "op": "fflush", "handle": fh }))
+            .ret,
+        0
+    );
+    assert_eq!(
+        drv.send_json(&serde_json::json!({ "op": "fclose", "handle": fh }))
+            .ret,
+        0
+    );
+
+    // Read back via raw open+read and verify exact contents: chunk_a ++ chunk_c (no chunk_b!).
+    let ro = drv.send_json(&serde_json::json!({
+        "op": "open",
+        "path": "temp-rewriteaof-77.aof",
+        "flags": open_flags_to_strings(SIMDISK_O_RDONLY),
+        "mode": 0
+    }));
+    assert!(ro.ret >= 0, "open readback failed: {ro:?}");
+    let rh = ro.handle.expect("raw handle");
+    let rd = drv.send_json(&serde_json::json!({
+        "op": "read",
+        "handle": rh,
+        "len": 2048
+    }));
+    assert_eq!(rd.ret, 1200, "expected 1200 bytes (A+C), got {rd:?}");
+    let got = decode_hex(rd.data_hex.as_deref().unwrap());
+    let mut expected = Vec::with_capacity(1200);
+    expected.extend_from_slice(&chunk_a);
+    expected.extend_from_slice(&chunk_c);
+    assert_eq!(got, expected, "failed chunk_b must not be resurrected");
+    assert_eq!(
+        drv.send_json(&serde_json::json!({ "op": "close", "handle": rh }))
             .ret,
         0
     );

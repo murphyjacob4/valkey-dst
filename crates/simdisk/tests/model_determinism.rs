@@ -657,6 +657,7 @@ fn server_fdatasync_dir_maps_to_fsync_dir_and_fault_rule() {
                 rule_id: 1,
                 ops: vec![DiskOpKind::FsyncDir],
                 path_glob: "*dir".to_owned(),
+                skip_hits: 0,
                 max_hits: Some(1),
                 hold: false,
                 delay_min_us: None,
@@ -751,6 +752,7 @@ fn server_hold_subscribe_land_crash_and_idempotent_fence_crash() {
                     rule_id: 9,
                     ops: vec![DiskOpKind::Fdatasync],
                     path_glob: "*.dat".to_owned(),
+                    skip_hits: 0,
                     max_hits: None,
                     hold: true,
                     delay_min_us: None,
@@ -925,6 +927,7 @@ fn server_release_holds_lifo_and_fork_child_fd_isolation() {
                     rule_id: 2,
                     ops: vec![DiskOpKind::Write],
                     path_glob: "log.bin".to_owned(),
+                    skip_hits: 0,
                     max_hits: None,
                     hold: true,
                     delay_min_us: None,
@@ -1028,6 +1031,7 @@ fn server_disk_delay_completes_after_deadline() {
                     rule_id: 11,
                     ops: vec![DiskOpKind::Write],
                     path_glob: "slow.bin".to_owned(),
+                    skip_hits: 0,
                     max_hits: Some(1),
                     hold: false,
                     delay_min_us: Some(25_000),
@@ -1079,6 +1083,7 @@ fn server_enospc_discard_dirty_short_write_clear_faults_and_seeded_shuffle() {
                     rule_id: 21,
                     ops: vec![DiskOpKind::Write],
                     path_glob: "buf.bin".to_owned(),
+                    skip_hits: 0,
                     max_hits: Some(1),
                     hold: false,
                     delay_min_us: None,
@@ -1107,6 +1112,7 @@ fn server_enospc_discard_dirty_short_write_clear_faults_and_seeded_shuffle() {
                     rule_id: 22,
                     ops: vec![DiskOpKind::Fsync],
                     path_glob: "buf.bin".to_owned(),
+                    skip_hits: 0,
                     max_hits: None,
                     hold: false,
                     delay_min_us: None,
@@ -1150,6 +1156,7 @@ fn server_enospc_discard_dirty_short_write_clear_faults_and_seeded_shuffle() {
                     rule_id: 23,
                     ops: vec![DiskOpKind::Pwrite],
                     path_glob: "buf.bin".to_owned(),
+                    skip_hits: 0,
                     max_hits: None,
                     hold: true,
                     delay_min_us: None,
@@ -1802,6 +1809,7 @@ fn server_fault_injection_stat_fstat_read_rmdir_readdir_access() {
                         rule_id,
                         ops: vec![op],
                         path_glob: glob.to_owned(),
+                        skip_hits: 0,
                         max_hits: Some(1),
                         hold: false,
                         delay_min_us: None,
@@ -2195,4 +2203,168 @@ fn seed_dir_prepopulates_durable_files_and_survives_crash_drop() {
         .map(|f| (f.path.clone(), (f.inode, f.size)))
         .collect();
     assert_eq!(replayer.durable_file_map(), reported_map);
+}
+
+#[test]
+fn server_fault_rule_skip_hits_zero_vs_k_for_errno_and_short_write() {
+    let srv = LoopbackServer::start(3031);
+    let mut w = WireClient::connect_hello(srv.data_addr, "n1", 1, 6000, 0, ClientRole::RpcWorker);
+
+    assert_eq!(
+        w.rpc(
+            WireOpcode::Open,
+            SIMDISK_O_RDWR | SIMDISK_O_CREAT,
+            3,
+            0,
+            0o644,
+            b"temp-rewriteaof-1.aof",
+        )
+        .0
+        .err_no,
+        0
+    );
+    assert_eq!(
+        w.rpc(
+            WireOpcode::Open,
+            SIMDISK_O_RDWR | SIMDISK_O_CREAT,
+            4,
+            0,
+            0o644,
+            b"unrelated.aof",
+        )
+        .0
+        .err_no,
+        0
+    );
+
+    // 1. skip_hits = 0 (legacy behavior): hit 1 fails with EIO, hit 2 succeeds.
+    assert!(
+        send_ctrl(
+            srv.ctrl_addr,
+            &SimDiskCtrlCmd::SetFault {
+                node_id: "n1".to_owned(),
+                rule: SimDiskFaultRule {
+                    rule_id: 40,
+                    ops: vec![DiskOpKind::Write],
+                    path_glob: "temp-rewriteaof*".to_owned(),
+                    skip_hits: 0,
+                    max_hits: Some(1),
+                    hold: false,
+                    delay_min_us: None,
+                    delay_max_us: None,
+                    fail_errno: Some(InjectedErrno::Eio),
+                    error_dirty_behavior: ErrorDirtyBehavior::RetainDirty,
+                    short_write_bytes: None,
+                    rng_seed: None,
+                },
+            },
+        )
+        .ok
+    );
+    assert_eq!(
+        w.rpc(WireOpcode::Write, 0, 3, 0, 0, b"hit1").0.err_no,
+        libc::EIO
+    );
+    let (r, _) = w.rpc(WireOpcode::Write, 0, 3, 0, 0, b"hit2");
+    assert_eq!((r.err_no, r.ret_val), (0, 4));
+
+    // 2. skip_hits = 3, max_hits = Some(2):
+    //    - non-matching path and non-matching op do NOT consume skip_hits
+    //    - matching writes 1..=3 succeed
+    //    - matching writes 4..=5 fail with ENOSPC
+    //    - matching write 6 succeeds again
+    assert!(
+        send_ctrl(
+            srv.ctrl_addr,
+            &SimDiskCtrlCmd::ClearFaults {
+                node_id: "n1".to_owned(),
+            },
+        )
+        .ok
+    );
+    assert!(
+        send_ctrl(
+            srv.ctrl_addr,
+            &SimDiskCtrlCmd::SetFault {
+                node_id: "n1".to_owned(),
+                rule: SimDiskFaultRule {
+                    rule_id: 41,
+                    ops: vec![DiskOpKind::Write],
+                    path_glob: "temp-rewriteaof*".to_owned(),
+                    skip_hits: 3,
+                    max_hits: Some(2),
+                    hold: false,
+                    delay_min_us: None,
+                    delay_max_us: None,
+                    fail_errno: Some(InjectedErrno::Enospc),
+                    error_dirty_behavior: ErrorDirtyBehavior::RetainDirty,
+                    short_write_bytes: None,
+                    rng_seed: None,
+                },
+            },
+        )
+        .ok
+    );
+
+    // Non-matching path and non-matching op (Fsync) must not consume skip_hits.
+    for _ in 0..3 {
+        assert_eq!(w.rpc(WireOpcode::Write, 0, 4, 0, 0, b"x").0.err_no, 0);
+        assert_eq!(w.rpc(WireOpcode::Fsync, 0, 3, 0, 0, &[]).0.err_no, 0);
+    }
+
+    // First 3 matching writes succeed.
+    for i in 0..3 {
+        let (r, _) = w.rpc(WireOpcode::Write, 0, 3, 0, 0, b"ok");
+        assert_eq!((r.err_no, r.ret_val), (0, 2), "skip write {i} must succeed");
+    }
+    // Hits 4 and 5 return ENOSPC.
+    for i in 0..2 {
+        let (r, _) = w.rpc(WireOpcode::Write, 0, 3, 0, 0, b"fail");
+        assert_eq!(
+            r.err_no,
+            libc::ENOSPC,
+            "injected hit {i} must return ENOSPC"
+        );
+    }
+    // Hit 6 succeeds again once max_hits=2 is exhausted.
+    let (r, _) = w.rpc(WireOpcode::Write, 0, 3, 0, 0, b"after");
+    assert_eq!((r.err_no, r.ret_val), (0, 5));
+
+    // 3. skip_hits = 2, max_hits = Some(1) with short_write_bytes = Some(3).
+    assert!(
+        send_ctrl(
+            srv.ctrl_addr,
+            &SimDiskCtrlCmd::ClearFaults {
+                node_id: "n1".to_owned(),
+            },
+        )
+        .ok
+    );
+    assert!(
+        send_ctrl(
+            srv.ctrl_addr,
+            &SimDiskCtrlCmd::SetFault {
+                node_id: "n1".to_owned(),
+                rule: SimDiskFaultRule {
+                    rule_id: 42,
+                    ops: vec![DiskOpKind::Write],
+                    path_glob: "temp-rewriteaof*".to_owned(),
+                    skip_hits: 2,
+                    max_hits: Some(1),
+                    hold: false,
+                    delay_min_us: None,
+                    delay_max_us: None,
+                    fail_errno: None,
+                    error_dirty_behavior: ErrorDirtyBehavior::RetainDirty,
+                    short_write_bytes: Some(3),
+                    rng_seed: None,
+                },
+            },
+        )
+        .ok
+    );
+    assert_eq!(w.rpc(WireOpcode::Write, 0, 3, 0, 0, b"123456").0.ret_val, 6);
+    assert_eq!(w.rpc(WireOpcode::Write, 0, 3, 0, 0, b"123456").0.ret_val, 6);
+    assert_eq!(w.rpc(WireOpcode::Write, 0, 3, 0, 0, b"123456").0.ret_val, 3);
+    assert_eq!(w.rpc(WireOpcode::Write, 0, 3, 0, 0, b"123456").0.ret_val, 6);
 }
