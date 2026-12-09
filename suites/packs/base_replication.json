@@ -89,11 +89,15 @@
               "choices": [
                 {
                   "value": "disabled",
-                  "weight": 60
+                  "weight": 40
                 },
                 {
                   "value": "on-empty-db",
-                  "weight": 40
+                  "weight": 30
+                },
+                {
+                  "value": "swapdb",
+                  "weight": 30
                 }
               ]
             }
@@ -150,6 +154,30 @@
       ]
     },
     {
+      "id": "dual_channel_replication",
+      "when": {
+        "require_axes": [
+          "repl_sync_mode=diskless"
+        ]
+      },
+      "skip_if_conf_overridden": [
+        "dual-channel-replication-enabled"
+      ],
+      "prob_pct": 60,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 1,
+          "conf": {
+            "dual-channel-replication-enabled": [
+              "yes"
+            ]
+          }
+        }
+      ]
+    },
+    {
       "id": "min_replicas_to_write",
       "stage": "post_fault",
       "when": {
@@ -183,6 +211,32 @@
           }
         }
       ]
+    }
+  ],
+  "weight_adjustments": [
+    {
+      "id": "forkless_repl_boost_flushdb",
+      "when": {
+        "any_of": [
+          {
+            "require_axes": [
+              "repl_sync_mode=forkless_diskless"
+            ]
+          },
+          {
+            "require_axes": [
+              "repl_sync_mode=forkless_disk"
+            ]
+          }
+        ]
+      },
+      "match_ids": [
+        "db_flushdb"
+      ],
+      "bucket": "writer",
+      "op": {
+        "set": 3
+      }
     }
   ],
   "worker_pools": [

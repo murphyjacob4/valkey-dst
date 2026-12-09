@@ -327,7 +327,6 @@ fn is_disallowed_tx_or_script_cmd(cmd: &str) -> bool {
             | "FCALL_RO"
             | "ACL"
             | "CONFIG"
-            | "SWAPDB"
             | "FLUSHDB"
             | "FLUSHALL"
             | "SUBSCRIBE"
@@ -377,7 +376,7 @@ fn expr_contains_other_db(expr: &ArgExpr) -> bool {
 }
 
 fn is_cross_db_template(cmd: &str, argv: &[ArgExpr]) -> bool {
-    if cmd == "MOVE" || argv.iter().any(expr_contains_other_db) {
+    if matches!(cmd, "MOVE" | "SWAPDB") || argv.iter().any(expr_contains_other_db) {
         return true;
     }
     cmd == "COPY"
@@ -1352,7 +1351,6 @@ mod tests {
             "FCALL",
             "ACL",
             "CONFIG",
-            "SWAPDB",
             "FLUSHDB",
             "SUBSCRIBE",
             "MONITOR",
@@ -1394,15 +1392,23 @@ mod tests {
         assert!(is_dynamic_multi_eligible(&xreadgroup_noblk, false));
         assert!(is_dynamic_eval_eligible(&xreadgroup_noblk, false, false));
 
-        // Cross-DB COPY / MOVE excluded from dynamic_eval, same-DB COPY allowed.
+        // Cross-DB COPY / MOVE / SWAPDB allowed in dynamic_multi, excluded from dynamic_eval;
+        // same-DB COPY allowed everywhere.
         let copy_same = mk_single_tpl("copy_same", true, &["COPY", "k:0", "k:1", "REPLACE"]);
         let mut copy_other = mk_single_tpl("copy_other", true, &["COPY", "k:0", "k:1", "DB"]);
         copy_other.argv.push(ArgExpr::OtherDb);
         let move_tpl = mk_single_tpl("move", true, &["MOVE", "k:0", "1"]);
+        let move_replace_tpl = mk_single_tpl("move_rep", true, &["MOVE", "k:0", "1", "REPLACE"]);
+        let swapdb_tpl = mk_single_tpl("swapdb", true, &["SWAPDB", "0", "1"]);
         assert!(is_dynamic_eval_eligible(&copy_same, false, false));
         assert!(is_dynamic_multi_eligible(&copy_other, false));
         assert!(!is_dynamic_eval_eligible(&copy_other, false, false));
+        assert!(is_dynamic_multi_eligible(&move_tpl, false));
         assert!(!is_dynamic_eval_eligible(&move_tpl, false, false));
+        assert!(is_dynamic_multi_eligible(&move_replace_tpl, false));
+        assert!(!is_dynamic_eval_eligible(&move_replace_tpl, false, false));
+        assert!(is_dynamic_multi_eligible(&swapdb_tpl, false));
+        assert!(!is_dynamic_eval_eligible(&swapdb_tpl, false, false));
 
         // Non-deterministic random reads excluded from dynamic_eval.
         for rnd in ["HRANDFIELD", "SRANDMEMBER", "ZRANDMEMBER", "RANDOMKEY"] {

@@ -2652,11 +2652,20 @@ fn build_phase2_fault_plan(
             }
             FaultClass::RolePromotion => {
                 if is_cluster {
+                    let cmd = if rng_pct(&mut rng, 40) {
+                        vec![
+                            "CLUSTER".to_owned(),
+                            "FAILOVER".to_owned(),
+                            "TAKEOVER".to_owned(),
+                        ]
+                    } else {
+                        vec!["CLUSTER".to_owned(), "FAILOVER".to_owned()]
+                    };
                     FaultAction::ValkeyAdmin {
                         target: target_ref,
                         settle_sensitive: true,
                         bind_to_current_run_id: false,
-                        pipeline: vec![vec!["CLUSTER".to_owned(), "FAILOVER".to_owned()]],
+                        pipeline: vec![cmd],
                         undo_after_ms: None,
                         quiesce_undo: None,
                     }

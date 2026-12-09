@@ -15,7 +15,7 @@ use crate::generator::{generate_run, EVICTION_MODES};
 use crate::profile::{
     effective_fault_classes, effective_io_threads, effective_persistence_modes, validate_profile,
 };
-use crate::profile_schema::ConfigAxisSpec;
+use crate::profile_schema::{ConditionExpr, ConfigAxisSpec, ConfigAxisStage};
 use crate::{
     FaultClass, FeatureWorkloadProfile, GenOptions, PairwiseMatrixReport, PersistenceMode,
 };
@@ -87,62 +87,192 @@ fn has_conf_override(profile: &FeatureWorkloadProfile, key: &str) -> bool {
         .any(|k| k.eq_ignore_ascii_case(key))
 }
 
-fn reachable_axis_values(
-    profile: &FeatureWorkloadProfile,
-    axis: &ConfigAxisSpec,
+fn has_pack(profile: &FeatureWorkloadProfile, pack: &str) -> bool {
+    profile.resolved_packs.contains(pack) || profile.profile_id == pack
+}
+
+struct MatrixAxisEnv<'a> {
+    profile: &'a FeatureWorkloadProfile,
+    modes: &'a [TopologyMode],
+    node_counts: &'a [u32],
     has_aof_mode: bool,
     has_rdb_only: bool,
-    io_threads: &BTreeSet<u32>,
-) -> BTreeSet<String> {
+    io_threads: &'a BTreeSet<u32>,
+    fclasses: &'a BTreeSet<FaultClass>,
+    prior_axes: &'a BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Evaluates whether a `ConditionExpr` on a `config_axis` (or variant) can hold and whether it
+/// can fail across the profile's reachable domain.
+///
+/// Returns `(can_match, can_fail)`.
+fn eval_cond_reachability(cond: &ConditionExpr, env: &MatrixAxisEnv<'_>) -> (bool, bool) {
+    let mut can_fail = false;
+
+    if !cond.topology_in.is_empty() {
+        let any_match = env.modes.iter().any(|m| cond.topology_in.contains(m));
+        if !any_match {
+            return (false, true);
+        }
+        if env.modes.iter().any(|m| !cond.topology_in.contains(m)) {
+            can_fail = true;
+        }
+    }
+    if let Some(min_n) = cond.min_nodes {
+        if !env.node_counts.iter().any(|&n| n >= min_n) {
+            return (false, true);
+        }
+        if env.node_counts.iter().any(|&n| n < min_n) {
+            can_fail = true;
+        }
+    }
+    if let Some(req_aof) = cond.appendonly {
+        if req_aof {
+            if !env.has_aof_mode {
+                return (false, true);
+            }
+            if env.has_rdb_only {
+                can_fail = true;
+            }
+        } else {
+            if !env.has_rdb_only {
+                return (false, true);
+            }
+            if env.has_aof_mode {
+                can_fail = true;
+            }
+        }
+    }
+    if let Some(m) = cond.min_io_threads {
+        if !env.io_threads.iter().any(|&n| n >= m) {
+            return (false, true);
+        }
+        if env.io_threads.iter().any(|&n| n < m) {
+            can_fail = true;
+        }
+    }
+    if cond.require_packs.iter().any(|p| !has_pack(env.profile, p))
+        || cond.forbid_packs.iter().any(|p| has_pack(env.profile, p))
+    {
+        return (false, true);
+    }
+    if cond
+        .require_known_bugs
+        .iter()
+        .any(|b| !env.profile.allows_bug(b))
+        || cond
+            .forbid_known_bugs
+            .iter()
+            .any(|b| env.profile.allows_bug(b))
+    {
+        return (false, true);
+    }
+    for req in &cond.require_axes {
+        if let Some((aid, var)) = req.split_once('=') {
+            let Some(prior) = env.prior_axes.get(aid) else {
+                return (false, true);
+            };
+            if !prior.contains(var) {
+                return (false, true);
+            }
+            if prior.len() > 1 {
+                can_fail = true;
+            }
+        } else {
+            let Some(prior) = env.prior_axes.get(req.as_str()) else {
+                return (false, true);
+            };
+            if !prior.iter().any(|v| v != "off") {
+                return (false, true);
+            }
+            if prior.contains("off") {
+                can_fail = true;
+            }
+        }
+    }
+    for forb in &cond.forbid_axes {
+        if let Some((aid, var)) = forb.split_once('=') {
+            if let Some(prior) = env.prior_axes.get(aid) {
+                if prior.len() == 1 && prior.contains(var) {
+                    return (false, true);
+                }
+                if prior.contains(var) {
+                    can_fail = true;
+                }
+            }
+        } else if let Some(prior) = env.prior_axes.get(forb.as_str()) {
+            if !prior.contains("off") {
+                return (false, true);
+            }
+            if prior.iter().any(|v| v != "off") {
+                can_fail = true;
+            }
+        }
+    }
+    if cond
+        .require_fault_classes
+        .iter()
+        .any(|fc| !env.fclasses.contains(fc))
+    {
+        return (false, true);
+    }
+    if !cond.require_fault_classes.is_empty()
+        || cond
+            .forbid_fault_classes
+            .iter()
+            .any(|fc| env.fclasses.contains(fc))
+    {
+        can_fail = true;
+    }
+
+    (true, can_fail)
+}
+
+fn reachable_axis_values(axis: &ConfigAxisSpec, env: &MatrixAxisEnv<'_>) -> BTreeSet<String> {
     if !axis.enabled {
         return BTreeSet::new();
     }
     if axis
         .skip_if_conf_overridden
         .iter()
-        .any(|k| has_conf_override(profile, k))
+        .any(|k| has_conf_override(env.profile, k))
     {
         return BTreeSet::from(["off".to_owned()]);
     }
-    let mut vals: BTreeSet<String> = BTreeSet::new();
-    let requires_aof = axis
-        .when
-        .as_ref()
-        .is_some_and(|w| w.appendonly == Some(true));
-    if requires_aof && !has_aof_mode {
-        vals.insert("off".to_owned());
-        return vals;
-    }
-    let min_io_req = axis.when.as_ref().and_then(|w| w.min_io_threads);
-    if let Some(m) = min_io_req {
-        if !io_threads.iter().any(|&n| n >= m) {
-            vals.insert("off".to_owned());
-            return vals;
+    let mut can_be_off = axis.prob_pct < 100;
+    if let Some(ref w) = axis.when {
+        let (can_match, can_fail) = eval_cond_reachability(w, env);
+        if !can_match {
+            return BTreeSet::from(["off".to_owned()]);
         }
+        can_be_off |= can_fail;
     }
-    let can_be_off = axis.prob_pct < 100
-        || (requires_aof && has_rdb_only)
-        || min_io_req.is_some_and(|m| io_threads.iter().any(|&n| n < m))
-        || axis.when.as_ref().is_some_and(|w| {
-            !w.forbid_fault_classes.is_empty() || !w.require_fault_classes.is_empty()
-        });
-    if can_be_off {
-        vals.insert("off".to_owned());
-    }
+
+    let mut vals: BTreeSet<String> = BTreeSet::new();
+    let mut any_variant_reachable = false;
+    let mut all_variants_conditional = true;
     if axis.prob_pct > 0 {
         for v in &axis.variants {
             if v.weight == 0 {
                 continue;
             }
             if let Some(ref w) = v.when {
-                if w.require_known_bugs.iter().any(|b| !profile.allows_bug(b))
-                    || w.forbid_known_bugs.iter().any(|b| profile.allows_bug(b))
-                {
+                let (can_match, can_fail) = eval_cond_reachability(w, env);
+                if !can_match {
                     continue;
                 }
+                if !can_fail {
+                    all_variants_conditional = false;
+                }
+            } else {
+                all_variants_conditional = false;
             }
+            any_variant_reachable = true;
             vals.insert(v.id.clone());
         }
+    }
+    if !any_variant_reachable || can_be_off || all_variants_conditional {
+        vals.insert("off".to_owned());
     }
     vals
 }
@@ -231,16 +361,35 @@ pub fn compute_pairwise_matrix(
         bg_ops.insert("bgrewriteaof");
     }
 
-    // Collect tracked config axes dynamically from the profile.
-    let tracked_axes: Vec<(&ConfigAxisSpec, BTreeSet<String>)> = profile
-        .config_axes
-        .iter()
-        .filter(|a| a.enabled && a.track_in_matrix)
-        .filter_map(|a| {
-            let vals = reachable_axis_values(profile, a, has_aof_mode, has_rdb_only, &io_threads);
-            (!vals.is_empty()).then_some((a, vals))
-        })
-        .collect();
+    let node_counts: Vec<u32> = layouts.iter().map(|l| l.layout.node_count()).collect();
+    // Evaluate all config_axes in generator stage order (`PreFault` then `PostFault`) so
+    // `require_axes` / `forbid_axes` dependencies resolve against prior axes' reachable values.
+    let mut reachable_by_axis: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut tracked_axes: Vec<(&ConfigAxisSpec, BTreeSet<String>)> = Vec::new();
+    for stage in [ConfigAxisStage::PreFault, ConfigAxisStage::PostFault] {
+        for axis in profile.config_axes.iter().filter(|a| a.stage == stage) {
+            let env = MatrixAxisEnv {
+                profile,
+                modes: &modes,
+                node_counts: &node_counts,
+                has_aof_mode,
+                has_rdb_only,
+                io_threads: &io_threads,
+                fclasses: &fclasses,
+                prior_axes: &reachable_by_axis,
+            };
+            let vals = reachable_axis_values(axis, &env);
+            let prior_entry = if vals.is_empty() {
+                BTreeSet::from(["off".to_owned()])
+            } else {
+                vals.clone()
+            };
+            reachable_by_axis.insert(axis.id.clone(), prior_entry);
+            if axis.enabled && axis.track_in_matrix && !vals.is_empty() {
+                tracked_axes.push((axis, vals));
+            }
+        }
+    }
 
     let mut all_pairs: BTreeSet<String> = BTreeSet::new();
 

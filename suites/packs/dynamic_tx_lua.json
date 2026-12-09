@@ -76,6 +76,38 @@
       "weights": {
         "writer": 6
       }
+    },
+    {
+      "id": "dyn_swapdb",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SWAPDB"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        }
+      ],
+      "when": {
+        "topology_in": [
+          "standalone",
+          "replication"
+        ],
+        "forbid_packs": [
+          "packs/side_effects"
+        ]
+      },
+      "weights": {
+        "writer": 3
+      }
     }
   ],
   "weight_adjustments": [

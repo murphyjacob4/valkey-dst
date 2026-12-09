@@ -1,0 +1,290 @@
+{
+  "schema_version": 1,
+  "id": "stock_bug_dual_channel_chained_wrong_db_divergence",
+  "description": "Regression for upstream Valkey chained dual-channel replication wrong-DB corruption bug (unfixed on unstable at deed24fd7): in `sendCurrentOffsetToReplica()` (`src/replication.c:3587`), Valkey sends `server.replicas_eldb` in `$ENDOFF` instead of resolving the active replication stream DB (`server.primary->db->id` when acting as a chained replica, cf. `rdbPopulateSaveInfo()` in `src/rdb.c:4755`). Because a chained replica (`n2`) forwards raw bytes via `replicationFeedReplicasFromPrimaryStream()` without updating `server.replicas_eldb`, `$ENDOFF` always sends `dbid = -1`, causing sub-replica `n3` to initialize its primary client on DB 0 even when the stream is currently in DB 1. Subsequent DB 1 writes before the next `SELECT` execute on DB 0 on `n3`, silently corrupting DB 0 and permanently diverging DB 1 from primary `n1` (`ReplicaLineage`, `ReplicationReplicaConvergence`).",
+  "plugins": [],
+  "required_violations": [
+    "ReplicaLineage",
+    "ReplicationReplicaConvergence"
+  ],
+  "allowed_extra_violations": [],
+  "workload": {
+    "schema_version": 1,
+    "seed": 82002,
+    "suite": "stock_bug_dual_channel_chained_wrong_db_divergence",
+    "timing": {
+      "start_ms": 1000,
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4600,
+      "stop_time_ms": 6600,
+      "drain_lead_ms": 400,
+      "op_timeout_ms": 1500,
+      "no_quiesce": false
+    },
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.1",
+        "port": 6379,
+        "role_hint": "primary"
+      },
+      {
+        "node_id": "n2",
+        "ip": "11.0.0.2",
+        "port": 6379,
+        "role_hint": "replica"
+      },
+      {
+        "node_id": "n3",
+        "ip": "11.0.0.3",
+        "port": 6379,
+        "role_hint": "replica"
+      }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 4000,
+      "wait_repl_connected": true,
+      "wait_cluster_ok": false,
+      "init_commands": []
+    },
+    "preload": {
+      "enabled": false,
+      "target_node": "n1",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 0,
+      "hash_tag_mode": {
+        "mode": "none"
+      },
+      "value_bytes": 16,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "none",
+      "max_hops": 0,
+      "update_slot_table_on_moved": false,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING",
+        "READONLY",
+        "MASTERDOWN",
+        "MOVED",
+        "ASK",
+        "TRYAGAIN",
+        "CROSSSLOT",
+        "CLUSTERDOWN",
+        "NOREPLICAS",
+        "MISCONF",
+        "BUSY",
+        "EXECABORT",
+        "NOSCRIPT",
+        "NOPERM",
+        "NOAUTH",
+        "WRONGPASS",
+        "UNBLOCKED"
+      ],
+      "single_command_codes": [
+        "OOM"
+      ]
+    },
+    "keyspaces": [
+      {
+        "id": "ks_str",
+        "data_type": "string",
+        "prefix": "s:",
+        "count": 8,
+        "hot_key_bias_pct": 0,
+        "slot_spec": {
+          "mode": "untagged"
+        }
+      }
+    ],
+    "value_generators": {},
+    "command_templates": [],
+    "worker_pools": [],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": {
+          "kind": "all_nodes"
+        },
+        "interval_ms": 100,
+        "sections": [
+          "server",
+          "persistence",
+          "replication",
+          "stats"
+        ]
+      }
+    ],
+    "explicit_worker_ops": [
+      {
+        "worker_id": 0,
+        "target_node": "n1",
+        "protocol": "resp2",
+        "tracking": "off",
+        "steps": [
+          {
+            "step": "wait_until_us",
+            "t_us": 1300000
+          },
+          {
+            "step": "select_db",
+            "db": 1
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:db1_anchor", "pre_sync_db1"],
+            "mutates_hint": true
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 3400000
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:db1_after", "must_stay_in_db1"],
+            "mutates_hint": true
+          }
+        ]
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 82002,
+    "scenario": "stock_bug_dual_channel_chained_wrong_db_divergence",
+    "topology": {
+      "mode": "replication",
+      "switch_latency_us": 1000,
+      "simdisk": {
+        "ip": "11.0.0.100",
+        "data_port": 19001,
+        "ctrl_port": 19002
+      },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 400,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["yes"],
+            "appendfsync": ["everysec"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "databases": ["4"],
+            "dual-channel-replication-enabled": ["yes"],
+            "io-threads": ["1"],
+            "repl-diskless-load": ["swapdb"],
+            "repl-diskless-sync": ["yes"],
+            "repl-diskless-sync-delay": ["0"],
+            "repl-ping-replica-period": ["1"],
+            "replica-read-only": ["yes"],
+            "save": [""]
+          }
+        },
+        {
+          "node_id": "n2",
+          "ip": "11.0.0.2",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "replica",
+          "initial_primary_node": "n1",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 400,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["yes"],
+            "appendfsync": ["everysec"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "databases": ["4"],
+            "dual-channel-replication-enabled": ["yes"],
+            "io-threads": ["1"],
+            "repl-diskless-load": ["swapdb"],
+            "repl-diskless-sync": ["yes"],
+            "repl-diskless-sync-delay": ["0"],
+            "repl-ping-replica-period": ["1"],
+            "replica-read-only": ["yes"],
+            "save": [""]
+          }
+        },
+        {
+          "node_id": "n3",
+          "ip": "11.0.0.3",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "replica",
+          "initial_primary_node": "n1",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 400,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["yes"],
+            "appendfsync": ["everysec"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "databases": ["4"],
+            "dual-channel-replication-enabled": ["yes"],
+            "io-threads": ["1"],
+            "repl-diskless-load": ["swapdb"],
+            "repl-diskless-sync": ["yes"],
+            "repl-diskless-sync-delay": ["0"],
+            "repl-ping-replica-period": ["1"],
+            "replica-read-only": ["yes"],
+            "save": [""]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 4600,
+      "settle_ms": 400,
+      "quiesce_lead_ms": 300,
+      "liveness_bound_ms": 800,
+      "liveness_sustain_ms": 300,
+      "stop_time_ms": 6600,
+      "no_quiesce": false
+    },
+    "expected_violations": [
+      "ReplicaLineage",
+      "ReplicationReplicaConvergence"
+    ],
+    "sometimes_assertions": [],
+    "atoms": [
+      {
+        "id": 1,
+        "rng_seed": 82021,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 2600
+        },
+        "window": {
+          "after_ms": 2500,
+          "until_ms": 2800,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "valkey_admin",
+          "target": {
+            "select": "node",
+            "node_id": "n3"
+          },
+          "settle_sensitive": false,
+          "bind_to_current_run_id": false,
+          "pipeline": [
+            ["REPLICAOF", "NO", "ONE"],
+            ["REPLICAOF", "11.0.0.2", "6379"]
+          ]
+        }
+      }
+    ]
+  }
+}

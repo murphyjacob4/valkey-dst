@@ -991,6 +991,66 @@
       }
     },
     {
+      "id": "str_move_other_db",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "MOVE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "other_db"
+        }
+      ],
+      "when": {
+        "topology_in": [
+          "standalone",
+          "replication"
+        ]
+      },
+      "weights": {
+        "writer": 3
+      }
+    },
+    {
+      "id": "str_move_other_db_replace",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": true,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "MOVE"
+        },
+        {
+          "kind": "key",
+          "keyspace": "ks_str"
+        },
+        {
+          "kind": "other_db"
+        },
+        {
+          "kind": "lit",
+          "val": "REPLACE"
+        }
+      ],
+      "when": {
+        "topology_in": [
+          "standalone",
+          "replication"
+        ]
+      },
+      "weights": {
+        "writer": 2
+      }
+    },
+    {
       "id": "ttl_pexpire",
       "mode": "single",
       "mutates_state_hint": true,
@@ -2661,16 +2721,27 @@
           "standalone",
           "replication"
         ],
-        "preload_allowed": false,
         "any_of": [
           {
+            "preload_allowed": false,
             "require_axes": [
               "encoding_churn=yes"
             ]
           },
           {
+            "preload_allowed": false,
             "require_packs": [
               "packs/side_effects"
+            ]
+          },
+          {
+            "require_axes": [
+              "repl_sync_mode=forkless_diskless"
+            ]
+          },
+          {
+            "require_axes": [
+              "repl_sync_mode=forkless_disk"
             ]
           }
         ]
@@ -2681,6 +2752,56 @@
       "tags": [
         "flush"
       ]
+    },
+    {
+      "id": "forkless_swapdb",
+      "mode": "single",
+      "mutates_state_hint": true,
+      "pipeline_eligible": false,
+      "argv": [
+        {
+          "kind": "lit",
+          "val": "SWAPDB"
+        },
+        {
+          "kind": "lit",
+          "val": "0"
+        },
+        {
+          "kind": "lit",
+          "val": "1"
+        }
+      ],
+      "when": {
+        "topology_in": [
+          "standalone",
+          "replication"
+        ],
+        "forbid_packs": [
+          "packs/side_effects",
+          "packs/dynamic_tx_lua"
+        ],
+        "any_of": [
+          {
+            "require_axes": [
+              "repl_sync_mode=forkless_diskless"
+            ]
+          },
+          {
+            "require_axes": [
+              "repl_sync_mode=forkless_disk"
+            ]
+          },
+          {
+            "require_axes": [
+              "standalone_forkless=prefer_forkless"
+            ]
+          }
+        ]
+      },
+      "weights": {
+        "writer": 3
+      }
     }
   ],
   "worker_pools": [

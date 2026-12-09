@@ -1,0 +1,372 @@
+{
+  "schema_version": 1,
+  "id": "stock_bug_dual_channel_aof_rdb_reuse_drops_buffered_writes",
+  "description": "Regression for upstream Valkey dual-channel replication AOF data loss & false WAITAOF bug (unfixed on unstable at deed24fd7): when `dual-channel-replication-enabled yes` performs a disk-backed RDB load (`repl-diskless-load disabled` or `on-empty-db` on a non-empty DB) with `appendonly yes` and `aof-use-rdb-preamble yes`, `replicaAfterLoadPrimaryRDB()` (`src/replication.c:2865,2915-2916`) calls `dualChannelSyncHandleRdbLoadCompletion()` -> `dualChannelSyncSuccess()` -> `streamReplDataBufToDb()` BEFORE `restartAOFWithSyncRdb()`. Because `server.aof_state == AOF_OFF` during `streamReplDataBufToDb()`, every command buffered on the main PSYNC channel during the RDB download is applied to memory without being fed to AOF; `restartAOFWithSyncRdb()` (`src/aof.c:1292-1392`) then renames the stale pre-buffer `dump.rdb` as the new AOF base, opens an empty incr AOF, and advances `server.fsynced_reploff = server.primary_repl_offset`, permanently losing all buffered writes from AOF (`NoLostVisibility`) and falsely ACKing `WAITAOF` (`WaitDurability`).",
+  "plugins": [],
+  "required_violations": [
+    "NoLostVisibility",
+    "WaitDurability"
+  ],
+  "allowed_extra_violations": [],
+  "workload": {
+    "schema_version": 1,
+    "seed": 82001,
+    "suite": "stock_bug_dual_channel_aof_rdb_reuse_drops_buffered_writes",
+    "timing": {
+      "start_ms": 1000,
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 5200,
+      "stop_time_ms": 7200,
+      "drain_lead_ms": 400,
+      "op_timeout_ms": 1500,
+      "no_quiesce": false
+    },
+    "nodes": [
+      {
+        "node_id": "n1",
+        "ip": "11.0.0.1",
+        "port": 6379,
+        "role_hint": "primary"
+      },
+      {
+        "node_id": "n2",
+        "ip": "11.0.0.2",
+        "port": 6379,
+        "role_hint": "replica"
+      }
+    ],
+    "bootstrap": {
+      "ready_timeout_ms": 4000,
+      "wait_repl_connected": true,
+      "wait_cluster_ok": false,
+      "init_commands": [
+        {
+          "target": {
+            "kind": "node",
+            "node_id": "n1"
+          },
+          "argv": ["SAVE"],
+          "reapply_on_run_id_change": false
+        }
+      ]
+    },
+    "preload": {
+      "enabled": false,
+      "target_node": "n1",
+      "db": 0,
+      "key_prefix": "p:",
+      "key_count": 0,
+      "hash_tag_mode": {
+        "mode": "none"
+      },
+      "value_bytes": 16,
+      "stop_on_oom": false
+    },
+    "redirect_policy": {
+      "mode": "none",
+      "max_hops": 0,
+      "update_slot_table_on_moved": false,
+      "send_readonly_on_replica": false
+    },
+    "preexec_error_rules": {
+      "process_command_codes": [
+        "LOADING",
+        "READONLY",
+        "MASTERDOWN",
+        "MOVED",
+        "ASK",
+        "TRYAGAIN",
+        "CROSSSLOT",
+        "CLUSTERDOWN",
+        "NOREPLICAS",
+        "MISCONF",
+        "BUSY",
+        "EXECABORT",
+        "NOSCRIPT",
+        "NOPERM",
+        "NOAUTH",
+        "WRONGPASS",
+        "UNBLOCKED"
+      ],
+      "single_command_codes": [
+        "OOM"
+      ]
+    },
+    "keyspaces": [
+      {
+        "id": "ks_str",
+        "data_type": "string",
+        "prefix": "s:",
+        "count": 8,
+        "hot_key_bias_pct": 0,
+        "slot_spec": {
+          "mode": "untagged"
+        }
+      }
+    ],
+    "value_generators": {},
+    "command_templates": [],
+    "worker_pools": [],
+    "observer_pools": [
+      {
+        "kind": "info_sampler",
+        "observer_id": "obs_info",
+        "target": {
+          "kind": "all_nodes"
+        },
+        "interval_ms": 100,
+        "sections": [
+          "server",
+          "persistence",
+          "replication",
+          "stats"
+        ]
+      }
+    ],
+    "explicit_worker_ops": [
+      {
+        "worker_id": 0,
+        "target_node": "n1",
+        "protocol": "resp2",
+        "tracking": "off",
+        "steps": [
+          {
+            "step": "wait_until_us",
+            "t_us": 1200000
+          },
+          {
+            "step": "select_db",
+            "db": 0
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:seed", "before_sync"],
+            "mutates_hint": true
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 2800000
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:buf0", "buffered_write_0"],
+            "mutates_hint": true
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 2850000
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:buf1", "buffered_write_1"],
+            "mutates_hint": true
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 2900000
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:buf2", "buffered_write_2"],
+            "mutates_hint": true
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 2950000
+          },
+          {
+            "step": "single",
+            "argv": ["SET", "s:buf3", "buffered_write_3"],
+            "mutates_hint": true
+          },
+          {
+            "step": "wait_until_us",
+            "t_us": 4200000
+          },
+          {
+            "step": "single",
+            "argv": ["WAITAOF", "1", "1", "800"],
+            "mutates_hint": false
+          }
+        ]
+      },
+      {
+        "worker_id": 1,
+        "target_node": "n2",
+        "protocol": "resp2",
+        "tracking": "off",
+        "steps": [
+          {
+            "step": "wait_until_us",
+            "t_us": 4350000
+          },
+          {
+            "step": "select_db",
+            "db": 0
+          },
+          {
+            "step": "single",
+            "argv": ["MGET", "s:buf0", "s:buf1", "s:buf2", "s:buf3"],
+            "mutates_hint": false
+          }
+        ]
+      }
+    ]
+  },
+  "schedule": {
+    "schema_version": 1,
+    "seed": 82001,
+    "scenario": "stock_bug_dual_channel_aof_rdb_reuse_drops_buffered_writes",
+    "topology": {
+      "mode": "replication",
+      "switch_latency_us": 1000,
+      "simdisk": {
+        "ip": "11.0.0.100",
+        "data_port": 19001,
+        "ctrl_port": 19002
+      },
+      "client_ip": "11.0.0.10",
+      "nodes": [
+        {
+          "node_id": "n1",
+          "ip": "11.0.0.1",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "primary",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 400,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["yes"],
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "databases": ["4"],
+            "dual-channel-replication-enabled": ["yes"],
+            "io-threads": ["1"],
+            "repl-diskless-load": ["disabled"],
+            "repl-diskless-sync": ["yes"],
+            "repl-diskless-sync-delay": ["0"],
+            "repl-ping-replica-period": ["1"],
+            "replica-read-only": ["yes"],
+            "save": [""]
+          }
+        },
+        {
+          "node_id": "n2",
+          "ip": "11.0.0.2",
+          "port": 6379,
+          "bandwidth_mbps": 1000,
+          "initial_role": "replica",
+          "initial_primary_node": "n1",
+          "simdisk_enabled": true,
+          "auto_restart_ms": 400,
+          "valkey_config": {
+            "aof-use-rdb-preamble": ["yes"],
+            "appendfsync": ["always"],
+            "appendonly": ["yes"],
+            "auto-aof-rewrite-percentage": ["0"],
+            "databases": ["4"],
+            "dual-channel-replication-enabled": ["yes"],
+            "io-threads": ["1"],
+            "repl-diskless-load": ["disabled"],
+            "repl-diskless-sync": ["yes"],
+            "repl-diskless-sync-delay": ["0"],
+            "repl-ping-replica-period": ["1"],
+            "replica-read-only": ["yes"],
+            "save": [""]
+          }
+        }
+      ]
+    },
+    "quiesce": {
+      "fault_start_ms": 2500,
+      "fault_stop_ms": 5200,
+      "settle_ms": 400,
+      "quiesce_lead_ms": 300,
+      "liveness_bound_ms": 800,
+      "liveness_sustain_ms": 300,
+      "stop_time_ms": 7200,
+      "no_quiesce": false
+    },
+    "expected_violations": [
+      "NoLostVisibility",
+      "WaitDurability"
+    ],
+    "sometimes_assertions": [],
+    "atoms": [
+      {
+        "id": 1,
+        "rng_seed": 82011,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 2550
+        },
+        "window": {
+          "after_ms": 2500,
+          "until_ms": 2700,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "disk_delay",
+          "target": {
+            "select": "node",
+            "node_id": "n2"
+          },
+          "ops": ["write", "fsync"],
+          "path_glob": "temp-*.rdb",
+          "min_us": 250000,
+          "max_us": 250000,
+          "duration_ms": 1500
+        }
+      },
+      {
+        "id": 2,
+        "rng_seed": 82012,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 2700
+        },
+        "window": {
+          "after_ms": 2500,
+          "until_ms": 2900,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "valkey_admin",
+          "target": {
+            "select": "node",
+            "node_id": "n2"
+          },
+          "settle_sensitive": false,
+          "bind_to_current_run_id": false,
+          "pipeline": [
+            ["REPLICAOF", "NO", "ONE"],
+            ["REPLICAOF", "11.0.0.1", "6379"]
+          ]
+        }
+      },
+      {
+        "id": 3,
+        "rng_seed": 82013,
+        "trigger": {
+          "kind": "time",
+          "at_ms": 4500
+        },
+        "window": {
+          "after_ms": 4400,
+          "until_ms": 4700,
+          "delay_ms": 0
+        },
+        "action": {
+          "kind": "crash",
+          "target": {
+            "select": "node",
+            "node_id": "n2"
+          },
+          "crash_policy": "land",
+          "restart_after_ms": 400
+        }
+      }
+    ]
+  }
+}

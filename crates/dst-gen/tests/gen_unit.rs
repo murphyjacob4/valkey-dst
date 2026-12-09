@@ -587,6 +587,20 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         loaded_regressions.get("stock_bug_pr4953_tls_mid_writev_leak"),
         Some(&vec!["NoFdOrEventLoopLeak".to_owned()])
     );
+    assert_eq!(
+        loaded_regressions.get("stock_bug_dual_channel_aof_rdb_reuse_drops_buffered_writes"),
+        Some(&vec![
+            "NoLostVisibility".to_owned(),
+            "WaitDurability".to_owned(),
+        ])
+    );
+    assert_eq!(
+        loaded_regressions.get("stock_bug_dual_channel_chained_wrong_db_divergence"),
+        Some(&vec![
+            "ReplicaLineage".to_owned(),
+            "ReplicationReplicaConvergence".to_owned(),
+        ])
+    );
 
     // 3. Non-clustering negative controls.
     let negctl_files = json_files_in(&root.join("negative_controls"));
@@ -5615,4 +5629,303 @@ fn forkless_diskless_samples_on_empty_db_and_standalone_forkless_broad() {
             Some(&vec!["never".to_owned()])
         );
     }
+}
+
+#[test]
+fn milestone2_dual_channel_swapdb_cluster_migration_takeover_and_forkless_flushdb() {
+    // 1. Replication profiles emit dual_channel_replication ONLY on repl_sync_mode=diskless,
+    //    sample repl-diskless-load=swapdb ONLY on repl_sync_mode=diskless (never forkless_diskless),
+    //    emit MOVE / MOVE REPLACE, emit FLUSHDB (with boosted weight 3, even when preload is enabled)
+    //    and SWAPDB under forkless_diskless.
+    let repl_async = builtin_profile("replication_async").expect("replication_async");
+    let mut saw_dual_channel = false;
+    let mut saw_diskless_swapdb = false;
+    let mut saw_diskless_disabled = false;
+    let mut saw_diskless_on_empty = false;
+    let mut saw_move = false;
+    let mut saw_move_replace = false;
+    let mut saw_forkless_flushdb_with_preload = false;
+    let mut saw_forkless_swapdb = false;
+
+    for seed in 1u64..=200 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: repl_async.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("replication_async seed={seed}: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair");
+
+        let sync_mode = run
+            .coverage
+            .axis_values
+            .get("repl_sync_mode")
+            .map(String::as_str);
+        let dual_ch = run
+            .coverage
+            .axis_values
+            .get("dual_channel_replication")
+            .map(String::as_str);
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+
+        if dual_ch == Some("yes") {
+            assert_eq!(
+                sync_mode,
+                Some("diskless"),
+                "dual_channel_replication must only activate on repl_sync_mode=diskless (seed={seed})"
+            );
+            assert_eq!(
+                cfg.get("dual-channel-replication-enabled"),
+                Some(&vec!["yes".to_owned()])
+            );
+            saw_dual_channel = true;
+        } else {
+            assert!(
+                !cfg.contains_key("dual-channel-replication-enabled"),
+                "dual-channel-replication-enabled should be absent when axis is off (seed={seed})"
+            );
+        }
+
+        let load_mode = cfg
+            .get("repl-diskless-load")
+            .and_then(|v| v.last())
+            .map(String::as_str);
+        match sync_mode {
+            Some("diskless") => match load_mode {
+                Some("disabled") => saw_diskless_disabled = true,
+                Some("on-empty-db") => saw_diskless_on_empty = true,
+                Some("swapdb") => saw_diskless_swapdb = true,
+                other => panic!("unexpected diskless repl-diskless-load={other:?} (seed={seed})"),
+            },
+            Some("forkless_diskless") => {
+                assert_ne!(
+                    load_mode,
+                    Some("swapdb"),
+                    "forkless_diskless must not sample repl-diskless-load=swapdb (seed={seed})"
+                );
+            }
+            _ => {}
+        }
+
+        let tpl_ids: BTreeSet<&str> = run
+            .workload
+            .command_templates
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        if tpl_ids.contains("str_move_other_db") {
+            saw_move = true;
+        }
+        if tpl_ids.contains("str_move_other_db_replace") {
+            saw_move_replace = true;
+        }
+        if sync_mode == Some("forkless_diskless") {
+            assert!(
+                tpl_ids.contains("db_flushdb"),
+                "forkless_diskless must emit db_flushdb (seed={seed})"
+            );
+            assert!(
+                tpl_ids.contains("forkless_swapdb"),
+                "forkless_diskless on replication_async must emit forkless_swapdb (seed={seed})"
+            );
+            saw_forkless_swapdb = true;
+            if run.workload.preload.enabled {
+                saw_forkless_flushdb_with_preload = true;
+            }
+            // Verify forkless_repl_boost_flushdb boosted db_flushdb writer weight to 3.
+            let boosted = run.workload.worker_pools.iter().any(|p| {
+                p.weights
+                    .iter()
+                    .any(|w| w.template_id == "db_flushdb" && w.weight == 3)
+            });
+            assert!(
+                boosted,
+                "expected db_flushdb writer weight 3 under forkless_diskless (seed={seed})"
+            );
+        }
+    }
+    assert!(saw_dual_channel, "expected dual_channel_replication=yes");
+    assert!(
+        saw_diskless_disabled && saw_diskless_on_empty && saw_diskless_swapdb,
+        "expected all 3 diskless load modes (disabled={saw_diskless_disabled}, on_empty={saw_diskless_on_empty}, swapdb={saw_diskless_swapdb})"
+    );
+    assert!(
+        saw_move && saw_move_replace,
+        "expected MOVE and MOVE REPLACE templates"
+    );
+    assert!(
+        saw_forkless_flushdb_with_preload,
+        "expected db_flushdb on forkless_diskless even with preload enabled"
+    );
+    assert!(saw_forkless_swapdb, "expected forkless_swapdb");
+
+    // 2. replication_dynamic_tx_lua emits dyn_swapdb (and never duplicates forkless_swapdb).
+    let dyn_prof =
+        builtin_profile("replication_dynamic_tx_lua").expect("replication_dynamic_tx_lua");
+    for seed in 1u64..=30 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: dyn_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .expect("replication_dynamic_tx_lua");
+        let tpl_ids: BTreeSet<&str> = run
+            .workload
+            .command_templates
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert!(tpl_ids.contains("dyn_swapdb"));
+        assert!(!tpl_ids.contains("forkless_swapdb"));
+        assert!(tpl_ids.contains("str_move_other_db"));
+        assert!(tpl_ids.contains("str_move_other_db_replace"));
+    }
+
+    // 3. Cluster emits dual_channel_replication, repl-diskless-load=swapdb,
+    //    cluster_allow_replica_migration (yes/no), and CLUSTER FAILOVER TAKEOVER alongside
+    //    CLUSTER FAILOVER.
+    let cluster_prof = builtin_profile("cluster").expect("cluster");
+    let mut saw_cluster_dual_ch = false;
+    let mut saw_cluster_swapdb = false;
+    let mut saw_mig_yes = false;
+    let mut saw_mig_no = false;
+    let mut saw_failover_plain = false;
+    let mut saw_failover_takeover = false;
+
+    for seed in 1u64..=200 {
+        let run = generate_run(&GenOptions {
+            seed,
+            profile: cluster_prof.clone(),
+            io_threads_override: None,
+            duration_ms_override: None,
+        })
+        .unwrap_or_else(|e| panic!("cluster seed={seed}: {e}"));
+        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster");
+
+        let cfg = &run.schedule.topology.nodes[0].valkey_config;
+        if run
+            .coverage
+            .axis_values
+            .get("dual_channel_replication")
+            .map(String::as_str)
+            == Some("yes")
+        {
+            assert_eq!(
+                run.coverage
+                    .axis_values
+                    .get("repl_sync_mode")
+                    .map(String::as_str),
+                Some("diskless")
+            );
+            saw_cluster_dual_ch = true;
+        }
+        if cfg
+            .get("repl-diskless-load")
+            .and_then(|v| v.last())
+            .map(String::as_str)
+            == Some("swapdb")
+        {
+            saw_cluster_swapdb = true;
+        }
+        match run
+            .coverage
+            .axis_values
+            .get("cluster_allow_replica_migration")
+            .map(String::as_str)
+        {
+            Some("yes") => {
+                assert_eq!(
+                    cfg.get("cluster-allow-replica-migration"),
+                    Some(&vec!["yes".to_owned()])
+                );
+                saw_mig_yes = true;
+            }
+            Some("no") => {
+                assert_eq!(
+                    cfg.get("cluster-allow-replica-migration"),
+                    Some(&vec!["no".to_owned()])
+                );
+                saw_mig_no = true;
+            }
+            other => panic!("unexpected cluster_allow_replica_migration={other:?}"),
+        }
+
+        for atom in &run.schedule.atoms {
+            if let FaultAction::ValkeyAdmin { pipeline, .. } = &atom.action {
+                for cmd in pipeline {
+                    if cmd.len() == 2 && cmd[0] == "CLUSTER" && cmd[1] == "FAILOVER" {
+                        saw_failover_plain = true;
+                    }
+                    if cmd.len() == 3
+                        && cmd[0] == "CLUSTER"
+                        && cmd[1] == "FAILOVER"
+                        && cmd[2] == "TAKEOVER"
+                    {
+                        saw_failover_takeover = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        saw_cluster_dual_ch,
+        "expected cluster dual_channel_replication=yes"
+    );
+    assert!(
+        saw_cluster_swapdb,
+        "expected cluster repl-diskless-load=swapdb"
+    );
+    assert!(
+        saw_mig_yes && saw_mig_no,
+        "expected both cluster_allow_replica_migration yes/no"
+    );
+    assert!(
+        saw_failover_plain && saw_failover_takeover,
+        "expected both CLUSTER FAILOVER ({saw_failover_plain}) and CLUSTER FAILOVER TAKEOVER ({saw_failover_takeover})"
+    );
+
+    // 4. matrix.rs handles require_axes accurately: restricting repl_sync_mode to disk-only
+    //    must make dual_channel_replication reachable only as `off` (0 uncovered pairs).
+    let mut disk_only = repl_async.clone();
+    let sync_axis = disk_only
+        .config_axes
+        .iter_mut()
+        .find(|a| a.id == "repl_sync_mode")
+        .expect("repl_sync_mode axis");
+    sync_axis.variants.retain(|v| v.id == "disk");
+    let seeds_400: Vec<u64> = (1..=400).collect();
+    let rep_disk = compute_pairwise_matrix(&disk_only, &seeds_400).expect("disk_only matrix");
+    assert!(
+        rep_disk.uncovered_pairs.is_empty(),
+        "disk_only profile with unsatisfiable dual_channel_replication had uncovered pairs: {:?}",
+        rep_disk.uncovered_pairs
+    );
+
+    // 5. skip_if_conf_overridden disables dual_channel_replication & cluster_allow_replica_migration.
+    let mut dc_ov = repl_async.clone();
+    dc_ov.server_conf_overrides.insert(
+        "dual-channel-replication-enabled".to_owned(),
+        vec!["no".to_owned()],
+    );
+    let rep_dc_ov = compute_pairwise_matrix(&dc_ov, &seeds_400).expect("dc_ov matrix");
+    assert!(
+        rep_dc_ov.uncovered_pairs.is_empty(),
+        "overridden dual_channel_replication had uncovered pairs: {:?}",
+        rep_dc_ov.uncovered_pairs
+    );
+
+    let mut mig_ov = cluster_prof.clone();
+    mig_ov.server_conf_overrides.insert(
+        "cluster-allow-replica-migration".to_owned(),
+        vec!["no".to_owned()],
+    );
+    let seeds_450: Vec<u64> = (1..=450).collect();
+    let rep_mig_ov = compute_pairwise_matrix(&mig_ov, &seeds_450).expect("mig_ov matrix");
+    assert!(
+        rep_mig_ov.uncovered_pairs.is_empty(),
+        "overridden cluster_allow_replica_migration had uncovered pairs: {:?}",
+        rep_mig_ov.uncovered_pairs
+    );
 }

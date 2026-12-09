@@ -92,11 +92,15 @@
               "choices": [
                 {
                   "value": "disabled",
-                  "weight": 60
+                  "weight": 40
                 },
                 {
                   "value": "on-empty-db",
-                  "weight": 40
+                  "weight": 30
+                },
+                {
+                  "value": "swapdb",
+                  "weight": 30
                 }
               ]
             }
@@ -147,6 +151,58 @@
             ],
             "repl-diskless-load": [
               "disabled"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "dual_channel_replication",
+      "when": {
+        "require_axes": [
+          "repl_sync_mode=diskless"
+        ]
+      },
+      "skip_if_conf_overridden": [
+        "dual-channel-replication-enabled"
+      ],
+      "prob_pct": 60,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 1,
+          "conf": {
+            "dual-channel-replication-enabled": [
+              "yes"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cluster_allow_replica_migration",
+      "skip_if_conf_overridden": [
+        "cluster-allow-replica-migration"
+      ],
+      "prob_pct": 100,
+      "track_in_matrix": true,
+      "variants": [
+        {
+          "id": "yes",
+          "weight": 50,
+          "conf": {
+            "cluster-allow-replica-migration": [
+              "yes"
+            ]
+          }
+        },
+        {
+          "id": "no",
+          "weight": 50,
+          "conf": {
+            "cluster-allow-replica-migration": [
+              "no"
             ]
           }
         }
