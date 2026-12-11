@@ -21,7 +21,7 @@ use crate::kv_model::{glob_match, parse_valkey_i64, KvState, KvValue};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
     ByteStr, ClientOutcome, FaultAction, MutateCause, PubSubSubKind, RespValue, SideEffectKind,
-    SideEffectRecord, SimDiskPhase, TopologyMode, TrackingInvalidationMode,
+    SideEffectRecord, SimDiskPhase, TrackingInvalidationMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -308,19 +308,7 @@ fn extract_eu_tracking_effects(
             // Non-keyspace commands: never call `signalModifiedKey`.
             "PUBLISH" | "SPUBLISH" | "FUNCTION" | "PING" | "SELECT" | "CONFIG" | "CLIENT"
             | "WAIT" | "WAITAOF" | "BGSAVE" | "BGREWRITEAOF" | "SAVE" | "MULTI" | "EXEC"
-            | "DISCARD" | "REPLCONF" | "SCRIPT" | "DEBUG" | "READONLY" | "READWRITE" | "AUTH"
-            | "HELLO" => {}
-            "CLUSTER" => {
-                if args
-                    .first()
-                    .and_then(ByteStr::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("FLUSHSLOT"))
-                {
-                    for (_, k) in &eu.touched_keys {
-                        eff.modified_keys.insert(k.clone());
-                    }
-                }
-            }
+            | "DISCARD" | "REPLCONF" | "SCRIPT" | "DEBUG" | "AUTH" | "HELLO" => {}
             // Replicated `PFCOUNT` on a replica skips `signalModifiedKey` if the replica already
             // warmed the HLL cardinality cache (`src/hyperloglog.c:1775`). Primary/standalone
             // `PFCOUNT` only emits an EU when cache was invalid and `signalModifiedKey` ran.
@@ -924,7 +912,6 @@ impl Invariant for PubSubCompleteness {
         let (run_start_us, observed_end_us) = compute_run_time_bounds(ctx);
         let observer_stop_us = observer_client_stop_us(ctx, observed_end_us);
         let run_span_us = observer_stop_us.saturating_sub(run_start_us);
-        let is_cluster = ctx.schedule.topology.mode == TopologyMode::Cluster;
 
         // Collect all executed & plausible publishes per `(node_id, boot_id)`.
         let all_publishes = collect_publishes(ctx);
@@ -1022,17 +1009,12 @@ impl Invariant for PubSubCompleteness {
                     })
                     .collect();
 
-                // Build per-boot publish counts on `node_id` (or cluster-wide in Cluster mode) for
-                // exact duplicate & phantom detection.
+                // Build per-boot publish counts on `node_id` for exact duplicate & phantom
+                // detection.
                 let mut published_counts: BTreeMap<(bool, Vec<u8>, Vec<u8>), usize> =
                     BTreeMap::new();
                 for p in &all_publishes {
-                    let scope_ok = if is_cluster {
-                        true
-                    } else {
-                        p.node_id == node_id && p.boot_id.is_none_or(|b| b == boot_id)
-                    };
-                    if scope_ok {
+                    if p.node_id == node_id && p.boot_id.is_none_or(|b| b == boot_id) {
                         *published_counts
                             .entry((p.is_sharded, p.channel.clone(), p.payload.clone()))
                             .or_insert(0) += 1;
@@ -1416,9 +1398,9 @@ fn collect_publishes(ctx: &CheckContext<'_>) -> Vec<PublishEvent> {
                     });
                 }
             } else if matched_eu.is_none() {
-                // `Unknown` dynamic script without a matched EU (e.g. Cluster mode where PUBLISH
-                // does not emit an EU, or aborted/disconnected before recording): emit unconfirmed
-                // candidate publish events so legitimate deliveries are not flagged as phantom.
+                // `Unknown` dynamic script without a matched EU (e.g. aborted/disconnected before
+                // recording): emit unconfirmed candidate publish events so legitimate deliveries
+                // are not flagged as phantom.
                 for (sub_idx, sc) in plan.commands.iter().enumerate() {
                     let sc_upper = sc.cmd.to_lossy_string().to_ascii_uppercase();
                     if (sc_upper != "PUBLISH" && sc_upper != "SPUBLISH") || sc.args.len() != 2 {

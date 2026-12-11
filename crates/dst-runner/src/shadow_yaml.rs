@@ -323,13 +323,6 @@ pub fn render_valkey_conf_for_topology(
     };
     let has_loglevel_override = has_conf_key("loglevel");
     let has_replicaof_override = has_conf_key("replicaof") || has_conf_key("slaveof");
-    let is_cluster_node = node.cluster_bus_port.is_some()
-        || node.valkey_config.iter().any(|(k, vals)| {
-            k.eq_ignore_ascii_case("cluster-enabled")
-                && vals
-                    .last()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"))
-        });
 
     let _ = writeln!(out, "bind {}", quote_valkey_conf_value(&node.ip));
     let _ = writeln!(out, "port {}", node.port);
@@ -344,26 +337,7 @@ pub fn render_valkey_conf_for_topology(
     if !has_loglevel_override {
         let _ = writeln!(out, "loglevel notice");
     }
-    if is_cluster_node {
-        if !has_conf_key("cluster-enabled") {
-            let _ = writeln!(out, "cluster-enabled yes");
-        }
-        if !has_conf_key("cluster-config-file") {
-            let _ = writeln!(out, "cluster-config-file nodes.conf");
-        }
-        if !has_conf_key("cluster-announce-ip") {
-            let _ = writeln!(
-                out,
-                "cluster-announce-ip {}",
-                quote_valkey_conf_value(&node.ip)
-            );
-        }
-        if let Some(bus_port) = node.cluster_bus_port {
-            if !has_conf_key("cluster-port") {
-                let _ = writeln!(out, "cluster-port {bus_port}");
-            }
-        }
-    } else if node.initial_role == InitialRole::Replica && !has_replicaof_override {
+    if node.initial_role == InitialRole::Replica && !has_replicaof_override {
         if let Some(ref primary_id) = node.initial_primary_node {
             if let Some(primary) = all_nodes.iter().find(|n| &n.node_id == primary_id) {
                 let repl_port = if node_uses_tls_replication(node) {
@@ -784,11 +758,9 @@ mod tests {
             node_id: "n1".to_owned(),
             ip: "11.0.0.1".to_owned(),
             port: 6379,
-            cluster_bus_port: None,
             bandwidth_mbps: 1000,
             initial_role: InitialRole::Primary,
             initial_primary_node: None,
-            initial_slots: None,
             simdisk_enabled: true,
             auto_restart_ms: Some(600),
             valkey_config: cfg,
@@ -939,32 +911,6 @@ mod tests {
     }
 
     #[test]
-    fn render_valkey_conf_cluster_node_omits_replicaof_and_sets_bus_port() {
-        let mut primary = sample_node(None);
-        primary.node_id = "n1".to_owned();
-        primary.ip = "11.0.0.1".to_owned();
-        primary.cluster_bus_port = Some(16379);
-
-        let mut replica = sample_node(None);
-        replica.node_id = "n4".to_owned();
-        replica.ip = "11.0.0.4".to_owned();
-        replica.initial_role = InitialRole::Replica;
-        replica.initial_primary_node = Some("n1".to_owned());
-        replica.cluster_bus_port = Some(16379);
-
-        let rendered = render_valkey_conf_for_topology(
-            &replica,
-            &[primary, replica.clone()],
-            Path::new("/tmp/data/n4"),
-        );
-        assert!(!rendered.contains("replicaof "));
-        assert!(rendered.contains("cluster-enabled yes\n"));
-        assert!(rendered.contains("cluster-config-file nodes.conf\n"));
-        assert!(rendered.contains("cluster-announce-ip 11.0.0.4\n"));
-        assert!(rendered.contains("cluster-port 16379\n"));
-    }
-
-    #[test]
     fn render_shadow_yaml_adds_simdisk_seed_dir_only_when_aclfile_configured() {
         let base_yaml = render_shadow_yaml(&sample_spec(None, None));
         assert!(
@@ -1092,7 +1038,6 @@ mod tests {
             bootstrap: dst_schema::BootstrapSpec {
                 ready_timeout_ms: 1000,
                 wait_repl_connected: false,
-                wait_cluster_ok: false,
                 init_commands: vec![],
             },
             preload: dst_schema::PreloadSpec {
@@ -1101,16 +1046,9 @@ mod tests {
                 db: 0,
                 key_prefix: "p:".to_owned(),
                 key_count: 0,
-                hash_tag_mode: dst_schema::PreloadHashTagMode::None,
                 value_bytes: 16,
                 trigger_bgrewriteaof_min_bytes: None,
                 stop_on_oom: true,
-            },
-            redirect_policy: dst_schema::RedirectPolicy {
-                mode: dst_schema::RedirectMode::None,
-                max_hops: 0,
-                update_slot_table_on_moved: false,
-                send_readonly_on_replica: false,
             },
             preexec_error_rules: dst_schema::PreExecErrorRules::default_v1(),
             keyspaces: vec![],

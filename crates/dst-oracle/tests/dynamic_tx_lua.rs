@@ -14,10 +14,10 @@
 use dst_oracle::{check_run_dir, CheckReport, OracleConfig, PluginRegistry};
 use dst_schema::{
     BootstrapSpec, ByteStr, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome, FaultSchedule,
-    InitialRole, NodeRoleHint, NodeTracePayload, NodeTraceRecord, PreExecErrorRules,
-    PreloadHashTagMode, PreloadSpec, PubSubSubKind, QuiesceEnvelope, RedirectMode, RedirectPolicy,
-    RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SubOpRecord,
-    TopologyMode, TopologySpec, WorkloadSpec, WorkloadTiming, SCHEMA_VERSION_V1,
+    InitialRole, NodeRoleHint, NodeTracePayload, NodeTraceRecord, PreExecErrorRules, PreloadSpec,
+    PubSubSubKind, QuiesceEnvelope, RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord,
+    SimDiskEndpointSpec, SubOpRecord, TopologyMode, TopologySpec, WorkloadSpec, WorkloadTiming,
+    SCHEMA_VERSION_V1,
 };
 use sim_client::eval::{build_dynamic_eval_argv, DynamicEvalMode};
 use sim_client::monitor::parse_monitor_line;
@@ -291,7 +291,6 @@ impl LiveRecorder {
                 wire_seq: Some(wseq),
                 target_node: client.node_id.clone(),
                 db: 0,
-                slot: None,
                 pipe_id: None,
                 invoke_us: inv,
                 complete_us: Some(comp),
@@ -336,7 +335,6 @@ impl LiveRecorder {
             sub_ops.push(SubOpRecord {
                 cmd: ByteStr::from(sub[0]),
                 args: sub[1..].iter().map(|s| ByteStr::from(*s)).collect(),
-                slot: None,
                 wire_seq: sub_wseq,
                 queue_reply: Some(qr),
             });
@@ -355,7 +353,6 @@ impl LiveRecorder {
                 wire_seq: Some(exec_wseq),
                 target_node: client.node_id.clone(),
                 db: 0,
-                slot: None,
                 pipe_id: None,
                 invoke_us: inv,
                 complete_us: Some(comp),
@@ -383,7 +380,7 @@ impl LiveRecorder {
             .iter()
             .map(|c| c.iter().map(|s| ByteStr::from(*s)).collect())
             .collect();
-        let (argv_bs, _) = build_dynamic_eval_argv(mode, &bs_cmds).expect("build dynamic eval");
+        let argv_bs = build_dynamic_eval_argv(mode, &bs_cmds).expect("build dynamic eval");
         let raw: Vec<&[u8]> = argv_bs.iter().map(ByteStr::as_bytes).collect();
         let inv = self.rel_us();
         let wseq = client.send_raw(&raw).expect("send dynamic EVAL");
@@ -411,7 +408,6 @@ impl LiveRecorder {
                 wire_seq: Some(wseq),
                 target_node: client.node_id.clone(),
                 db: 0,
-                slot: None,
                 pipe_id: None,
                 invoke_us: inv,
                 complete_us: Some(comp),
@@ -644,7 +640,6 @@ fn write_run_dir(
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 5_000,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: vec![],
         },
         preload: PreloadSpec {
@@ -653,16 +648,9 @@ fn write_run_dir(
             db: 0,
             key_prefix: "p:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 16,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: false,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![],
@@ -704,7 +692,6 @@ fn write_run_dir(
                     node_id: nid.clone(),
                     ip: format!("127.0.0.{}", i + 1),
                     port: *port,
-                    cluster_bus_port: None,
                     bandwidth_mbps: 1_000,
                     initial_role: *role,
                     initial_primary_node: if *role == InitialRole::Replica {
@@ -712,7 +699,6 @@ fn write_run_dir(
                     } else {
                         None
                     },
-                    initial_slots: None,
                     simdisk_enabled: false,
                     auto_restart_ms: None,
                     valkey_config: valkey_config.clone(),
@@ -1884,7 +1870,6 @@ fn unknown_multi_monitor_queued_subops_noop_watch_and_negative_control() {
             wire_seq: Some(3),
             target_node: "n1".into(),
             db: 0,
-            slot: None,
             pipe_id: None,
             invoke_us: 1_000,
             complete_us: None,
@@ -1901,7 +1886,6 @@ fn unknown_multi_monitor_queued_subops_noop_watch_and_negative_control() {
                         ByteStr::from("1"),
                         ByteStr::from("f1"),
                     ],
-                    slot: None,
                     wire_seq: 1,
                     queue_reply: None,
                 },
@@ -1915,7 +1899,6 @@ fn unknown_multi_monitor_queued_subops_noop_watch_and_negative_control() {
                         ByteStr::from("COUNT"),
                         ByteStr::from("1"),
                     ],
-                    slot: None,
                     wire_seq: 2,
                     queue_reply: None,
                 },
@@ -1932,7 +1915,6 @@ fn unknown_multi_monitor_queued_subops_noop_watch_and_negative_control() {
             wire_seq: Some(3),
             target_node: "n1".into(),
             db: 0,
-            slot: None,
             pipe_id: None,
             invoke_us: 2_000,
             complete_us: None,
@@ -1942,7 +1924,6 @@ fn unknown_multi_monitor_queued_subops_noop_watch_and_negative_control() {
             sub_ops: Some(vec![SubOpRecord {
                 cmd: ByteStr::from("SET"),
                 args: vec![ByteStr::from("w:k"), ByteStr::from("v1")],
-                slot: None,
                 wire_seq: 2,
                 queue_reply: None,
             }]),

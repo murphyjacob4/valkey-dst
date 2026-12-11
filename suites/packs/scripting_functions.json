@@ -145,7 +145,6 @@
         {
           "kind": "key",
           "keyspace": "ks_str",
-          "same_slot_as": "k1",
           "distinct_from": "k1"
         }
       ],
@@ -179,13 +178,11 @@
         },
         {
           "kind": "key",
-          "keyspace": "ks_hash",
-          "same_slot_as": "k1"
+          "keyspace": "ks_hash"
         },
         {
           "kind": "key",
-          "keyspace": "ks_list",
-          "same_slot_as": "k1"
+          "keyspace": "ks_list"
         },
         {
           "kind": "val",
@@ -231,7 +228,6 @@
         {
           "kind": "key",
           "keyspace": "ks_str",
-          "same_slot_as": "k1",
           "distinct_from": "k1"
         },
         {
@@ -268,8 +264,7 @@
         },
         {
           "kind": "key",
-          "keyspace": "ks_hash",
-          "same_slot_as": "k1"
+          "keyspace": "ks_hash"
         },
         {
           "kind": "val",
@@ -635,8 +630,7 @@
         },
         {
           "kind": "key",
-          "keyspace": "ks_hash",
-          "same_slot_as": "k1"
+          "keyspace": "ks_hash"
         }
       ],
       "weights": {
@@ -669,8 +663,7 @@
         },
         {
           "kind": "key",
-          "keyspace": "ks_hash",
-          "same_slot_as": "k1"
+          "keyspace": "ks_hash"
         }
       ],
       "weights": {
@@ -704,7 +697,6 @@
         {
           "kind": "key",
           "keyspace": "ks_str",
-          "same_slot_as": "k1",
           "distinct_from": "k1"
         },
         {
@@ -741,8 +733,7 @@
         },
         {
           "kind": "key",
-          "keyspace": "ks_hash",
-          "same_slot_as": "k1"
+          "keyspace": "ks_hash"
         },
         {
           "kind": "val",
@@ -779,7 +770,6 @@
         {
           "kind": "key",
           "keyspace": "ks_str",
-          "same_slot_as": "k1",
           "distinct_from": "k1"
         },
         {
@@ -816,8 +806,7 @@
         },
         {
           "kind": "key",
-          "keyspace": "ks_hash",
-          "same_slot_as": "k1"
+          "keyspace": "ks_hash"
         },
         {
           "kind": "val",

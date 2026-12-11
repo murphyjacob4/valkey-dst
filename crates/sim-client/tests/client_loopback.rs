@@ -10,20 +10,18 @@ use dst_schema::{
     CommandTemplate, CrashPolicy, DirectorEventKind, DirectorTraceRecord, DisconnectMechanism,
     DiskEventPhase, DiskOpKind, DynamicEvalSpec, DynamicMultiSpec, EndpointSelector,
     ErrorDirtyBehavior, ExplicitOpStep, ExplicitWorkerScript, FaultAction, FaultAtom, FaultNodeRef,
-    FaultSchedule, InitCmdSpec, InitialRole, InjectedErrno, KeyDataType, KeySlotSpec, KeyspaceSpec,
+    FaultSchedule, InitCmdSpec, InitialRole, InjectedErrno, KeyDataType, KeyspaceSpec,
     LifecycleEvent, LinkDirection, MutateCause, NodeRoleHint, NodeSampleRecord, NodeTracePayload,
     NodeTraceRecord, ObserverPoolSpec, PartitionDropMode, PartitionEndpoint, PartitionLinkRule,
-    PipelineSpec, PortFilter, PreExecErrorRules, PreloadHashTagMode, PreloadSpec, PubSubSubKind,
-    QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy, ReleaseOrder, RespProtocolVersion,
-    RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec,
-    SimDiskEventRecord, SimDiskOp, SimDiskPhase, SlowReaderSpec, StatefulWorkflowSpec,
-    TemplateMode, TemplateWeight, TlsFaultKind, TlsFaultPoolSpec, TopologyMode, TopologySpec,
-    TrackingInvalidationMode, TrafficPhaseSpec, ValueGenSpec, WireFramingSpec, WorkerAuthSpec,
-    WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, ENV_BOOT_ID, ENV_NODE_ID,
-    ENV_TRACE_FILE, SCHEMA_VERSION_V1,
+    PipelineSpec, PortFilter, PreExecErrorRules, PreloadSpec, PubSubSubKind, QuiesceEnvelope,
+    RangeU64, ReleaseOrder, RespProtocolVersion, RespValue, ServerNodeSpec, SideEffectKind,
+    SideEffectRecord, SimDiskEndpointSpec, SimDiskEventRecord, SimDiskOp, SimDiskPhase,
+    SlowReaderSpec, StatefulWorkflowSpec, TemplateMode, TemplateWeight, TlsFaultKind,
+    TlsFaultPoolSpec, TopologyMode, TopologySpec, TrackingInvalidationMode, TrafficPhaseSpec,
+    ValueGenSpec, WireFramingSpec, WorkerAuthSpec, WorkerPoolSpec, WorkerTargetPolicy,
+    WorkloadSpec, WorkloadTiming, ENV_BOOT_ID, ENV_NODE_ID, ENV_TRACE_FILE, SCHEMA_VERSION_V1,
 };
 use serde::de::DeserializeOwned;
-use sim_client::crc16::key_hash_slot;
 use sim_client::resp::{encode_resp_value, RespDecoder};
 use simdisk::server::{SimDiskServer, SimDiskServerConfig};
 use simdisk::wire::{
@@ -54,7 +52,6 @@ struct MockConnCtx {
     conn_idx: usize,
     conn_name: Option<String>,
     wire_seq: u64,
-    asking_armed: bool,
 }
 
 enum MockAction {
@@ -147,7 +144,6 @@ fn run_mock_conn(
         conn_idx,
         conn_name: None,
         wire_seq: 0,
-        asking_armed: false,
     };
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -281,7 +277,6 @@ fn base_workload(nodes: Vec<ClientNodeEndpoint>, stop_time_ms: u64) -> WorkloadS
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 0,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: vec![],
         },
         preload: PreloadSpec {
@@ -290,16 +285,9 @@ fn base_workload(nodes: Vec<ClientNodeEndpoint>, stop_time_ms: u64) -> WorkloadS
             db: 0,
             key_prefix: "pre:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 16,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: false,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![],
@@ -602,167 +590,6 @@ fn handshake_loading_wire_seq_multi_exec_finding12_and_explicit_ops() {
 }
 
 #[test]
-fn moved_and_ask_redirects() {
-    let slot_moved = key_hash_slot(b"{mtag}:k1");
-    let slot_ask = key_hash_slot(b"{atag}:k2");
-
-    let n2 = MockRespServer::start(move |ctx, argv| {
-        if let Some(act) = default_handshake_reply(argv) {
-            return act;
-        }
-        let cmd = argv[0].to_lossy_string().to_ascii_uppercase();
-        if cmd == "ASKING" {
-            ctx.asking_armed = true;
-            return MockAction::Reply(resp_ok());
-        }
-        if cmd == "SET" && argv[1] == "{atag}:k2" {
-            if !ctx.asking_armed {
-                return MockAction::Reply(resp_err("ERR", "missing ASKING before ASK retry"));
-            }
-            ctx.asking_armed = false;
-            return MockAction::Reply(resp_ok());
-        }
-        if cmd == "GET" {
-            return MockAction::Reply(resp_bulk("v1"));
-        }
-        MockAction::Reply(resp_ok())
-    });
-    let n2_port = n2.addr.port();
-
-    let n1 = MockRespServer::start(move |_ctx, argv| {
-        if let Some(act) = default_handshake_reply(argv) {
-            return act;
-        }
-        let key = argv.get(1).map(|k| k.to_lossy_string()).unwrap_or_default();
-        if key == "{mtag}:k1" {
-            MockAction::Reply(resp_err(
-                "MOVED",
-                &format!("{slot_moved} 127.0.0.1:{n2_port}"),
-            ))
-        } else if key == "{atag}:k2" {
-            MockAction::Reply(resp_err("ASK", &format!("{slot_ask} 127.0.0.1:{n2_port}")))
-        } else {
-            MockAction::Reply(resp_ok())
-        }
-    });
-
-    let mut wl = base_workload(
-        vec![
-            ClientNodeEndpoint {
-                node_id: "n1".into(),
-                ip: "127.0.0.1".into(),
-                port: n1.addr.port(),
-                tls_port: None,
-                role_hint: NodeRoleHint::ClusterMember,
-            },
-            ClientNodeEndpoint {
-                node_id: "n2".into(),
-                ip: "127.0.0.1".into(),
-                port: n2_port,
-                tls_port: None,
-                role_hint: NodeRoleHint::ClusterMember,
-            },
-        ],
-        300,
-    );
-    wl.redirect_policy = RedirectPolicy {
-        mode: RedirectMode::FollowMovedAsk,
-        max_hops: 4,
-        update_slot_table_on_moved: true,
-        send_readonly_on_replica: false,
-    };
-    wl.explicit_worker_ops = Some(vec![ExplicitWorkerScript {
-        worker_id: 0,
-        target_node: "n1".into(),
-        protocol: RespProtocolVersion::Resp2,
-        tracking: ClientTrackingMode::Off,
-        steps: vec![
-            ExplicitOpStep::Single {
-                argv: vec!["SET".into(), "{mtag}:k1".into(), "v1".into()],
-                mutates_hint: true,
-            },
-            ExplicitOpStep::Single {
-                argv: vec!["GET".into(), "{mtag}:k1".into()],
-                mutates_hint: false,
-            },
-            ExplicitOpStep::Single {
-                argv: vec!["SET".into(), "{atag}:k2".into(), "v2".into()],
-                mutates_hint: true,
-            },
-        ],
-    }]);
-
-    let tmp = TempDir::new().unwrap();
-    run_sim_client_bin(tmp.path(), &wl, None, Some("none"));
-
-    let history: Vec<ClientHistoryRecord> =
-        read_jsonl(&tmp.path().join("out/client_history.jsonl"));
-    assert_op_ids_contiguous(&history);
-    assert_eq!(history.len(), 5);
-
-    // op_id=1: MOVED from n1 -> attempt 2 Ok on n2.
-    assert_eq!(
-        (
-            history[0].op_id,
-            history[0].attempt,
-            history[0].target_node.as_str()
-        ),
-        (1, 1, "n1")
-    );
-    assert_eq!(history[0].error.as_deref(), Some("preexec:MOVED"));
-    assert_eq!(
-        (
-            history[1].op_id,
-            history[1].attempt,
-            history[1].target_node.as_str()
-        ),
-        (1, 2, "n2")
-    );
-    assert_eq!(history[1].outcome, ClientOutcome::Ok);
-
-    // op_id=2: slot table updated on MOVED -> GET goes directly to n2 on attempt 1.
-    assert_eq!(
-        (
-            history[2].op_id,
-            history[2].attempt,
-            history[2].target_node.as_str()
-        ),
-        (2, 1, "n2")
-    );
-    assert_eq!(history[2].outcome, ClientOutcome::Ok);
-    assert_eq!(history[2].reply, Some(resp_bulk("v1")));
-
-    // op_id=3: ASK from n1 -> ASKING + SET on n2, attempt 2 Ok.
-    assert_eq!(
-        (
-            history[3].op_id,
-            history[3].attempt,
-            history[3].target_node.as_str()
-        ),
-        (3, 1, "n1")
-    );
-    assert_eq!(history[3].error.as_deref(), Some("preexec:ASK"));
-    assert_eq!(
-        (
-            history[4].op_id,
-            history[4].attempt,
-            history[4].target_node.as_str()
-        ),
-        (3, 2, "n2")
-    );
-    assert_eq!(history[4].outcome, ClientOutcome::Ok);
-
-    // Verify n2 actually received ASKING right before SET {atag}:k2.
-    let n2_cmds = n2.commands();
-    let ask_pos = n2_cmds
-        .iter()
-        .position(|c| c.argv[0].as_bytes().eq_ignore_ascii_case(b"ASKING"))
-        .expect("n2 must receive ASKING");
-    assert_eq!(n2_cmds[ask_pos + 1].argv[1], "{atag}:k2");
-    assert_eq!(history[4].wire_seq, Some(n2_cmds[ask_pos + 1].wire_seq));
-}
-
-#[test]
 fn obuf_partial_write_abrupt_close_and_connect_timeout_recovery() {
     let srv = MockRespServer::start(move |ctx, argv| {
         // Conn 0: Blackhole during handshake -> verifies connect_timeout recovery (Bug B1).
@@ -984,7 +811,6 @@ fn all_five_observers_and_preload() {
     wl.bootstrap = BootstrapSpec {
         ready_timeout_ms: 200,
         wait_repl_connected: false,
-        wait_cluster_ok: false,
         init_commands: vec![InitCmdSpec {
             target: EndpointSelector::AllNodes,
             argv: vec![
@@ -1002,7 +828,6 @@ fn all_five_observers_and_preload() {
         db: 0,
         key_prefix: "pre:".into(),
         key_count: 5,
-        hash_tag_mode: PreloadHashTagMode::None,
         value_bytes: 16,
         trigger_bgrewriteaof_min_bytes: Some(10),
         stop_on_oom: true,
@@ -1013,7 +838,6 @@ fn all_five_observers_and_preload() {
         prefix: "k:".into(),
         count: 3,
         hot_key_bias_pct: 0,
-        slot_spec: KeySlotSpec::Untagged,
     }];
     wl.observer_pools = vec![
         ObserverPoolSpec::Monitor {
@@ -1240,7 +1064,6 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
         prefix: "k:".into(),
         count: 4,
         hot_key_bias_pct: 0,
-        slot_spec: KeySlotSpec::Untagged,
     }];
     wl.value_generators.insert(
         "v".into(),
@@ -1259,7 +1082,6 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
             ArgExpr::Key {
                 keyspace: "ks".into(),
                 bind: None,
-                same_slot_as: None,
                 distinct_from: None,
             },
             ArgExpr::Val { gen: "v".into() },
@@ -1335,11 +1157,9 @@ fn real_simdisk_short_write_disk_event_crash_and_valkey_admin_quiesce() {
                 node_id: "n1".into(),
                 ip: "127.0.0.1".into(),
                 port: srv.addr.port(),
-                cluster_bus_port: None,
                 bandwidth_mbps: 1000,
                 initial_role: InitialRole::Primary,
                 initial_primary_node: None,
-                initial_slots: None,
                 simdisk_enabled: true,
                 auto_restart_ms: Some(100),
                 valkey_config: BTreeMap::new(),
@@ -1826,7 +1646,6 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 1000,
             wait_repl_connected: true,
-            wait_cluster_ok: false,
             init_commands: Vec::new(),
         },
         preload: PreloadSpec {
@@ -1835,16 +1654,9 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
             db: 0,
             key_prefix: "p:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 8,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: false,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules {
             process_command_codes: vec!["READONLY".into()],
@@ -1856,7 +1668,6 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
             prefix: "k:".into(),
             count: 4,
             hot_key_bias_pct: 0,
-            slot_spec: KeySlotSpec::Untagged,
         }],
         value_generators: BTreeMap::from([(
             "v".into(),
@@ -1876,7 +1687,6 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                     ArgExpr::Key {
                         keyspace: "ks".into(),
                         bind: None,
-                        same_slot_as: None,
                         distinct_from: None,
                     },
                     ArgExpr::Val { gen: "v".into() },
@@ -1910,7 +1720,6 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                     ArgExpr::Key {
                         keyspace: "ks".into(),
                         bind: None,
-                        same_slot_as: None,
                         distinct_from: None,
                     },
                 ],
@@ -2031,11 +1840,9 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                     node_id: "n1".into(),
                     ip: "127.0.0.1".into(),
                     port: srv_n1.addr.port(),
-                    cluster_bus_port: None,
                     bandwidth_mbps: 1000,
                     initial_role: InitialRole::Primary,
                     initial_primary_node: None,
-                    initial_slots: None,
                     simdisk_enabled: false,
                     auto_restart_ms: Some(500),
                     valkey_config: BTreeMap::new(),
@@ -2044,11 +1851,9 @@ fn multinode_wait_repl_connected_waitaof_and_role_promotion_rerouting() {
                     node_id: "n2".into(),
                     ip: "127.0.0.1".into(),
                     port: srv_n2.addr.port(),
-                    cluster_bus_port: None,
                     bandwidth_mbps: 1000,
                     initial_role: InitialRole::Replica,
                     initial_primary_node: Some("n1".into()),
-                    initial_slots: None,
                     simdisk_enabled: false,
                     auto_restart_ms: Some(500),
                     valkey_config: BTreeMap::new(),
@@ -2361,7 +2166,6 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 1500,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: Vec::new(),
         },
         preload: PreloadSpec {
@@ -2370,16 +2174,9 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
             db: 0,
             key_prefix: "p:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 32,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: true,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![KeyspaceSpec {
@@ -2388,7 +2185,6 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
             prefix: "k:".into(),
             count: 2,
             hot_key_bias_pct: 0,
-            slot_spec: KeySlotSpec::Untagged,
         }],
         value_generators: BTreeMap::new(),
         command_templates: vec![CommandTemplate {
@@ -2401,7 +2197,6 @@ fn per_pool_op_timeout_ms_overrides_global_timeout() {
                 ArgExpr::Key {
                     keyspace: "ks".into(),
                     bind: None,
-                    same_slot_as: None,
                     distinct_from: None,
                 },
             ],
@@ -2619,7 +2414,6 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 2000,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: vec![InitCmdSpec {
                 target: EndpointSelector::Node {
                     node_id: "n1".into(),
@@ -2641,16 +2435,9 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
             db: 0,
             key_prefix: "p:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 32,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: true,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: Vec::new(),
@@ -2821,11 +2608,9 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
                 node_id: "n1".into(),
                 ip: "127.0.0.1".into(),
                 port,
-                cluster_bus_port: None,
                 bandwidth_mbps: 1000,
                 initial_role: InitialRole::Primary,
                 initial_primary_node: None,
-                initial_slots: None,
                 simdisk_enabled: false,
                 auto_restart_ms: Some(500),
                 valkey_config: BTreeMap::new(),
@@ -3085,7 +2870,6 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 1500,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: Vec::new(),
         },
         preload: PreloadSpec {
@@ -3094,16 +2878,9 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
             db: 0,
             key_prefix: "p:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 32,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: true,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![KeyspaceSpec {
@@ -3112,7 +2889,6 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
             prefix: "ldisc:".into(),
             count: 1,
             hot_key_bias_pct: 0,
-            slot_spec: KeySlotSpec::Untagged,
         }],
         value_generators: BTreeMap::new(),
         command_templates: vec![CommandTemplate {
@@ -3127,7 +2903,6 @@ fn live_valkey_blocking_wakeups_timeouts_abrupt_disconnect_and_client_pause_wire
                 ArgExpr::Key {
                     keyspace: "ks_disc".into(),
                     bind: None,
-                    same_slot_as: None,
                     distinct_from: None,
                 },
                 ArgExpr::Lit { val: "2".into() },
@@ -3371,7 +3146,6 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
             prefix: src_pfx.into(),
             count: 1,
             data_type: dtype,
-            slot_spec: KeySlotSpec::Untagged,
             hot_key_bias_pct: 0,
         });
         keyspaces.push(KeyspaceSpec {
@@ -3379,7 +3153,6 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
             prefix: dst_pfx.into(),
             count: 1,
             data_type: KeyDataType::Any,
-            slot_spec: KeySlotSpec::Untagged,
             hot_key_bias_pct: 0,
         });
         let mut restore_args = vec![
@@ -3389,7 +3162,6 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
             ArgExpr::Key {
                 keyspace: dst_ks,
                 bind: None,
-                same_slot_as: None,
                 distinct_from: None,
             },
             ArgExpr::Lit { val: "0".into() },
@@ -3416,7 +3188,6 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
                     ArgExpr::Key {
                         keyspace: src_ks,
                         bind: None,
-                        same_slot_as: None,
                         distinct_from: None,
                     },
                 ],
@@ -3486,7 +3257,6 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 2000,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: Vec::new(),
         },
         preload: PreloadSpec {
@@ -3495,16 +3265,9 @@ fn live_valkey_dump_restore_all_types_and_wire_seq() {
             db: 0,
             key_prefix: "p:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 16,
             stop_on_oom: false,
             trigger_bgrewriteaof_min_bytes: None,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces,
@@ -3773,7 +3536,6 @@ fn live_valkey_tracking_arm_invalidation_and_pubsub_ack_delivery() {
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 2000,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: Vec::new(),
         },
         preload: PreloadSpec {
@@ -3782,16 +3544,9 @@ fn live_valkey_tracking_arm_invalidation_and_pubsub_ack_delivery() {
             db: 0,
             key_prefix: "p:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 16,
             stop_on_oom: false,
             trigger_bgrewriteaof_min_bytes: None,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![
@@ -3800,7 +3555,6 @@ fn live_valkey_tracking_arm_invalidation_and_pubsub_ack_delivery() {
                 prefix: "s:".into(),
                 count: 2,
                 data_type: KeyDataType::String,
-                slot_spec: KeySlotSpec::Untagged,
                 hot_key_bias_pct: 0,
             },
             KeyspaceSpec {
@@ -3808,7 +3562,6 @@ fn live_valkey_tracking_arm_invalidation_and_pubsub_ack_delivery() {
                 prefix: "h:".into(),
                 count: 1,
                 data_type: KeyDataType::Hash,
-                slot_spec: KeySlotSpec::Untagged,
                 hot_key_bias_pct: 0,
             },
         ],
@@ -4217,13 +3970,11 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
     let key_s = |bind: Option<&str>| ArgExpr::Key {
         keyspace: "ks_str".into(),
         bind: bind.map(str::to_owned),
-        same_slot_as: None,
         distinct_from: None,
     };
     let key_h = |bind: Option<&str>| ArgExpr::Key {
         keyspace: "ks_hash".into(),
         bind: bind.map(str::to_owned),
-        same_slot_as: None,
         distinct_from: None,
     };
     let lit = |s: &str| ArgExpr::Lit { val: s.into() };
@@ -4251,7 +4002,6 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 2000,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: vec![
                 init_cmd(&["FUNCTION", "LOAD", "REPLACE", fn_code]),
                 init_cmd(&[
@@ -4299,16 +4049,9 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
             db: 0,
             key_prefix: "s:".into(),
             key_count: 2,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 16,
             stop_on_oom: false,
             trigger_bgrewriteaof_min_bytes: None,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![
@@ -4317,7 +4060,6 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                 prefix: "s:".into(),
                 count: 3,
                 data_type: KeyDataType::String,
-                slot_spec: KeySlotSpec::Untagged,
                 hot_key_bias_pct: 0,
             },
             KeyspaceSpec {
@@ -4325,7 +4067,6 @@ fn m7_multi_user_acl_auth_permissions_and_wire_seq_alignment() {
                 prefix: "h:".into(),
                 count: 2,
                 data_type: KeyDataType::Hash,
-                slot_spec: KeySlotSpec::Untagged,
                 hot_key_bias_pct: 0,
             },
         ],
@@ -5046,7 +4787,6 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
     let key_s = || ArgExpr::Key {
         keyspace: "ks_tls".into(),
         bind: None,
-        same_slot_as: None,
         distinct_from: None,
     };
     let lit = |s: &str| ArgExpr::Lit { val: s.into() };
@@ -5074,7 +4814,6 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 2000,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: Vec::new(),
         },
         preload: PreloadSpec {
@@ -5083,16 +4822,9 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
             db: 0,
             key_prefix: "pre:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 32,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: true,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![KeyspaceSpec {
@@ -5101,7 +4833,6 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
             prefix: "tls:".into(),
             count: 16,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         }],
         value_generators,
         command_templates: vec![
@@ -5305,11 +5036,9 @@ fn m8_tls_rustls_mtls_and_adversarial_fault_pools() {
                 node_id: "n1".into(),
                 ip: "127.0.0.1".into(),
                 port: tcp_port,
-                cluster_bus_port: None,
                 bandwidth_mbps: 1000,
                 initial_role: InitialRole::Primary,
                 initial_primary_node: None,
-                initial_slots: None,
                 simdisk_enabled: false,
                 auto_restart_ms: None,
                 valkey_config: valkey_cfg,
@@ -5533,19 +5262,16 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
     let key = |ks: &str| ArgExpr::Key {
         keyspace: ks.into(),
         bind: None,
-        same_slot_as: None,
         distinct_from: None,
     };
     let key_bind = |ks: &str, b: &str| ArgExpr::Key {
         keyspace: ks.into(),
         bind: Some(b.into()),
-        same_slot_as: None,
         distinct_from: None,
     };
     let key_dist = |ks: &str, d: &str| ArgExpr::Key {
         keyspace: ks.into(),
         bind: None,
-        same_slot_as: None,
         distinct_from: Some(d.into()),
     };
     let val = |g: &str| ArgExpr::Val { gen: g.into() };
@@ -5609,7 +5335,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "s:".into(),
             count: 3,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_hash".into(),
@@ -5617,7 +5342,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "h:".into(),
             count: 3,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_list".into(),
@@ -5625,7 +5349,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "l:".into(),
             count: 3,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_set".into(),
@@ -5633,7 +5356,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "set:".into(),
             count: 3,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_zset".into(),
@@ -5641,7 +5363,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "z:".into(),
             count: 3,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_stream".into(),
@@ -5649,7 +5370,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "x:".into(),
             count: 2,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_bm".into(),
@@ -5657,7 +5377,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "bm:".into(),
             count: 2,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_geo".into(),
@@ -5665,7 +5384,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "g:".into(),
             count: 2,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_hll".into(),
@@ -5673,7 +5391,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "hll:".into(),
             count: 2,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_num".into(),
@@ -5681,7 +5398,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             prefix: "num:".into(),
             count: 2,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
     ];
 
@@ -5698,7 +5414,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
                     keyspace: "ks_str".into(),
                     min_count: 2,
                     max_count: 3,
-                    same_slot: false,
                 },
             ],
         ),
@@ -6046,7 +5761,6 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 2000,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: Vec::new(),
         },
         preload: PreloadSpec {
@@ -6055,16 +5769,9 @@ fn l1_dynamic_multi_and_eval_all_command_families_live_valkey() {
             db: 0,
             key_prefix: "p:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 32,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: false,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces,
@@ -6622,7 +6329,6 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
     let key = |ks: &str| ArgExpr::Key {
         keyspace: ks.into(),
         bind: None,
-        same_slot_as: None,
         distinct_from: None,
     };
     let val = |g: &str| ArgExpr::Val { gen: g.into() };
@@ -6667,7 +6373,6 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
             prefix: "bin:".into(),
             count: 6,
             hot_key_bias_pct: 30,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_huge".into(),
@@ -6675,7 +6380,6 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
             prefix: "huge:".into(),
             count: 4,
             hot_key_bias_pct: 50,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_rehash".into(),
@@ -6683,7 +6387,6 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
             prefix: "rh:".into(),
             count: 48,
             hot_key_bias_pct: 10,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_hash".into(),
@@ -6691,7 +6394,6 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
             prefix: "h:".into(),
             count: 1,
             hot_key_bias_pct: 0,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_set".into(),
@@ -6699,7 +6401,6 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
             prefix: "set:".into(),
             count: 1,
             hot_key_bias_pct: 0,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_zset".into(),
@@ -6707,7 +6408,6 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
             prefix: "z:".into(),
             count: 1,
             hot_key_bias_pct: 0,
-            slot_spec: KeySlotSpec::Untagged,
         },
         KeyspaceSpec {
             id: "ks_stream".into(),
@@ -6715,7 +6415,6 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
             prefix: "x:".into(),
             count: 2,
             hot_key_bias_pct: 0,
-            slot_spec: KeySlotSpec::Untagged,
         },
     ];
 
@@ -6801,7 +6500,6 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 2000,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: Vec::new(),
         },
         preload: PreloadSpec {
@@ -6810,16 +6508,9 @@ fn l2_adversarial_load_binary_large_frag_inline_slow_reader_stateful_live_valkey
             db: 0,
             key_prefix: "p:".into(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 32,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: false,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces,

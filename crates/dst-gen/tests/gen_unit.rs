@@ -429,12 +429,6 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     for path in &profile_files {
         let prof = load_profile_from_file(path)
             .unwrap_or_else(|e| panic!("failed to load profile `{}`: {e}", path.display()));
-        assert_ne!(
-            prof.primary_topology_mode(),
-            dst_schema::TopologyMode::Cluster,
-            "cluster profile `{}` belongs under suites/cluster/profiles/",
-            path.display()
-        );
         loaded_profiles.insert(prof.profile_id.clone());
 
         // Built-in parity check + run generation check.
@@ -504,12 +498,6 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     for path in &regression_files {
         let bundle = load_scenario_bundle(path)
             .unwrap_or_else(|e| panic!("failed to load regression `{}`: {e}", path.display()));
-        assert_ne!(
-            bundle.schedule.topology.mode,
-            dst_schema::TopologyMode::Cluster,
-            "cluster regression `{}` belongs under suites/cluster/regressions/",
-            path.display()
-        );
         assert_eq!(
             bundle.required_violations, bundle.schedule.expected_violations,
             "regression `{}` required_violations != schedule.expected_violations",
@@ -620,7 +608,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         Some(&vec!["NoLostVisibility".to_owned()])
     );
 
-    // 3. Non-clustering negative controls.
+    // 3. Negative controls.
     let negctl_files = json_files_in(&root.join("negative_controls"));
     assert!(
         negctl_files.len() >= 5,
@@ -632,12 +620,6 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
         let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
             panic!("failed to load negative control `{}`: {e}", path.display())
         });
-        assert_ne!(
-            bundle.schedule.topology.mode,
-            dst_schema::TopologyMode::Cluster,
-            "cluster negative control `{}` belongs under suites/cluster/negative_controls/",
-            path.display()
-        );
         assert!(!bundle.required_violations.is_empty());
         assert!(!bundle.schedule.expected_violations.is_empty());
         loaded_negctls.insert(bundle.id, (bundle.planted_bug, bundle.required_violations));
@@ -671,108 +653,6 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
             Some("skip_aof_fdatasync".to_owned()),
             vec!["AckedDurable".to_owned()]
         ))
-    );
-
-    // 4. Optional unified Cluster suite (`suites/cluster/{profiles,conformance,negative_controls}`).
-    let cluster_root = root.join("cluster");
-    let cluster_profile_files = json_files_in(&cluster_root.join("profiles"));
-    assert_eq!(
-        cluster_profile_files.len(),
-        1,
-        "expected unified cluster.json profile under suites/cluster/profiles/, found {}",
-        cluster_profile_files.len()
-    );
-    let mut loaded_cluster_profiles: BTreeSet<String> = BTreeSet::new();
-    for path in &cluster_profile_files {
-        let prof = load_profile_from_file(path)
-            .unwrap_or_else(|e| panic!("failed to load cluster profile `{}`: {e}", path.display()));
-        assert_eq!(
-            prof.primary_topology_mode(),
-            dst_schema::TopologyMode::Cluster
-        );
-        let builtin = builtin_profile(&prof.profile_id).expect("builtin cluster profile");
-        assert_eq!(
-            prof,
-            builtin,
-            "cluster profile JSON `{}` diverged from builtin_profile(\"{}\")",
-            path.display(),
-            prof.profile_id
-        );
-        for seed in [1u64, 7] {
-            let run = generate_run(&GenOptions {
-                seed,
-                profile: prof.clone(),
-                io_threads_override: None,
-                duration_ms_override: None,
-            })
-            .unwrap_or_else(|e| {
-                panic!(
-                    "cluster profile `{}` seed {seed} failed: {e}",
-                    prof.profile_id
-                )
-            });
-            validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster profile");
-        }
-        loaded_cluster_profiles.insert(prof.profile_id);
-    }
-    assert!(
-        loaded_cluster_profiles.contains("cluster"),
-        "missing unified cluster profile JSON `cluster.json`"
-    );
-
-    let cluster_conformance_files = json_files_in(&cluster_root.join("conformance"));
-    assert!(
-        cluster_conformance_files.len() >= 6,
-        "expected >= 6 safe-cluster conformance bundles, found {}",
-        cluster_conformance_files.len()
-    );
-    for path in &cluster_conformance_files {
-        let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
-            panic!(
-                "failed to load safe-cluster conformance bundle `{}`: {e}",
-                path.display()
-            )
-        });
-        assert_eq!(
-            bundle.schedule.topology.mode,
-            dst_schema::TopologyMode::Cluster
-        );
-        assert!(
-            bundle.plugins.is_empty(),
-            "safe-cluster invariants are built-in for Cluster runs; `{}` does not need plugins",
-            bundle.id
-        );
-        assert!(
-            bundle.required_violations.is_empty() && bundle.schedule.expected_violations.is_empty(),
-            "conformance bundle `{}` represents safe-cluster PASS criteria and must have empty required/expected violations",
-            bundle.id
-        );
-    }
-
-    let cluster_negctl_files = json_files_in(&cluster_root.join("negative_controls"));
-    let mut loaded_cluster_negctls: BTreeMap<String, (Option<String>, Vec<String>)> =
-        BTreeMap::new();
-    for path in &cluster_negctl_files {
-        let bundle = load_scenario_bundle(path).unwrap_or_else(|e| {
-            panic!(
-                "failed to load cluster negative control `{}`: {e}",
-                path.display()
-            )
-        });
-        assert!(!bundle.required_violations.is_empty());
-        assert!(!bundle.schedule.expected_violations.is_empty());
-        loaded_cluster_negctls.insert(bundle.id, (bundle.planted_bug, bundle.required_violations));
-    }
-    assert_eq!(
-        loaded_cluster_negctls.get("negctl_cluster_skip_nodes_conf_fsync"),
-        Some(&(
-            Some("skip_nodes_conf_fsync".to_owned()),
-            vec!["ClusterConfigDurability".to_owned()]
-        ))
-    );
-    assert_eq!(
-        loaded_cluster_negctls.get("negctl_cluster_majority_partition_stall"),
-        Some(&(None, vec!["RecoveryLiveness".to_owned()]))
     );
 
     // Ensure FaultClass Ord covers all 14 variants deterministically.
@@ -1639,222 +1519,6 @@ fn s2_2_replication_profiles_generate_valid_2_and_3_node_topologies_and_waitaof(
 }
 
 #[test]
-fn s3_4_cluster_profile_generates_valid_3_and_6_node_topologies_failover_and_migrations() {
-    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let profiles_dir = manifest_dir.join("../../suites/cluster/profiles");
-
-    let from_file = load_profile_from_file(&profiles_dir.join("cluster.json"))
-        .expect("load unified cluster profile json");
-    let cluster_prof = builtin_profile("cluster").expect("builtin cluster profile");
-    assert_eq!(from_file, cluster_prof, "profile `cluster` JSON != builtin");
-
-    let mut saw_3_node = false;
-    let mut saw_6_node = false;
-    let mut saw_cluster_failover = false;
-    let mut saw_migrateslots = false;
-    let mut saw_mid_migration_crash = false;
-    let mut saw_bus_partition = false;
-    let mut saw_nodes_conf_fault = false;
-    let mut saw_best_effort_save = false;
-    let mut saw_bgsave = false;
-    let mut saw_unsynced_prefix = false;
-
-    for seed in 1u64..=100 {
-        let run = generate_run(&GenOptions {
-            seed,
-            profile: cluster_prof.clone(),
-            io_threads_override: None,
-            duration_ms_override: None,
-        })
-        .expect("generate cluster run");
-        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster");
-
-        assert_eq!(
-            run.schedule.topology.mode,
-            dst_schema::TopologyMode::Cluster
-        );
-        assert!(run.workload.bootstrap.wait_cluster_ok);
-        assert_eq!(
-            run.workload.redirect_policy.mode,
-            dst_schema::RedirectMode::FollowMovedAsk
-        );
-        match run.schedule.topology.nodes.len() {
-            3 => {
-                saw_3_node = true;
-                assert!(!run.workload.bootstrap.wait_repl_connected);
-            }
-            6 | 9 => {
-                saw_6_node = true;
-                assert!(run.workload.bootstrap.wait_repl_connected);
-            }
-            other => panic!("unexpected cluster node count {other}"),
-        }
-        for (i, n) in run.schedule.topology.nodes.iter().enumerate() {
-            assert_eq!(n.cluster_bus_port, Some(16379));
-            if i < 3 {
-                assert_eq!(n.initial_role, dst_schema::InitialRole::Primary);
-                assert!(n.initial_slots.is_some());
-            } else {
-                assert_eq!(n.initial_role, dst_schema::InitialRole::Replica);
-                assert_eq!(
-                    n.initial_primary_node.as_deref(),
-                    Some(format!("n{}", (i % 3) + 1).as_str())
-                );
-            }
-        }
-        if run.schedule.topology.nodes[0]
-            .valkey_config
-            .get("cluster-config-save-behavior")
-            .and_then(|v| v.last())
-            .is_some_and(|s| s == "best-effort")
-        {
-            saw_best_effort_save = true;
-        }
-        for pool in &run.workload.worker_pools {
-            assert_eq!(pool.dbs, vec![0]);
-            assert_eq!(pool.db_switch_prob_pct, 0);
-            assert!(matches!(
-                pool.target,
-                dst_schema::WorkerTargetPolicy::ClusterSlotMap { .. }
-            ));
-        }
-        assert!(run
-            .workload
-            .command_templates
-            .iter()
-            .all(|t| t.id != "str_copy_other_db"));
-
-        let mut mig_atom_id: Option<u32> = None;
-        for atom in &run.schedule.atoms {
-            match &atom.action {
-                FaultAction::ValkeyAdmin { pipeline, .. } => {
-                    if pipeline
-                        .iter()
-                        .any(|c| c.len() == 2 && c[0] == "CLUSTER" && c[1] == "FAILOVER")
-                    {
-                        saw_cluster_failover = true;
-                    }
-                    if pipeline.iter().any(|c| {
-                        c.len() >= 7
-                            && c[0] == "CLUSTER"
-                            && c[1] == "MIGRATESLOTS"
-                            && c[2] == "SLOTSRANGE"
-                            && c[5] == "NODE"
-                            && c[6].starts_with("@cluster_id:")
-                    }) {
-                        saw_migrateslots = true;
-                        mig_atom_id = Some(atom.id);
-                    }
-                    if pipeline
-                        .iter()
-                        .any(|c| c.first().is_some_and(|s| s == "BGSAVE"))
-                    {
-                        saw_bgsave = true;
-                    }
-                }
-                FaultAction::Crash {
-                    crash_policy: dst_schema::CrashPolicy::UnsyncedPrefix,
-                    ..
-                } => {
-                    saw_unsynced_prefix = true;
-                }
-                FaultAction::NetworkPartition { links, .. } => {
-                    if links
-                        .iter()
-                        .any(|l| l.port_filter == dst_schema::PortFilter::ClusterBusPort)
-                    {
-                        saw_bus_partition = true;
-                    }
-                }
-                FaultAction::DiskErrno {
-                    target, path_glob, ..
-                } => {
-                    assert_eq!(
-                        *target,
-                        dst_schema::FaultNodeRef::CurrentRole {
-                            role: dst_schema::InitialRole::Primary,
-                        }
-                    );
-                    if path_glob.contains("nodes.conf") {
-                        saw_nodes_conf_fault = true;
-                    }
-                }
-                FaultAction::DiskStall { path_glob, .. }
-                | FaultAction::DiskDelay { path_glob, .. } => {
-                    if path_glob.contains("nodes.conf") {
-                        saw_nodes_conf_fault = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(mid) = mig_atom_id {
-            if run.schedule.atoms.iter().any(|a| {
-                matches!(a.action, FaultAction::Crash { .. })
-                    && matches!(
-                        a.trigger,
-                        AtomTrigger::AtomChain {
-                            ref_id,
-                            on: dst_schema::ChainPoint::Fire
-                        } if ref_id == mid
-                    )
-            }) {
-                saw_mid_migration_crash = true;
-            }
-        }
-    }
-
-    assert!(
-        saw_3_node && saw_6_node,
-        "expected both 3-node and 6-node cluster seeds"
-    );
-    assert!(saw_cluster_failover, "expected CLUSTER FAILOVER seeds");
-    assert!(saw_migrateslots, "expected CLUSTER MIGRATESLOTS seeds");
-    assert!(
-        saw_mid_migration_crash,
-        "expected mid-migration crash chaining onto SlotMigration"
-    );
-    assert!(saw_bus_partition, "expected ClusterBusPort partition seeds");
-    assert!(saw_nodes_conf_fault, "expected nodes.conf disk fault seeds");
-    assert!(
-        saw_best_effort_save,
-        "expected cluster-config-save-behavior=best-effort seeds"
-    );
-    assert!(
-        saw_bgsave,
-        "expected BGSAVE seeds in unified strict cluster profile"
-    );
-    assert!(
-        saw_unsynced_prefix,
-        "expected CrashUnsyncedPrefix seeds in unified strict cluster profile"
-    );
-
-    // Deterministic byte-identical generation for the unified cluster profile.
-    let a = generate_run(&GenOptions {
-        seed: 3030,
-        profile: cluster_prof.clone(),
-        io_threads_override: Some(2),
-        duration_ms_override: None,
-    })
-    .unwrap();
-    let b = generate_run(&GenOptions {
-        seed: 3030,
-        profile: cluster_prof,
-        io_threads_override: Some(2),
-        duration_ms_override: None,
-    })
-    .unwrap();
-    assert_eq!(
-        serde_json::to_string(&a.workload).unwrap(),
-        serde_json::to_string(&b.workload).unwrap()
-    );
-    assert_eq!(
-        serde_json::to_string(&a.schedule).unwrap(),
-        serde_json::to_string(&b.schedule).unwrap()
-    );
-}
-
-#[test]
 fn m1_engine_stress_encoding_churn_activedefrag_lazyfree_and_eviction() {
     let profiles_dir = suites_root().join("profiles");
     let from_file =
@@ -2370,34 +2034,6 @@ fn m1_replication_chained_min_replicas_and_engine_stress() {
     );
     assert!(saw_aof_ts_yes, "expected aof-timestamp-enabled=yes seeds");
     assert_eq!(seen_evictions.len(), 9, "expected all 9 eviction modes");
-
-    // Verify Cluster uses 8mb maxmemory for all 8 active eviction policies and disables preload
-    // under allkeys-* and noeviction.
-    let cluster_prof = builtin_profile("cluster").unwrap();
-    let mut cluster_evictions: BTreeSet<String> = BTreeSet::new();
-    for seed in 1u64..=36 {
-        let run = generate_run(&GenOptions {
-            seed,
-            profile: cluster_prof.clone(),
-            io_threads_override: None,
-            duration_ms_override: None,
-        })
-        .expect("cluster generate_run");
-        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster");
-        let ev = run.coverage.eviction_mode.as_str();
-        cluster_evictions.insert(ev.to_owned());
-        let cfg = &run.schedule.topology.nodes[0].valkey_config;
-        if ev == "none" {
-            assert_eq!(cfg.get("maxmemory"), Some(&vec!["0".to_owned()]));
-        } else {
-            assert_eq!(cfg.get("maxmemory"), Some(&vec!["8mb".to_owned()]));
-            assert_eq!(cfg.get("maxmemory-policy"), Some(&vec![ev.to_owned()]));
-        }
-        if ev.starts_with("allkeys-") || ev == "noeviction" {
-            assert!(!run.workload.preload.enabled);
-        }
-    }
-    assert_eq!(cluster_evictions.len(), 9);
 
     // Pairwise matrix coverage on replication_engine_stress reaches 100% across 300 seeds.
     let seeds: Vec<u64> = (1..=400).collect();
@@ -5524,8 +5160,8 @@ fn io_threads_always_active_respects_min_io_threads_overrides_and_matrix() {
 
 #[test]
 fn forkless_diskless_samples_on_empty_db_and_standalone_forkless_broad() {
-    // 1. Replication and cluster profiles sample both disabled and on-empty-db under forkless_diskless.
-    for profile_name in ["replication_async", "cluster"] {
+    // 1. Replication profiles sample both disabled and on-empty-db under forkless_diskless.
+    for profile_name in ["replication_async"] {
         let prof = builtin_profile(profile_name).expect(profile_name);
         let mut saw_disabled = false;
         let mut saw_on_empty_db = false;
@@ -5651,7 +5287,7 @@ fn forkless_diskless_samples_on_empty_db_and_standalone_forkless_broad() {
 }
 
 #[test]
-fn milestone2_dual_channel_swapdb_cluster_migration_takeover_and_forkless_flushdb() {
+fn milestone2_dual_channel_swapdb_and_forkless_flushdb() {
     // 1. Replication profiles emit dual_channel_replication ONLY on repl_sync_mode=diskless,
     //    sample repl-diskless-load=swapdb ONLY on repl_sync_mode=diskless (never forkless_diskless),
     //    emit MOVE / MOVE REPLACE, emit FLUSHDB (with boosted weight 3, even when preload is enabled)
@@ -5802,110 +5438,7 @@ fn milestone2_dual_channel_swapdb_cluster_migration_takeover_and_forkless_flushd
         assert!(tpl_ids.contains("str_move_other_db_replace"));
     }
 
-    // 3. Cluster emits dual_channel_replication, repl-diskless-load=swapdb,
-    //    cluster_allow_replica_migration (yes/no), and CLUSTER FAILOVER TAKEOVER alongside
-    //    CLUSTER FAILOVER.
-    let cluster_prof = builtin_profile("cluster").expect("cluster");
-    let mut saw_cluster_dual_ch = false;
-    let mut saw_cluster_swapdb = false;
-    let mut saw_mig_yes = false;
-    let mut saw_mig_no = false;
-    let mut saw_failover_plain = false;
-    let mut saw_failover_takeover = false;
-
-    for seed in 1u64..=200 {
-        let run = generate_run(&GenOptions {
-            seed,
-            profile: cluster_prof.clone(),
-            io_threads_override: None,
-            duration_ms_override: None,
-        })
-        .unwrap_or_else(|e| panic!("cluster seed={seed}: {e}"));
-        validate_pair(&run.workload, &run.schedule).expect("validate_pair cluster");
-
-        let cfg = &run.schedule.topology.nodes[0].valkey_config;
-        if run
-            .coverage
-            .axis_values
-            .get("dual_channel_replication")
-            .map(String::as_str)
-            == Some("yes")
-        {
-            assert_eq!(
-                run.coverage
-                    .axis_values
-                    .get("repl_sync_mode")
-                    .map(String::as_str),
-                Some("diskless")
-            );
-            saw_cluster_dual_ch = true;
-        }
-        if cfg
-            .get("repl-diskless-load")
-            .and_then(|v| v.last())
-            .map(String::as_str)
-            == Some("swapdb")
-        {
-            saw_cluster_swapdb = true;
-        }
-        match run
-            .coverage
-            .axis_values
-            .get("cluster_allow_replica_migration")
-            .map(String::as_str)
-        {
-            Some("yes") => {
-                assert_eq!(
-                    cfg.get("cluster-allow-replica-migration"),
-                    Some(&vec!["yes".to_owned()])
-                );
-                saw_mig_yes = true;
-            }
-            Some("no") => {
-                assert_eq!(
-                    cfg.get("cluster-allow-replica-migration"),
-                    Some(&vec!["no".to_owned()])
-                );
-                saw_mig_no = true;
-            }
-            other => panic!("unexpected cluster_allow_replica_migration={other:?}"),
-        }
-
-        for atom in &run.schedule.atoms {
-            if let FaultAction::ValkeyAdmin { pipeline, .. } = &atom.action {
-                for cmd in pipeline {
-                    if cmd.len() == 2 && cmd[0] == "CLUSTER" && cmd[1] == "FAILOVER" {
-                        saw_failover_plain = true;
-                    }
-                    if cmd.len() == 3
-                        && cmd[0] == "CLUSTER"
-                        && cmd[1] == "FAILOVER"
-                        && cmd[2] == "TAKEOVER"
-                    {
-                        saw_failover_takeover = true;
-                    }
-                }
-            }
-        }
-    }
-    assert!(
-        saw_cluster_dual_ch,
-        "expected cluster dual_channel_replication=yes"
-    );
-    assert!(
-        saw_cluster_swapdb,
-        "expected cluster repl-diskless-load=swapdb"
-    );
-    assert!(
-        saw_mig_yes && saw_mig_no,
-        "expected both cluster_allow_replica_migration yes/no"
-    );
-    assert!(
-        saw_failover_plain && saw_failover_takeover,
-        "expected both CLUSTER FAILOVER ({saw_failover_plain}) and CLUSTER FAILOVER TAKEOVER ({saw_failover_takeover})"
-    );
-
-    // 4. matrix.rs handles require_axes accurately: restricting repl_sync_mode to disk-only
+    // 3. matrix.rs handles require_axes accurately: restricting repl_sync_mode to disk-only
     //    must make dual_channel_replication reachable only as `off` (0 uncovered pairs).
     let mut disk_only = repl_async.clone();
     let sync_axis = disk_only
@@ -5922,7 +5455,7 @@ fn milestone2_dual_channel_swapdb_cluster_migration_takeover_and_forkless_flushd
         rep_disk.uncovered_pairs
     );
 
-    // 5. skip_if_conf_overridden disables dual_channel_replication & cluster_allow_replica_migration.
+    // 4. skip_if_conf_overridden disables dual_channel_replication.
     let mut dc_ov = repl_async.clone();
     dc_ov.server_conf_overrides.insert(
         "dual-channel-replication-enabled".to_owned(),
@@ -5933,19 +5466,6 @@ fn milestone2_dual_channel_swapdb_cluster_migration_takeover_and_forkless_flushd
         rep_dc_ov.uncovered_pairs.is_empty(),
         "overridden dual_channel_replication had uncovered pairs: {:?}",
         rep_dc_ov.uncovered_pairs
-    );
-
-    let mut mig_ov = cluster_prof.clone();
-    mig_ov.server_conf_overrides.insert(
-        "cluster-allow-replica-migration".to_owned(),
-        vec!["no".to_owned()],
-    );
-    let seeds_450: Vec<u64> = (1..=450).collect();
-    let rep_mig_ov = compute_pairwise_matrix(&mig_ov, &seeds_450).expect("mig_ov matrix");
-    assert!(
-        rep_mig_ov.uncovered_pairs.is_empty(),
-        "overridden cluster_allow_replica_migration had uncovered pairs: {:?}",
-        rep_mig_ov.uncovered_pairs
     );
 }
 
@@ -6208,13 +5728,8 @@ fn milestone4_dynamic_config_keyword_keys_and_command_gaps() {
     }
 
     // 3. New command templates (`LSET`, `MSETEX`, `XDEL`, `XREAD +`, `XAUTOCLAIM`) across
-    //    standalone, replication, and cluster (verifying same-slot routing for MSETEX in cluster).
-    for prof_name in [
-        "engine_stress",
-        "adversarial_load",
-        "blocking_and_pause",
-        "cluster",
-    ] {
+    //    standalone and replication.
+    for prof_name in ["engine_stress", "adversarial_load", "blocking_and_pause"] {
         let profile = builtin_profile(prof_name).expect("profile");
         let mut saw_lset = false;
         let mut saw_msetex = false;
@@ -6236,23 +5751,7 @@ fn milestone4_dynamic_config_keyword_keys_and_command_gaps() {
                 };
                 match cmd.as_str() {
                     "LSET" => saw_lset = true,
-                    "MSETEX" => {
-                        saw_msetex = true;
-                        if prof_name == "cluster" {
-                            // Every subsequent key in MSETEX must bind same_slot_as in cluster mode.
-                            assert!(
-                                tpl.argv.iter().any(|a| matches!(
-                                    a,
-                                    ArgExpr::Key {
-                                        same_slot_as: Some(_),
-                                        ..
-                                    }
-                                )),
-                                "cluster MSETEX template `{}` must use same_slot_as",
-                                tpl.id
-                            );
-                        }
-                    }
+                    "MSETEX" => saw_msetex = true,
                     "XDEL" => saw_xdel = true,
                     "XREAD"
                         if tpl

@@ -22,7 +22,6 @@ pub enum ValidationErrorKind {
     InvalidKeyBinding,
     InvalidTimingBounds,
     InvalidPreloadConfig,
-    InvalidRedirectPolicy,
     InvalidKeyspaceConfig,
     InvalidValueGeneratorConfig,
     InvalidTemplateConfig,
@@ -34,7 +33,6 @@ pub enum ValidationErrorKind {
     DagReferenceViolation,
     UnboundedChainEnd,
     SimDiskRequired,
-    ClusterModeRequired,
     NegativeMonotonicClockJump,
     InvalidClockSkew,
     InvalidFaultAction,
@@ -231,9 +229,7 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
 
     // Preload.
     if w.preload.enabled {
-        if w.preload.target_node != "by_slot"
-            && !node_roles.contains_key(w.preload.target_node.as_str())
-        {
+        if !node_roles.contains_key(w.preload.target_node.as_str()) {
             return err(
                 ValidationErrorKind::UnknownNode,
                 format!(
@@ -256,36 +252,6 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                     w.preload.value_bytes
                 ),
             );
-        }
-        if let PreloadHashTagMode::UniformSlots { slot_buckets } = w.preload.hash_tag_mode {
-            if slot_buckets == 0 || slot_buckets > 16384 {
-                return err(
-                    ValidationErrorKind::InvalidPreloadConfig,
-                    format!(
-                        "preload UniformSlots slot_buckets={slot_buckets} must be in 1..=16384"
-                    ),
-                );
-            }
-        }
-    }
-
-    // Redirect policy.
-    match w.redirect_policy.mode {
-        RedirectMode::None => {
-            if w.redirect_policy.max_hops != 0 {
-                return err(
-                    ValidationErrorKind::InvalidRedirectPolicy,
-                    "redirect_policy.max_hops must be 0 when mode == none",
-                );
-            }
-        }
-        RedirectMode::FollowMovedAsk => {
-            if w.redirect_policy.max_hops == 0 {
-                return err(
-                    ValidationErrorKind::InvalidRedirectPolicy,
-                    "redirect_policy.max_hops must be >= 1 when mode == follow_moved_ask",
-                );
-            }
         }
     }
 
@@ -318,22 +284,6 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                     ks.id, ks.hot_key_bias_pct
                 ),
             );
-        }
-        if let KeySlotSpec::HashTaggedSlots { slots } = &ks.slot_spec {
-            if slots.is_empty() {
-                return err(
-                    ValidationErrorKind::InvalidKeyspaceConfig,
-                    format!("keyspace `{}` hash_tagged_slots must not be empty", ks.id),
-                );
-            }
-            for &s in slots {
-                if s >= 16384 {
-                    return err(
-                        ValidationErrorKind::InvalidKeyspaceConfig,
-                        format!("keyspace `{}` slot {s} must be < 16384", ks.id),
-                    );
-                }
-            }
         }
     }
 
@@ -654,28 +604,6 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                     );
                 }
             }
-            WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => {
-                if seed_nodes.is_empty() {
-                    return err(
-                        ValidationErrorKind::InvalidWorkerPoolConfig,
-                        format!(
-                            "worker_pool `{}` seed_nodes must not be empty",
-                            pool.pool_id
-                        ),
-                    );
-                }
-                for sn in seed_nodes {
-                    if !node_roles.contains_key(sn.as_str()) {
-                        return err(
-                            ValidationErrorKind::UnknownNode,
-                            format!(
-                                "worker_pool `{}` seed_node `{sn}` not in workload.nodes",
-                                pool.pool_id
-                            ),
-                        );
-                    }
-                }
-            }
         }
         if pool.tracking != ClientTrackingMode::Off && pool.protocol != RespProtocolVersion::Resp3 {
             return err(
@@ -763,9 +691,6 @@ pub fn validate_workload(w: &WorkloadSpec) -> Result<(), SchemaValidationError> 
                     .iter()
                     .filter(|(_, r)| *r == role)
                     .all(|(nid, _)| node_tls_ports.get(nid).copied().flatten().is_some()),
-                WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => seed_nodes
-                    .iter()
-                    .all(|sn| node_tls_ports.get(sn.as_str()).copied().flatten().is_some()),
             };
             if !targets_have_tls {
                 return err(
@@ -1213,7 +1138,6 @@ fn validate_arg_expr(
         ArgExpr::Key {
             keyspace,
             bind,
-            same_slot_as,
             distinct_from,
         } => {
             let Some(ks) = keyspaces.get(keyspace.as_str()) else {
@@ -1222,16 +1146,6 @@ fn validate_arg_expr(
                     format!("template `{tpl_id}` references unknown keyspace `{keyspace}`"),
                 );
             };
-            if let Some(ref slot_ref) = same_slot_as {
-                if !bound_keys.contains_key(slot_ref) {
-                    return err(
-                        ValidationErrorKind::InvalidKeyBinding,
-                        format!(
-                            "template `{tpl_id}` same_slot_as `{slot_ref}` references unbound key"
-                        ),
-                    );
-                }
-            }
             if let Some(ref dist_ref) = distinct_from {
                 let Some(ref_ks) = bound_keys.get(dist_ref) else {
                     return err(
@@ -1436,19 +1350,6 @@ pub fn validate_schedule(s: &FaultSchedule) -> Result<(), SchemaValidationError>
                 format!("duplicate topology endpoint `{}:{}`", n.ip, n.port),
             );
         }
-        if let Some(slots) = &n.initial_slots {
-            for &[lo, hi] in slots {
-                if lo > hi || hi >= 16384 {
-                    return err(
-                        ValidationErrorKind::InvalidTopology,
-                        format!(
-                            "topology node `{}` invalid slot range [{lo}, {hi}]",
-                            n.node_id
-                        ),
-                    );
-                }
-            }
-        }
         for cfg_key in n.valkey_config.keys() {
             if cfg_key.trim().is_empty() {
                 return err(
@@ -1464,11 +1365,10 @@ pub fn validate_schedule(s: &FaultSchedule) -> Result<(), SchemaValidationError>
             if topo.nodes.len() != 1
                 || topo.nodes[0].initial_role != InitialRole::Primary
                 || topo.nodes[0].initial_primary_node.is_some()
-                || topo.nodes[0].cluster_bus_port.is_some()
             {
                 return err(
                     ValidationErrorKind::InvalidTopology,
-                    "standalone topology requires exactly 1 primary node without cluster_bus_port",
+                    "standalone topology requires exactly 1 primary node",
                 );
             }
         }
@@ -1490,35 +1390,6 @@ pub fn validate_schedule(s: &FaultSchedule) -> Result<(), SchemaValidationError>
                 );
             }
             for n in &topo.nodes {
-                if n.cluster_bus_port.is_some() {
-                    return err(
-                        ValidationErrorKind::InvalidTopology,
-                        format!(
-                            "replication node `{}` must not set cluster_bus_port",
-                            n.node_id
-                        ),
-                    );
-                }
-                validate_replica_parent(n, &nodes_by_id)?;
-            }
-        }
-        TopologyMode::Cluster => {
-            for n in &topo.nodes {
-                let Some(bp) = n.cluster_bus_port else {
-                    return err(
-                        ValidationErrorKind::InvalidTopology,
-                        format!("cluster node `{}` must set cluster_bus_port", n.node_id),
-                    );
-                };
-                if bp == 0 || bp == n.port || !endpoints.insert((n.ip.as_str(), bp)) {
-                    return err(
-                        ValidationErrorKind::InvalidTopology,
-                        format!(
-                            "cluster node `{}` has invalid or duplicate cluster_bus_port {bp}",
-                            n.node_id
-                        ),
-                    );
-                }
                 validate_replica_parent(n, &nodes_by_id)?;
             }
         }
@@ -1936,17 +1807,6 @@ pub fn validate_schedule(s: &FaultSchedule) -> Result<(), SchemaValidationError>
                     validate_partition_endpoint(&link.src, atom.id, &nodes_by_id)?;
                     validate_partition_endpoint(&link.dst, atom.id, &nodes_by_id)?;
                     match link.port_filter {
-                        PortFilter::ClusterBusPort => {
-                            if topo.mode != TopologyMode::Cluster {
-                                return err(
-                                    ValidationErrorKind::ClusterModeRequired,
-                                    format!(
-                                        "atom {} ClusterBusPort filter requires topology.mode == cluster",
-                                        atom.id
-                                    ),
-                                );
-                            }
-                        }
                         PortFilter::ExactPort { port } => {
                             if port == 0 {
                                 return err(
@@ -2341,7 +2201,7 @@ fn validate_partition_endpoint(
 }
 
 /// Validates both `WorkloadSpec` and `FaultSchedule` individually and checks all cross-file
-/// invariants (timing/quiesce alignment, node endpoint bijection, cluster DB 0 rules, and
+/// invariants (timing/quiesce alignment, node endpoint bijection, and
 /// `ClientDirective` `pool_id` references).
 pub fn validate_pair(w: &WorkloadSpec, s: &FaultSchedule) -> Result<(), SchemaValidationError> {
     validate_workload(w)?;
@@ -2410,14 +2270,11 @@ pub fn validate_pair(w: &WorkloadSpec, s: &FaultSchedule) -> Result<(), SchemaVa
                 ),
             );
         }
-        let role_compatible = match s.topology.mode {
-            TopologyMode::Cluster => true,
-            TopologyMode::Standalone | TopologyMode::Replication => matches!(
-                (wn.role_hint, sn.initial_role),
-                (NodeRoleHint::Primary, InitialRole::Primary)
-                    | (NodeRoleHint::Replica, InitialRole::Replica)
-            ),
-        };
+        let role_compatible = matches!(
+            (wn.role_hint, sn.initial_role),
+            (NodeRoleHint::Primary, InitialRole::Primary)
+                | (NodeRoleHint::Replica, InitialRole::Replica)
+        );
         if !role_compatible {
             return err(
                 ValidationErrorKind::PairMismatch,
@@ -2426,59 +2283,6 @@ pub fn validate_pair(w: &WorkloadSpec, s: &FaultSchedule) -> Result<(), SchemaVa
                     wn.node_id, wn.role_hint, sn.initial_role
                 ),
             );
-        }
-    }
-
-    // Cluster DB 0 restriction.
-    if s.topology.mode == TopologyMode::Cluster {
-        if w.preload.enabled && w.preload.db != 0 {
-            return err(
-                ValidationErrorKind::ClusterModeRequired,
-                "cluster mode requires preload.db == 0",
-            );
-        }
-        for pool in &w.worker_pools {
-            if pool.dbs.as_slice() != [0] {
-                return err(
-                    ValidationErrorKind::ClusterModeRequired,
-                    format!(
-                        "cluster mode requires worker_pool `{}` dbs == [0]",
-                        pool.pool_id
-                    ),
-                );
-            }
-        }
-        for obs in &w.observer_pools {
-            if let ObserverPoolSpec::ScanPttlReader {
-                observer_id, dbs, ..
-            } = obs
-            {
-                if dbs.as_slice() != [0] {
-                    return err(
-                        ValidationErrorKind::ClusterModeRequired,
-                        format!(
-                            "cluster mode requires scan_pttl_reader `{observer_id}` dbs == [0]"
-                        ),
-                    );
-                }
-            }
-        }
-        if let Some(scripts) = &w.explicit_worker_ops {
-            for sc in scripts {
-                for step in &sc.steps {
-                    if let ExplicitOpStep::SelectDb { db } = step {
-                        if *db != 0 {
-                            return err(
-                                ValidationErrorKind::ClusterModeRequired,
-                                format!(
-                                    "cluster mode explicit worker {} cannot SelectDb({db})",
-                                    sc.worker_id
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
         }
     }
 

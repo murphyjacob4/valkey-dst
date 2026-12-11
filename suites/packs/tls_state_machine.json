@@ -176,8 +176,7 @@
           "kind": "key_list",
           "keyspace": "ks_tls_big",
           "min_count": 6,
-          "max_count": 10,
-          "same_slot": true
+          "max_count": 10
         }
       ],
       "weights": {

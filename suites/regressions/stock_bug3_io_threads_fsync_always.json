@@ -29,7 +29,6 @@
     "bootstrap": {
       "ready_timeout_ms": 4000,
       "wait_repl_connected": false,
-      "wait_cluster_ok": false,
       "init_commands": [
         {
           "target": {
@@ -47,28 +46,14 @@
       "db": 0,
       "key_prefix": "p:",
       "key_count": 4,
-      "hash_tag_mode": {
-        "mode": "none"
-      },
       "value_bytes": 32,
       "stop_on_oom": false
-    },
-    "redirect_policy": {
-      "mode": "none",
-      "max_hops": 0,
-      "update_slot_table_on_moved": false,
-      "send_readonly_on_replica": false
     },
     "preexec_error_rules": {
       "process_command_codes": [
         "LOADING",
         "READONLY",
         "MASTERDOWN",
-        "MOVED",
-        "ASK",
-        "TRYAGAIN",
-        "CROSSSLOT",
-        "CLUSTERDOWN",
         "NOREPLICAS",
         "MISCONF",
         "BUSY",

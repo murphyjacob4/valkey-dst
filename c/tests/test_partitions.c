@@ -155,7 +155,7 @@ static void test_ctl_partition_parsers(void) {
     CHECK(simfaults_format_rule_line(&rule, fmt, sizeof(fmt)) > 0);
     CHECK(strcmp(fmt, "PARTITION 100 500 n1 n2:6379 symmetric blackhole") == 0);
 
-    /* 7-token oneway reject_econnreset with wildcard & cluster bus port. */
+    /* 7-token oneway reject_econnreset with wildcard & specific port. */
     CHECK(simfaults_parse_rule_line("PARTITION 200 900 *:16379 n3:16379 oneway reject_econnreset # cmt", &rule) == 1);
     CHECK(rule.u.partition.src.port == 16379 && strcmp(rule.u.partition.src.node, "*") == 0);
     CHECK(rule.u.partition.dst.port == 16379 && strcmp(rule.u.partition.dst.node, "n3") == 0);
@@ -628,7 +628,7 @@ static void run_all_tests(const char *self_exe, const char *so_path) {
         printf("PASS: test_partitions (asymmetric oneway outbound-only & inbound-only partitions)\n");
     }
 
-    /* 5. Port-selective partition (data port open while cluster-bus port to same peer is blocked). */
+    /* 5. Port-selective partition (primary port open while secondary port to same peer is blocked). */
     {
         uint16_t p_data = 0, p_bus = 0;
         int l_data = listen_tcp("127.0.0.2", &p_data);

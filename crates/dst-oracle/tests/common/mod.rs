@@ -53,9 +53,8 @@ const DEFAULT_WORKLOAD_JSON: &str = r#"{
   "schema_version":1,"seed":16001,"suite":"dst_oracle_synthetic",
   "timing":{"start_ms":1500,"fault_start_ms":2500,"fault_stop_ms":6000,"stop_time_ms":9000,"drain_lead_ms":500,"op_timeout_ms":1500,"no_quiesce":false},
   "nodes":[{"node_id":"n1","ip":"11.0.0.2","port":6379,"role_hint":"primary"}],
-  "bootstrap":{"ready_timeout_ms":4000,"wait_repl_connected":false,"wait_cluster_ok":false,"init_commands":[]},
-  "preload":{"enabled":false,"target_node":"n1","db":0,"key_prefix":"p:","key_count":0,"hash_tag_mode":{"mode":"none"},"value_bytes":16,"stop_on_oom":false},
-  "redirect_policy":{"mode":"none","max_hops":0,"update_slot_table_on_moved":false,"send_readonly_on_replica":false},
+  "bootstrap":{"ready_timeout_ms":4000,"wait_repl_connected":false,"init_commands":[]},
+  "preload":{"enabled":false,"target_node":"n1","db":0,"key_prefix":"p:","key_count":0,"value_bytes":16,"stop_on_oom":false},
   "preexec_error_rules":{"process_command_codes":[],"single_command_codes":[]},
   "keyspaces":[],"value_generators":{},"command_templates":[],"worker_pools":[],"observer_pools":[],
   "explicit_worker_ops":[{"worker_id":0,"target_node":"n1","protocol":"resp2","tracking":"off","steps":[{"step":"single","argv":["PING"],"mutates_hint":false}]}]
@@ -70,7 +69,7 @@ const DEFAULT_SCHEDULE_JSON: &str = r#"{
 }"#;
 
 const WORKER_POOL_JSON: &str = r#"{
-  "keyspaces":[{"id":"ks","data_type":"string","prefix":"k:","count":8,"hot_key_bias_pct":0,"slot_spec":{"mode":"untagged"}}],
+  "keyspaces":[{"id":"ks","data_type":"string","prefix":"k:","count":8,"hot_key_bias_pct":0}],
   "value_generators":{"v":{"kind":"tagged_ascii","min_bytes":4,"max_bytes":16}},
   "command_templates":[{"id":"set_k","mode":"single","mutates_state_hint":true,"pipeline_eligible":true,"argv":[{"kind":"lit","val":"SET"},{"kind":"key","keyspace":"ks"},{"kind":"val","gen":"v"}]}],
   "worker_pools":[{"pool_id":"w0","count":1,"target":{"kind":"fixed_node","node_id":"n1"},"protocol":"resp2","tracking":"off","dbs":[0],"db_switch_prob_pct":0,"pacing_us":{"min":100,"max":200},"pipeline":{"prob_pct":0,"min_depth":0,"max_depth":0},"abrupt_disconnect":{"prob_pct":0,"mechanism":"close_fin","delay_after_send_us":{"min":0,"max":0}},"weights":[{"template_id":"set_k","weight":1}]}]
@@ -636,7 +635,6 @@ impl SyntheticRunBuilder {
             target_node: NODE_ID.into(),
             conn_id: cli.0.into(),
             wire_seq: Some(cli.1),
-            slot: None,
             db,
             cmd: bs(argv[0]),
             args: argv[1..].iter().map(|s| bs(s)).collect(),
@@ -893,7 +891,6 @@ impl SyntheticRunBuilder {
                 wire_seq: self.alloc_wire(conn_id),
                 cmd: bs(sub[0]),
                 args: sub[1..].iter().map(|s| bs(s)).collect(),
-                slot: None,
                 queue_reply: Some(RespValue::Status { val: bs("QUEUED") }),
             })
             .collect();

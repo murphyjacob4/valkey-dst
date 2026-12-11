@@ -27,26 +27,95 @@
 //!      non-expiring TTLs, and Valkey Quirk Q9 clock-skewed `XCLAIM` delivery timestamps.
 
 use crate::durability::{is_aof_wait_rewrite_eu, ExecutionUnit, NodeTimeline};
-use crate::invariants::cluster_safety::{
-    any_time_in_range, boot_id_at, final_live_state, is_expiring_entry, max_run_wall_ms,
-    permanently_down_nodes,
-};
 use crate::kv_model::{
     check_read_reply, extract_op_keys, DbId, ExecutionUnitId, HashModel, KeyAccess, KvEntry,
-    KvValue, StreamModel,
+    KvState, KvValue, StreamModel,
 };
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
-    ByteStr, ClientHistoryRecord, ClientOutcome, InitialRole, MutateCause, NodeRole, RespValue,
-    ServerNodeSpec, TopologyMode,
+    ByteStr, ClientHistoryRecord, ClientOutcome, DirectorEventKind, FaultAction, InitialRole,
+    MutateCause, NodeRole, RespValue, ServerNodeSpec, TopologyMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 const ZERO_REPLID: &str = "0000000000000000000000000000000000000000";
+const TTL_EXPIRY_MARGIN_MS: i64 = 5_000;
 
 // ---------------------------------------------------------------------------
 // Shared semantic comparison & replication-topology helpers
 // ---------------------------------------------------------------------------
+
+pub(crate) fn boot_id_at(tl: &NodeTimeline, t_us: u64) -> u32 {
+    tl.boots
+        .iter()
+        .rfind(|b| b.t_us <= t_us)
+        .map(|b| b.boot_id)
+        .unwrap_or(1)
+}
+
+fn any_time_in_range(sorted_times: &[u64], lo: u64, hi: u64) -> bool {
+    if lo > hi {
+        return false;
+    }
+    let idx = sorted_times.partition_point(|&t| t < lo);
+    sorted_times.get(idx).is_some_and(|&t| t <= hi)
+}
+
+fn permanently_down_nodes(ctx: &CheckContext<'_>) -> BTreeSet<String> {
+    let atom_by_id: BTreeMap<u32, &dst_schema::FaultAtom> =
+        ctx.schedule.atoms.iter().map(|a| (a.id, a)).collect();
+    let mut down: BTreeSet<String> = BTreeSet::new();
+    for rec in &ctx.run.director_trace {
+        if rec.event != DirectorEventKind::AtomFired {
+            continue;
+        }
+        let (Some(atom_id), Some(target)) = (rec.atom_id, rec.resolved_target.as_deref()) else {
+            continue;
+        };
+        let Some(atom) = atom_by_id.get(&atom_id) else {
+            continue;
+        };
+        match &atom.action {
+            FaultAction::Crash {
+                restart_after_ms: None,
+                ..
+            } => {
+                down.insert(target.to_owned());
+            }
+            FaultAction::Restart { .. } => {
+                down.remove(target);
+            }
+            _ => {}
+        }
+    }
+    down
+}
+
+fn max_run_wall_ms(ctx: &CheckContext<'_>) -> i64 {
+    let mut max_ms = 0i64;
+    for tl in ctx.nodes.values() {
+        for b in &tl.boots {
+            max_ms = max_ms.max(b.wall_ms);
+        }
+        for eu in &tl.units {
+            max_ms = max_ms.max(eu.wall_ms);
+        }
+    }
+    max_ms
+}
+
+fn is_expiring_entry(expire_at_ms: Option<i64>, max_wall_ms: i64) -> bool {
+    expire_at_ms.is_some_and(|exp| exp <= max_wall_ms.saturating_add(TTL_EXPIRY_MARGIN_MS))
+}
+
+fn final_live_state(tl: &NodeTimeline) -> Option<&KvState> {
+    tl.states.last().or_else(|| {
+        tl.snapshots
+            .iter()
+            .find(|s| s.snap_id == "final")
+            .map(|s| &s.predicted_state)
+    })
+}
 
 pub(crate) fn is_expiring_kv_entry(entry: &KvEntry, max_wall_ms: i64) -> bool {
     if is_expiring_entry(entry.expire_at_ms, max_wall_ms) {

@@ -8,7 +8,7 @@
 //! client throughput recovery, and director quiesce completion.
 
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
-use dst_schema::{ClientOutcome, DirectorEventKind, TopologyMode};
+use dst_schema::{ClientOutcome, DirectorEventKind};
 
 /// Verifies that nodes recover reachability and clients resume completing operations
 /// after `fault_stop_ms + liveness_bound_ms`.
@@ -104,74 +104,6 @@ impl Invariant for RecoveryLiveness {
                         "last_error": last_error,
                     }),
                 });
-            }
-
-            // 1b. In Cluster mode, every node that reported `cluster_state` in the liveness window
-            //     must converge to `cluster_state == "ok"` with all 16,384 slots OK.
-            if ctx.schedule.topology.mode == TopologyMode::Cluster {
-                let cluster_samples: Vec<_> = window_samples
-                    .iter()
-                    .filter(|s| s.reachable && s.fields.contains_key("cluster_state"))
-                    .collect();
-                if !cluster_samples.is_empty() {
-                    let is_cluster_healthy = |s: &&&dst_schema::NodeSampleRecord| {
-                        s.fields.get("cluster_state").map(String::as_str) == Some("ok")
-                            && s.fields
-                                .get("cluster_slots_ok")
-                                .is_none_or(|v| v == "16384")
-                    };
-                    let first_ok_idx = cluster_samples.iter().position(is_cluster_healthy);
-                    let cluster_ok = match first_ok_idx {
-                        None => false,
-                        Some(idx) => {
-                            if sustain_us == 0 {
-                                true
-                            } else {
-                                let trailing_ok =
-                                    cluster_samples[idx..].iter().all(is_cluster_healthy);
-                                let mut best_run_us = 0u64;
-                                let mut run_start: Option<u64> = None;
-                                for s in &cluster_samples {
-                                    if is_cluster_healthy(s) {
-                                        let st = *run_start.get_or_insert(s.t_us);
-                                        best_run_us = best_run_us.max(s.t_us.saturating_sub(st));
-                                    } else {
-                                        run_start = None;
-                                    }
-                                }
-                                trailing_ok || best_run_us >= sustain_us
-                            }
-                        }
-                    };
-                    if !cluster_ok {
-                        let last_state = cluster_samples
-                            .last()
-                            .and_then(|s| s.fields.get("cluster_state"))
-                            .cloned();
-                        let last_slots_ok = cluster_samples
-                            .last()
-                            .and_then(|s| s.fields.get("cluster_slots_ok"))
-                            .cloned();
-                        out.emit(Violation {
-                            invariant: self.name(),
-                            category: self.category(),
-                            message: format!(
-                                "cluster node `{}` did not recover sustained cluster_state=ok & cluster_slots_ok=16384 in [{recover_by_us}us, {stop_us}us] (last state={last_state:?}, slots_ok={last_slots_ok:?})",
-                                node_spec.node_id
-                            ),
-                            node_id: Some(node_spec.node_id.clone()),
-                            op_id: None,
-                            eu_id: None,
-                            evidence: serde_json::json!({
-                                "recover_by_us": recover_by_us,
-                                "stop_us": stop_us,
-                                "last_cluster_state": last_state,
-                                "last_cluster_slots_ok": last_slots_ok,
-                                "sample_count": cluster_samples.len(),
-                            }),
-                        });
-                    }
-                }
             }
         }
 

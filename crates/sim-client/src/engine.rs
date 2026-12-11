@@ -9,7 +9,6 @@ use crate::conn::{
     check_connect_complete, nonblocking_read, nonblocking_write, open_nonblocking_tcp, ConnState,
     HandshakeConfig, RespConn, RECONNECT_BACKOFF_US,
 };
-use crate::crc16::{compute_cmd_slot, key_hash_slot, HashTagTable};
 use crate::director::{DirectorEnv, SimDirector};
 use crate::eval::{
     eval_argv, eval_dump_restore, eval_dynamic_eval, eval_dynamic_multi, eval_multi_exec,
@@ -25,8 +24,8 @@ use crate::tls_faults::TlsFaultRunner;
 use dst_schema::{
     ArgExpr, ByteStr, ClientDirectiveSpec, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
     ClientTrackingMode, DirectorTraceRecord, EndpointSelector, ExplicitOpStep, FaultSchedule,
-    KeyDataType, KeySlotSpec, NodeRoleHint, NodeSampleRecord, ObserverPoolSpec, PreExecErrorRules,
-    PubSubSubKind, RedirectMode, RespProtocolVersion, RespValue, SideEffectKind, SideEffectRecord,
+    KeyDataType, NodeRoleHint, NodeSampleRecord, ObserverPoolSpec, PreExecErrorRules,
+    PubSubSubKind, RespProtocolVersion, RespValue, SideEffectKind, SideEffectRecord,
     SimDiskCtrlCmd, SimDiskCtrlResp, SimDiskEventRecord, SlowReaderSpec, SubOpRecord, TemplateMode,
     TrackingInvalidationMode, WireFramingSpec, WorkerTargetPolicy, WorkloadSpec,
     DUMP_PAYLOAD_PLACEHOLDER, SCHEMA_VERSION_V1,
@@ -186,33 +185,6 @@ fn selector_matches(sel: &EndpointSelector, node: &ClientNodeEndpoint) -> bool {
         EndpointSelector::Role { role } => node.role_hint == *role,
         EndpointSelector::AllNodes => true,
     }
-}
-
-fn uniform_multi_slot(watch: &[ByteStr], subs: &[(Vec<ByteStr>, Option<u16>)]) -> Option<u16> {
-    let mut slot: Option<u16> = None;
-    let iter = watch
-        .iter()
-        .map(|k| key_hash_slot(k.as_bytes()))
-        .chain(subs.iter().filter_map(|(_, s)| *s));
-    for s in iter {
-        match slot {
-            None => slot = Some(s),
-            Some(prev) if prev != s => return None,
-            Some(_) => {}
-        }
-    }
-    slot
-}
-
-fn parse_redirect(val: &ByteStr, nodes: &[NodeRuntime]) -> Option<(u16, usize)> {
-    let mut parts = val.as_str()?.split_ascii_whitespace();
-    let _code = parts.next()?;
-    let slot = parts.next()?.parse::<u16>().ok().filter(|&s| s < 16384)?;
-    let addr: SocketAddr = parts.next()?.parse().ok()?;
-    let idx = nodes
-        .iter()
-        .position(|n| n.addr == addr || n.tls_addr == Some(addr))?;
-    Some((slot, idx))
 }
 
 fn parse_tracking_push(val: &RespValue) -> Option<(bool, Option<Vec<ByteStr>>)> {
@@ -426,7 +398,6 @@ struct NodeRuntime {
     addr: SocketAddr,
     tls_addr: Option<SocketAddr>,
     observed_role: NodeRoleHint,
-    cluster_node_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -436,7 +407,6 @@ struct OpMeta<'a> {
     worker_id: u32,
     pipe_id: Option<u64>,
     target_node: &'a str,
-    slot: Option<u16>,
     db: u32,
     now_us: u64,
     timeout_us: u64,
@@ -446,7 +416,6 @@ struct OpMeta<'a> {
 enum PendingOpKind {
     Single,
     MultiExec {
-        watch_keys: Vec<ByteStr>,
         need_watch: bool,
         need_multi: bool,
         sub_ops: Vec<SubOpRecord>,
@@ -462,7 +431,6 @@ struct PendingOp {
     target_node: String,
     conn_id: String,
     wire_seq: u64,
-    slot: Option<u16>,
     db: u32,
     cmd: ByteStr,
     args: Vec<ByteStr>,
@@ -476,7 +444,6 @@ struct PendingOp {
 
 enum PendingEntry {
     InternalSelect,
-    InternalAsking,
     InternalCmd,
     UserOp(Box<PendingOp>),
 }
@@ -484,24 +451,6 @@ enum PendingEntry {
 struct CompletedOp {
     op: PendingOp,
     reply: RespValue,
-}
-
-enum RetryPayload {
-    Single(Vec<ByteStr>),
-    MultiExec {
-        watch_keys: Vec<ByteStr>,
-        sub_commands: Vec<(Vec<ByteStr>, Option<u16>)>,
-    },
-}
-
-struct RetryOp {
-    op_id: u64,
-    attempt: u32,
-    target_node_idx: usize,
-    need_asking: bool,
-    db: u32,
-    slot: Option<u16>,
-    payload: RetryPayload,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -580,11 +529,6 @@ impl ConnQueue {
         }
     }
 
-    fn queue_asking(&mut self) {
-        self.conn.queue_command(&[ByteStr::from("ASKING")]);
-        self.pending.push_back(PendingEntry::InternalAsking);
-    }
-
     fn queue_single(&mut self, meta: OpMeta<'_>, argv: &[ByteStr]) {
         self.queue_single_framed(meta, argv, false);
     }
@@ -606,7 +550,6 @@ impl ConnQueue {
                 target_node: meta.target_node.to_owned(),
                 conn_id: self.conn.conn_id.clone(),
                 wire_seq,
-                slot: meta.slot,
                 db: meta.db,
                 cmd,
                 args,
@@ -619,12 +562,7 @@ impl ConnQueue {
             })));
     }
 
-    fn queue_multi(
-        &mut self,
-        meta: OpMeta<'_>,
-        watch_keys: &[ByteStr],
-        subs: &[(Vec<ByteStr>, Option<u16>)],
-    ) {
+    fn queue_multi(&mut self, meta: OpMeta<'_>, watch_keys: &[ByteStr], subs: &[Vec<ByteStr>]) {
         let need_watch = !watch_keys.is_empty();
         let watch_start = if need_watch {
             let mut argv = Vec::with_capacity(1 + watch_keys.len());
@@ -637,13 +575,12 @@ impl ConnQueue {
         let multi_start = self.conn.queue_command(&[ByteStr::from("MULTI")]).1;
         let sub_ops = subs
             .iter()
-            .map(|(argv, slot)| {
+            .map(|argv| {
                 let (wire_seq, _, _) = self.conn.queue_command(argv);
                 SubOpRecord {
                     wire_seq,
                     cmd: argv.first().cloned().unwrap_or_default(),
                     args: argv.get(1..).map_or_else(Vec::new, <[ByteStr]>::to_vec),
-                    slot: *slot,
                     queue_reply: None,
                 }
             })
@@ -658,7 +595,6 @@ impl ConnQueue {
                 target_node: meta.target_node.to_owned(),
                 conn_id: self.conn.conn_id.clone(),
                 wire_seq: exec_seq,
-                slot: meta.slot,
                 db: meta.db,
                 cmd: ByteStr::from("MULTI"),
                 args: Vec::new(),
@@ -668,7 +604,6 @@ impl ConnQueue {
                 invoke_us: None,
                 deadline_us: meta.now_us.saturating_add(meta.timeout_us),
                 kind: PendingOpKind::MultiExec {
-                    watch_keys: watch_keys.to_vec(),
                     need_watch,
                     need_multi: true,
                     sub_ops,
@@ -698,7 +633,7 @@ impl ConnQueue {
                 self.pending.pop_front();
                 None
             }
-            PendingEntry::InternalAsking | PendingEntry::InternalCmd => {
+            PendingEntry::InternalCmd => {
                 self.pending.pop_front();
                 None
             }
@@ -801,7 +736,6 @@ impl ConnQueue {
                 target_node: op.target_node,
                 conn_id: op.conn_id,
                 wire_seq: Some(op.wire_seq),
-                slot: op.slot,
                 db: op.db,
                 cmd: op.cmd,
                 args: op.args,
@@ -872,7 +806,6 @@ fn emit_completed_op(
         target_node: op.target_node.clone(),
         conn_id: op.conn_id.clone(),
         wire_seq: Some(op.wire_seq),
-        slot: op.slot,
         db: op.db,
         cmd: op.cmd.clone(),
         args: op.args.clone(),
@@ -884,62 +817,6 @@ fn emit_completed_op(
         complete_us: Some(tick_us),
         disconnect_us: None,
     });
-}
-
-fn maybe_build_redirect(
-    comp: &CompletedOp,
-    wl: &WorkloadSpec,
-    nodes: &[NodeRuntime],
-    slot_owner: &mut [Option<usize>; 16384],
-) -> Option<RetryOp> {
-    if wl.redirect_policy.mode != RedirectMode::FollowMovedAsk
-        || comp.op.attempt > wl.redirect_policy.max_hops as u32
-    {
-        return None;
-    }
-    let RespValue::Error { code, val } = &comp.reply else {
-        return None;
-    };
-    if code != "MOVED" && code != "ASK" {
-        return None;
-    }
-    let (slot, target_node_idx) = parse_redirect(val, nodes)?;
-    if code == "MOVED" && wl.redirect_policy.update_slot_table_on_moved {
-        slot_owner[slot as usize] = Some(target_node_idx);
-    }
-    let payload = match &comp.op.kind {
-        PendingOpKind::Single => {
-            let mut argv = Vec::with_capacity(1 + comp.op.args.len());
-            argv.push(comp.op.cmd.clone());
-            argv.extend_from_slice(&comp.op.args);
-            RetryPayload::Single(argv)
-        }
-        PendingOpKind::MultiExec {
-            watch_keys,
-            sub_ops,
-            ..
-        } => RetryPayload::MultiExec {
-            watch_keys: watch_keys.clone(),
-            sub_commands: sub_ops
-                .iter()
-                .map(|s| {
-                    let mut argv = Vec::with_capacity(1 + s.args.len());
-                    argv.push(s.cmd.clone());
-                    argv.extend_from_slice(&s.args);
-                    (argv, s.slot)
-                })
-                .collect(),
-        },
-    };
-    Some(RetryOp {
-        op_id: comp.op.op_id,
-        attempt: comp.op.attempt + 1,
-        target_node_idx,
-        need_asking: code == "ASK",
-        db: comp.op.db,
-        slot: Some(slot),
-        payload,
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -965,7 +842,6 @@ impl StatefulScanKind {
 struct ActiveScanState {
     kind: StatefulScanKind,
     key: Option<ByteStr>,
-    slot: Option<u16>,
     db: u32,
     cursor: ByteStr,
     inflight_op_id: Option<u64>,
@@ -976,43 +852,36 @@ enum StreamClaimPhase {
     PendingLookup {
         op_id: u64,
         key: ByteStr,
-        slot: Option<u16>,
         db: u32,
     },
     ReadyToClaim {
         key: ByteStr,
-        slot: Option<u16>,
         db: u32,
         entry_id: ByteStr,
     },
     DeleteInFlight {
         op_id: u64,
         key: ByteStr,
-        slot: Option<u16>,
         db: u32,
     },
     ReadyToAutoClaim {
         key: ByteStr,
-        slot: Option<u16>,
         db: u32,
         dangling: bool,
     },
     ClaimInFlight {
         op_id: u64,
         key: ByteStr,
-        slot: Option<u16>,
         db: u32,
         entry_id: ByteStr,
     },
     AutoClaimInFlight {
         op_id: u64,
         key: ByteStr,
-        slot: Option<u16>,
         db: u32,
     },
     ReadyToAck {
         key: ByteStr,
-        slot: Option<u16>,
         db: u32,
         entry_id: ByteStr,
     },
@@ -1041,7 +910,6 @@ struct PendingDumpRestore {
     target_node_idx: usize,
     db: u32,
     restore_argv: Vec<ByteStr>,
-    restore_slot: Option<u16>,
     abrupt_delay: Option<u64>,
 }
 
@@ -1051,7 +919,6 @@ struct WorkerState {
     desired_db: u32,
     op_timeout_us: u64,
     node_conns: Vec<ConnQueue>,
-    pending_retries: VecDeque<RetryOp>,
     pending_dump_restore: Option<PendingDumpRestore>,
     kind: WorkerKind,
 }
@@ -1062,8 +929,7 @@ impl WorkerState {
     }
 }
 
-type SlottedCmd = (Vec<ByteStr>, Option<u16>);
-type ScanPlan = (u32, u32, Vec<SlottedCmd>, ScanState);
+type ScanPlan = (u32, u32, Vec<Vec<ByteStr>>, ScanState);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MonitorState {
@@ -1154,32 +1020,15 @@ struct ObserverInstance {
 
 enum BootstrapPhase {
     Connecting,
-    FetchClusterIds {
-        next_poll_us: u64,
-        waiting: usize,
-        ready: Vec<bool>,
-    },
     WaitRepl {
         next_poll_us: u64,
         waiting: usize,
         ready: Vec<bool>,
     },
-    WaitCluster {
-        next_poll_us: u64,
-        waiting: usize,
-        ready: Vec<bool>,
-    },
-    FetchSlotTable {
-        next_poll_us: u64,
-        waiting: bool,
-        done: bool,
-    },
     InitCmds {
         cmd_idx: usize,
         waiting: usize,
         dispatched: bool,
-        had_transient_err: bool,
-        retry_at_us: u64,
     },
     Done,
 }
@@ -1194,14 +1043,12 @@ struct BootstrapState {
 struct PreloadState {
     done: bool,
     worker_id: u32,
-    by_slot: bool,
     target_node_idx: usize,
     next_key_idx: u32,
     bytes_written: u64,
     bgrewrite_sent: bool,
     bgrewrite_done: bool,
     conns: Vec<ConnQueue>,
-    pending_retry: Option<RetryOp>,
 }
 
 struct NewAdminReq {
@@ -1588,7 +1435,6 @@ struct Engine {
     wl: WorkloadSpec,
     nodes: Vec<NodeRuntime>,
     extra_admin_addrs: BTreeMap<String, SocketAddr>,
-    slot_owner: [Option<usize>; 16384],
     hot_keys: BTreeMap<String, ByteStr>,
     recent_stream_ids: BTreeMap<(u32, ByteStr), Vec<ByteStr>>,
     template_by_id: BTreeMap<String, usize>,
@@ -1666,25 +1512,14 @@ impl Engine {
                 addr: SocketAddr::new(ip, ep.port),
                 tls_addr: ep.tls_port.map(|tp| SocketAddr::new(ip, tp)),
                 observed_role: ep.role_hint,
-                cluster_node_id: None,
             });
         }
 
-        let mut slot_owner = [None; 16384];
         let mut extra_admin_addrs = BTreeMap::new();
         if let Some(sched) = &schedule {
             for sn in &sched.topology.nodes {
                 if let Ok(ip) = sn.ip.parse::<IpAddr>() {
                     extra_admin_addrs.insert(sn.node_id.clone(), SocketAddr::new(ip, sn.port));
-                }
-                if let Some(n_idx) = nodes.iter().position(|n| n.spec.node_id == sn.node_id) {
-                    if let Some(ranges) = &sn.initial_slots {
-                        for &[start, end] in ranges {
-                            for s in start..=end.min(16383) {
-                                slot_owner[s as usize] = Some(n_idx);
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1713,20 +1548,12 @@ impl Engine {
             .and(simdisk_ctrl_addr)
             .map(SimDiskSubConn::new);
 
-        let tags = HashTagTable::global();
         let mut hot_keys = BTreeMap::new();
         for ks in &wl.keyspaces {
             if ks.count == 0 {
                 continue;
             }
-            let hk = match &ks.slot_spec {
-                KeySlotSpec::Untagged => ByteStr::from(format!("{}0", ks.prefix)),
-                KeySlotSpec::HashTaggedSlots { slots } => {
-                    let tag = tags.tag_for_slot(slots.first().copied().unwrap_or(0));
-                    ByteStr::from(format!("{{{tag}}}:{}0", ks.prefix))
-                }
-            };
-            hot_keys.insert(ks.id.clone(), hk);
+            hot_keys.insert(ks.id.clone(), ByteStr::from(format!("{}0", ks.prefix)));
         }
         let template_by_id = wl
             .command_templates
@@ -1781,7 +1608,6 @@ impl Engine {
             wl,
             nodes,
             extra_admin_addrs,
-            slot_owner,
             hot_keys,
             recent_stream_ids: BTreeMap::new(),
             template_by_id,
@@ -1811,14 +1637,12 @@ impl Engine {
         nodes: &[NodeRuntime],
         tls_cfg: Option<&Arc<rustls::ClientConfig>>,
     ) -> Result<Vec<WorkerState>, String> {
-        let make_hs = |protocol, tracking, role_hint, auth| HandshakeConfig {
+        let make_hs = |protocol, tracking, auth| HandshakeConfig {
             protocol,
             tracking,
             tracking_prefixes: Vec::new(),
             tracking_noloop: false,
             tracking_optin: false,
-            send_readonly_on_replica: wl.redirect_policy.send_readonly_on_replica
-                && role_hint == NodeRoleHint::Replica,
             auth,
         };
         if let Some(scripts) = &wl.explicit_worker_ops {
@@ -1835,7 +1659,7 @@ impl Engine {
                         .map(|(i, n)| {
                             ConnQueue::new(
                                 n.addr,
-                                make_hs(s.protocol, s.tracking, n.spec.role_hint, None),
+                                make_hs(s.protocol, s.tracking, None),
                                 i == target_node_idx,
                             )
                         })
@@ -1846,7 +1670,6 @@ impl Engine {
                         desired_db: 0,
                         op_timeout_us: wl.timing.op_timeout_ms.max(1).saturating_mul(1_000),
                         node_conns,
-                        pending_retries: VecDeque::new(),
                         pending_dump_restore: None,
                         kind: WorkerKind::Explicit {
                             target_node_idx,
@@ -1866,9 +1689,6 @@ impl Engine {
                     let touched = match &pool.target {
                         WorkerTargetPolicy::FixedNode { node_id } => n.spec.node_id == *node_id,
                         WorkerTargetPolicy::Role { role } => n.spec.role_hint == *role,
-                        WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => {
-                            seed_nodes.is_empty() || seed_nodes.contains(&n.spec.node_id)
-                        }
                     };
                     let (addr, tls_spec) = if pool.use_tls {
                         if let (Some(tls_addr), Some(cfg), Some(spec)) =
@@ -1895,12 +1715,7 @@ impl Engine {
                     };
                     node_conns.push(ConnQueue::new_with_tls(
                         addr,
-                        make_hs(
-                            pool.protocol,
-                            pool.tracking,
-                            n.spec.role_hint,
-                            pool.auth.clone(),
-                        ),
+                        make_hs(pool.protocol, pool.tracking, pool.auth.clone()),
                         tls_spec,
                         touched,
                     ));
@@ -1915,7 +1730,6 @@ impl Engine {
                         .max(1)
                         .saturating_mul(1_000),
                     node_conns,
-                    pending_retries: VecDeque::new(),
                     pending_dump_restore: None,
                     kind: WorkerKind::Generative {
                         pool_idx,
@@ -1945,8 +1759,6 @@ impl Engine {
                 if !selector_matches(spec.target(), &node.spec) {
                     continue;
                 }
-                let ro = wl.redirect_policy.send_readonly_on_replica
-                    && node.spec.role_hint == NodeRoleHint::Replica;
                 let (hs, kind) = match spec {
                     ObserverPoolSpec::Monitor { .. } => (
                         HandshakeConfig::default(),
@@ -1967,7 +1779,6 @@ impl Engine {
                             tracking_prefixes: Vec::new(),
                             tracking_noloop: false,
                             tracking_optin: false,
-                            send_readonly_on_replica: false,
                             auth: None,
                         },
                         ObserverKind::PubSub {
@@ -1992,7 +1803,6 @@ impl Engine {
                             tracking_prefixes: prefixes.clone(),
                             tracking_noloop: *noloop,
                             tracking_optin: *optin,
-                            send_readonly_on_replica: ro,
                             auth: None,
                         },
                         ObserverKind::TrackingProbe {
@@ -2021,7 +1831,6 @@ impl Engine {
                                 tracking_prefixes: Vec::new(),
                                 tracking_noloop: false,
                                 tracking_optin: false,
-                                send_readonly_on_replica: ro,
                                 auth: None,
                             },
                             ObserverKind::ScanPttlReader {
@@ -2065,7 +1874,6 @@ impl Engine {
     fn build_bootstrap(wl: &WorkloadSpec, nodes: &[NodeRuntime], t0_us: u64) -> BootstrapState {
         let skip = wl.bootstrap.ready_timeout_ms == 0
             && !wl.bootstrap.wait_repl_connected
-            && !wl.bootstrap.wait_cluster_ok
             && wl.bootstrap.init_commands.is_empty();
         let conns = if skip {
             Vec::new()
@@ -2099,52 +1907,32 @@ impl Engine {
             return Ok(PreloadState {
                 done: true,
                 worker_id,
-                by_slot: false,
                 target_node_idx: 0,
                 next_key_idx: 0,
                 bytes_written: 0,
                 bgrewrite_sent: true,
                 bgrewrite_done: true,
                 conns: Vec::new(),
-                pending_retry: None,
             });
         }
-        let (by_slot, target_node_idx) = if wl.preload.target_node == "by_slot" {
-            if nodes.is_empty() {
-                return Err("preload target_node `by_slot` requires at least one node".into());
-            }
-            (true, 0)
-        } else {
-            let idx = nodes
-                .iter()
-                .position(|n| n.spec.node_id == wl.preload.target_node)
-                .ok_or_else(|| {
-                    format!("unknown preload target_node `{}`", wl.preload.target_node)
-                })?;
-            (false, idx)
-        };
+        let target_node_idx = nodes
+            .iter()
+            .position(|n| n.spec.node_id == wl.preload.target_node)
+            .ok_or_else(|| format!("unknown preload target_node `{}`", wl.preload.target_node))?;
         let conns = nodes
             .iter()
             .enumerate()
-            .map(|(i, n)| {
-                ConnQueue::new(
-                    n.addr,
-                    HandshakeConfig::default(),
-                    by_slot || i == target_node_idx,
-                )
-            })
+            .map(|(i, n)| ConnQueue::new(n.addr, HandshakeConfig::default(), i == target_node_idx))
             .collect();
         Ok(PreloadState {
             done: false,
             worker_id,
-            by_slot,
             target_node_idx,
             next_key_idx: 0,
             bytes_written: 0,
             bgrewrite_sent: false,
             bgrewrite_done: false,
             conns,
-            pending_retry: None,
         })
     }
 
@@ -2434,45 +2222,31 @@ impl Engine {
                 }
                 if let Some(comp) = self.workers[w_idx].node_conns[n_idx].deliver_reply(frame) {
                     emit_completed_op(&comp.op, &comp.reply, read_us, &self.wl, &mut self.writers);
-                    if let Some(retry) =
-                        maybe_build_redirect(&comp, &self.wl, &self.nodes, &mut self.slot_owner)
+                    self.record_recent_stream_id(&comp);
+                    self.on_stateful_workflow_reply(w_idx, &comp);
+                    if self.workers[w_idx]
+                        .pending_dump_restore
+                        .as_ref()
+                        .is_some_and(|pdr| pdr.dump_op_id == comp.op.op_id)
                     {
-                        if let Some(pdr) = self.workers[w_idx].pending_dump_restore.as_mut() {
-                            if pdr.dump_op_id == comp.op.op_id {
-                                pdr.target_node_idx = retry.target_node_idx;
-                            }
-                        }
-                        self.workers[w_idx].node_conns[retry.target_node_idx].touched = true;
-                        self.workers[w_idx].pending_retries.push_back(retry);
-                    } else {
-                        self.record_recent_stream_id(&comp);
-                        self.on_stateful_workflow_reply(w_idx, &comp);
-                        if self.workers[w_idx]
-                            .pending_dump_restore
-                            .as_ref()
-                            .is_some_and(|pdr| pdr.dump_op_id == comp.op.op_id)
-                        {
-                            if let Some(mut pdr) = self.workers[w_idx].pending_dump_restore.take() {
-                                if read_us < self.drain_start_us {
-                                    if let RespValue::Bulk { val } = &comp.reply {
-                                        if !val.as_bytes().is_empty() {
-                                            for arg in &mut pdr.restore_argv {
-                                                if arg.as_bytes()
-                                                    == DUMP_PAYLOAD_PLACEHOLDER.as_bytes()
-                                                {
-                                                    *arg = val.clone();
-                                                }
+                        if let Some(mut pdr) = self.workers[w_idx].pending_dump_restore.take() {
+                            if read_us < self.drain_start_us {
+                                if let RespValue::Bulk { val } = &comp.reply {
+                                    if !val.as_bytes().is_empty() {
+                                        for arg in &mut pdr.restore_argv {
+                                            if arg.as_bytes() == DUMP_PAYLOAD_PLACEHOLDER.as_bytes()
+                                            {
+                                                *arg = val.clone();
                                             }
-                                            self.workers[w_idx].desired_db = pdr.db;
-                                            let _ = self.submit_single(
-                                                w_idx,
-                                                n_idx,
-                                                pdr.restore_slot,
-                                                &pdr.restore_argv,
-                                                read_us,
-                                                pdr.abrupt_delay,
-                                            );
                                         }
+                                        self.workers[w_idx].desired_db = pdr.db;
+                                        let _ = self.submit_single(
+                                            w_idx,
+                                            n_idx,
+                                            &pdr.restore_argv,
+                                            read_us,
+                                            pdr.abrupt_delay,
+                                        );
                                     }
                                 }
                             }
@@ -2544,12 +2318,7 @@ impl Engine {
             }
         }
         let next_claim = match stream_claim.take() {
-            Some(StreamClaimPhase::PendingLookup {
-                op_id,
-                key,
-                slot,
-                db,
-            }) if op_id == comp.op.op_id => {
+            Some(StreamClaimPhase::PendingLookup { op_id, key, db }) if op_id == comp.op.op_id => {
                 let first_id = match &comp.reply {
                     RespValue::Array { elements } => elements.iter().find_map(|item| match item {
                         RespValue::Array { elements: row } => row
@@ -2560,47 +2329,29 @@ impl Engine {
                     }),
                     _ => None,
                 };
-                first_id.map(|entry_id| StreamClaimPhase::ReadyToClaim {
+                first_id.map(|entry_id| StreamClaimPhase::ReadyToClaim { key, db, entry_id })
+            }
+            Some(StreamClaimPhase::DeleteInFlight { op_id, key, db }) if op_id == comp.op.op_id => {
+                Some(StreamClaimPhase::ReadyToAutoClaim {
                     key,
-                    slot,
                     db,
-                    entry_id,
+                    dangling: true,
                 })
             }
-            Some(StreamClaimPhase::DeleteInFlight {
-                op_id,
-                key,
-                slot,
-                db,
-            }) if op_id == comp.op.op_id => Some(StreamClaimPhase::ReadyToAutoClaim {
-                key,
-                slot,
-                db,
-                dangling: true,
-            }),
             Some(StreamClaimPhase::ClaimInFlight {
                 op_id,
                 key,
-                slot,
                 db,
                 entry_id,
             }) if op_id == comp.op.op_id => match &comp.reply {
                 RespValue::Array { elements } if !elements.is_empty() => {
-                    Some(StreamClaimPhase::ReadyToAck {
-                        key,
-                        slot,
-                        db,
-                        entry_id,
-                    })
+                    Some(StreamClaimPhase::ReadyToAck { key, db, entry_id })
                 }
                 _ => None,
             },
-            Some(StreamClaimPhase::AutoClaimInFlight {
-                op_id,
-                key,
-                slot,
-                db,
-            }) if op_id == comp.op.op_id => {
+            Some(StreamClaimPhase::AutoClaimInFlight { op_id, key, db })
+                if op_id == comp.op.op_id =>
+            {
                 let first_claimed = match &comp.reply {
                     RespValue::Array { elements } if elements.len() >= 2 => match &elements[1] {
                         RespValue::Array { elements: items } => {
@@ -2619,12 +2370,7 @@ impl Engine {
                     },
                     _ => None,
                 };
-                first_claimed.map(|entry_id| StreamClaimPhase::ReadyToAck {
-                    key,
-                    slot,
-                    db,
-                    entry_id,
-                })
+                first_claimed.map(|entry_id| StreamClaimPhase::ReadyToAck { key, db, entry_id })
             }
             other => other,
         };
@@ -3020,21 +2766,6 @@ impl Engine {
                 }
                 self.bootstrap.awaiting[n_idx] = false;
                 match &mut self.bootstrap.phase {
-                    BootstrapPhase::FetchClusterIds { waiting, ready, .. } => {
-                        *waiting = waiting.saturating_sub(1);
-                        let id_opt = match &frame {
-                            RespValue::Bulk { val } | RespValue::Status { val } => {
-                                val.as_str().map(str::trim)
-                            }
-                            _ => None,
-                        };
-                        if let Some(cid) = id_opt {
-                            if cid.len() == 40 && cid.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                self.nodes[n_idx].cluster_node_id = Some(cid.to_owned());
-                                ready[n_idx] = true;
-                            }
-                        }
-                    }
                     BootstrapPhase::WaitRepl { waiting, ready, .. } => {
                         *waiting = waiting.saturating_sub(1);
                         let mut f = BTreeMap::new();
@@ -3047,32 +2778,8 @@ impl Engine {
                             ready[n_idx] = true;
                         }
                     }
-                    BootstrapPhase::WaitCluster { waiting, ready, .. } => {
+                    BootstrapPhase::InitCmds { waiting, .. } => {
                         *waiting = waiting.saturating_sub(1);
-                        let mut f = BTreeMap::new();
-                        parse_info_fields(&frame, &mut f);
-                        if f.get("cluster_state").map(String::as_str) == Some("ok") {
-                            ready[n_idx] = true;
-                        }
-                    }
-                    BootstrapPhase::FetchSlotTable { waiting, done, .. } => {
-                        *waiting = false;
-                        if parse_cluster_slots_frame(&frame, &self.nodes, &mut self.slot_owner) > 0
-                        {
-                            *done = true;
-                        }
-                    }
-                    BootstrapPhase::InitCmds {
-                        waiting,
-                        had_transient_err,
-                        ..
-                    } => {
-                        *waiting = waiting.saturating_sub(1);
-                        if self.wl.bootstrap.wait_cluster_ok
-                            && is_transient_cluster_init_err(&frame)
-                        {
-                            *had_transient_err = true;
-                        }
                     }
                     _ => {}
                 }
@@ -3088,23 +2795,9 @@ impl Engine {
         if self.bootstrap.awaiting[n_idx] {
             self.bootstrap.awaiting[n_idx] = false;
             match &mut self.bootstrap.phase {
-                BootstrapPhase::FetchClusterIds { waiting, .. }
-                | BootstrapPhase::WaitRepl { waiting, .. }
-                | BootstrapPhase::WaitCluster { waiting, .. } => {
-                    *waiting = waiting.saturating_sub(1)
-                }
-                BootstrapPhase::FetchSlotTable { waiting, .. } => {
-                    *waiting = false;
-                }
-                BootstrapPhase::InitCmds {
-                    waiting,
-                    had_transient_err,
-                    ..
-                } => {
+                BootstrapPhase::WaitRepl { waiting, .. }
+                | BootstrapPhase::InitCmds { waiting, .. } => {
                     *waiting = waiting.saturating_sub(1);
-                    if self.wl.bootstrap.wait_cluster_ok {
-                        *had_transient_err = true;
-                    }
                 }
                 _ => {}
             }
@@ -3136,12 +2829,7 @@ impl Engine {
                 );
                 if let Some(comp) = self.preload.conns[n_idx].deliver_reply(frame) {
                     emit_completed_op(&comp.op, &comp.reply, tick_us, &self.wl, &mut self.writers);
-                    if let Some(retry) =
-                        maybe_build_redirect(&comp, &self.wl, &self.nodes, &mut self.slot_owner)
-                    {
-                        self.preload.conns[retry.target_node_idx].touched = true;
-                        self.preload.pending_retry = Some(retry);
-                    } else if let RespValue::Error { code, .. } = &comp.reply {
+                    if let RespValue::Error { code, .. } = &comp.reply {
                         if self.wl.preload.stop_on_oom && code == "OOM" {
                             self.preload.next_key_idx = self.wl.preload.key_count;
                         }
@@ -3246,18 +2934,9 @@ impl Engine {
             self.complete_admin(idx, false, true, tick_us);
             return true;
         }
-        let cmds: Vec<Vec<ByteStr>> = self.admin_tasks[idx]
-            .pipeline
-            .iter()
-            .map(|cmd| {
-                cmd.iter()
-                    .map(|tok| expand_cluster_placeholder_bytestr(&self.nodes, tok))
-                    .collect()
-            })
-            .collect();
         let task = &mut self.admin_tasks[idx];
         let pipe_stream_start = task.conn.total_queued_bytes;
-        for cmd in &cmds {
+        for cmd in &task.pipeline {
             task.conn.queue_command(cmd);
         }
         task.phase = AdminPhase::SendingPipeline {
@@ -3528,7 +3207,6 @@ impl Engine {
             self.finish_bootstrap(now_us);
             return;
         }
-        let is_cluster = self.wl.bootstrap.wait_cluster_ok;
         loop {
             let make_wait_repl = |now_us: u64| -> BootstrapPhase {
                 let ready = self
@@ -3547,15 +3225,6 @@ impl Engine {
                     cmd_idx: 0,
                     waiting: 0,
                     dispatched: false,
-                    had_transient_err: false,
-                    retry_at_us: 0,
-                }
-            };
-            let make_wait_cluster = |now_us: u64| -> BootstrapPhase {
-                BootstrapPhase::WaitCluster {
-                    next_poll_us: now_us,
-                    waiting: 0,
-                    ready: vec![false; self.nodes.len()],
                 }
             };
             match &mut self.bootstrap.phase {
@@ -3563,13 +3232,7 @@ impl Engine {
                     if !self.bootstrap.conns.iter().all(RespConn::is_ready) {
                         break;
                     }
-                    let next = if is_cluster {
-                        BootstrapPhase::FetchClusterIds {
-                            next_poll_us: now_us,
-                            waiting: 0,
-                            ready: vec![false; self.nodes.len()],
-                        }
-                    } else if self.wl.bootstrap.wait_repl_connected {
+                    let next = if self.wl.bootstrap.wait_repl_connected {
                         make_wait_repl(now_us)
                     } else if !self.wl.bootstrap.init_commands.is_empty() {
                         make_init_cmds()
@@ -3582,40 +3245,13 @@ impl Engine {
                     }
                     self.bootstrap.phase = next;
                 }
-                BootstrapPhase::FetchClusterIds {
-                    next_poll_us,
-                    waiting,
-                    ready,
-                } => {
-                    if ready.iter().all(|&r| r) {
-                        self.bootstrap.phase = if !self.wl.bootstrap.init_commands.is_empty() {
-                            make_init_cmds()
-                        } else {
-                            make_wait_cluster(now_us)
-                        };
-                        continue;
-                    }
-                    if *waiting == 0 && now_us >= *next_poll_us {
-                        *next_poll_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
-                        let cmd = [ByteStr::from("CLUSTER"), ByteStr::from("MYID")];
-                        for (i, c) in self.bootstrap.conns.iter_mut().enumerate() {
-                            if !ready[i] && c.is_ready() {
-                                c.queue_command(&cmd);
-                                let _ = c.flush_writes(now_us);
-                                self.bootstrap.awaiting[i] = true;
-                                *waiting += 1;
-                            }
-                        }
-                    }
-                    break;
-                }
                 BootstrapPhase::WaitRepl {
                     next_poll_us,
                     waiting,
                     ready,
                 } => {
                     if ready.iter().all(|&r| r) {
-                        let next = if is_cluster || self.wl.bootstrap.init_commands.is_empty() {
+                        let next = if self.wl.bootstrap.init_commands.is_empty() {
                             BootstrapPhase::Done
                         } else {
                             make_init_cmds()
@@ -3641,92 +3277,20 @@ impl Engine {
                     }
                     break;
                 }
-                BootstrapPhase::WaitCluster {
-                    next_poll_us,
-                    waiting,
-                    ready,
-                } => {
-                    if ready.iter().all(|&r| r) {
-                        self.bootstrap.phase = BootstrapPhase::FetchSlotTable {
-                            next_poll_us: now_us,
-                            waiting: false,
-                            done: false,
-                        };
-                        continue;
-                    }
-                    if *waiting == 0 && now_us >= *next_poll_us {
-                        *next_poll_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
-                        let cmd = [ByteStr::from("CLUSTER"), ByteStr::from("INFO")];
-                        for (i, c) in self.bootstrap.conns.iter_mut().enumerate() {
-                            if !ready[i] && c.is_ready() {
-                                c.queue_command(&cmd);
-                                let _ = c.flush_writes(now_us);
-                                self.bootstrap.awaiting[i] = true;
-                                *waiting += 1;
-                            }
-                        }
-                    }
-                    break;
-                }
-                BootstrapPhase::FetchSlotTable {
-                    next_poll_us,
-                    waiting,
-                    done,
-                } => {
-                    if *done {
-                        if self.wl.bootstrap.wait_repl_connected {
-                            self.bootstrap.phase = make_wait_repl(now_us);
-                            continue;
-                        }
-                        self.finish_bootstrap(now_us);
-                        break;
-                    }
-                    if !*waiting && now_us >= *next_poll_us {
-                        *next_poll_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
-                        if let Some((i, c)) = self
-                            .bootstrap
-                            .conns
-                            .iter_mut()
-                            .enumerate()
-                            .find(|(_, c)| c.is_ready())
-                        {
-                            let cmd = [ByteStr::from("CLUSTER"), ByteStr::from("SLOTS")];
-                            c.queue_command(&cmd);
-                            let _ = c.flush_writes(now_us);
-                            self.bootstrap.awaiting[i] = true;
-                            *waiting = true;
-                        }
-                    }
-                    break;
-                }
                 BootstrapPhase::InitCmds {
                     cmd_idx,
                     waiting,
                     dispatched,
-                    had_transient_err,
-                    retry_at_us,
                 } => {
                     if *waiting > 0 {
                         break;
                     }
                     if *dispatched {
                         *dispatched = false;
-                        if *had_transient_err {
-                            *had_transient_err = false;
-                            *retry_at_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
-                            break;
-                        }
                         *cmd_idx += 1;
                     }
                     if *cmd_idx >= self.wl.bootstrap.init_commands.len() {
-                        if is_cluster {
-                            self.bootstrap.phase = make_wait_cluster(now_us);
-                            continue;
-                        }
                         self.finish_bootstrap(now_us);
-                        break;
-                    }
-                    if now_us < *retry_at_us {
                         break;
                     }
                     let spec = &self.wl.bootstrap.init_commands[*cmd_idx];
@@ -3737,18 +3301,10 @@ impl Engine {
                         .filter(|(_, n)| selector_matches(&spec.target, &n.spec))
                         .map(|(i, _)| i)
                         .collect();
-                    if is_cluster
-                        && matching_indices
-                            .iter()
-                            .any(|&i| !self.bootstrap.conns[i].is_ready())
-                    {
-                        *retry_at_us = now_us.saturating_add(BOOTSTRAP_POLL_US);
-                        break;
-                    }
                     let argv: Vec<ByteStr> = spec
                         .argv
                         .iter()
-                        .map(|s| expand_cluster_placeholder_str(&self.nodes, s))
+                        .map(|s| ByteStr::from(s.as_str()))
                         .collect();
                     for &i in &matching_indices {
                         let c = &mut self.bootstrap.conns[i];
@@ -3789,51 +3345,9 @@ impl Engine {
         if self.preload.conns.iter().any(ConnQueue::has_in_flight) {
             return;
         }
-        if let Some(retry) = self.preload.pending_retry.take() {
-            let n_idx = retry.target_node_idx;
-            if !self.preload.conns[n_idx].conn.is_ready() {
-                self.preload.pending_retry = Some(retry);
-                return;
-            }
-            if let RetryPayload::Single(argv) = retry.payload {
-                let meta = OpMeta {
-                    op_id: retry.op_id,
-                    attempt: retry.attempt,
-                    worker_id: self.preload.worker_id,
-                    pipe_id: None,
-                    target_node: &self.nodes[n_idx].spec.node_id,
-                    slot: retry.slot,
-                    db: retry.db,
-                    now_us,
-                    timeout_us: self.op_timeout_us,
-                };
-                let nc = &mut self.preload.conns[n_idx];
-                nc.ensure_db(retry.db);
-                if retry.need_asking {
-                    nc.queue_asking();
-                }
-                nc.queue_single(meta, &argv);
-                if let Some(err) = nc.flush_and_stamp(now_us) {
-                    self.close_preload_conn(n_idx, now_us, &err);
-                }
-            }
-            return;
-        }
         if self.preload.next_key_idx < self.wl.preload.key_count {
-            let key = format_preload_key(
-                &self.wl.preload,
-                self.preload.next_key_idx,
-                HashTagTable::global(),
-            );
-            let slot = Some(key_hash_slot(key.as_bytes()));
-            let n_idx = if self.preload.by_slot
-                || self.wl.redirect_policy.mode == RedirectMode::FollowMovedAsk
-            {
-                slot.and_then(|s| self.slot_owner[s as usize])
-                    .unwrap_or(self.preload.target_node_idx)
-            } else {
-                self.preload.target_node_idx
-            };
+            let key = format_preload_key(&self.wl.preload, self.preload.next_key_idx);
+            let n_idx = self.preload.target_node_idx;
             self.preload.conns[n_idx].touched = true;
             if !self.preload.conns[n_idx].conn.is_ready() {
                 return;
@@ -3848,7 +3362,6 @@ impl Engine {
                 worker_id: self.preload.worker_id,
                 pipe_id: None,
                 target_node: &self.nodes[n_idx].spec.node_id,
-                slot,
                 db: self.wl.preload.db,
                 now_us,
                 timeout_us: self.op_timeout_us,
@@ -3955,35 +3468,20 @@ impl Engine {
                         *next_arm_us = now_us.saturating_add(*arm_interval_us);
                         let keys = collect_probe_keys(&self.wl, probe_keyspaces);
                         if !keys.is_empty() {
-                            let batches =
-                                if self.wl.redirect_policy.mode == RedirectMode::FollowMovedAsk {
-                                    let mut by_slot: BTreeMap<u16, Vec<ByteStr>> = BTreeMap::new();
-                                    for k in keys {
-                                        by_slot
-                                            .entry(key_hash_slot(k.as_bytes()))
-                                            .or_default()
-                                            .push(k);
-                                    }
-                                    by_slot.into_values().collect::<Vec<_>>()
-                                } else {
-                                    vec![keys]
-                                };
-                            for batch in batches {
-                                if *optin {
-                                    conn.queue_command(&[
-                                        ByteStr::from("CLIENT"),
-                                        ByteStr::from("CACHING"),
-                                        ByteStr::from("YES"),
-                                    ]);
-                                    pending_arm_replies.push_back(PendingArmReply::CachingYes);
-                                }
-                                let mut argv = Vec::with_capacity(1 + batch.len());
-                                argv.push(ByteStr::from("MGET"));
-                                argv.extend(batch.iter().cloned());
-                                conn.queue_command(&argv);
-                                pending_arm_replies
-                                    .push_back(PendingArmReply::ReadKeys { db: 0, keys: batch });
+                            if *optin {
+                                conn.queue_command(&[
+                                    ByteStr::from("CLIENT"),
+                                    ByteStr::from("CACHING"),
+                                    ByteStr::from("YES"),
+                                ]);
+                                pending_arm_replies.push_back(PendingArmReply::CachingYes);
                             }
+                            let mut argv = Vec::with_capacity(1 + keys.len());
+                            argv.push(ByteStr::from("MGET"));
+                            argv.extend(keys.iter().cloned());
+                            conn.queue_command(&argv);
+                            pending_arm_replies
+                                .push_back(PendingArmReply::ReadKeys { db: 0, keys });
                             disc_err = conn.flush_writes(now_us).closed_err;
                         }
                     }
@@ -4003,17 +3501,10 @@ impl Engine {
                                 1
                             } else {
                                 for sec in sections.iter() {
-                                    if sec.eq_ignore_ascii_case("cluster_info") {
-                                        conn.queue_command(&[
-                                            ByteStr::from("CLUSTER"),
-                                            ByteStr::from("INFO"),
-                                        ]);
-                                    } else {
-                                        conn.queue_command(&[
-                                            ByteStr::from("INFO"),
-                                            ByteStr::from(sec.as_str()),
-                                        ]);
-                                    }
+                                    conn.queue_command(&[
+                                        ByteStr::from("INFO"),
+                                        ByteStr::from(sec.as_str()),
+                                    ]);
                                 }
                                 sections.len()
                             };
@@ -4068,7 +3559,7 @@ impl Engine {
                     Some((
                         *worker_id,
                         dbs[0],
-                        vec![(scan_argv("0", *count_hint), None)],
+                        vec![scan_argv("0", *count_hint)],
                         ScanState::Scanning { db_idx: 0 },
                     ))
                 }
@@ -4083,9 +3574,8 @@ impl Engine {
                     if *expect == 0 && !keys.is_empty() {
                         let mut cmds = Vec::with_capacity(keys.len() * 2);
                         for k in keys {
-                            let s = Some(key_hash_slot(k.as_bytes()));
-                            cmds.push((vec![ByteStr::from("TYPE"), k.clone()], s));
-                            cmds.push((vec![ByteStr::from("PTTL"), k.clone()], s));
+                            cmds.push(vec![ByteStr::from("TYPE"), k.clone()]);
+                            cmds.push(vec![ByteStr::from("PTTL"), k.clone()]);
                         }
                         Some((
                             *worker_id,
@@ -4101,14 +3591,10 @@ impl Engine {
                             },
                         ))
                     } else if *expect > 0 && *recv >= *expect {
-                        let cmds: Vec<(Vec<ByteStr>, Option<u16>)> = keys
+                        let cmds: Vec<Vec<ByteStr>> = keys
                             .iter()
                             .zip(types.iter())
-                            .filter_map(|(k, t)| {
-                                let argv = build_type_read_cmd(k, t.as_deref()?)?;
-                                let slot = compute_cmd_slot(&argv);
-                                Some((argv, slot))
-                            })
+                            .filter_map(|(k, t)| build_type_read_cmd(k, t.as_deref()?))
                             .collect();
                         if !cmds.is_empty() {
                             let expect = cmds.len();
@@ -4191,7 +3677,7 @@ impl Engine {
         let op_ids: Vec<u64> = (0..cmds.len()).map(|_| self.alloc_op_id()).collect();
         let obs = &mut self.observers[o_idx];
         obs.queue.ensure_db(db);
-        for ((argv, slot), op_id) in cmds.iter().zip(op_ids) {
+        for (argv, op_id) in cmds.iter().zip(op_ids) {
             obs.queue.queue_single(
                 OpMeta {
                     op_id,
@@ -4199,7 +3685,6 @@ impl Engine {
                     worker_id,
                     pipe_id,
                     target_node: &node_id,
-                    slot: *slot,
                     db,
                     now_us,
                     timeout_us,
@@ -4223,10 +3708,8 @@ impl Engine {
             return Ok(());
         }
         for w_idx in 0..self.workers.len() {
-            self.dispatch_worker_retries(w_idx, now_us);
             if now_us >= self.drain_start_us
                 || self.workers[w_idx].has_in_flight()
-                || !self.workers[w_idx].pending_retries.is_empty()
                 || self.workers[w_idx].pending_dump_restore.is_some()
             {
                 continue;
@@ -4238,50 +3721,6 @@ impl Engine {
             }
         }
         Ok(())
-    }
-
-    fn dispatch_worker_retries(&mut self, w_idx: usize, now_us: u64) {
-        let mut remaining = VecDeque::new();
-        let retries = std::mem::take(&mut self.workers[w_idx].pending_retries);
-        let worker_id = self.workers[w_idx].worker_id;
-        let timeout_us = self.workers[w_idx].op_timeout_us;
-        for retry in retries {
-            let n_idx = retry.target_node_idx;
-            self.workers[w_idx].node_conns[n_idx].touched = true;
-            if !self.workers[w_idx].node_conns[n_idx].conn.is_ready() {
-                remaining.push_back(retry);
-                continue;
-            }
-            let meta = OpMeta {
-                op_id: retry.op_id,
-                attempt: retry.attempt,
-                worker_id,
-                pipe_id: None,
-                target_node: &self.nodes[n_idx].spec.node_id,
-                slot: retry.slot,
-                db: retry.db,
-                now_us,
-                timeout_us,
-            };
-            let nc = &mut self.workers[w_idx].node_conns[n_idx];
-            nc.ensure_db(retry.db);
-            if retry.need_asking {
-                nc.queue_asking();
-            }
-            match retry.payload {
-                RetryPayload::Single(argv) => nc.queue_single(meta, &argv),
-                RetryPayload::MultiExec {
-                    watch_keys,
-                    sub_commands,
-                } => {
-                    nc.queue_multi(meta, &watch_keys, &sub_commands);
-                }
-            }
-            if let Some(err) = nc.flush_and_stamp(now_us) {
-                self.close_worker_conn(w_idx, n_idx, now_us, &err);
-            }
-        }
-        self.workers[w_idx].pending_retries = remaining;
     }
 
     fn step_explicit_worker(&mut self, w_idx: usize, now_us: u64) {
@@ -4304,14 +3743,6 @@ impl Engine {
                     *step_idx += 1;
                 }
             };
-            let route = |slot: Option<u16>| {
-                if self.wl.redirect_policy.mode == RedirectMode::FollowMovedAsk {
-                    slot.and_then(|s| self.slot_owner[s as usize])
-                        .unwrap_or(default_n)
-                } else {
-                    default_n
-                }
-            };
             match step {
                 ExplicitOpStep::WaitUntilUs { t_us } => {
                     if now_us < t_us {
@@ -4325,9 +3756,7 @@ impl Engine {
                 }
                 ExplicitOpStep::Single { argv, .. } => {
                     let b: Vec<ByteStr> = argv.iter().map(|s| ByteStr::from(s.as_str())).collect();
-                    let slot = compute_cmd_slot(&b);
-                    let n_idx = route(slot);
-                    if !self.submit_single(w_idx, n_idx, slot, &b, now_us, None) {
+                    if !self.submit_single(w_idx, default_n, &b, now_us, None) {
                         return;
                     }
                     advance(&mut self.workers[w_idx]);
@@ -4342,14 +3771,9 @@ impl Engine {
                         advance(&mut self.workers[w_idx]);
                         continue;
                     }
-                    let batch: Vec<(Vec<ByteStr>, Option<u16>)> = commands
+                    let batch: Vec<Vec<ByteStr>> = commands
                         .iter()
-                        .map(|c| {
-                            let b: Vec<ByteStr> =
-                                c.iter().map(|s| ByteStr::from(s.as_str())).collect();
-                            let s = compute_cmd_slot(&b);
-                            (b, s)
-                        })
+                        .map(|c| c.iter().map(|s| ByteStr::from(s.as_str())).collect())
                         .collect();
                     let delay = abrupt_close.map(|_| 0);
                     if !self.submit_pipeline(w_idx, default_n, &batch, now_us, delay) {
@@ -4366,18 +3790,11 @@ impl Engine {
                         .iter()
                         .map(|s| ByteStr::from(s.as_str()))
                         .collect();
-                    let bs: Vec<(Vec<ByteStr>, Option<u16>)> = sub_commands
+                    let bs: Vec<Vec<ByteStr>> = sub_commands
                         .iter()
-                        .map(|c| {
-                            let b: Vec<ByteStr> =
-                                c.iter().map(|s| ByteStr::from(s.as_str())).collect();
-                            let s = compute_cmd_slot(&b);
-                            (b, s)
-                        })
+                        .map(|c| c.iter().map(|s| ByteStr::from(s.as_str())).collect())
                         .collect();
-                    let slot = uniform_multi_slot(&bw, &bs);
-                    let n_idx = route(slot);
-                    if !self.submit_multi(w_idx, n_idx, slot, &bw, &bs, now_us, None) {
+                    if !self.submit_multi(w_idx, default_n, &bw, &bs, now_us, None) {
                         return;
                     }
                     advance(&mut self.workers[w_idx]);
@@ -4452,7 +3869,7 @@ impl Engine {
         data_type: KeyDataType,
         ctx: &EvalContext<'_>,
         rng: &mut WorkerRng,
-    ) -> Result<Option<(ByteStr, Option<u16>)>, String> {
+    ) -> Result<Option<ByteStr>, String> {
         let matching: Vec<&str> = self
             .wl
             .keyspaces
@@ -4467,11 +3884,10 @@ impl Engine {
         let expr = [ArgExpr::Key {
             keyspace: ks_id.to_owned(),
             bind: None,
-            same_slot_as: None,
             distinct_from: None,
         }];
-        let (argv, slot) = eval_argv(&expr, ctx, rng, &mut BTreeMap::new())?;
-        Ok(argv.into_iter().next().map(|k| (k, slot)))
+        let argv = eval_argv(&expr, ctx, rng, &mut BTreeMap::new())?;
+        Ok(argv.into_iter().next())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4494,18 +3910,12 @@ impl Engine {
         let slow_reader = self.wl.worker_pools[pool_idx].slow_reader;
         let op_timeout_us = self.workers[w_idx].op_timeout_us;
         let worker_id = self.workers[w_idx].worker_id;
-        let hash_tags = HashTagTable::global();
 
         // 1. Continue an in-progress stream claim/ack workflow first.
         match stream_claim.clone() {
-            Some(StreamClaimPhase::ReadyToAck {
-                key,
-                slot,
-                db,
-                entry_id,
-            }) => {
+            Some(StreamClaimPhase::ReadyToAck { key, db, entry_id }) => {
                 let argv = vec![ByteStr::from("XACK"), key, ByteStr::from("g1"), entry_id];
-                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, rng) else {
                     return Ok(Some(false));
                 };
                 let frag = Self::roll_fragment_plan(
@@ -4522,7 +3932,7 @@ impl Engine {
                 };
                 self.workers[w_idx].desired_db = db;
                 if self
-                    .submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+                    .submit_single_opts(w_idx, n_idx, &argv, now_us, abrupt_delay, opts)
                     .is_some()
                 {
                     *stream_claim = None;
@@ -4530,12 +3940,7 @@ impl Engine {
                 }
                 return Ok(Some(false));
             }
-            Some(StreamClaimPhase::ReadyToAutoClaim {
-                key,
-                slot,
-                db,
-                dangling,
-            }) => {
+            Some(StreamClaimPhase::ReadyToAutoClaim { key, db, dangling }) => {
                 let consumer = if dangling && (rng.next_u64() & 1) == 0 {
                     "c3"
                 } else {
@@ -4554,7 +3959,7 @@ impl Engine {
                 if (rng.next_u64() & 1) == 0 {
                     argv.push(ByteStr::from("JUSTID"));
                 }
-                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, rng) else {
                     return Ok(Some(false));
                 };
                 let frag = Self::roll_fragment_plan(
@@ -4571,25 +3976,15 @@ impl Engine {
                 };
                 self.workers[w_idx].desired_db = db;
                 if let Some(op_id) =
-                    self.submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+                    self.submit_single_opts(w_idx, n_idx, &argv, now_us, abrupt_delay, opts)
                 {
-                    *stream_claim = Some(StreamClaimPhase::AutoClaimInFlight {
-                        op_id,
-                        key,
-                        slot,
-                        db,
-                    });
+                    *stream_claim = Some(StreamClaimPhase::AutoClaimInFlight { op_id, key, db });
                     return Ok(Some(true));
                 }
                 return Ok(Some(false));
             }
-            Some(StreamClaimPhase::ReadyToClaim {
-                key,
-                slot,
-                db,
-                entry_id,
-            }) => {
-                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+            Some(StreamClaimPhase::ReadyToClaim { key, db, entry_id }) => {
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, rng) else {
                     return Ok(Some(false));
                 };
                 let frag = Self::roll_fragment_plan(
@@ -4615,19 +4010,12 @@ impl Engine {
                         ByteStr::from("0"),
                         entry_id.clone(),
                     ];
-                    if let Some(op_id) = self.submit_single_opts(
-                        w_idx,
-                        n_idx,
-                        slot,
-                        &argv,
-                        now_us,
-                        abrupt_delay,
-                        opts,
-                    ) {
+                    if let Some(op_id) =
+                        self.submit_single_opts(w_idx, n_idx, &argv, now_us, abrupt_delay, opts)
+                    {
                         *stream_claim = Some(StreamClaimPhase::ClaimInFlight {
                             op_id,
                             key,
-                            slot,
                             db,
                             entry_id,
                         });
@@ -4637,21 +4025,10 @@ impl Engine {
                     // Delete the pending entry first so the follow-up `XAUTOCLAIM` cleans up a
                     // dangling PEL entry owned by another consumer (and exercises #4961).
                     let argv = vec![ByteStr::from("XDEL"), key.clone(), entry_id.clone()];
-                    if let Some(op_id) = self.submit_single_opts(
-                        w_idx,
-                        n_idx,
-                        slot,
-                        &argv,
-                        now_us,
-                        abrupt_delay,
-                        opts,
-                    ) {
-                        *stream_claim = Some(StreamClaimPhase::DeleteInFlight {
-                            op_id,
-                            key,
-                            slot,
-                            db,
-                        });
+                    if let Some(op_id) =
+                        self.submit_single_opts(w_idx, n_idx, &argv, now_us, abrupt_delay, opts)
+                    {
+                        *stream_claim = Some(StreamClaimPhase::DeleteInFlight { op_id, key, db });
                         return Ok(Some(true));
                     }
                 } else {
@@ -4668,21 +4045,11 @@ impl Engine {
                     if (rng.next_u64() & 1) == 0 {
                         argv.push(ByteStr::from("JUSTID"));
                     }
-                    if let Some(op_id) = self.submit_single_opts(
-                        w_idx,
-                        n_idx,
-                        slot,
-                        &argv,
-                        now_us,
-                        abrupt_delay,
-                        opts,
-                    ) {
-                        *stream_claim = Some(StreamClaimPhase::AutoClaimInFlight {
-                            op_id,
-                            key,
-                            slot,
-                            db,
-                        });
+                    if let Some(op_id) =
+                        self.submit_single_opts(w_idx, n_idx, &argv, now_us, abrupt_delay, opts)
+                    {
+                        *stream_claim =
+                            Some(StreamClaimPhase::AutoClaimInFlight { op_id, key, db });
                         return Ok(Some(true));
                     }
                 }
@@ -4698,9 +4065,8 @@ impl Engine {
             } else if scan.inflight_op_id.is_none() && scan.cursor.as_bytes() != b"0" {
                 let argv =
                     self.build_stateful_scan_argv(scan.kind, scan.key.as_ref(), &scan.cursor);
-                let slot = scan.slot;
                 let db = scan.db;
-                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, rng) else {
                     return Ok(Some(false));
                 };
                 let frag = Self::roll_fragment_plan(
@@ -4724,7 +4090,7 @@ impl Engine {
                 };
                 self.workers[w_idx].desired_db = db;
                 if let Some(op_id) =
-                    self.submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+                    self.submit_single_opts(w_idx, n_idx, &argv, now_us, abrupt_delay, opts)
                 {
                     scan.inflight_op_id = Some(op_id);
                     return Ok(Some(true));
@@ -4747,7 +4113,6 @@ impl Engine {
             cur_db: desired_db,
             allowed_dbs,
             hot_keys: &self.hot_keys,
-            hash_tags,
             recent_stream_ids: Some(&self.recent_stream_ids),
         };
 
@@ -4778,25 +4143,16 @@ impl Engine {
                 kinds.push(StatefulScanKind::Zscan);
             }
             let kind = kinds[(rng.next_u64() as usize) % kinds.len()];
-            let (key, slot) = match kind {
-                StatefulScanKind::Scan => (None, None),
+            let key = match kind {
+                StatefulScanKind::Scan => None,
                 StatefulScanKind::Hscan => {
-                    match self.draw_key_for_data_type(KeyDataType::Hash, &ctx, rng)? {
-                        Some((k, s)) => (Some(k), s),
-                        None => (None, None),
-                    }
+                    self.draw_key_for_data_type(KeyDataType::Hash, &ctx, rng)?
                 }
                 StatefulScanKind::Sscan => {
-                    match self.draw_key_for_data_type(KeyDataType::Set, &ctx, rng)? {
-                        Some((k, s)) => (Some(k), s),
-                        None => (None, None),
-                    }
+                    self.draw_key_for_data_type(KeyDataType::Set, &ctx, rng)?
                 }
                 StatefulScanKind::Zscan => {
-                    match self.draw_key_for_data_type(KeyDataType::ZSet, &ctx, rng)? {
-                        Some((k, s)) => (Some(k), s),
-                        None => (None, None),
-                    }
+                    self.draw_key_for_data_type(KeyDataType::ZSet, &ctx, rng)?
                 }
             };
             let eff_kind = if kind != StatefulScanKind::Scan && key.is_none() {
@@ -4806,7 +4162,7 @@ impl Engine {
             };
             let cursor = ByteStr::from("0");
             let argv = self.build_stateful_scan_argv(eff_kind, key.as_ref(), &cursor);
-            let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+            let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, rng) else {
                 return Ok(Some(false));
             };
             let frag = Self::roll_fragment_plan(
@@ -4825,12 +4181,11 @@ impl Engine {
             };
             self.workers[w_idx].desired_db = desired_db;
             if let Some(op_id) =
-                self.submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+                self.submit_single_opts(w_idx, n_idx, &argv, now_us, abrupt_delay, opts)
             {
                 *active_scan = Some(ActiveScanState {
                     kind: eff_kind,
                     key,
-                    slot,
                     db: desired_db,
                     cursor,
                     inflight_op_id: Some(op_id),
@@ -4839,9 +4194,7 @@ impl Engine {
             }
             return Ok(Some(false));
         } else if sw.stream_claim_prob_pct > 0 && roll < total_prob as u64 {
-            if let Some((key, slot)) =
-                self.draw_key_for_data_type(KeyDataType::Stream, &ctx, rng)?
-            {
+            if let Some(key) = self.draw_key_for_data_type(KeyDataType::Stream, &ctx, rng)? {
                 let claim_db = if allowed_dbs.contains(&0) {
                     0
                 } else {
@@ -4855,7 +4208,7 @@ impl Engine {
                     ByteStr::from("+"),
                     ByteStr::from("4"),
                 ];
-                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, rng) else {
+                let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, rng) else {
                     return Ok(Some(false));
                 };
                 let frag = Self::roll_fragment_plan(
@@ -4872,12 +4225,11 @@ impl Engine {
                 };
                 self.workers[w_idx].desired_db = claim_db;
                 if let Some(op_id) =
-                    self.submit_single_opts(w_idx, n_idx, slot, &argv, now_us, abrupt_delay, opts)
+                    self.submit_single_opts(w_idx, n_idx, &argv, now_us, abrupt_delay, opts)
                 {
                     *stream_claim = Some(StreamClaimPhase::PendingLookup {
                         op_id,
                         key,
-                        slot,
                         db: claim_db,
                     });
                     return Ok(Some(true));
@@ -4996,7 +4348,6 @@ impl Engine {
 
         let worker_id = self.workers[w_idx].worker_id;
         let op_timeout_us = self.workers[w_idx].op_timeout_us;
-        let hash_tags = HashTagTable::global();
 
         let mut stateful_submitted = false;
         if depth == 1 && has_stateful_wf {
@@ -5020,7 +4371,7 @@ impl Engine {
         if stateful_submitted {
             // Handled above; commit rng/state and pacing below.
         } else if depth >= 2 {
-            let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, None, &mut rng) else {
+            let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, &mut rng) else {
                 return Ok(());
             };
             self.workers[w_idx].node_conns[n_idx].touched = true;
@@ -5041,7 +4392,6 @@ impl Engine {
                     cur_db: desired_db,
                     allowed_dbs: &allowed_dbs,
                     hot_keys: &self.hot_keys,
-                    hash_tags,
                     recent_stream_ids: Some(&self.recent_stream_ids),
                 };
                 batch.push(eval_argv(
@@ -5058,7 +4408,7 @@ impl Engine {
                 self.drain_start_us,
                 &mut rng,
             );
-            let has_read = batch.iter().any(|(argv, _)| {
+            let has_read = batch.iter().any(|argv| {
                 argv.first()
                     .is_some_and(|c| is_slow_reader_candidate_cmd(c.as_bytes()))
             });
@@ -5085,8 +4435,6 @@ impl Engine {
             let de_prob = dyn_eval.map_or(0, |d| d.prob_pct);
             if dm_prob > 0 || de_prob > 0 {
                 let roll = rng.range_u64(0, 99);
-                let is_cluster_target =
-                    matches!(pool.target, WorkerTargetPolicy::ClusterSlotMap { .. });
                 let ctx = EvalContext {
                     workload: &self.wl,
                     worker_id,
@@ -5095,7 +4443,6 @@ impl Engine {
                     cur_db: desired_db,
                     allowed_dbs: &allowed_dbs,
                     hot_keys: &self.hot_keys,
-                    hash_tags,
                     recent_stream_ids: Some(&self.recent_stream_ids),
                 };
                 if dm_prob > 0 && roll < dm_prob as u64 {
@@ -5111,12 +4458,8 @@ impl Engine {
                                 .then_some((t_idx, tw.weight))
                             })
                             .collect();
-                        if let Some(ev) =
-                            eval_dynamic_multi(&dm, &dm_weights, is_cluster_target, &ctx, &mut rng)?
-                        {
-                            let slot = uniform_multi_slot(&ev.watch_keys, &ev.sub_commands);
-                            let Some(n_idx) =
-                                self.pick_target_node(w_idx, pool_idx, slot, &mut rng)
+                        if let Some(ev) = eval_dynamic_multi(&dm, &dm_weights, &ctx, &mut rng)? {
+                            let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, &mut rng)
                             else {
                                 return Ok(());
                             };
@@ -5136,7 +4479,6 @@ impl Engine {
                             if !self.submit_multi_opts(
                                 w_idx,
                                 n_idx,
-                                slot,
                                 &ev.watch_keys,
                                 &ev.sub_commands,
                                 now_us,
@@ -5172,16 +4514,10 @@ impl Engine {
                                 .then_some((t_idx, tw.weight))
                             })
                             .collect();
-                        if let Some(ev) = eval_dynamic_eval(
-                            &de,
-                            &rw_weights,
-                            &ro_weights,
-                            is_cluster_target,
-                            &ctx,
-                            &mut rng,
-                        )? {
-                            let Some(n_idx) =
-                                self.pick_target_node(w_idx, pool_idx, ev.slot, &mut rng)
+                        if let Some(ev) =
+                            eval_dynamic_eval(&de, &rw_weights, &ro_weights, &ctx, &mut rng)?
+                        {
+                            let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, &mut rng)
                             else {
                                 return Ok(());
                             };
@@ -5213,7 +4549,6 @@ impl Engine {
                                 .submit_single_opts(
                                     w_idx,
                                     n_idx,
-                                    ev.slot,
                                     &ev.argv,
                                     now_us,
                                     abrupt_delay,
@@ -5248,15 +4583,12 @@ impl Engine {
                     cur_db: desired_db,
                     allowed_dbs: &allowed_dbs,
                     hot_keys: &self.hot_keys,
-                    hash_tags,
                     recent_stream_ids: Some(&self.recent_stream_ids),
                 };
                 let submitted = match tpl.mode {
                     TemplateMode::Single => {
-                        let (argv, slot) =
-                            eval_argv(&tpl.argv, &ctx, &mut rng, &mut BTreeMap::new())?;
-                        let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, &mut rng)
-                        else {
+                        let argv = eval_argv(&tpl.argv, &ctx, &mut rng, &mut BTreeMap::new())?;
+                        let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, &mut rng) else {
                             return Ok(());
                         };
                         let inline = wire_framing.is_some_and(|wf| {
@@ -5287,22 +4619,12 @@ impl Engine {
                             read_pause_until_us: pause_until,
                         };
                         self.workers[w_idx].desired_db = desired_db;
-                        self.submit_single_opts(
-                            w_idx,
-                            n_idx,
-                            slot,
-                            &argv,
-                            now_us,
-                            abrupt_delay,
-                            opts,
-                        )
-                        .is_some()
+                        self.submit_single_opts(w_idx, n_idx, &argv, now_us, abrupt_delay, opts)
+                            .is_some()
                     }
                     TemplateMode::MultiExec => {
                         let ev = eval_multi_exec(tpl, &ctx, &mut rng)?;
-                        let slot = uniform_multi_slot(&ev.watch_keys, &ev.sub_commands);
-                        let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, slot, &mut rng)
-                        else {
+                        let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, &mut rng) else {
                             return Ok(());
                         };
                         let frag = Self::roll_fragment_plan(
@@ -5321,7 +4643,6 @@ impl Engine {
                         self.submit_multi_opts(
                             w_idx,
                             n_idx,
-                            slot,
                             &ev.watch_keys,
                             &ev.sub_commands,
                             now_us,
@@ -5331,26 +4652,18 @@ impl Engine {
                     }
                     TemplateMode::DumpRestore => {
                         let ev = eval_dump_restore(tpl, &ctx, &mut rng)?;
-                        let Some(n_idx) =
-                            self.pick_target_node(w_idx, pool_idx, ev.dump_slot, &mut rng)
-                        else {
+                        let Some(n_idx) = self.pick_target_node(w_idx, pool_idx, &mut rng) else {
                             return Ok(());
                         };
                         self.workers[w_idx].desired_db = desired_db;
-                        if let Some(dump_op_id) = self.submit_single_with_op_id(
-                            w_idx,
-                            n_idx,
-                            ev.dump_slot,
-                            &ev.dump_argv,
-                            now_us,
-                            None,
-                        ) {
+                        if let Some(dump_op_id) =
+                            self.submit_single_with_op_id(w_idx, n_idx, &ev.dump_argv, now_us, None)
+                        {
                             self.workers[w_idx].pending_dump_restore = Some(PendingDumpRestore {
                                 dump_op_id,
                                 target_node_idx: n_idx,
                                 db: desired_db,
                                 restore_argv: ev.restore_argv,
-                                restore_slot: ev.restore_slot,
                                 abrupt_delay,
                             });
                             true
@@ -5404,7 +4717,6 @@ impl Engine {
         &mut self,
         w_idx: usize,
         n_idx: usize,
-        slot: Option<u16>,
         argv: &[ByteStr],
         now_us: u64,
         abrupt_delay: Option<u64>,
@@ -5421,7 +4733,6 @@ impl Engine {
             worker_id: self.workers[w_idx].worker_id,
             pipe_id: None,
             target_node: &self.nodes[n_idx].spec.node_id,
-            slot,
             db: self.workers[w_idx].desired_db,
             now_us,
             timeout_us: self.workers[w_idx].op_timeout_us,
@@ -5446,7 +4757,6 @@ impl Engine {
         &mut self,
         w_idx: usize,
         n_idx: usize,
-        slot: Option<u16>,
         argv: &[ByteStr],
         now_us: u64,
         abrupt_delay: Option<u64>,
@@ -5454,7 +4764,6 @@ impl Engine {
         self.submit_single_opts(
             w_idx,
             n_idx,
-            slot,
             argv,
             now_us,
             abrupt_delay,
@@ -5466,12 +4775,11 @@ impl Engine {
         &mut self,
         w_idx: usize,
         n_idx: usize,
-        slot: Option<u16>,
         argv: &[ByteStr],
         now_us: u64,
         abrupt_delay: Option<u64>,
     ) -> bool {
-        self.submit_single_with_op_id(w_idx, n_idx, slot, argv, now_us, abrupt_delay)
+        self.submit_single_with_op_id(w_idx, n_idx, argv, now_us, abrupt_delay)
             .is_some()
     }
 
@@ -5480,9 +4788,8 @@ impl Engine {
         &mut self,
         w_idx: usize,
         n_idx: usize,
-        slot: Option<u16>,
         watch_keys: &[ByteStr],
-        subs: &[(Vec<ByteStr>, Option<u16>)],
+        subs: &[Vec<ByteStr>],
         now_us: u64,
         abrupt_delay: Option<u64>,
         opts: SubmitWireOpts,
@@ -5498,7 +4805,6 @@ impl Engine {
             worker_id: self.workers[w_idx].worker_id,
             pipe_id: None,
             target_node: &self.nodes[n_idx].spec.node_id,
-            slot,
             db: self.workers[w_idx].desired_db,
             now_us,
             timeout_us: self.workers[w_idx].op_timeout_us,
@@ -5519,16 +4825,14 @@ impl Engine {
         &mut self,
         w_idx: usize,
         n_idx: usize,
-        slot: Option<u16>,
         watch_keys: &[ByteStr],
-        subs: &[(Vec<ByteStr>, Option<u16>)],
+        subs: &[Vec<ByteStr>],
         now_us: u64,
         abrupt_delay: Option<u64>,
     ) -> bool {
         self.submit_multi_opts(
             w_idx,
             n_idx,
-            slot,
             watch_keys,
             subs,
             now_us,
@@ -5542,7 +4846,7 @@ impl Engine {
         &mut self,
         w_idx: usize,
         n_idx: usize,
-        batch: &[(Vec<ByteStr>, Option<u16>)],
+        batch: &[Vec<ByteStr>],
         now_us: u64,
         abrupt_delay: Option<u64>,
         opts: SubmitWireOpts,
@@ -5561,7 +4865,7 @@ impl Engine {
         let target_node = self.nodes[n_idx].spec.node_id.clone();
         let nc = &mut self.workers[w_idx].node_conns[n_idx];
         nc.ensure_db(db);
-        for ((argv, slot), op_id) in batch.iter().zip(op_ids) {
+        for (argv, op_id) in batch.iter().zip(op_ids) {
             nc.queue_single(
                 OpMeta {
                     op_id,
@@ -5569,7 +4873,6 @@ impl Engine {
                     worker_id: wid,
                     pipe_id,
                     target_node: &target_node,
-                    slot: *slot,
                     db,
                     now_us,
                     timeout_us,
@@ -5593,7 +4896,7 @@ impl Engine {
         &mut self,
         w_idx: usize,
         n_idx: usize,
-        batch: &[(Vec<ByteStr>, Option<u16>)],
+        batch: &[Vec<ByteStr>],
         now_us: u64,
         abrupt_delay: Option<u64>,
     ) -> bool {
@@ -5630,7 +4933,6 @@ impl Engine {
         &self,
         w_idx: usize,
         pool_idx: usize,
-        slot: Option<u16>,
         rng: &mut WorkerRng,
     ) -> Option<usize> {
         match &self.wl.worker_pools[pool_idx].target {
@@ -5651,27 +4953,6 @@ impl Engine {
                     .filter(|&i| self.workers[w_idx].node_conns[i].conn.is_ready())
                     .collect();
                 let set = if !ready.is_empty() { &ready } else { &matching };
-                (!set.is_empty()).then(|| set[(rng.next_u64() as usize) % set.len()])
-            }
-            WorkerTargetPolicy::ClusterSlotMap { seed_nodes } => {
-                if let Some(owner) = slot.and_then(|s| self.slot_owner[s as usize]) {
-                    if self.workers[w_idx].node_conns[owner].conn.is_ready() {
-                        return Some(owner);
-                    }
-                }
-                let cands: Vec<usize> = self
-                    .nodes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| seed_nodes.is_empty() || seed_nodes.contains(&n.spec.node_id))
-                    .map(|(i, _)| i)
-                    .collect();
-                let ready: Vec<usize> = cands
-                    .iter()
-                    .copied()
-                    .filter(|&i| self.workers[w_idx].node_conns[i].conn.is_ready())
-                    .collect();
-                let set = if !ready.is_empty() { &ready } else { &cands };
                 (!set.is_empty()).then(|| set[(rng.next_u64() as usize) % set.len()])
             }
         }
@@ -5895,14 +5176,14 @@ fn next_scan_step(
         Some((
             worker_id,
             dbs[db_idx],
-            vec![(argv, None)],
+            vec![argv],
             ScanState::Scanning { db_idx },
         ))
     } else if db_idx + 1 < dbs.len() && now_us < drain_us {
         Some((
             worker_id,
             dbs[db_idx + 1],
-            vec![(scan_argv("0", count_hint), None)],
+            vec![scan_argv("0", count_hint)],
             ScanState::Scanning { db_idx: db_idx + 1 },
         ))
     } else {
@@ -5941,29 +5222,13 @@ fn format_preload_value(idx: u32, value_bytes: u32) -> ByteStr {
 }
 
 fn collect_probe_keys(wl: &WorkloadSpec, ks_ids: &[String]) -> Vec<ByteStr> {
-    let tags = HashTagTable::global();
     let mut keys = Vec::new();
     for ks_id in ks_ids {
         let Some(ks) = wl.keyspaces.iter().find(|k| k.id == *ks_id) else {
             continue;
         };
         for idx in 0..ks.count.min(32) {
-            let key = match &ks.slot_spec {
-                KeySlotSpec::Untagged => ByteStr::from(format!("{}{idx}", ks.prefix)),
-                KeySlotSpec::HashTaggedSlots { slots } => {
-                    let slot = if slots.is_empty() {
-                        0
-                    } else {
-                        slots[(idx as usize) % slots.len()]
-                    };
-                    ByteStr::from(format!(
-                        "{{{}}}:{}{idx}",
-                        tags.tag_for_slot(slot),
-                        ks.prefix
-                    ))
-                }
-            };
-            keys.push(key);
+            keys.push(ByteStr::from(format!("{}{idx}", ks.prefix)));
         }
     }
     keys
@@ -5997,97 +5262,6 @@ fn build_type_read_cmd(key: &ByteStr, key_type: &str) -> Option<Vec<ByteStr>> {
     }
 }
 
-/// Expands `@cluster_id:<node_id>` tokens using the 40-hex `CLUSTER MYID` captured
-/// during bootstrap; leaves all other tokens unchanged.
-fn expand_cluster_placeholder_str(nodes: &[NodeRuntime], raw: &str) -> ByteStr {
-    if let Some(target_id) = raw.strip_prefix("@cluster_id:") {
-        if let Some(node) = nodes.iter().find(|n| n.spec.node_id == target_id) {
-            if let Some(ref cid) = node.cluster_node_id {
-                return ByteStr::from(cid.as_str());
-            }
-        }
-    }
-    ByteStr::from(raw)
-}
-
-fn expand_cluster_placeholder_bytestr(nodes: &[NodeRuntime], raw: &ByteStr) -> ByteStr {
-    if let Some(s) = raw.as_str() {
-        if s.starts_with("@cluster_id:") {
-            return expand_cluster_placeholder_str(nodes, s);
-        }
-    }
-    raw.clone()
-}
-
-fn is_transient_cluster_init_err(frame: &RespValue) -> bool {
-    match frame {
-        RespValue::Error { code, val } => {
-            let msg = val.as_str().unwrap_or("");
-            matches!(code.as_str(), "CLUSTERDOWN" | "TRYAGAIN" | "LOADING")
-                || msg.contains("Unknown node")
-                || msg.contains("I don't know about node")
-        }
-        _ => false,
-    }
-}
-
-/// Populates `slot_owner[start..=end]` from a `CLUSTER SLOTS` RESP array reply and returns
-/// the number of slots assigned.
-fn parse_cluster_slots_frame(
-    frame: &RespValue,
-    nodes: &[NodeRuntime],
-    slot_owner: &mut [Option<usize>; 16384],
-) -> usize {
-    let RespValue::Array { elements: entries } = frame else {
-        return 0;
-    };
-    let mut assigned = 0usize;
-    for entry in entries {
-        let RespValue::Array { elements: parts } = entry else {
-            continue;
-        };
-        if parts.len() < 3 {
-            continue;
-        }
-        let (RespValue::Int { val: start }, RespValue::Int { val: end }) = (&parts[0], &parts[1])
-        else {
-            continue;
-        };
-        if *start < 0 || *end < *start || *end >= 16384 {
-            continue;
-        }
-        let RespValue::Array { elements: primary } = &parts[2] else {
-            continue;
-        };
-        if primary.len() < 2 {
-            continue;
-        }
-        let ip = match &primary[0] {
-            RespValue::Bulk { val } | RespValue::Status { val } => val.as_str(),
-            _ => None,
-        };
-        let RespValue::Int { val: port } = &primary[1] else {
-            continue;
-        };
-        let Some(ip_str) = ip else {
-            continue;
-        };
-        let Ok(port_u16) = u16::try_from(*port) else {
-            continue;
-        };
-        if let Some(n_idx) = nodes
-            .iter()
-            .position(|n| n.spec.ip == ip_str && n.spec.port == port_u16)
-        {
-            for owner in &mut slot_owner[(*start as usize)..=(*end as usize)] {
-                *owner = Some(n_idx);
-                assigned += 1;
-            }
-        }
-    }
-    assigned
-}
-
 /// Runs the deterministic single-threaded simulation client until `timing.stop_time_ms`.
 pub fn run_sim_client(cfg: &SimClientConfig) -> Result<(), String> {
     ignore_sigpipe();
@@ -6097,98 +5271,6 @@ pub fn run_sim_client(cfg: &SimClientConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_node(id: &str, ip: &str, port: u16, cluster_id: Option<&str>) -> NodeRuntime {
-        NodeRuntime {
-            spec: ClientNodeEndpoint {
-                node_id: id.to_owned(),
-                ip: ip.to_owned(),
-                port,
-                tls_port: None,
-                role_hint: NodeRoleHint::ClusterMember,
-            },
-            addr: format!("{ip}:{port}").parse().expect("valid addr"),
-            tls_addr: None,
-            observed_role: NodeRoleHint::ClusterMember,
-            cluster_node_id: cluster_id.map(str::to_owned),
-        }
-    }
-
-    #[test]
-    fn expands_cluster_id_placeholders_and_preserves_literals() {
-        let nodes = vec![
-            test_node(
-                "n1",
-                "11.0.0.1",
-                6379,
-                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            ),
-            test_node("n2", "11.0.0.2", 6379, None),
-        ];
-        assert_eq!(
-            expand_cluster_placeholder_str(&nodes, "@cluster_id:n1"),
-            ByteStr::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        );
-        assert_eq!(
-            expand_cluster_placeholder_str(&nodes, "@cluster_id:n2"),
-            ByteStr::from("@cluster_id:n2")
-        );
-        assert_eq!(
-            expand_cluster_placeholder_bytestr(&nodes, &ByteStr::from("@cluster_id:n1")),
-            ByteStr::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-        );
-        assert_eq!(
-            expand_cluster_placeholder_str(&nodes, "SLOTSRANGE"),
-            ByteStr::from("SLOTSRANGE")
-        );
-    }
-
-    #[test]
-    fn parses_cluster_slots_reply_into_slot_owner_table() {
-        let nodes = vec![
-            test_node("n1", "11.0.0.1", 6379, None),
-            test_node("n2", "11.0.0.2", 6379, None),
-        ];
-        let frame = RespValue::Array {
-            elements: vec![
-                RespValue::Array {
-                    elements: vec![
-                        RespValue::Int { val: 0 },
-                        RespValue::Int { val: 8191 },
-                        RespValue::Array {
-                            elements: vec![
-                                RespValue::Bulk {
-                                    val: ByteStr::from("11.0.0.1"),
-                                },
-                                RespValue::Int { val: 6379 },
-                            ],
-                        },
-                    ],
-                },
-                RespValue::Array {
-                    elements: vec![
-                        RespValue::Int { val: 8192 },
-                        RespValue::Int { val: 16383 },
-                        RespValue::Array {
-                            elements: vec![
-                                RespValue::Bulk {
-                                    val: ByteStr::from("11.0.0.2"),
-                                },
-                                RespValue::Int { val: 6379 },
-                            ],
-                        },
-                    ],
-                },
-            ],
-        };
-        let mut table = [None; 16384];
-        let assigned = parse_cluster_slots_frame(&frame, &nodes, &mut table);
-        assert_eq!(assigned, 16384);
-        assert_eq!(table[0], Some(0));
-        assert_eq!(table[8191], Some(0));
-        assert_eq!(table[8192], Some(1));
-        assert_eq!(table[16383], Some(1));
-    }
 
     #[test]
     fn mid_script_noreplicas_classifies_as_unknown_while_preexec_stays_failed() {

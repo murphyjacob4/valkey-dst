@@ -39,12 +39,12 @@ const BUSY_SPIN_MIN_DT_US: u64 = 150_000;
 const BUSY_SPIN_MIN_DELTA: u64 = 500;
 
 /// Maximum legitimate idle `ae_poll_wakeups` per second after quiesce (normal idle runs are
-/// ~10-200/s across Standalone/Replication/Cluster; level-triggered EOF/TLS spins hit 10k+/s).
+/// ~10-200/s across Standalone/Replication; level-triggered EOF/TLS spins hit 10k+/s).
 const BUSY_SPIN_MAX_WAKEUPS_PER_SEC: u128 = 2_000;
 
 /// Fallback boot-idle FD registration baseline when only a single `EventLoopState` or
 /// `FdEpollSummary` sample is present on the final boot (e.g. minimal synthetic tests or
-/// late-reboot runs). Covers IPv4/IPv6 data + TLS + cluster listeners and internal pipes.
+/// late-reboot runs). Covers IPv4/IPv6 data + TLS listeners and internal pipes.
 const SINGLE_SAMPLE_IDLE_FD_BASELINE: u32 = 8;
 
 /// Safety invariant enforcing zero FD leaks, zero epoll close-while-registered bugs,
@@ -688,7 +688,6 @@ fn peer_fd_bounds(mode: TopologyMode, peer_count: u32) -> (u32, u32) {
     match mode {
         TopologyMode::Standalone => (0, 0),
         TopologyMode::Replication => (peer_count, peer_count.saturating_add(1)),
-        TopologyMode::Cluster => (peer_count.saturating_mul(2), peer_count.saturating_mul(3)),
     }
 }
 
@@ -725,10 +724,8 @@ fn expected_worker_conns_for_node(ctx: &CheckContext<'_>, node_id: &str) -> u32 
     let mut total = 0u32;
     for pool in &ctx.workload.worker_pools {
         let contributes = match &pool.target {
-            WorkerTargetPolicy::FixedNode { node_id: tid } => {
-                tid == node_id || ctx.schedule.topology.mode == TopologyMode::Cluster
-            }
-            WorkerTargetPolicy::Role { .. } | WorkerTargetPolicy::ClusterSlotMap { .. } => true,
+            WorkerTargetPolicy::FixedNode { node_id: tid } => tid == node_id,
+            WorkerTargetPolicy::Role { .. } => true,
         };
         if contributes {
             total = total.saturating_add(pool.count);
@@ -736,7 +733,7 @@ fn expected_worker_conns_for_node(ctx: &CheckContext<'_>, node_id: &str) -> u32 
     }
     if let Some(scripts) = &ctx.workload.explicit_worker_ops {
         for s in scripts {
-            if s.target_node == node_id || ctx.schedule.topology.mode == TopologyMode::Cluster {
+            if s.target_node == node_id {
                 total = total.saturating_add(1);
             }
         }

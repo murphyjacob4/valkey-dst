@@ -73,8 +73,6 @@ pub enum FaultClass {
     ForceFullresync,
     /// Series 2: coordinated lossless failover (`FAILOVER TO <replica>`) exercising role change.
     RolePromotion,
-    /// Series 3: atomic online slot migration (`CLUSTER MIGRATESLOTS`).
-    SlotMigration,
     /// M8: deterministic socket-level short-write / `EAGAIN` / `ECONNRESET` / `EPIPE` injection.
     SocketIoFault,
 }

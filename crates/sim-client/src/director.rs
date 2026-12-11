@@ -1472,21 +1472,14 @@ impl SimDirector {
         let port_opt = match link.port_filter {
             PortFilter::All => None,
             PortFilter::ExactPort { port } => Some(port),
-            PortFilter::DataPort | PortFilter::ClusterBusPort => {
+            PortFilter::DataPort => {
                 let node_id = match (&link.dst, &link.src) {
                     (PartitionEndpoint::Node { node_id }, _)
                     | (_, PartitionEndpoint::Node { node_id }) => node_id,
                     _ => return Err("port filter requires a server node endpoint".into()),
                 };
                 let spec = self.find_node_spec(node_id)?;
-                if matches!(link.port_filter, PortFilter::DataPort) {
-                    Some(spec.port)
-                } else {
-                    Some(
-                        spec.cluster_bus_port
-                            .ok_or_else(|| format!("node `{node_id}` has no cluster_bus_port"))?,
-                    )
-                }
+                Some(spec.port)
             }
         };
         if let Some(port) = port_opt {
@@ -1761,11 +1754,9 @@ mod tests {
                         node_id: "n1".to_owned(),
                         ip: "11.0.0.1".to_owned(),
                         port: 6379,
-                        cluster_bus_port: None,
                         bandwidth_mbps: 1000,
                         initial_role: InitialRole::Primary,
                         initial_primary_node: None,
-                        initial_slots: None,
                         simdisk_enabled: true,
                         auto_restart_ms: Some(500),
                         valkey_config: cfg.clone(),
@@ -1774,11 +1765,9 @@ mod tests {
                         node_id: "n2".to_owned(),
                         ip: "11.0.0.2".to_owned(),
                         port: 6379,
-                        cluster_bus_port: None,
                         bandwidth_mbps: 1000,
                         initial_role: InitialRole::Replica,
                         initial_primary_node: Some("n1".to_owned()),
-                        initial_slots: None,
                         simdisk_enabled: true,
                         auto_restart_ms: Some(500),
                         valkey_config: cfg,

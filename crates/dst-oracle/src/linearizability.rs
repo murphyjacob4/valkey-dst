@@ -28,9 +28,7 @@ use crate::kv_model::{
     KvValue, ReplyMatch,
 };
 use crate::loader::LoadedRun;
-use dst_schema::{
-    ByteStr, ClientHistoryRecord, ClientOutcome, MutateCause, RespValue, TopologyMode,
-};
+use dst_schema::{ByteStr, ClientHistoryRecord, ClientOutcome, MutateCause, RespValue};
 use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -1270,7 +1268,6 @@ pub fn solve_linearizability(
                 });
             }
 
-            let is_cluster = run.schedule.topology.mode == TopologyMode::Cluster;
             // Corroborate every `cause == Internal` sub-op (both standalone and inside MULTI).
             let has_internal = eu
                 .records
@@ -1287,10 +1284,6 @@ pub fn solve_linearizability(
                         check_internal_sub_op_corroboration(
                             node_id,
                             timeline.maxmemory,
-                            is_cluster,
-                            &timeline.cluster_configs,
-                            &timeline.units,
-                            nodes,
                             &run.client_ops,
                             eu,
                             sub,
@@ -2654,7 +2647,6 @@ impl BatchKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BatchFaultCtx {
-    is_cluster: bool,
     maxmemory: u64,
     has_min_replicas: bool,
     has_disk_errors: bool,
@@ -2662,7 +2654,6 @@ struct BatchFaultCtx {
 
 impl BatchFaultCtx {
     fn for_node(run: &LoadedRun, node_id: &str, timeline: &NodeTimeline) -> Self {
-        let is_cluster = run.schedule.topology.mode == TopologyMode::Cluster;
         let has_min_replicas = run
             .schedule
             .topology
@@ -2694,7 +2685,6 @@ impl BatchFaultCtx {
             });
         let has_disk_errors = !timeline.disk_errors.is_empty();
         Self {
-            is_cluster,
             maxmemory: timeline.maxmemory,
             has_min_replicas,
             has_disk_errors,
@@ -2710,11 +2700,6 @@ fn is_operational_inline_error(
 ) -> bool {
     if code.eq_ignore_ascii_case("NOPERM")
         || code.eq_ignore_ascii_case("READONLY")
-        || code.eq_ignore_ascii_case("CROSSSLOT")
-        || code.eq_ignore_ascii_case("CLUSTERDOWN")
-        || code.eq_ignore_ascii_case("MOVED")
-        || code.eq_ignore_ascii_case("ASK")
-        || code.eq_ignore_ascii_case("TRYAGAIN")
         || code.eq_ignore_ascii_case("LOADING")
         || code.eq_ignore_ascii_case("BUSY")
         || code.eq_ignore_ascii_case("MASTERDOWN")
@@ -2755,16 +2740,14 @@ fn is_valid_script_abort_error(
         return true;
     }
     match sub_cmd {
-        "PUBLISH" | "SPUBLISH" => {
-            sub_args.len() != 2 || (fault_ctx.is_cluster && msg.contains("too large"))
-        }
+        "PUBLISH" | "SPUBLISH" => sub_args.len() != 2,
         "PING" => sub_args.len() > 1,
         "ECHO" => sub_args.len() != 1,
         _ => check_semantic_error(state, db, sub_cmd, sub_args, code, wall_range).is_match(),
     }
 }
 
-fn is_unconditional_writer(cmd_upper: &str, args: &[ByteStr], is_cluster: bool) -> bool {
+fn is_unconditional_writer(cmd_upper: &str, args: &[ByteStr]) -> bool {
     match cmd_upper {
         "SET" => {
             let has_cond_or_abs_ttl = args.get(2..).is_some_and(|rest| {
@@ -2780,12 +2763,12 @@ fn is_unconditional_writer(cmd_upper: &str, args: &[ByteStr], is_cluster: bool) 
             !has_cond_or_abs_ttl
         }
         "SETEX" | "PSETEX" | "MSET" | "GETSET" | "INCR" | "DECR" | "INCRBY" | "DECRBY"
-        | "INCRBYFLOAT" | "LPUSH" | "RPUSH" | "HINCRBY" | "HINCRBYFLOAT" => true,
+        | "INCRBYFLOAT" | "LPUSH" | "RPUSH" | "HINCRBY" | "HINCRBYFLOAT" | "PUBLISH"
+        | "SPUBLISH" => true,
         "XADD" => !args.get(1..).is_some_and(|rest| {
             rest.iter()
                 .any(|a| a.as_bytes().eq_ignore_ascii_case(b"NOMKSTREAM"))
         }),
-        "PUBLISH" | "SPUBLISH" => !is_cluster,
         _ => false,
     }
 }
@@ -2933,25 +2916,22 @@ fn compute_unpinned_batch_intervals(
                 });
                 return None;
             }
-            if !fault_ctx.is_cluster {
-                violations.push(LinearizabilityViolation {
-                    invariant: "Linearizable",
-                    node_id: Some(node_id.to_owned()),
-                    op_id: Some(op.op_id),
-                    eu_id: None,
-                    message: format!(
-                        "acked {label} op_id={} (sub-op {sub_cmd}) missing from non-cluster node_trace",
-                        op.op_id
-                    ),
-                    evidence: serde_json::json!({
-                        "sub_idx": sub_idx,
-                        "sub_cmd": sub_cmd,
-                        "sub_reply": sub_reply,
-                    }),
-                });
-                return None;
-            }
-            continue;
+            violations.push(LinearizabilityViolation {
+                invariant: "Linearizable",
+                node_id: Some(node_id.to_owned()),
+                op_id: Some(op.op_id),
+                eu_id: None,
+                message: format!(
+                    "acked {label} op_id={} (sub-op {sub_cmd}) missing from node_trace",
+                    op.op_id
+                ),
+                evidence: serde_json::json!({
+                    "sub_idx": sub_idx,
+                    "sub_cmd": sub_cmd,
+                    "sub_reply": sub_reply,
+                }),
+            });
+            return None;
         }
 
         if is_control_or_admin_cmd(&sub_cmd) || is_script_cmd(&sub_cmd) {
@@ -4049,42 +4029,40 @@ fn verify_mutating_batch_reply(
                 });
                 continue;
             }
-            if !fault_ctx.is_cluster {
-                while trace_pos < eu.records.len()
-                    && eu.records[trace_pos].cause == MutateCause::Internal
-                {
-                    let rec = &eu.records[trace_pos];
-                    let _ = apply_propagated_argv(
-                        &mut cur_state,
-                        rec.db,
-                        &rec.argv,
-                        eu.wall_ms,
-                        custom_models,
-                    );
-                    trace_pos += 1;
-                }
-                if trace_pos < eu.records.len()
-                    && sub_matches_trace_record(cur_db, &sub_cmd, &sub.args, &eu.records[trace_pos])
-                {
-                    trace_pos += 1;
-                } else {
-                    violations.push(LinearizabilityViolation {
-                        invariant: "Linearizable",
-                        node_id: Some(op.target_node.clone()),
-                        op_id: Some(op.op_id),
-                        eu_id: Some(eu.id.clone()),
-                        message: format!(
-                            "{label} op_id={} sub_op[{sub_idx}] ({sub_cmd}) missing propagated trace record on non-cluster node",
-                            op.op_id
-                        ),
-                        evidence: serde_json::json!({
-                            "sub_idx": sub_idx,
-                            "sub_cmd": sub_cmd,
-                            "sub_args": sub.args,
-                            "trace_pos": trace_pos,
-                        }),
-                    });
-                }
+            while trace_pos < eu.records.len()
+                && eu.records[trace_pos].cause == MutateCause::Internal
+            {
+                let rec = &eu.records[trace_pos];
+                let _ = apply_propagated_argv(
+                    &mut cur_state,
+                    rec.db,
+                    &rec.argv,
+                    eu.wall_ms,
+                    custom_models,
+                );
+                trace_pos += 1;
+            }
+            if trace_pos < eu.records.len()
+                && sub_matches_trace_record(cur_db, &sub_cmd, &sub.args, &eu.records[trace_pos])
+            {
+                trace_pos += 1;
+            } else {
+                violations.push(LinearizabilityViolation {
+                    invariant: "Linearizable",
+                    node_id: Some(op.target_node.clone()),
+                    op_id: Some(op.op_id),
+                    eu_id: Some(eu.id.clone()),
+                    message: format!(
+                        "{label} op_id={} sub_op[{sub_idx}] ({sub_cmd}) missing propagated trace record",
+                        op.op_id
+                    ),
+                    evidence: serde_json::json!({
+                        "sub_idx": sub_idx,
+                        "sub_cmd": sub_cmd,
+                        "sub_args": sub.args,
+                        "trace_pos": trace_pos,
+                    }),
+                });
             }
             continue;
         }
@@ -4851,22 +4829,7 @@ fn verify_aborted_dynamic_eval_with_eu(
                 memo,
             );
         } else if matches!(sub_cmd.as_str(), "PUBLISH" | "SPUBLISH") {
-            if fault_ctx.is_cluster {
-                ok = dfs(
-                    cmd_idx + 1,
-                    trace_pos,
-                    cur_db,
-                    plan,
-                    eu,
-                    prefix_states,
-                    err_hint_idx,
-                    code,
-                    err_msg,
-                    wall_range,
-                    fault_ctx,
-                    memo,
-                );
-            } else if next_non_int < eu.records.len()
+            if next_non_int < eu.records.len()
                 && sub_matches_trace_record(cur_db, &sub_cmd, &sub.args, &eu.records[next_non_int])
             {
                 ok = dfs(
@@ -4940,7 +4903,7 @@ fn verify_aborted_dynamic_eval_with_eu(
                 }
             }
             // Or succeeded as a no-op (only when not an unconditional writer).
-            if !ok && !is_unconditional_writer(&sub_cmd, &sub.args, fault_ctx.is_cluster) {
+            if !ok && !is_unconditional_writer(&sub_cmd, &sub.args) {
                 ok = dfs(
                     cmd_idx + 1,
                     trace_pos,
@@ -5056,7 +5019,7 @@ fn verify_aborted_dynamic_eval_without_eu(
             {
                 cur_db = d;
             }
-        } else if is_unconditional_writer(&sub_cmd, &sub.args, fault_ctx.is_cluster) {
+        } else if is_unconditional_writer(&sub_cmd, &sub.args) {
             // Cannot execute past an unconditional writer without emitting an EU.
             break;
         }
@@ -5514,10 +5477,6 @@ fn check_time_bounds(
 fn check_internal_sub_op_corroboration(
     node_id: &str,
     maxmemory: u64,
-    is_cluster: bool,
-    cluster_configs: &[crate::durability::ClusterConfigRecord],
-    node_units: &[ExecutionUnit],
-    all_nodes: &BTreeMap<String, NodeTimeline>,
     client_ops: &[ClientHistoryRecord],
     eu: &ExecutionUnit,
     sub: &crate::durability::MutateSubOp,
@@ -5531,62 +5490,6 @@ fn check_internal_sub_op_corroboration(
         .first()
         .and_then(|a| cmd_to_upper(a.as_bytes()))
         .unwrap_or_default();
-
-    let cluster_slot_cleanup_ok = |key: &[u8]| -> bool {
-        if !is_cluster {
-            return false;
-        }
-        let slot = crate::kv_model::key_hash_slot(key);
-        let slot_in =
-            |ranges: &[(u16, u16)]| ranges.iter().any(|&(lo, hi)| slot >= lo && slot <= hi);
-        // Corroborate `delKeysInSlot()` / `delKeysNotOwnedByMyself()` / aborted slot-import
-        // cleanup: slot is not owned in the closest preceding or following ClusterConfig of this
-        // boot, OR this node ever received `cause=slot_import` mutations for `slot` in this boot,
-        // OR a peer node imported or took higher-epoch primary ownership of `slot` (covers source
-        // `delKeysInSlot()` firing right before `beforeSleep()` logs the source's `cluster_config`).
-        let prev_cc = cluster_configs
-            .iter()
-            .rfind(|cc| cc.boot_id == eu.id.boot_id && cc.t_us <= eu.t_us);
-        let next_cc = cluster_configs
-            .iter()
-            .find(|cc| cc.boot_id == eu.id.boot_id && cc.t_us >= eu.t_us);
-        let unowned_around = prev_cc.is_some_and(|cc| !slot_in(&cc.owned_slots))
-            || next_cc.is_some_and(|cc| !slot_in(&cc.owned_slots));
-        if unowned_around {
-            return true;
-        }
-        let self_imported = node_units.iter().any(|u| {
-            u.id.boot_id == eu.id.boot_id
-                && u.cause == MutateCause::SlotImport
-                && u.touched_keys
-                    .iter()
-                    .any(|(d, k)| *d == 0 && crate::kv_model::key_hash_slot(k) == slot)
-        });
-        if self_imported {
-            return true;
-        }
-        let prev_epoch = prev_cc.map(|cc| cc.config_epoch).unwrap_or(0);
-        all_nodes.iter().any(|(peer_id, peer_tl)| {
-            if peer_id == node_id {
-                return false;
-            }
-            let peer_higher_owner = peer_tl.cluster_configs.iter().any(|pcc| {
-                pcc.role == dst_schema::NodeRole::Primary
-                    && pcc.config_epoch > prev_epoch
-                    && slot_in(&pcc.owned_slots)
-            });
-            if peer_higher_owner {
-                return true;
-            }
-            peer_tl.units.iter().any(|pu| {
-                pu.cause == MutateCause::SlotImport
-                    && pu
-                        .touched_keys
-                        .iter()
-                        .any(|(d, k)| *d == 0 && crate::kv_model::key_hash_slot(k) == slot)
-            })
-        })
-    };
 
     match cmd.as_str() {
         "DEL" | "UNLINK" => {
@@ -5610,7 +5513,7 @@ fn check_internal_sub_op_corroboration(
                     emptied_hash_keys.contains(&(sub.db, k.as_bytes().to_vec()));
                 let expired_ok =
                     key_expired_ok || all_hash_fields_expired_ok || emptied_by_prior_hdel;
-                if !expired_ok && !cluster_slot_cleanup_ok(k.as_bytes()) {
+                if !expired_ok {
                     violations.push(LinearizabilityViolation {
                         invariant: "Linearizable",
                         node_id: Some(node_id.to_owned()),
@@ -5631,32 +5534,6 @@ fn check_internal_sub_op_corroboration(
                         }),
                     });
                 }
-            }
-            false
-        }
-        "CLUSTER" if is_cluster => {
-            let subcmd = sub
-                .argv
-                .get(1)
-                .and_then(|a| cmd_to_upper(a.as_bytes()))
-                .unwrap_or_default();
-            if !matches!(subcmd.as_str(), "SYNCSLOTS" | "FLUSHSLOT") {
-                violations.push(LinearizabilityViolation {
-                    invariant: "Linearizable",
-                    node_id: Some(node_id.to_owned()),
-                    op_id: None,
-                    eu_id: Some(eu.id.clone()),
-                    message: format!(
-                        "uncorroborated cause=internal CLUSTER {subcmd} at seq={}",
-                        sub.seq
-                    ),
-                    evidence: serde_json::json!({
-                        "eu_id": eu.id,
-                        "seq": sub.seq,
-                        "cmd": cmd,
-                        "subcmd": subcmd,
-                    }),
-                });
             }
             false
         }
@@ -5962,12 +5839,10 @@ fn is_control_or_admin_cmd(cmd_upper: &str) -> bool {
             | "SUNSUBSCRIBE"
             | "MONITOR"
             | "DEBUG"
-            | "CLUSTER"
             | "REPLICAOF"
             | "SLAVEOF"
             | "READONLY"
             | "READWRITE"
-            | "ASKING"
             | "WATCH"
             | "UNWATCH"
             | "DISCARD"
@@ -6220,9 +6095,8 @@ mod tests {
     use dst_schema::{
         BootMode, BootstrapSpec, ClientNodeEndpoint, FaultSchedule, InitialRole, LifecycleEvent,
         MutateRecord, NodeRole, NodeRoleHint, NodeTracePayload, NodeTraceRecord, PreExecErrorRules,
-        PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RedirectMode, RedirectPolicy,
-        ServerNodeSpec, SimDiskEndpointSpec, SubOpRecord, TopologyMode, TopologySpec,
-        TraceAofState, WorkloadSpec, WorkloadTiming,
+        PreloadSpec, QuiesceEnvelope, ServerNodeSpec, SimDiskEndpointSpec, SubOpRecord,
+        TopologyMode, TopologySpec, TraceAofState, WorkloadSpec, WorkloadTiming,
     };
     use std::path::PathBuf;
 
@@ -6255,7 +6129,6 @@ mod tests {
             bootstrap: BootstrapSpec {
                 ready_timeout_ms: 5000,
                 wait_repl_connected: false,
-                wait_cluster_ok: false,
                 init_commands: vec![],
             },
             preload: PreloadSpec {
@@ -6264,16 +6137,9 @@ mod tests {
                 db: 0,
                 key_prefix: "p:".into(),
                 key_count: 0,
-                hash_tag_mode: PreloadHashTagMode::None,
                 value_bytes: 16,
                 trigger_bgrewriteaof_min_bytes: None,
                 stop_on_oom: false,
-            },
-            redirect_policy: RedirectPolicy {
-                mode: RedirectMode::None,
-                max_hops: 0,
-                update_slot_table_on_moved: false,
-                send_readonly_on_replica: false,
             },
             preexec_error_rules: PreExecErrorRules::default_v1(),
             keyspaces: vec![],
@@ -6302,11 +6168,9 @@ mod tests {
                     node_id: "n1".into(),
                     ip: "11.0.0.1".into(),
                     port: 6379,
-                    cluster_bus_port: None,
                     bandwidth_mbps: 1000,
                     initial_role: InitialRole::Primary,
                     initial_primary_node: None,
-                    initial_slots: None,
                     simdisk_enabled: false,
                     auto_restart_ms: None,
                     valkey_config,
@@ -6418,7 +6282,6 @@ mod tests {
             target_node: "n1".into(),
             conn_id: conn_id.to_owned(),
             wire_seq: Some(wire_seq),
-            slot: None,
             db: 0,
             cmd: ByteStr::from(cmd),
             args: args.iter().map(|&s| ByteStr::from(s)).collect(),
@@ -6916,7 +6779,6 @@ mod tests {
                 wire_seq: 2,
                 cmd: ByteStr::from("SET"),
                 args: vec![ByteStr::from("k1"), ByteStr::from("v1")],
-                slot: None,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
                 }),
@@ -6925,7 +6787,6 @@ mod tests {
                 wire_seq: 3,
                 cmd: ByteStr::from("GET"),
                 args: vec![ByteStr::from("k2")],
-                slot: None,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
                 }),
@@ -7208,7 +7069,6 @@ mod tests {
             wire_seq: 3,
             cmd: ByteStr::from("INCR"),
             args: vec![ByteStr::from("cnt")],
-            slot: None,
             queue_reply: Some(RespValue::Status {
                 val: ByteStr::from("QUEUED"),
             }),
@@ -7274,7 +7134,6 @@ mod tests {
                 wire_seq: 2,
                 cmd: ByteStr::from("GET"),
                 args: vec![ByteStr::from("k1")],
-                slot: None,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
                 }),
@@ -7283,7 +7142,6 @@ mod tests {
                 wire_seq: 3,
                 cmd: ByteStr::from("GET"),
                 args: vec![ByteStr::from("k2")],
-                slot: None,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
                 }),
@@ -7876,7 +7734,6 @@ mod tests {
             SubOpRecord {
                 cmd: ByteStr::from("PUBLISH"),
                 args: vec![ByteStr::from("ch:1"), ByteStr::from("hello")],
-                slot: None,
                 wire_seq: 2,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
@@ -7885,7 +7742,6 @@ mod tests {
             SubOpRecord {
                 cmd: ByteStr::from("SET"),
                 args: vec![ByteStr::from("k"), ByteStr::from("99"), ByteStr::from("NX")],
-                slot: None,
                 wire_seq: 3,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
@@ -7894,7 +7750,6 @@ mod tests {
             SubOpRecord {
                 cmd: ByteStr::from("SET"),
                 args: vec![ByteStr::from("k"), ByteStr::from("20")],
-                slot: None,
                 wire_seq: 4,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
@@ -7903,7 +7758,6 @@ mod tests {
             SubOpRecord {
                 cmd: ByteStr::from("INCRBYFLOAT"),
                 args: vec![ByteStr::from("k"), ByteStr::from("2.5")],
-                slot: None,
                 wire_seq: 5,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
@@ -7912,7 +7766,6 @@ mod tests {
             SubOpRecord {
                 cmd: ByteStr::from("GET"),
                 args: vec![ByteStr::from("k")],
-                slot: None,
                 wire_seq: 6,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
@@ -8183,7 +8036,6 @@ mod tests {
                     ByteStr::from("f6"),
                     ByteStr::from("v0"),
                 ],
-                slot: None,
                 wire_seq: 0,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
@@ -8201,7 +8053,6 @@ mod tests {
                     ByteStr::from("f6"),
                     ByteStr::from("v2"),
                 ],
-                slot: None,
                 wire_seq: 1,
                 queue_reply: Some(RespValue::Status {
                     val: ByteStr::from("QUEUED"),
@@ -8482,7 +8333,6 @@ mod tests {
             target_node: "n1".into(),
             conn_id: "c1".into(),
             wire_seq: Some(3),
-            slot: None,
             db: 0,
             cmd: ByteStr::from("MULTI"),
             args: vec![],
@@ -8491,7 +8341,6 @@ mod tests {
                     wire_seq: 1,
                     cmd: ByteStr::from("HSETEX"),
                     args: bs(&["h:0", "EXAT", &past_exat_s, "FIELDS", "1", "f0", "dead_v"]),
-                    slot: None,
                     queue_reply: Some(RespValue::Status {
                         val: ByteStr::from("QUEUED"),
                     }),
@@ -8500,7 +8349,6 @@ mod tests {
                     wire_seq: 2,
                     cmd: ByteStr::from("HSETEX"),
                     args: bs(&["h:0", "PX", "5000", "FIELDS", "1", "f0", "live_v"]),
-                    slot: None,
                     queue_reply: Some(RespValue::Status {
                         val: ByteStr::from("QUEUED"),
                     }),
@@ -8807,7 +8655,6 @@ mod tests {
             wire_seq: 0,
             cmd: ByteStr::from(cmd),
             args: args.iter().map(|&s| ByteStr::from(s)).collect(),
-            slot: None,
             queue_reply: None,
         };
         let entry_arr = |id: &str, f: &str, v: &str| RespValue::Array {
@@ -9483,7 +9330,6 @@ mod tests {
                             .into_iter()
                             .map(ByteStr::from)
                             .collect(),
-                        slot: None,
                         queue_reply: Some(RespValue::Status {
                             val: ByteStr::from("QUEUED"),
                         }),
@@ -9495,7 +9341,6 @@ mod tests {
                             .into_iter()
                             .map(ByteStr::from)
                             .collect(),
-                        slot: None,
                         queue_reply: Some(RespValue::Status {
                             val: ByteStr::from("QUEUED"),
                         }),

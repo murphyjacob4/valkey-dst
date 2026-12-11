@@ -809,8 +809,7 @@
           "kind": "pair_list",
           "first": {
             "kind": "key",
-            "keyspace": "ks_str",
-            "same_slot_as": "m1"
+            "keyspace": "ks_str"
           },
           "second": {
             "kind": "val",
@@ -850,7 +849,6 @@
         {
           "kind": "key",
           "keyspace": "ks_str",
-          "same_slot_as": "m1",
           "distinct_from": "m1"
         },
         {
@@ -896,7 +894,6 @@
         {
           "kind": "key",
           "keyspace": "ks_str",
-          "same_slot_as": "m1",
           "distinct_from": "m1"
         },
         {
@@ -946,7 +943,6 @@
         {
           "kind": "key",
           "keyspace": "ks_str",
-          "same_slot_as": "m1",
           "distinct_from": "m1"
         },
         {
@@ -955,8 +951,7 @@
         },
         {
           "kind": "key",
-          "keyspace": "ks_str",
-          "same_slot_as": "m1"
+          "keyspace": "ks_str"
         },
         {
           "kind": "val",
@@ -1005,8 +1000,7 @@
           "kind": "key_list",
           "keyspace": "ks_str",
           "min_count": 2,
-          "max_count": 4,
-          "same_slot": true
+          "max_count": 4
         }
       ],
       "weights": {
@@ -1090,45 +1084,9 @@
         {
           "kind": "key",
           "keyspace": "ks_str",
-          "same_slot_as": "src",
           "distinct_from": "src"
         }
       ],
-      "weights": {
-        "writer": 4
-      }
-    },
-    {
-      "id": "str_copy_same_slot",
-      "mode": "single",
-      "mutates_state_hint": true,
-      "pipeline_eligible": true,
-      "argv": [
-        {
-          "kind": "lit",
-          "val": "COPY"
-        },
-        {
-          "kind": "key",
-          "keyspace": "ks_str",
-          "bind": "src"
-        },
-        {
-          "kind": "key",
-          "keyspace": "ks_str",
-          "same_slot_as": "src",
-          "distinct_from": "src"
-        },
-        {
-          "kind": "lit",
-          "val": "REPLACE"
-        }
-      ],
-      "when": {
-        "topology_in": [
-          "cluster"
-        ]
-      },
       "weights": {
         "writer": 4
       }
@@ -1347,7 +1305,6 @@
           {
             "kind": "key",
             "keyspace": "ks_str",
-            "same_slot_as": "k1",
             "distinct_from": "k1"
           },
           {
@@ -1362,8 +1319,7 @@
           },
           {
             "kind": "key",
-            "keyspace": "ks_str",
-            "same_slot_as": "k1"
+            "keyspace": "ks_str"
           }
         ]
       ],
@@ -1392,7 +1348,6 @@
           {
             "kind": "key",
             "keyspace": "ks_str",
-            "same_slot_as": "wk",
             "distinct_from": "wk"
           },
           {
@@ -1407,8 +1362,7 @@
           },
           {
             "kind": "key",
-            "keyspace": "ks_str",
-            "same_slot_as": "wk"
+            "keyspace": "ks_str"
           },
           {
             "kind": "int",
@@ -1682,7 +1636,6 @@
         {
           "kind": "key",
           "keyspace": "ks_list",
-          "same_slot_as": "src",
           "distinct_from": "src"
         },
         {
@@ -1940,7 +1893,6 @@
         {
           "kind": "key",
           "keyspace": "ks_set",
-          "same_slot_as": "src",
           "distinct_from": "src"
         },
         {

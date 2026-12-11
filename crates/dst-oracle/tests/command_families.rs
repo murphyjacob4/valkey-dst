@@ -21,12 +21,11 @@ use dst_schema::{
     AofAnchor, BootMode, BootstrapSpec, ByteStr, ClientHistoryRecord, ClientNodeEndpoint,
     ClientOutcome, CrashPolicy, DirectorTraceRecord, DurableFileEntry, FaultSchedule, InitialRole,
     LifecycleEvent, MutateCause, MutateRecord, NodeRole, NodeRoleHint, NodeSampleRecord,
-    NodeTracePayload, NodeTraceRecord, PreExecErrorRules, PreloadHashTagMode, PreloadSpec,
-    QuiesceEnvelope, RedirectMode, RedirectPolicy, ReplAnchor, RespValue, ServerNodeSpec,
-    SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SimDiskEventRecord, SimDiskOp,
-    SimDiskPhase, SubOpRecord, SupervisorEventKind, SupervisorEventRecord, TopologyMode,
-    TopologySpec, TraceAofState, TrackingInvalidationMode, WorkloadSpec, WorkloadTiming,
-    SCHEMA_VERSION_V1,
+    NodeTracePayload, NodeTraceRecord, PreExecErrorRules, PreloadSpec, QuiesceEnvelope, ReplAnchor,
+    RespValue, ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec,
+    SimDiskEventRecord, SimDiskOp, SimDiskPhase, SubOpRecord, SupervisorEventKind,
+    SupervisorEventRecord, TopologyMode, TopologySpec, TraceAofState, TrackingInvalidationMode,
+    WorkloadSpec, WorkloadTiming, SCHEMA_VERSION_V1,
 };
 use sha2::{Digest, Sha256};
 use sim_client::resp::{encode_command, RespDecoder};
@@ -141,7 +140,6 @@ impl SyntheticRunBuilder {
             bootstrap: BootstrapSpec {
                 ready_timeout_ms: 5000,
                 wait_repl_connected: false,
-                wait_cluster_ok: false,
                 init_commands: vec![],
             },
             preload: PreloadSpec {
@@ -150,16 +148,9 @@ impl SyntheticRunBuilder {
                 db: 0,
                 key_prefix: "p:".into(),
                 key_count: 0,
-                hash_tag_mode: PreloadHashTagMode::None,
                 value_bytes: 16,
                 trigger_bgrewriteaof_min_bytes: None,
                 stop_on_oom: false,
-            },
-            redirect_policy: RedirectPolicy {
-                mode: RedirectMode::None,
-                max_hops: 0,
-                update_slot_table_on_moved: false,
-                send_readonly_on_replica: false,
             },
             preexec_error_rules: PreExecErrorRules::default_v1(),
             keyspaces: vec![],
@@ -198,11 +189,9 @@ impl SyntheticRunBuilder {
                     node_id: "n1".into(),
                     ip: "11.0.0.1".into(),
                     port: 6379,
-                    cluster_bus_port: None,
                     bandwidth_mbps: 1000,
                     initial_role: InitialRole::Primary,
                     initial_primary_node: None,
-                    initial_slots: None,
                     simdisk_enabled: true,
                     auto_restart_ms: Some(100),
                     valkey_config,
@@ -367,7 +356,6 @@ impl SyntheticRunBuilder {
             target_node: node_id.to_owned(),
             conn_id: conn_id.to_owned(),
             wire_seq: Some(wseq),
-            slot: None,
             db,
             cmd: bs(cmd),
             args: args.iter().map(|s| bs(s)).collect(),
@@ -408,7 +396,6 @@ impl SyntheticRunBuilder {
             target_node: node_id.to_owned(),
             conn_id: conn_id.to_owned(),
             wire_seq: Some(wseq),
-            slot: None,
             db,
             cmd: bs(cmd),
             args: args.iter().map(|s| bs(s)).collect(),
@@ -447,7 +434,6 @@ impl SyntheticRunBuilder {
                 wire_seq: sw,
                 cmd: bs(scmd),
                 args: sargs.iter().map(|s| bs(s)).collect(),
-                slot: None,
                 queue_reply: Some(RespValue::Status { val: bs("QUEUED") }),
             });
         }
@@ -498,7 +484,6 @@ impl SyntheticRunBuilder {
             target_node: node_id.to_owned(),
             conn_id: conn_id.to_owned(),
             wire_seq: Some(exec_wseq),
-            slot: None,
             db,
             cmd: bs("MULTI"),
             args: vec![],
@@ -609,7 +594,6 @@ impl SyntheticRunBuilder {
             target_node: node_id.to_owned(),
             conn_id: conn_id.to_owned(),
             wire_seq: Some(wseq),
-            slot: None,
             db,
             cmd: bs(cmd),
             args: args.iter().map(|s| bs(s)).collect(),
@@ -3373,7 +3357,6 @@ fn diff_observed_vs_expected_covers_all_types_expiry_and_streams() {
     let mut observed = ObservedSnapshot {
         dbs: BTreeMap::from([(0, db0)]),
         functions: BTreeMap::new(),
-        nodes_conf: None,
         acl_users: None,
         issues: vec![],
     };
@@ -4101,7 +4084,6 @@ fn m2_internal_hdel_corroboration_and_keyspace_notifications() {
         target_node: "n1".into(),
         conn_id: "w0".into(),
         wire_seq: Some(keep_wseq),
-        slot: None,
         db: 0,
         cmd: bs("HSETEX"),
         args: vec![
@@ -6896,7 +6878,6 @@ fn m5_live_hll_sparse_dense_and_snapshot_diff_crosscheck() {
     let mut obs_clean = dst_oracle::snapshot_verifier::ObservedSnapshot {
         dbs: BTreeMap::new(),
         functions: BTreeMap::new(),
-        nodes_conf: None,
         acl_users: None,
         issues: Vec::new(),
     };
@@ -6925,7 +6906,6 @@ fn m5_live_hll_sparse_dense_and_snapshot_diff_crosscheck() {
     let mut obs_bad = dst_oracle::snapshot_verifier::ObservedSnapshot {
         dbs: BTreeMap::new(),
         functions: BTreeMap::new(),
-        nodes_conf: None,
         acl_users: None,
         issues: Vec::new(),
     };
@@ -7694,7 +7674,6 @@ fn m5_end_to_end_check_run_dir_positive_and_negative_controls() {
             pipe_id: None,
             conn_id: "c1".into(),
             wire_seq: Some(wire_seq),
-            slot: None,
             target_node: "n1".into(),
             db: 0,
             cmd: bs("RESTORE"),
@@ -7753,7 +7732,6 @@ fn m5_end_to_end_check_run_dir_positive_and_negative_controls() {
             pipe_id: None,
             conn_id: "c1".into(),
             wire_seq: Some(busy_ws),
-            slot: None,
             target_node: "n1".into(),
             db: 0,
             cmd: bs("RESTORE"),
@@ -7777,7 +7755,6 @@ fn m5_end_to_end_check_run_dir_positive_and_negative_controls() {
             pipe_id: None,
             conn_id: "c1".into(),
             wire_seq: Some(exp_ws),
-            slot: None,
             target_node: "n1".into(),
             db: 0,
             cmd: bs("RESTORE"),
@@ -7861,7 +7838,6 @@ fn m5_end_to_end_check_run_dir_positive_and_negative_controls() {
             pipe_id: None,
             conn_id: "c1".into(),
             wire_seq: Some(ws),
-            slot: None,
             target_node: "n1".into(),
             db: 0,
             cmd: bs("RESTORE"),

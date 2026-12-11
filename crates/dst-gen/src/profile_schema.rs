@@ -10,9 +10,9 @@
 use crate::{FaultClass, PersistenceMode};
 use dst_schema::{
     ArgExpr, ClientTlsSpec, ClientTrackingMode, CommandTemplate, DisconnectMechanism, DiskOpKind,
-    DynamicEvalSpec, DynamicMultiSpec, KeyDataType, KeySlotSpec, PipelineSpec, PreExecErrorRules,
-    RangeU64, RespProtocolVersion, SlowReaderSpec, StatefulWorkflowSpec, TlsFaultKind,
-    TopologyMode, ValueGenSpec, WireFramingSpec, WorkerAuthSpec,
+    DynamicEvalSpec, DynamicMultiSpec, KeyDataType, PipelineSpec, PreExecErrorRules, RangeU64,
+    RespProtocolVersion, SlowReaderSpec, StatefulWorkflowSpec, TlsFaultKind, TopologyMode,
+    ValueGenSpec, WireFramingSpec, WorkerAuthSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,7 +151,6 @@ pub enum TopologyLayoutKind {
     ReplicationStar,
     ReplicationChained,
     ReplicationTree,
-    Cluster,
 }
 
 /// First-class topology layout variant selected per seed.
@@ -171,11 +170,6 @@ pub enum TopologyLayout {
     ReplicationTree {
         parents: Vec<u32>,
     },
-    /// Multi-shard Valkey Cluster (`shards` in `3..=6`, `replicas_per_shard` in `0..=2`).
-    Cluster {
-        shards: u32,
-        replicas_per_shard: u32,
-    },
 }
 
 impl TopologyLayout {
@@ -185,7 +179,6 @@ impl TopologyLayout {
             Self::ReplicationStar { .. } => TopologyLayoutKind::ReplicationStar,
             Self::ReplicationChained { .. } => TopologyLayoutKind::ReplicationChained,
             Self::ReplicationTree { .. } => TopologyLayoutKind::ReplicationTree,
-            Self::Cluster { .. } => TopologyLayoutKind::Cluster,
         }
     }
 
@@ -195,7 +188,6 @@ impl TopologyLayout {
             Self::ReplicationStar { .. }
             | Self::ReplicationChained { .. }
             | Self::ReplicationTree { .. } => TopologyMode::Replication,
-            Self::Cluster { .. } => TopologyMode::Cluster,
         }
     }
 
@@ -204,20 +196,6 @@ impl TopologyLayout {
             Self::Standalone => 1,
             Self::ReplicationStar { nodes } | Self::ReplicationChained { nodes } => *nodes,
             Self::ReplicationTree { parents } => parents.len() as u32 + 1,
-            Self::Cluster {
-                shards,
-                replicas_per_shard,
-            } => shards * (1 + replicas_per_shard),
-        }
-    }
-
-    pub fn cluster_shards(&self) -> Option<(u32, u32)> {
-        match self {
-            Self::Cluster {
-                shards,
-                replicas_per_shard,
-            } => Some((*shards, *replicas_per_shard)),
-            _ => None,
         }
     }
 
@@ -234,7 +212,6 @@ impl TopologyLayout {
                     parents.get((idx - 1) as usize).copied()
                 }
             }
-            Self::Cluster { shards, .. } => (idx >= *shards).then_some(idx % *shards),
         }
     }
 
@@ -261,10 +238,6 @@ impl TopologyLayout {
                 let p: Vec<String> = parents.iter().map(ToString::to_string).collect();
                 format!("replication_tree_{}", p.join("_"))
             }
-            Self::Cluster {
-                shards,
-                replicas_per_shard,
-            } => format!("cluster_{shards}x{replicas_per_shard}"),
         }
     }
 
@@ -303,22 +276,6 @@ impl TopologyLayout {
                 }
                 Ok(())
             }
-            Self::Cluster {
-                shards,
-                replicas_per_shard,
-            } => {
-                if !(3..=6).contains(shards) {
-                    return Err(format!(
-                        "cluster shards={shards} out of range (expected 3..=6)"
-                    ));
-                }
-                if *replicas_per_shard > 2 {
-                    return Err(format!(
-                        "cluster replicas_per_shard={replicas_per_shard} out of range (expected 0..=2)"
-                    ));
-                }
-                Ok(())
-            }
         }
     }
 }
@@ -336,7 +293,6 @@ pub struct WeightedTopologyLayout {
 pub enum TimingPreset {
     Default,
     Smoke,
-    Cluster,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,8 +522,6 @@ pub struct ProfileKeyspaceSpec {
     pub when: Option<ConditionExpr>,
     #[serde(default)]
     pub tags: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot_spec: Option<KeySlotSpec>,
 }
 
 /// Declarative command template with conditional guards, per-bucket weights, and tags.
@@ -643,7 +597,6 @@ pub struct BootstrapCmdTemplate {
 pub enum SymbolicWorkerTarget {
     Primary,
     Replica,
-    ClusterSlotMap,
     Node { node_id: String },
 }
 
@@ -1135,8 +1088,6 @@ impl FeatureWorkloadProfile {
         }
         if self.profile_id == "smoke" {
             TimingPreset::Smoke
-        } else if self.primary_topology_mode() == TopologyMode::Cluster {
-            TimingPreset::Cluster
         } else {
             TimingPreset::Default
         }
@@ -1383,7 +1334,7 @@ impl ProfileResolver {
         &self.suites_dir
     }
 
-    /// Resolves a profile name (e.g., `"smoke"`, `"hash_expiry"`, `"cluster"`) or direct file path.
+    /// Resolves a profile name (e.g., `"smoke"`, `"hash_expiry"`) or direct file path.
     pub fn resolve_name_or_path(
         &mut self,
         name_or_path: &str,
@@ -1399,7 +1350,6 @@ impl ProfileResolver {
         };
         for candidate in [
             self.suites_dir.join("profiles").join(&file_name),
-            self.suites_dir.join("cluster/profiles").join(&file_name),
             self.suites_dir.join(&file_name),
         ] {
             if candidate.is_file() {
@@ -1541,7 +1491,6 @@ impl ProfileResolver {
             self.suites_dir.join(&with_ext),
             self.suites_dir.join("packs").join(&with_ext),
             self.suites_dir.join("profiles").join(&with_ext),
-            self.suites_dir.join("cluster/profiles").join(&with_ext),
         ] {
             if candidate.is_file() {
                 return fs::canonicalize(&candidate).map_err(|err| {
@@ -2162,7 +2111,7 @@ pub fn load_profile_from_file_with_suites_dir(
     resolver.load_file(path)
 }
 
-/// Resolves a profile by built-in name (`"smoke"`, `"hash_expiry"`, `"cluster"`, ...) or path
+/// Resolves a profile by built-in name (`"smoke"`, `"hash_expiry"`, ...) or path
 /// using [`default_suites_dir`].
 pub fn builtin_profile(name: &str) -> Result<FeatureWorkloadProfile, String> {
     let mut resolver = ProfileResolver::new(default_suites_dir());

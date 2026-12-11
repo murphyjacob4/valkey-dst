@@ -101,12 +101,10 @@ struct ActiveLuaMonitorCtx {
 /// Bookkeeping / administrative commands logged by `MONITOR` that do not touch keyspace state.
 const IGNORED_MONITOR_CMDS: &[&str] = &[
     "ACL",
-    "ASKING",
     "AUTH",
     "BGREWRITEAOF",
     "BGSAVE",
     "CLIENT",
-    "CLUSTER",
     "COMMAND",
     "CONFIG",
     "DEBUG",
@@ -127,8 +125,6 @@ const IGNORED_MONITOR_CMDS: &[&str] = &[
     "PSYNC",
     "PUNSUBSCRIBE",
     "QUIT",
-    "READONLY",
-    "READWRITE",
     "REPLCONF",
     "REPLICAOF",
     "RESET",
@@ -1198,11 +1194,6 @@ fn is_blocking_post_monitor_error(op: &ClientHistoryRecord) -> bool {
         matches!(
             c,
             "UNBLOCKED"
-                | "REDIRECT"
-                | "MOVED"
-                | "ASK"
-                | "TRYAGAIN"
-                | "CLUSTERDOWN"
                 | "READONLY"
                 | "MISCONF"
                 | "NOREPLICAS"
@@ -1239,9 +1230,6 @@ fn is_script_preexec_monitor_error(op: &ClientHistoryRecord) -> bool {
                 | "MASTERDOWN"
                 | "BUSY"
                 | "ERR"
-                | "CLUSTERDOWN"
-                | "TRYAGAIN"
-                | "CROSSSLOT"
                 | "NOPERM"
                 | "NOAUTH"
                 | "WRONGPASS"

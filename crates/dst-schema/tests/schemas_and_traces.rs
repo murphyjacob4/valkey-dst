@@ -24,7 +24,6 @@ pub const SAMPLE_WORKLOAD_JSON: &str = r#"{
   "bootstrap": {
     "ready_timeout_ms": 4000,
     "wait_repl_connected": true,
-    "wait_cluster_ok": false,
     "init_commands": [
       {
         "target": { "kind": "role", "role": "primary" },
@@ -44,29 +43,21 @@ pub const SAMPLE_WORKLOAD_JSON: &str = r#"{
     "db": 0,
     "key_prefix": "p:",
     "key_count": 128,
-    "hash_tag_mode": { "mode": "none" },
     "value_bytes": 512,
     "trigger_bgrewriteaof_min_bytes": 65536,
     "stop_on_oom": true
   },
-  "redirect_policy": {
-    "mode": "none",
-    "max_hops": 0,
-    "update_slot_table_on_moved": false,
-    "send_readonly_on_replica": false
-  },
   "preexec_error_rules": {
     "process_command_codes": [
-      "LOADING", "READONLY", "MASTERDOWN", "MOVED", "ASK", "TRYAGAIN",
-      "CROSSSLOT", "CLUSTERDOWN", "NOREPLICAS", "MISCONF", "BUSY",
+      "LOADING", "READONLY", "MASTERDOWN", "NOREPLICAS", "MISCONF", "BUSY",
       "EXECABORT", "NOSCRIPT", "NOPERM", "NOAUTH", "WRONGPASS", "UNBLOCKED"
     ],
     "single_command_codes": ["OOM"]
   },
   "keyspaces": [
-    { "id": "str_hot", "data_type": "string", "prefix": "k:", "count": 8, "hot_key_bias_pct": 35, "slot_spec": { "mode": "untagged" } },
-    { "id": "hash_doc", "data_type": "hash", "prefix": "h:", "count": 4, "hot_key_bias_pct": 20, "slot_spec": { "mode": "untagged" } },
-    { "id": "list_q", "data_type": "list", "prefix": "l:", "count": 4, "hot_key_bias_pct": 20, "slot_spec": { "mode": "untagged" } }
+    { "id": "str_hot", "data_type": "string", "prefix": "k:", "count": 8, "hot_key_bias_pct": 35 },
+    { "id": "hash_doc", "data_type": "hash", "prefix": "h:", "count": 4, "hot_key_bias_pct": 20 },
+    { "id": "list_q", "data_type": "list", "prefix": "l:", "count": 4, "hot_key_bias_pct": 20 }
   ],
   "value_generators": {
     "tagged_val": { "kind": "tagged_ascii", "min_bytes": 16, "max_bytes": 256 }
@@ -92,7 +83,7 @@ pub const SAMPLE_WORKLOAD_JSON: &str = r#"{
       "pipeline_eligible": true,
       "argv": [
         { "kind": "lit", "val": "MGET" },
-        { "kind": "key_list", "keyspace": "str_hot", "min_count": 1, "max_count": 5, "same_slot": false }
+        { "kind": "key_list", "keyspace": "str_hot", "min_count": 1, "max_count": 5 }
       ]
     },
     {
@@ -382,7 +373,7 @@ fn preexec_error_rules_default_v1_excludes_semantic_errors_and_guards_scripts() 
 
     // Operational rejections classify as pre-exec on every command, including EVAL and MULTI.
     assert!(rules.is_preexec_rejection(b"SET", "LOADING"));
-    assert!(rules.is_preexec_rejection(b"EVAL", "MOVED"));
+    assert!(rules.is_preexec_rejection(b"EVAL", "READONLY"));
     assert!(rules.is_preexec_rejection(b"MULTI", "EXECABORT"));
     assert!(rules.is_preexec_rejection(b"WAITAOF", "UNBLOCKED"));
 
@@ -426,12 +417,12 @@ fn disconnect_mechanism_rejects_linger_rst_and_crash_policy_supports_sabotage() 
 #[test]
 fn client_history_jsonl_examples_roundtrip_and_deny_unknown_fields() {
     let lines = [
-        r#"{"op_id":1,"attempt":1,"worker_id":0,"pipe_id":null,"target_node":"n1","conn_id":"c1","wire_seq":3,"slot":12182,"db":0,"cmd":"SET","args":["k:0","v:1:0:0:9aBcDeFgHiJk","PX","500"],"sub_ops":null,"outcome":"ok","error":null,"reply":{"type":"status","val":"OK"},"invoke_us":5012000,"complete_us":5014000,"disconnect_us":null}"#,
-        r#"{"op_id":2,"attempt":1,"worker_id":0,"pipe_id":2,"target_node":"n1","conn_id":"c1","wire_seq":4,"slot":12182,"db":0,"cmd":"GET","args":["k:0"],"sub_ops":null,"outcome":"ok","error":null,"reply":{"type":"bulk","val":"v:1:0:0:9aBcDeFgHiJk"},"invoke_us":5030000,"complete_us":5032000,"disconnect_us":null}"#,
-        r#"{"op_id":3,"attempt":1,"worker_id":0,"pipe_id":2,"target_node":"n1","conn_id":"c1","wire_seq":5,"slot":4109,"db":0,"cmd":"SET","args":["k:1","v:3:0:0:XyZ123456789"],"sub_ops":null,"outcome":"unknown","error":"eof","reply":null,"invoke_us":5030000,"complete_us":null,"disconnect_us":5441000}"#,
-        r#"{"op_id":4,"attempt":1,"worker_id":1,"pipe_id":null,"target_node":"n1","conn_id":"c5","wire_seq":7,"slot":null,"db":0,"cmd":"MULTI","args":[],"sub_ops":[{"wire_seq":5,"cmd":"LPUSH","args":["l:0","v:4:1:0:aaBBccDD"],"slot":8912,"queue_reply":{"type":"status","val":"QUEUED"}},{"wire_seq":6,"cmd":"INCR","args":["k:0"],"slot":12182,"queue_reply":{"type":"status","val":"QUEUED"}}],"outcome":"ok","error":null,"reply":{"type":"array","elements":[{"type":"int","val":1},{"type":"error","code":"ERR","val":"ERR value is not an integer or out of range"}]},"invoke_us":6120000,"complete_us":6122000,"disconnect_us":null}"#,
-        r#"{"op_id":5,"attempt":1,"worker_id":2,"pipe_id":null,"target_node":"n1","conn_id":"c8","wire_seq":2,"slot":5798,"db":0,"cmd":"SET","args":["{06S}:k:2","v:5:2:0:pQrStUvW"],"sub_ops":null,"outcome":"failed","error":"preexec:ASK","reply":{"type":"error","code":"ASK","val":"ASK 5798 11.0.0.2:6379"},"invoke_us":8100000,"complete_us":8102000,"disconnect_us":null}"#,
-        r#"{"op_id":6,"attempt":1,"worker_id":1,"pipe_id":null,"target_node":"n1","conn_id":"c5","wire_seq":8,"slot":12182,"db":0,"cmd":"EVAL","args":["return redis.call('INCR','k:0')","1","k:0"],"sub_ops":null,"outcome":"unknown","error":"script_runtime_err","reply":{"type":"error","code":"ERR","val":"ERR value is not an integer"},"invoke_us":8200000,"complete_us":8202000,"disconnect_us":null}"#,
+        r#"{"op_id":1,"attempt":1,"worker_id":0,"pipe_id":null,"target_node":"n1","conn_id":"c1","wire_seq":3,"db":0,"cmd":"SET","args":["k:0","v:1:0:0:9aBcDeFgHiJk","PX","500"],"sub_ops":null,"outcome":"ok","error":null,"reply":{"type":"status","val":"OK"},"invoke_us":5012000,"complete_us":5014000,"disconnect_us":null}"#,
+        r#"{"op_id":2,"attempt":1,"worker_id":0,"pipe_id":2,"target_node":"n1","conn_id":"c1","wire_seq":4,"db":0,"cmd":"GET","args":["k:0"],"sub_ops":null,"outcome":"ok","error":null,"reply":{"type":"bulk","val":"v:1:0:0:9aBcDeFgHiJk"},"invoke_us":5030000,"complete_us":5032000,"disconnect_us":null}"#,
+        r#"{"op_id":3,"attempt":1,"worker_id":0,"pipe_id":2,"target_node":"n1","conn_id":"c1","wire_seq":5,"db":0,"cmd":"SET","args":["k:1","v:3:0:0:XyZ123456789"],"sub_ops":null,"outcome":"unknown","error":"eof","reply":null,"invoke_us":5030000,"complete_us":null,"disconnect_us":5441000}"#,
+        r#"{"op_id":4,"attempt":1,"worker_id":1,"pipe_id":null,"target_node":"n1","conn_id":"c5","wire_seq":7,"db":0,"cmd":"MULTI","args":[],"sub_ops":[{"wire_seq":5,"cmd":"LPUSH","args":["l:0","v:4:1:0:aaBBccDD"],"queue_reply":{"type":"status","val":"QUEUED"}},{"wire_seq":6,"cmd":"INCR","args":["k:0"],"queue_reply":{"type":"status","val":"QUEUED"}}],"outcome":"ok","error":null,"reply":{"type":"array","elements":[{"type":"int","val":1},{"type":"error","code":"ERR","val":"ERR value is not an integer or out of range"}]},"invoke_us":6120000,"complete_us":6122000,"disconnect_us":null}"#,
+        r#"{"op_id":5,"attempt":1,"worker_id":2,"pipe_id":null,"target_node":"n1","conn_id":"c8","wire_seq":2,"db":0,"cmd":"SET","args":["k:2","v:5:2:0:pQrStUvW"],"sub_ops":null,"outcome":"failed","error":"preexec:READONLY","reply":{"type":"error","code":"READONLY","val":"READONLY You can't write against a read only replica."},"invoke_us":8100000,"complete_us":8102000,"disconnect_us":null}"#,
+        r#"{"op_id":6,"attempt":1,"worker_id":1,"pipe_id":null,"target_node":"n1","conn_id":"c5","wire_seq":8,"db":0,"cmd":"EVAL","args":["return redis.call('INCR','k:0')","1","k:0"],"sub_ops":null,"outcome":"unknown","error":"script_runtime_err","reply":{"type":"error","code":"ERR","val":"ERR value is not an integer"},"invoke_us":8200000,"complete_us":8202000,"disconnect_us":null}"#,
     ];
 
     for line in lines {
@@ -446,25 +437,24 @@ fn client_history_jsonl_examples_roundtrip_and_deny_unknown_fields() {
     }
 
     assert!(serde_json::from_str::<ClientHistoryRecord>(
-        r#"{"op_id":1,"attempt":1,"worker_id":0,"pipe_id":null,"target_node":"n1","conn_id":"c1","wire_seq":3,"slot":0,"db":0,"cmd":"GET","args":["k"],"sub_ops":null,"outcome":"ok","error":null,"reply":null,"invoke_us":1,"complete_us":2,"disconnect_us":null,"unknown_key":1}"#
+        r#"{"op_id":1,"attempt":1,"worker_id":0,"pipe_id":null,"target_node":"n1","conn_id":"c1","wire_seq":3,"db":0,"cmd":"GET","args":["k"],"sub_ops":null,"outcome":"ok","error":null,"reply":null,"invoke_us":1,"complete_us":2,"disconnect_us":null,"unknown_key":1}"#
     )
     .is_err());
 }
 
 #[test]
-fn node_trace_jsonl_all_mutate_and_7_lifecycle_variants_roundtrip_and_deny_unknown_fields() {
+fn node_trace_jsonl_all_mutate_and_6_lifecycle_variants_roundtrip_and_deny_unknown_fields() {
     let lines = [
         r#"{"schema_version":1,"node_id":"n1","boot_id":1,"seq":1,"t_us":1042000,"wall_ms":946684801042,"kind":"lifecycle","event":"boot","mode":"aof","run_id":"8f1c9a02e4b711d39081726354aabbccddeeff01","role":"primary","aof_state":"on","replid":"4b9910c7a2e88102938475610293847561029384","repl_offset":0,"replid2":"0000000000000000000000000000000000000000","second_replid_offset":-1,"aof_base_file":"appendonlydir/appendonly.aof.1.base.rdb","aof_incr_files":["appendonlydir/appendonly.aof.1.incr.aof"]}"#,
         // Boot with optional schema_version omitted.
         r#"{"node_id":"n1","boot_id":2,"seq":1,"t_us":9000000,"wall_ms":946684809000,"kind":"lifecycle","event":"boot","mode":"empty","run_id":"8f1c9a02e4b711d39081726354aabbccddeeff02","role":"primary","aof_state":"off","replid":"4b9910c7a2e88102938475610293847561029384","repl_offset":0,"replid2":"0000000000000000000000000000000000000000","second_replid_offset":-1,"aof_base_file":null,"aof_incr_files":[]}"#,
-        r#"{"node_id":"n1","boot_id":1,"seq":2,"t_us":5013000,"wall_ms":946684805013,"kind":"mutate","conn_id":"c1","wire_seq":3,"tx_index":0,"cause":"client","db":0,"slot":12182,"argv":["SET","k:0",{"hex":"00ff80fe"},"PXAT","946684805513"],"aof":{"file":"appendonlydir/appendonly.aof.1.incr.aof","end_off":91},"repl":{"replid":"4b9910c7a2e88102938475610293847561029384","end_off":91},"migration_job":null}"#,
-        r#"{"node_id":"n1","boot_id":1,"seq":3,"t_us":5520000,"wall_ms":946684805520,"kind":"mutate","conn_id":null,"wire_seq":null,"tx_index":0,"cause":"internal","db":0,"slot":12182,"argv":["DEL","k:0"],"aof":{"file":"appendonlydir/appendonly.aof.1.incr.aof","end_off":114},"repl":{"replid":"4b9910c7a2e88102938475610293847561029384","end_off":114},"migration_job":null}"#,
+        r#"{"node_id":"n1","boot_id":1,"seq":2,"t_us":5013000,"wall_ms":946684805013,"kind":"mutate","conn_id":"c1","wire_seq":3,"tx_index":0,"cause":"client","db":0,"slot":-1,"argv":["SET","k:0",{"hex":"00ff80fe"},"PXAT","946684805513"],"aof":{"file":"appendonlydir/appendonly.aof.1.incr.aof","end_off":91},"repl":{"replid":"4b9910c7a2e88102938475610293847561029384","end_off":91},"migration_job":null}"#,
+        r#"{"node_id":"n1","boot_id":1,"seq":3,"t_us":5520000,"wall_ms":946684805520,"kind":"mutate","conn_id":null,"wire_seq":null,"tx_index":0,"cause":"internal","db":0,"slot":-1,"argv":["DEL","k:0"],"aof":{"file":"appendonlydir/appendonly.aof.1.incr.aof","end_off":114},"repl":{"replid":"4b9910c7a2e88102938475610293847561029384","end_off":114},"migration_job":null}"#,
         r#"{"node_id":"n1","boot_id":1,"seq":5,"t_us":7200000,"wall_ms":946684807200,"kind":"lifecycle","event":"snapshot_fork","purpose":"aof","child_pid":1014,"cut_seq":4,"repl_offset":156,"temp_file":"temp-rewriteaof-1014.aof","final_file":null}"#,
         r#"{"node_id":"n1","boot_id":1,"seq":6,"t_us":7500000,"wall_ms":946684807500,"kind":"lifecycle","event":"rdb_save","cut_seq":5,"temp_file":"temp-1000.rdb","filename":"dump.rdb","req":0,"rdbflags":0,"repl_offset":156,"ok":true}"#,
         r#"{"node_id":"n1","boot_id":1,"seq":7,"t_us":7600000,"wall_ms":946684807600,"kind":"lifecycle","event":"forkless_complete","target":"disk","cut_seq":5,"temp_file":"temp-forkless-1000-1.rdb","final_file":"dump.rdb","repl_offset":156,"ok":true}"#,
         r#"{"node_id":"n2","boot_id":1,"seq":12,"t_us":5015000,"wall_ms":946684805015,"kind":"lifecycle","event":"repl_sync","primary_replid":"4b9910c7a2e88102938475610293847561029384","primary_initial_offset":0,"full_sync":true}"#,
         r#"{"node_id":"n2","boot_id":1,"seq":14,"t_us":8000000,"wall_ms":946684808000,"kind":"lifecycle","event":"role_change","role":"primary","replid":"9999999999999999999999999999999999999999","repl_offset":156,"replid2":"4b9910c7a2e88102938475610293847561029384","second_replid_offset":156,"primary_host":null,"primary_port":null}"#,
-        r#"{"node_id":"n1","boot_id":1,"seq":20,"t_us":8500000,"wall_ms":946684808500,"kind":"lifecycle","event":"cluster_config","current_epoch":2,"config_epoch":1,"myself_id":"0123456789abcdef0123456789abcdef01234567","role":"primary","primary_id":null,"owned_slots":[[0,5460]],"importing_slots":[[5461,"fedcba9876543210fedcba9876543210fedcba98"]],"exporting_slots":[],"use_bio":true,"do_fsync":true}"#,
     ];
 
     for line in lines {

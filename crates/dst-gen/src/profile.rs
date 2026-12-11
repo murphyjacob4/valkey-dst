@@ -59,26 +59,6 @@ pub(crate) const REPLICATION_FAULT_CLASSES: &[FaultClass] = &[
     FaultClass::RolePromotion,
 ];
 
-/// All sixteen default fault classes supported by cluster profiles.
-pub(crate) const CLUSTER_FAULT_CLASSES: &[FaultClass] = &[
-    FaultClass::DiskStall,
-    FaultClass::DiskDelay,
-    FaultClass::DiskErrno,
-    FaultClass::CrashDrop,
-    FaultClass::CrashLand,
-    FaultClass::CrashUnsyncedPrefix,
-    FaultClass::ProcessPause,
-    FaultClass::ClockJump,
-    FaultClass::ClockSkew,
-    FaultClass::BackgroundSave,
-    FaultClass::BackgroundRewrite,
-    FaultClass::ClientChurn,
-    FaultClass::PartitionSym,
-    FaultClass::PartitionAsym,
-    FaultClass::RolePromotion,
-    FaultClass::SlotMigration,
-];
-
 /// Default `io-threads` choices when a profile leaves `persistence.io_threads_choices` empty.
 pub(crate) const DEFAULT_IO_THREADS: &[u32] = &[1, 2, 4];
 
@@ -104,7 +84,6 @@ pub(crate) fn effective_fault_classes(
         let mut base = match mode {
             TopologyMode::Standalone => ALL_FAULT_CLASSES.to_vec(),
             TopologyMode::Replication => REPLICATION_FAULT_CLASSES.to_vec(),
-            TopologyMode::Cluster => CLUSTER_FAULT_CLASSES.to_vec(),
         };
         for &fc in &profile.faults.add_classes {
             if !base.contains(&fc) {

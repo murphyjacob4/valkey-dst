@@ -304,7 +304,7 @@ fn collect_preload_items(ctx: &CheckContext<'_>) -> Vec<PreloadItem> {
 }
 
 fn is_preload_set_op(op: &ClientHistoryRecord, preload: &PreloadSpec, start_us: u64) -> bool {
-    if preload.target_node != "by_slot" && op.target_node != preload.target_node {
+    if op.target_node != preload.target_node {
         return false;
     }
     if op.db != preload.db {
@@ -543,8 +543,7 @@ fn apply_sub_to_preload_key(sub: &MutateSubOp, cur_db: DbId, key: &[u8]) -> Prel
         }
         "SELECT" | "PING" | "PUBLISH" | "SPUBLISH" | "CONFIG" | "CLIENT" | "WAIT" | "WAITAOF"
         | "BGSAVE" | "BGREWRITEAOF" | "SAVE" | "MULTI" | "EXEC" | "DISCARD" | "REPLCONF"
-        | "SCRIPT" | "FUNCTION" | "DEBUG" | "CLUSTER" | "READONLY" | "READWRITE" | "AUTH"
-        | "HELLO" => PreloadTransition::Unaffected,
+        | "SCRIPT" | "FUNCTION" | "DEBUG" | "AUTH" | "HELLO" => PreloadTransition::Unaffected,
         _ => {
             // Single-key mutations (SET, EXPIRE, PEXPIREAT, PERSIST, APPEND, INCR, HSET, ...):
             // key is args[0] on `sub.db`.

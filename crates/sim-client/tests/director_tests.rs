@@ -141,22 +141,14 @@ fn atom(id: u32, rng_seed: u64, trigger: AtomTrigger, action: FaultAction) -> Fa
     atom_w(id, rng_seed, trigger, 1000, 6000, 0, action)
 }
 
-fn node_spec(
-    id: &str,
-    ip: &str,
-    role: InitialRole,
-    simdisk: bool,
-    bus: Option<u16>,
-) -> ServerNodeSpec {
+fn node_spec(id: &str, ip: &str, role: InitialRole, simdisk: bool) -> ServerNodeSpec {
     ServerNodeSpec {
         node_id: id.into(),
         ip: ip.into(),
         port: 6379,
-        cluster_bus_port: bus,
         bandwidth_mbps: 1000,
         initial_role: role,
         initial_primary_node: (role == InitialRole::Replica).then(|| "n1".into()),
-        initial_slots: None,
         simdisk_enabled: simdisk,
         auto_restart_ms: Some(500),
         valkey_config: BTreeMap::new(),
@@ -164,9 +156,7 @@ fn node_spec(
 }
 
 fn make_schedule(nodes: Vec<ServerNodeSpec>, atoms: Vec<FaultAtom>) -> FaultSchedule {
-    let mode = if nodes.iter().any(|n| n.cluster_bus_port.is_some()) {
-        TopologyMode::Cluster
-    } else if nodes.len() > 1 {
+    let mode = if nodes.len() > 1 {
         TopologyMode::Replication
     } else {
         TopologyMode::Standalone
@@ -234,13 +224,7 @@ fn disk_event(
 #[test]
 fn rejects_unsupported_schema_version() {
     let mut sched = make_schedule(
-        vec![node_spec(
-            "n1",
-            "11.0.0.1",
-            InitialRole::Primary,
-            true,
-            None,
-        )],
+        vec![node_spec("n1", "11.0.0.1", InitialRole::Primary, true)],
         vec![],
     );
     sched.schema_version = 99;
@@ -251,8 +235,8 @@ fn rejects_unsupported_schema_version() {
 fn r7_bug5_crash_sets_policy_synchronously_before_supervisor_and_aborts_on_failure() {
     let sched = make_schedule(
         vec![
-            node_spec("n1", "11.0.0.1", InitialRole::Primary, true, None),
-            node_spec("n2", "11.0.0.2", InitialRole::Replica, false, None),
+            node_spec("n1", "11.0.0.1", InitialRole::Primary, true),
+            node_spec("n2", "11.0.0.2", InitialRole::Replica, false),
         ],
         vec![
             atom(
@@ -327,13 +311,7 @@ fn r7_bug5_crash_sets_policy_synchronously_before_supervisor_and_aborts_on_failu
         Err("connection refused".into()),
     ] {
         let sched = make_schedule(
-            vec![node_spec(
-                "n1",
-                "11.0.0.1",
-                InitialRole::Primary,
-                true,
-                None,
-            )],
+            vec![node_spec("n1", "11.0.0.1", InitialRole::Primary, true)],
             vec![atom(
                 1,
                 99,
@@ -385,13 +363,7 @@ fn r7_bug6_valkey_admin_run_id_binding_sent_bytes_gating_and_quiesce_complete_or
         )
     };
     let sched = make_schedule(
-        vec![node_spec(
-            "n1",
-            "11.0.0.1",
-            InitialRole::Primary,
-            true,
-            None,
-        )],
+        vec![node_spec("n1", "11.0.0.1", InitialRole::Primary, true)],
         vec![
             mk_admin(1, 1500, "no"),
             mk_admin(2, 2000, "no"),
@@ -483,13 +455,7 @@ fn r7_bug6_valkey_admin_run_id_binding_sent_bytes_gating_and_quiesce_complete_or
 #[test]
 fn short_write_bytes_and_sibling_disk_rule_preservation() {
     let sched = make_schedule(
-        vec![node_spec(
-            "n1",
-            "11.0.0.1",
-            InitialRole::Primary,
-            true,
-            None,
-        )],
+        vec![node_spec("n1", "11.0.0.1", InitialRole::Primary, true)],
         vec![
             atom(
                 1,
@@ -646,8 +612,8 @@ fn short_write_bytes_and_sibling_disk_rule_preservation() {
 fn triggers_selectors_simfaults_formats_and_error_handling() {
     let sched = make_schedule(
         vec![
-            node_spec("n1", "11.0.0.1", InitialRole::Primary, true, Some(16379)),
-            node_spec("n2", "11.0.0.2", InitialRole::Replica, true, Some(16379)),
+            node_spec("n1", "11.0.0.1", InitialRole::Primary, true),
+            node_spec("n2", "11.0.0.2", InitialRole::Replica, true),
         ],
         vec![
             atom(
@@ -716,7 +682,7 @@ fn triggers_selectors_simfaults_formats_and_error_handling() {
                             node_id: "n2".into(),
                         },
                         direction: LinkDirection::Symmetric,
-                        port_filter: PortFilter::ClusterBusPort,
+                        port_filter: PortFilter::DataPort,
                         mode: PartitionDropMode::RejectEconnreset,
                     }],
                     duration_ms: 300,
@@ -826,11 +792,11 @@ fn triggers_selectors_simfaults_formats_and_error_handling() {
         vec![
             MockAction::SimFaults(
                 "n1".into(),
-                "PARTITION 3000 3300 n1 n2:16379 symmetric reject_econnreset".into()
+                "PARTITION 3000 3300 n1 n2:6379 symmetric reject_econnreset".into()
             ),
             MockAction::SimFaults(
                 "n2".into(),
-                "PARTITION 3000 3300 n1 n2:16379 symmetric reject_econnreset".into()
+                "PARTITION 3000 3300 n1 n2:6379 symmetric reject_econnreset".into()
             ),
             MockAction::ClientDir(ClientDirectiveSpec::AbruptDisconnect {
                 pool_id: Some("rw".into()),
@@ -845,20 +811,14 @@ fn triggers_selectors_simfaults_formats_and_error_handling() {
     assert_eq!(
         env.actions,
         vec![
-            MockAction::SimFaults("n1".into(), "HEAL 3300 n1 n2:16379".into()),
-            MockAction::SimFaults("n2".into(), "HEAL 3300 n1 n2:16379".into()),
+            MockAction::SimFaults("n1".into(), "HEAL 3300 n1 n2:6379".into()),
+            MockAction::SimFaults("n2".into(), "HEAL 3300 n1 n2:6379".into()),
         ]
     );
 
     // emit_simfaults_cmd error expires atom cleanly.
     let err_sched = make_schedule(
-        vec![node_spec(
-            "n1",
-            "11.0.0.1",
-            InitialRole::Primary,
-            true,
-            None,
-        )],
+        vec![node_spec("n1", "11.0.0.1", InitialRole::Primary, true)],
         vec![atom(
             1,
             1,
@@ -888,8 +848,8 @@ fn triggers_selectors_simfaults_formats_and_error_handling() {
 fn quiesce_with_zero_undos_completes_immediately_and_heals_active_partition() {
     let sched = make_schedule(
         vec![
-            node_spec("n1", "11.0.0.1", InitialRole::Primary, true, None),
-            node_spec("n2", "11.0.0.2", InitialRole::Replica, true, None),
+            node_spec("n1", "11.0.0.1", InitialRole::Primary, true),
+            node_spec("n2", "11.0.0.2", InitialRole::Replica, true),
         ],
         vec![
             atom(
@@ -963,13 +923,7 @@ fn quiesce_with_zero_undos_completes_immediately_and_heals_active_partition() {
 fn disk_event_held_failed_node_up_and_inflight_admin_quiesce_race() {
     let undo_pipe = vec![cmd(&["CONFIG", "SET", "save", ""])];
     let sched = make_schedule(
-        vec![node_spec(
-            "n1",
-            "11.0.0.1",
-            InitialRole::Primary,
-            true,
-            None,
-        )],
+        vec![node_spec("n1", "11.0.0.1", InitialRole::Primary, true)],
         vec![
             atom(
                 1,
@@ -1107,13 +1061,7 @@ fn disk_event_held_failed_node_up_and_inflight_admin_quiesce_race() {
 #[test]
 fn socket_io_fault_emits_wire_rule_chains_on_end_and_clears_on_quiesce() {
     let sched = make_schedule(
-        vec![node_spec(
-            "n1",
-            "11.0.0.1",
-            InitialRole::Primary,
-            true,
-            None,
-        )],
+        vec![node_spec("n1", "11.0.0.1", InitialRole::Primary, true)],
         vec![
             atom(
                 1,
@@ -1188,13 +1136,7 @@ fn socket_io_fault_emits_wire_rule_chains_on_end_and_clears_on_quiesce() {
 #[test]
 fn disk_errno_skip_hits_forwards_and_tracks_remaining_skips_across_sibling_resync() {
     let sched = make_schedule(
-        vec![node_spec(
-            "n1",
-            "11.0.0.1",
-            InitialRole::Primary,
-            true,
-            None,
-        )],
+        vec![node_spec("n1", "11.0.0.1", InitialRole::Primary, true)],
         vec![
             atom(
                 1,
@@ -1321,13 +1263,7 @@ fn disk_errno_skip_hits_forwards_and_tracks_remaining_skips_across_sibling_resyn
 #[test]
 fn failed_early_and_quiesce_admin_undos_retry_until_ok() {
     let sched = make_schedule(
-        vec![node_spec(
-            "n1",
-            "11.0.0.1",
-            InitialRole::Primary,
-            true,
-            None,
-        )],
+        vec![node_spec("n1", "11.0.0.1", InitialRole::Primary, true)],
         vec![atom(
             1,
             7,

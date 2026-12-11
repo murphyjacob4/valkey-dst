@@ -22,7 +22,7 @@
 //!    `ClockSkew`, and excluding explicit `CLIENT UNBLOCK` actions and `MULTI`/Lua `deny_blocking`).
 
 use crate::clock::ClockModel;
-use crate::invariants::cluster_safety::boot_id_at;
+use crate::invariants::replication_safety::boot_id_at;
 use crate::kv_model::bitmap::bitfield_is_pure_read;
 use crate::kv_model::hash::hgetex_is_pure_read;
 use crate::kv_model::script::{identify_catalog_script, is_dynamic_script, CatalogScript};

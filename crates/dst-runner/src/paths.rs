@@ -244,7 +244,6 @@ impl RunnerPaths {
     /// Lookup order:
     /// 1. Direct file path if `profile` exists on disk.
     /// 2. `<suites_dir>/profiles/<profile>.json` (or `<profile>` if it ends with `.json`).
-    /// 3. `<suites_dir>/cluster/profiles/<profile>.json`.
     pub fn load_profile(&self, profile: &str) -> Result<FeatureWorkloadProfile, String> {
         let mut resolver = dst_gen::ProfileResolver::new(self.suites_dir.clone());
         resolver.resolve_name_or_path(profile)
@@ -258,17 +257,6 @@ impl RunnerPaths {
     /// Returns sorted `.json` regression scenario bundles under `suites/regressions/`.
     pub fn list_regression_bundles(&self) -> Result<Vec<PathBuf>, String> {
         list_sorted_json_files(&self.suites_dir.join("regressions"))
-    }
-
-    /// Returns sorted `.json` safe-cluster conformance bundles under `suites/cluster/conformance/`.
-    pub fn list_cluster_conformance_bundles(&self) -> Result<Vec<PathBuf>, String> {
-        list_sorted_json_files(&self.suites_dir.join("cluster/conformance"))
-    }
-
-    /// Returns sorted `.json` Cluster oracle negative-control bundles under
-    /// `suites/cluster/negative_controls/`.
-    pub fn list_cluster_negative_control_bundles(&self) -> Result<Vec<PathBuf>, String> {
-        list_sorted_json_files(&self.suites_dir.join("cluster/negative_controls"))
     }
 
     /// Root directory of the `valkey-dst` workspace (`Cargo.toml`, `Makefile`, `c/`, `suites/`).

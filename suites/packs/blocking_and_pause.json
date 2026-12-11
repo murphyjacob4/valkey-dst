@@ -201,7 +201,6 @@
         {
           "kind": "key",
           "keyspace": "ks_list",
-          "same_slot_as": "k1",
           "distinct_from": "k1"
         },
         {
@@ -260,7 +259,6 @@
         {
           "kind": "key",
           "keyspace": "ks_list",
-          "same_slot_as": "k1",
           "distinct_from": "k1"
         },
         {
@@ -293,7 +291,6 @@
         {
           "kind": "key",
           "keyspace": "ks_list",
-          "same_slot_as": "src",
           "distinct_from": "src"
         },
         {
@@ -360,7 +357,6 @@
         {
           "kind": "key",
           "keyspace": "ks_zset",
-          "same_slot_as": "k1",
           "distinct_from": "k1"
         },
         {
@@ -419,7 +415,6 @@
         {
           "kind": "key",
           "keyspace": "ks_zset",
-          "same_slot_as": "k1",
           "distinct_from": "k1"
         },
         {
@@ -502,7 +497,6 @@
         {
           "kind": "key",
           "keyspace": "ks_zset",
-          "same_slot_as": "k1",
           "distinct_from": "k1"
         },
         {

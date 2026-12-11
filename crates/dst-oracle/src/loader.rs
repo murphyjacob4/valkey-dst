@@ -895,12 +895,11 @@ mod tests {
     use dst_schema::{
         AbruptDisconnectSpec, ArgExpr, BootMode, BootstrapSpec, ByteStr, ClientNodeEndpoint,
         ClientTrackingMode, CommandTemplate, CrashPolicy, DirectorEventKind, DisconnectMechanism,
-        DurableFileEntry, InitialRole, KeyDataType, KeySlotSpec, KeyspaceSpec, MutateCause,
-        MutateRecord, NodeRole, NodeRoleHint, PipelineSpec, PreExecErrorRules, PreloadHashTagMode,
-        PreloadSpec, QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy, RespProtocolVersion,
-        RespValue, ServerNodeSpec, SideEffectKind, SimDiskEndpointSpec, SimDiskOp, TemplateMode,
-        TemplateWeight, TopologyMode, TopologySpec, TraceAofState, ValueGenSpec, WorkerPoolSpec,
-        WorkerTargetPolicy, SCHEMA_VERSION_V1,
+        DurableFileEntry, InitialRole, KeyDataType, KeyspaceSpec, MutateCause, MutateRecord,
+        NodeRole, NodeRoleHint, PipelineSpec, PreExecErrorRules, PreloadSpec, QuiesceEnvelope,
+        RangeU64, RespProtocolVersion, RespValue, ServerNodeSpec, SideEffectKind,
+        SimDiskEndpointSpec, SimDiskOp, TemplateMode, TemplateWeight, TopologyMode, TopologySpec,
+        TraceAofState, ValueGenSpec, WorkerPoolSpec, WorkerTargetPolicy, SCHEMA_VERSION_V1,
     };
     use tempfile::TempDir;
 
@@ -916,11 +915,9 @@ mod tests {
             node_id: "n1".into(),
             ip: "11.0.0.1".into(),
             port: 6379,
-            cluster_bus_port: None,
             bandwidth_mbps: 1000,
             initial_role: InitialRole::Primary,
             initial_primary_node: None,
-            initial_slots: None,
             simdisk_enabled: true,
             auto_restart_ms: Some(100),
             valkey_config: BTreeMap::new(),
@@ -937,11 +934,9 @@ mod tests {
                 node_id: "n2".into(),
                 ip: "11.0.0.2".into(),
                 port: 6379,
-                cluster_bus_port: None,
                 bandwidth_mbps: 1000,
                 initial_role: InitialRole::Replica,
                 initial_primary_node: Some("n1".into()),
-                initial_slots: None,
                 simdisk_enabled: true,
                 auto_restart_ms: Some(100),
                 valkey_config: BTreeMap::new(),
@@ -965,7 +960,6 @@ mod tests {
             bootstrap: BootstrapSpec {
                 ready_timeout_ms: 2000,
                 wait_repl_connected: multi_node,
-                wait_cluster_ok: false,
                 init_commands: vec![],
             },
             preload: PreloadSpec {
@@ -974,16 +968,9 @@ mod tests {
                 db: 0,
                 key_prefix: "p:".into(),
                 key_count: 0,
-                hash_tag_mode: PreloadHashTagMode::None,
                 value_bytes: 32,
                 trigger_bgrewriteaof_min_bytes: None,
                 stop_on_oom: false,
-            },
-            redirect_policy: RedirectPolicy {
-                mode: RedirectMode::None,
-                max_hops: 0,
-                update_slot_table_on_moved: false,
-                send_readonly_on_replica: false,
             },
             preexec_error_rules: PreExecErrorRules::default_v1(),
             keyspaces: vec![KeyspaceSpec {
@@ -992,7 +979,6 @@ mod tests {
                 prefix: "k:".into(),
                 count: 4,
                 hot_key_bias_pct: 0,
-                slot_spec: KeySlotSpec::Untagged,
             }],
             value_generators: BTreeMap::from([(
                 "val".into(),
@@ -1011,7 +997,6 @@ mod tests {
                     ArgExpr::Key {
                         keyspace: "ks".into(),
                         bind: None,
-                        same_slot_as: None,
                         distinct_from: None,
                     },
                     ArgExpr::Val { gen: "val".into() },
@@ -1125,7 +1110,6 @@ mod tests {
             target_node: "n1".into(),
             conn_id: "c1".into(),
             wire_seq: Some(op_id),
-            slot: None,
             db: 0,
             cmd: ByteStr::from("SET"),
             args: vec![ByteStr::from("k:0"), ByteStr::from("v")],

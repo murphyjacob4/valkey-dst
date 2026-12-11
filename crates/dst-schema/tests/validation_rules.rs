@@ -39,7 +39,6 @@ fn base_workload() -> WorkloadSpec {
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 4000,
             wait_repl_connected: true,
-            wait_cluster_ok: false,
             init_commands: vec![],
         },
         preload: PreloadSpec {
@@ -48,16 +47,9 @@ fn base_workload() -> WorkloadSpec {
             db: 0,
             key_prefix: "p:".into(),
             key_count: 64,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 128,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: true,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![KeyspaceSpec {
@@ -66,7 +58,6 @@ fn base_workload() -> WorkloadSpec {
             prefix: "k:".into(),
             count: 8,
             hot_key_bias_pct: 25,
-            slot_spec: KeySlotSpec::Untagged,
         }],
         value_generators: BTreeMap::from([(
             "vg".into(),
@@ -85,7 +76,6 @@ fn base_workload() -> WorkloadSpec {
                 ArgExpr::Key {
                     keyspace: "ks".into(),
                     bind: Some("k1".into()),
-                    same_slot_as: None,
                     distinct_from: None,
                 },
                 ArgExpr::Val { gen: "vg".into() },
@@ -157,11 +147,9 @@ fn base_schedule() -> FaultSchedule {
                     node_id: "n1".into(),
                     ip: "11.0.0.1".into(),
                     port: 6379,
-                    cluster_bus_port: None,
                     bandwidth_mbps: 1000,
                     initial_role: InitialRole::Primary,
                     initial_primary_node: None,
-                    initial_slots: None,
                     simdisk_enabled: true,
                     auto_restart_ms: Some(1000),
                     valkey_config: BTreeMap::from([("save".into(), vec![String::new()])]),
@@ -170,11 +158,9 @@ fn base_schedule() -> FaultSchedule {
                     node_id: "n2".into(),
                     ip: "11.0.0.2".into(),
                     port: 6379,
-                    cluster_bus_port: None,
                     bandwidth_mbps: 1000,
                     initial_role: InitialRole::Replica,
                     initial_primary_node: Some("n1".into()),
-                    initial_slots: None,
                     simdisk_enabled: true,
                     auto_restart_ms: Some(1000),
                     valkey_config: BTreeMap::from([("save".into(), vec![String::new()])]),
@@ -224,7 +210,7 @@ fn rejects_unsupported_schema_versions() {
 }
 
 #[test]
-fn rejects_invalid_workload_timing_preload_and_redirect_bounds() {
+fn rejects_invalid_workload_timing_and_preload_bounds() {
     let mut w = base_workload();
     w.timing.fault_start_ms = 15000;
     assert_workload_err(&w, ValidationErrorKind::InvalidTimingBounds);
@@ -240,25 +226,12 @@ fn rejects_invalid_workload_timing_preload_and_redirect_bounds() {
     let mut w = base_workload();
     w.preload.value_bytes = 8;
     assert_workload_err(&w, ValidationErrorKind::InvalidPreloadConfig);
-
-    let mut w = base_workload();
-    w.redirect_policy.max_hops = 3; // mode == None requires max_hops == 0
-    assert_workload_err(&w, ValidationErrorKind::InvalidRedirectPolicy);
-
-    let mut w = base_workload();
-    w.redirect_policy.mode = RedirectMode::FollowMovedAsk;
-    w.redirect_policy.max_hops = 0;
-    assert_workload_err(&w, ValidationErrorKind::InvalidRedirectPolicy);
 }
 
 #[test]
 fn rejects_invalid_keyspace_and_value_generators() {
     let mut w = base_workload();
     w.keyspaces[0].hot_key_bias_pct = 85;
-    assert_workload_err(&w, ValidationErrorKind::InvalidKeyspaceConfig);
-
-    let mut w = base_workload();
-    w.keyspaces[0].slot_spec = KeySlotSpec::HashTaggedSlots { slots: vec![16384] };
     assert_workload_err(&w, ValidationErrorKind::InvalidKeyspaceConfig);
 
     let mut w = base_workload();
@@ -278,8 +251,7 @@ fn rejects_unbound_key_references_and_single_key_distinct_from() {
     w.command_templates[0].argv.push(ArgExpr::Key {
         keyspace: "ks".into(),
         bind: None,
-        same_slot_as: Some("missing_bind".into()),
-        distinct_from: None,
+        distinct_from: Some("missing_bind".into()),
     });
     assert_workload_err(&w, ValidationErrorKind::InvalidKeyBinding);
 
@@ -288,7 +260,6 @@ fn rejects_unbound_key_references_and_single_key_distinct_from() {
     w.command_templates[0].argv.push(ArgExpr::Key {
         keyspace: "ks".into(),
         bind: None,
-        same_slot_as: None,
         distinct_from: Some("k1".into()),
     });
     assert_workload_err(&w, ValidationErrorKind::InvalidKeyBinding);
@@ -300,7 +271,6 @@ fn rejects_unknown_keyspace_value_generator_and_template_cross_refs() {
     w.command_templates[0].argv[1] = ArgExpr::Key {
         keyspace: "no_such_ks".into(),
         bind: None,
-        same_slot_as: None,
         distinct_from: None,
     };
     assert_workload_err(&w, ValidationErrorKind::UnknownKeyspace);
@@ -749,7 +719,7 @@ fn sabotage_drop_durable_bytes_forbidden_unless_expected_violations_non_empty() 
 }
 
 #[test]
-fn rejects_simdisk_partition_and_non_cluster_bus_port_filter() {
+fn rejects_simdisk_partition() {
     let mut s = base_schedule();
     s.atoms.push(FaultAtom {
         id: 1,
@@ -774,26 +744,10 @@ fn rejects_simdisk_partition_and_non_cluster_bus_port_filter() {
         },
     });
     assert_schedule_err(&s, ValidationErrorKind::InvalidFaultAction);
-
-    s.atoms[0].action = FaultAction::NetworkPartition {
-        links: vec![PartitionLinkRule {
-            src: PartitionEndpoint::Node {
-                node_id: "n1".into(),
-            },
-            dst: PartitionEndpoint::Node {
-                node_id: "n2".into(),
-            },
-            direction: LinkDirection::Symmetric,
-            port_filter: PortFilter::ClusterBusPort,
-            mode: PartitionDropMode::Blackhole,
-        }],
-        duration_ms: 500,
-    };
-    assert_schedule_err(&s, ValidationErrorKind::ClusterModeRequired);
 }
 
 #[test]
-fn validate_pair_checks_timing_endpoints_cluster_dbs_and_client_directive_pools() {
+fn validate_pair_checks_timing_endpoints_and_client_directive_pools() {
     // Timing mismatch.
     let mut w = base_workload();
     let s = base_schedule();
@@ -834,22 +788,6 @@ fn validate_pair_checks_timing_endpoints_cluster_dbs_and_client_directive_pools(
         validate_pair(&w, &s_dir).unwrap_err().kind,
         ValidationErrorKind::UnknownWorkerPool
     );
-
-    // Cluster mode rejects non-[0] worker_pool dbs.
-    let mut w_cl = base_workload();
-    let mut s_cl = base_schedule();
-    s_cl.topology.mode = TopologyMode::Cluster;
-    s_cl.topology.nodes[0].cluster_bus_port = Some(16379);
-    s_cl.topology.nodes[1].cluster_bus_port = Some(16379);
-    w_cl.nodes[0].role_hint = NodeRoleHint::ClusterMember;
-    w_cl.nodes[1].role_hint = NodeRoleHint::ClusterMember;
-    assert_eq!(
-        validate_pair(&w_cl, &s_cl).unwrap_err().kind,
-        ValidationErrorKind::ClusterModeRequired
-    );
-
-    w_cl.worker_pools[0].dbs = vec![0];
-    validate_pair(&w_cl, &s_cl).unwrap();
 }
 
 #[test]
@@ -864,10 +802,6 @@ fn rejects_standalone_multi_node_and_replica_parent_errors() {
 
     let mut s = base_schedule();
     s.topology.nodes[1].initial_primary_node = Some("n2".into());
-    assert_schedule_err(&s, ValidationErrorKind::InvalidTopology);
-
-    let mut s = base_schedule();
-    s.topology.mode = TopologyMode::Cluster;
     assert_schedule_err(&s, ValidationErrorKind::InvalidTopology);
 }
 
@@ -1115,7 +1049,6 @@ fn dump_restore_template_mode_validation_and_serde() {
                 ArgExpr::Key {
                     keyspace: ks_id.clone(),
                     bind: Some("src".into()),
-                    same_slot_as: None,
                     distinct_from: None,
                 },
             ],
@@ -1126,7 +1059,6 @@ fn dump_restore_template_mode_validation_and_serde() {
                 ArgExpr::Key {
                     keyspace: ks_id,
                     bind: None,
-                    same_slot_as: None,
                     distinct_from: Some("src".into()),
                 },
                 ArgExpr::Lit { val: "0".into() },

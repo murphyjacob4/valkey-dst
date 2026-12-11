@@ -41,7 +41,6 @@ pub struct TopologySpec {
 pub enum TopologyMode {
     Standalone,
     Replication,
-    Cluster,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,14 +57,10 @@ pub struct ServerNodeSpec {
     pub node_id: String,
     pub ip: String,
     pub port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cluster_bus_port: Option<u16>,
     pub bandwidth_mbps: u32,
     pub initial_role: InitialRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_primary_node: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_slots: Option<Vec<[u16; 2]>>,
     pub simdisk_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_restart_ms: Option<u64>,
@@ -438,7 +433,6 @@ pub enum LinkDirection {
 pub enum PortFilter {
     All,
     DataPort,
-    ClusterBusPort,
     ExactPort { port: u16 },
 }
 

@@ -34,13 +34,12 @@ use dst_schema::{
     ChainPoint, ClientDirectiveSpec, ClientNodeEndpoint, ClientTrackingMode, ClockTarget,
     CommandTemplate, CrashPolicy, DisconnectMechanism, DiskEventPhase, DiskOpKind,
     EndpointSelector, ErrorDirtyBehavior, FaultAction, FaultAtom, FaultNodeRef, FaultSchedule,
-    InitCmdSpec, InitialRole, InjectedErrno, KeySlotSpec, KeyspaceSpec, LifecycleTransition,
-    LinkDirection, NodeRoleHint, ObserverPoolSpec, PartitionDropMode, PartitionEndpoint,
-    PartitionLinkRule, PipelineSpec, PortFilter, PreExecErrorRules, PreloadHashTagMode,
-    PreloadSpec, QuiesceEnvelope, RedirectMode, RedirectPolicy, ReleaseOrder, ServerNodeSpec,
-    SimDiskEndpointSpec, SocketIoFaultMode, SometimesAssertion, TemplateWeight, TlsFaultPoolSpec,
-    TopologyMode, TopologySpec, TrafficPhaseSpec, WorkerPoolSpec, WorkerTargetPolicy, WorkloadSpec,
-    WorkloadTiming, SCHEMA_VERSION_V1,
+    InitCmdSpec, InitialRole, InjectedErrno, KeyspaceSpec, LifecycleTransition, LinkDirection,
+    NodeRoleHint, ObserverPoolSpec, PartitionDropMode, PartitionEndpoint, PartitionLinkRule,
+    PipelineSpec, PortFilter, PreExecErrorRules, PreloadSpec, QuiesceEnvelope, ReleaseOrder,
+    ServerNodeSpec, SimDiskEndpointSpec, SocketIoFaultMode, SometimesAssertion, TemplateWeight,
+    TlsFaultPoolSpec, TopologyMode, TopologySpec, TrafficPhaseSpec, WorkerPoolSpec,
+    WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, SCHEMA_VERSION_V1,
 };
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -54,20 +53,11 @@ const DOMAIN_FAULTS: &str = "fault_atoms";
 const NODE_ID: &str = "n1";
 const NODE_IP: &str = "11.0.0.1";
 const NODE_PORT: u16 = 6379;
-const CLUSTER_BUS_PORT: u16 = NODE_PORT + 10_000;
 const SIMDISK_IP: &str = "11.0.0.100";
 const SIMDISK_DATA_PORT: u16 = 19001;
 const SIMDISK_CTRL_PORT: u16 = 19002;
 const CLIENT_IP: &str = "11.0.0.10";
 const AUTO_RESTART_MS: u64 = 600;
-
-/// Active hash slots for 3-shard clusters overlapping [`CLUSTER_MIGRATION_RANGES_3`].
-const CLUSTER_ACTIVE_SLOTS_3: &[u16] = &[
-    0, 64, 100, 1024, 5460, 5461, 5500, 6000, 10922, 10923, 11000, 16383,
-];
-
-/// Default 3-shard slot ranges covering all 16,384 hash slots.
-const CLUSTER_INITIAL_SLOTS_3: &[[u16; 2]] = &[[0, 5460], [5461, 10922], [10923, 16383]];
 
 /// All 9 eviction modes explored by the swarm generator.
 pub(crate) const EVICTION_MODES: &[&str] = &[
@@ -285,54 +275,6 @@ fn node_ip_for_index(idx: u32) -> String {
     format!("11.0.0.{}", idx + 1)
 }
 
-fn cluster_initial_slots(shards: u32) -> Vec<[u16; 2]> {
-    if shards == 3 {
-        return CLUSTER_INITIAL_SLOTS_3.to_vec();
-    }
-    (0..shards)
-        .map(|i| {
-            let lo = ((i * 16_384) / shards) as u16;
-            let hi = ((((i + 1) * 16_384) / shards) - 1) as u16;
-            [lo, hi]
-        })
-        .collect()
-}
-
-fn cluster_active_slots(shards: u32) -> Vec<u16> {
-    if shards == 3 {
-        return CLUSTER_ACTIVE_SLOTS_3.to_vec();
-    }
-    let mut out = Vec::new();
-    for [lo, hi] in cluster_initial_slots(shards) {
-        out.push(lo);
-        if lo + 64 < hi {
-            out.push(lo + 64);
-        }
-        if lo + 100 < hi {
-            out.push(lo + 100);
-        }
-        out.push(hi);
-    }
-    out
-}
-
-fn cluster_migration_ranges(shards: u32) -> Vec<(String, String, u16, u16)> {
-    let ranges = cluster_initial_slots(shards);
-    (0..shards)
-        .map(|s| {
-            let src = node_id_for_index(s);
-            let dst = node_id_for_index((s + 1) % shards);
-            let [lo, hi] = ranges[s as usize];
-            let end = if shards == 3 && s == 0 {
-                128
-            } else {
-                lo.saturating_add(127).min(hi)
-            };
-            (src, dst, lo, end)
-        })
-        .collect()
-}
-
 #[derive(Debug, Clone, Copy)]
 struct TimingParams {
     start_ms: u64,
@@ -363,18 +305,6 @@ fn compute_timing(
             liveness_sustain_ms: 500,
             drain_lead_ms: 300,
             op_timeout_ms: 1500,
-        },
-        TimingPreset::Cluster => TimingParams {
-            start_ms: 1200,
-            fault_start_ms: 4000,
-            fault_stop_ms: 9500,
-            stop_time_ms: 17000,
-            settle_ms: 1500,
-            quiesce_lead_ms: 600,
-            liveness_bound_ms: 4500,
-            liveness_sustain_ms: 800,
-            drain_lead_ms: 400,
-            op_timeout_ms: 2000,
         },
         TimingPreset::Default => TimingParams {
             start_ms: 1200,
@@ -825,13 +755,7 @@ fn build_phase1_topology<'a>(
         .persistence
         .eviction_maxmemory
         .as_deref()
-        .unwrap_or_else(|| {
-            if layout.topology_mode() == TopologyMode::Cluster {
-                "8mb"
-            } else {
-                "4mb"
-            }
-        });
+        .unwrap_or("4mb");
     if eviction_mode == "none" {
         cfg.insert("maxmemory".to_owned(), vec!["0".to_owned()]);
     } else {
@@ -840,26 +764,7 @@ fn build_phase1_topology<'a>(
     }
 
     // Topology-intrinsic base directives
-    if layout.topology_mode() == TopologyMode::Cluster {
-        cfg.insert("cluster-enabled".to_owned(), vec!["yes".to_owned()]);
-        cfg.insert(
-            "cluster-config-file".to_owned(),
-            vec!["nodes.conf".to_owned()],
-        );
-        cfg.insert("cluster-node-timeout".to_owned(), vec!["1000".to_owned()]);
-        cfg.insert(
-            "cluster-replica-validity-factor".to_owned(),
-            vec!["0".to_owned()],
-        );
-        cfg.insert(
-            "cluster-allow-reads-when-down".to_owned(),
-            vec!["no".to_owned()],
-        );
-    }
-    if matches!(
-        layout.topology_mode(),
-        TopologyMode::Replication | TopologyMode::Cluster
-    ) {
+    if layout.topology_mode() == TopologyMode::Replication {
         cfg.insert("repl-ping-replica-period".to_owned(), vec!["1".to_owned()]);
         cfg.insert("repl-timeout".to_owned(), vec!["2".to_owned()]);
         cfg.insert("replica-read-only".to_owned(), vec!["yes".to_owned()]);
@@ -1133,9 +1038,7 @@ fn build_phase2_fault_plan(
     let node_count = topo.layout.node_count();
     let mode = topo.layout.topology_mode();
     let is_repl = mode == TopologyMode::Replication && node_count >= 2;
-    let is_cluster = mode == TopologyMode::Cluster && node_count >= 3;
-    let is_multi = is_repl || is_cluster;
-    let cluster_has_replicas = topo.layout.cluster_shards().is_some_and(|(_, rps)| rps > 0);
+    let is_multi = is_repl;
     let is_smoke = profile.effective_timing_preset() == TimingPreset::Smoke;
 
     let raw_classes = effective_fault_classes(profile, mode);
@@ -1147,10 +1050,7 @@ fn build_phase2_fault_plan(
         if fc == FaultClass::ForceFullresync && !is_repl {
             continue;
         }
-        if fc == FaultClass::SlotMigration && !is_cluster {
-            continue;
-        }
-        if fc == FaultClass::RolePromotion && !(is_repl || (is_cluster && cluster_has_replicas)) {
+        if fc == FaultClass::RolePromotion && !is_repl {
             continue;
         }
         if !is_multi && is_replication_only_class(fc) {
@@ -1240,7 +1140,7 @@ fn build_phase2_fault_plan(
         }
     }
 
-    // Declarative profile fault-class biases (e.g., SlotMigration, RolePromotion, ClockJump, SocketIoFault).
+    // Declarative profile fault-class biases (e.g., RolePromotion, ClockJump, SocketIoFault).
     for bias in &profile.faults.bias_classes {
         if chosen.len() >= target_count {
             break;
@@ -1360,8 +1260,7 @@ fn build_phase2_fault_plan(
         FaultClass::CrashUnsyncedPrefix if block_everysec_bgrewrite_torn_incr => 1u8,
         FaultClass::BackgroundSave
         | FaultClass::BackgroundRewrite
-        | FaultClass::ForceFullresync
-        | FaultClass::SlotMigration => 2u8,
+        | FaultClass::ForceFullresync => 2u8,
         FaultClass::DiskStall
         | FaultClass::DiskDelay
         | FaultClass::DiskErrno
@@ -1401,16 +1300,7 @@ fn build_phase2_fault_plan(
     let mut disk_stall_id: Option<u32> = None;
     let mut disk_stall_fdatasync = false;
     let mut prev_crash_id: Option<u32> = None;
-    let mut slot_migration_info: Option<(u32, String, String)> = None;
-    let mut crashed_cluster_shards: BTreeSet<u32> = BTreeSet::new();
     let mut used_extra_action = false;
-
-    let cluster_shards = topo.layout.cluster_shards().map(|(s, _)| s).unwrap_or(3);
-    let cluster_mig_ranges = if is_cluster {
-        cluster_migration_ranges(cluster_shards)
-    } else {
-        Vec::new()
-    };
 
     for (idx, &fc) in chosen.iter().enumerate() {
         let atom_id = (idx + 1) as u32;
@@ -1446,7 +1336,6 @@ fn build_phase2_fault_plan(
         let mut target_ref = FaultNodeRef::Node {
             node_id: picked_node_id.clone(),
         };
-        let mut slot_migration_choice: Option<(String, String, u16, u16)> = None;
         let mut fullresync_replica_idx: Option<u32> = None;
 
         match fc {
@@ -1596,19 +1485,6 @@ fn build_phase2_fault_plan(
                 }
             }
             FaultClass::CrashDrop | FaultClass::CrashLand | FaultClass::CrashUnsyncedPrefix => {
-                if is_cluster {
-                    let mut cands: Vec<u32> = (0..node_count)
-                        .filter(|&i| !crashed_cluster_shards.contains(&(i % cluster_shards)))
-                        .collect();
-                    if cands.is_empty() {
-                        cands = (0..node_count).collect();
-                    }
-                    let chosen_idx = *rng_choose(&mut rng, &cands);
-                    crashed_cluster_shards.insert(chosen_idx % cluster_shards);
-                    target_ref = FaultNodeRef::Node {
-                        node_id: node_id_for_index(chosen_idx),
-                    };
-                }
                 if fc == FaultClass::CrashUnsyncedPrefix && block_everysec_bgrewrite_torn_incr {
                     let at_ms = rng_range_u64(
                         &mut rng,
@@ -1630,22 +1506,6 @@ fn build_phase2_fault_plan(
                     };
                     target_ref = FaultNodeRef::SameAsAtom { ref_id: parent_id };
                     delay_ms = rng_range_u64(&mut rng, 40, 180);
-                } else if let (true, Some((mig_id, _, ref mig_dst))) = (
-                    is_cluster && rng_pct(&mut rng, 45),
-                    slot_migration_info.as_ref(),
-                ) {
-                    trigger = AtomTrigger::AtomChain {
-                        ref_id: *mig_id,
-                        on: ChainPoint::Fire,
-                    };
-                    target_ref = if rng_pct(&mut rng, 50) {
-                        FaultNodeRef::SameAsAtom { ref_id: *mig_id }
-                    } else {
-                        FaultNodeRef::Node {
-                            node_id: mig_dst.clone(),
-                        }
-                    };
-                    delay_ms = rng_range_u64(&mut rng, 30, 180);
                 } else {
                     let mode_roll = rng_below(&mut rng, 100);
                     if let (true, Some(stall_id)) =
@@ -1682,7 +1542,7 @@ fn build_phase2_fault_plan(
                                 ChainPoint::Fire
                             },
                         };
-                        if !is_cluster && parent.action.target_node_ref().is_some() {
+                        if parent.action.target_node_ref().is_some() {
                             target_ref = FaultNodeRef::SameAsAtom { ref_id: parent.id };
                         }
                         delay_ms = rng_range_u64(&mut rng, 40, 220);
@@ -1768,16 +1628,7 @@ fn build_phase2_fault_plan(
                 delay_ms = 80;
             }
             FaultClass::PartitionSym | FaultClass::PartitionAsym => {
-                if let (true, Some((mig_id, _, _))) = (
-                    is_cluster && rng_pct(&mut rng, 45),
-                    slot_migration_info.as_ref(),
-                ) {
-                    trigger = AtomTrigger::AtomChain {
-                        ref_id: *mig_id,
-                        on: ChainPoint::Fire,
-                    };
-                    delay_ms = rng_range_u64(&mut rng, 20, 160);
-                } else if !atoms.is_empty() && rng_pct(&mut rng, 35) {
+                if !atoms.is_empty() && rng_pct(&mut rng, 35) {
                     let parent = &atoms[rng_usize(&mut rng, atoms.len())];
                     trigger = AtomTrigger::AtomChain {
                         ref_id: parent.id,
@@ -1800,18 +1651,9 @@ fn build_phase2_fault_plan(
                 trigger = AtomTrigger::Time { at_ms };
             }
             FaultClass::RolePromotion => {
-                if is_cluster {
-                    let replica_count = node_count - cluster_shards;
-                    let r_idx =
-                        cluster_shards + (rng_usize(&mut rng, replica_count as usize) as u32);
-                    target_ref = FaultNodeRef::Node {
-                        node_id: node_id_for_index(r_idx),
-                    };
-                } else {
-                    target_ref = FaultNodeRef::CurrentRole {
-                        role: InitialRole::Primary,
-                    };
-                }
+                target_ref = FaultNodeRef::CurrentRole {
+                    role: InitialRole::Primary,
+                };
                 if !atoms.is_empty() && rng_pct(&mut rng, 40) {
                     let parent = &atoms[rng_usize(&mut rng, atoms.len())];
                     let chain_end = parent.action.has_bounded_lifecycle() && rng_pct(&mut rng, 50);
@@ -1825,20 +1667,6 @@ fn build_phase2_fault_plan(
                     };
                     delay_ms = rng_range_u64(&mut rng, 60, 200);
                 }
-            }
-            FaultClass::SlotMigration => {
-                let (src, dst, lo, hi) = rng_choose(&mut rng, &cluster_mig_ranges).clone();
-                slot_migration_info = Some((atom_id, src.clone(), dst.clone()));
-                target_ref = FaultNodeRef::Node {
-                    node_id: src.clone(),
-                };
-                slot_migration_choice = Some((src, dst, lo, hi));
-                let at_ms = rng_range_u64(
-                    &mut rng,
-                    fault_start,
-                    fault_start.saturating_add(600).min(cutoff),
-                );
-                trigger = AtomTrigger::Time { at_ms };
             }
         }
 
@@ -2516,147 +2344,72 @@ fn build_phase2_fault_plan(
                 } else {
                     PartitionDropMode::RejectEconnreset
                 };
-                if is_cluster {
-                    let node_port_filter = match rng_below(&mut rng, 100) {
-                        0..=39 => PortFilter::ClusterBusPort,
-                        40..=69 => PortFilter::DataPort,
-                        _ => PortFilter::All,
-                    };
-                    let mode_roll = rng_below(&mut rng, 100);
-                    let isolate_pct = if cluster_has_replicas { 50 } else { 35 };
-                    let (links, duration_ms) = if mode_roll < isolate_pct {
-                        let p_idx = rng_usize(&mut rng, cluster_shards as usize) as u32;
-                        let p_id = node_id_for_index(p_idx);
-                        let links: Vec<PartitionLinkRule> = (0..node_count)
-                            .filter(|&j| j != p_idx)
-                            .map(|j| PartitionLinkRule {
-                                src: PartitionEndpoint::Node {
-                                    node_id: p_id.clone(),
-                                },
-                                dst: PartitionEndpoint::Node {
-                                    node_id: node_id_for_index(j),
-                                },
-                                direction: LinkDirection::Symmetric,
-                                mode: drop_mode,
-                                port_filter: node_port_filter.clone(),
-                            })
-                            .collect();
-                        let max_fit = timing
-                            .fault_stop_ms
-                            .saturating_sub(timing.fault_start_ms)
-                            .saturating_sub(500)
-                            .max(2200);
-                        (links, rng_range_u64(&mut rng, 2200, max_fit.min(3400)))
-                    } else if mode_roll < isolate_pct + 35 {
-                        let (a_id, b_id) = if let Some((_, ref src, ref dst)) = slot_migration_info
-                        {
-                            (src.clone(), dst.clone())
-                        } else {
-                            let a = rng_usize(&mut rng, cluster_shards as usize) as u32;
-                            let b =
-                                (a + 1 + rng_usize(&mut rng, (cluster_shards - 1) as usize) as u32)
-                                    % cluster_shards;
-                            (node_id_for_index(a), node_id_for_index(b))
-                        };
-                        (
-                            vec![PartitionLinkRule {
-                                src: PartitionEndpoint::Node { node_id: a_id },
-                                dst: PartitionEndpoint::Node { node_id: b_id },
-                                direction: LinkDirection::Symmetric,
-                                mode: drop_mode,
-                                port_filter: node_port_filter,
-                            }],
-                            rng_range_u64(&mut rng, 600, 1500),
-                        )
-                    } else {
-                        let n_idx = rng_usize(&mut rng, node_count as usize) as u32;
-                        let client_pf = if rng_pct(&mut rng, 70) {
-                            PortFilter::DataPort
-                        } else {
-                            PortFilter::All
-                        };
-                        (
-                            vec![PartitionLinkRule {
-                                src: PartitionEndpoint::ClientHost,
-                                dst: PartitionEndpoint::Node {
-                                    node_id: node_id_for_index(n_idx),
-                                },
-                                direction: LinkDirection::Symmetric,
-                                mode: drop_mode,
-                                port_filter: client_pf,
-                            }],
-                            rng_range_u64(&mut rng, 500, 1200),
-                        )
-                    };
-                    FaultAction::NetworkPartition { links, duration_ms }
-                } else {
-                    let replica_idx = 1 + (rng_usize(&mut rng, (node_count - 1) as usize) as u32);
-                    let replica_id = node_id_for_index(replica_idx);
-                    let upstream_idx = topo.layout.upstream_of(replica_idx).unwrap_or(0);
-                    let upstream_id = node_id_for_index(upstream_idx);
-                    let port_filter = if topo.tls_replication {
-                        if rng_pct(&mut rng, 70) {
-                            PortFilter::ExactPort { port: repl_port }
-                        } else {
-                            PortFilter::All
-                        }
-                    } else if rng_pct(&mut rng, 70) {
-                        PortFilter::DataPort
+                let replica_idx = 1 + (rng_usize(&mut rng, (node_count - 1) as usize) as u32);
+                let replica_id = node_id_for_index(replica_idx);
+                let upstream_idx = topo.layout.upstream_of(replica_idx).unwrap_or(0);
+                let upstream_id = node_id_for_index(upstream_idx);
+                let port_filter = if topo.tls_replication {
+                    if rng_pct(&mut rng, 70) {
+                        PortFilter::ExactPort { port: repl_port }
                     } else {
                         PortFilter::All
-                    };
-                    let links = match rng_below(&mut rng, 3) {
-                        0 => vec![PartitionLinkRule {
+                    }
+                } else if rng_pct(&mut rng, 70) {
+                    PortFilter::DataPort
+                } else {
+                    PortFilter::All
+                };
+                let links = match rng_below(&mut rng, 3) {
+                    0 => vec![PartitionLinkRule {
+                        src: PartitionEndpoint::Node {
+                            node_id: upstream_id,
+                        },
+                        dst: PartitionEndpoint::Node {
+                            node_id: replica_id,
+                        },
+                        direction: LinkDirection::Symmetric,
+                        mode: drop_mode,
+                        port_filter,
+                    }],
+                    1 => vec![
+                        PartitionLinkRule {
                             src: PartitionEndpoint::Node {
                                 node_id: upstream_id,
                             },
+                            dst: PartitionEndpoint::Node {
+                                node_id: replica_id.clone(),
+                            },
+                            direction: LinkDirection::Symmetric,
+                            mode: drop_mode,
+                            port_filter: port_filter.clone(),
+                        },
+                        PartitionLinkRule {
+                            src: PartitionEndpoint::ClientHost,
                             dst: PartitionEndpoint::Node {
                                 node_id: replica_id,
                             },
                             direction: LinkDirection::Symmetric,
                             mode: drop_mode,
                             port_filter,
-                        }],
-                        1 => vec![
-                            PartitionLinkRule {
-                                src: PartitionEndpoint::Node {
-                                    node_id: upstream_id,
-                                },
-                                dst: PartitionEndpoint::Node {
-                                    node_id: replica_id.clone(),
-                                },
-                                direction: LinkDirection::Symmetric,
-                                mode: drop_mode,
-                                port_filter: port_filter.clone(),
+                        },
+                    ],
+                    _ => vec![PartitionLinkRule {
+                        src: PartitionEndpoint::ClientHost,
+                        dst: PartitionEndpoint::Node {
+                            node_id: if rng_pct(&mut rng, 50) {
+                                NODE_ID.to_owned()
+                            } else {
+                                replica_id
                             },
-                            PartitionLinkRule {
-                                src: PartitionEndpoint::ClientHost,
-                                dst: PartitionEndpoint::Node {
-                                    node_id: replica_id,
-                                },
-                                direction: LinkDirection::Symmetric,
-                                mode: drop_mode,
-                                port_filter,
-                            },
-                        ],
-                        _ => vec![PartitionLinkRule {
-                            src: PartitionEndpoint::ClientHost,
-                            dst: PartitionEndpoint::Node {
-                                node_id: if rng_pct(&mut rng, 50) {
-                                    NODE_ID.to_owned()
-                                } else {
-                                    replica_id
-                                },
-                            },
-                            direction: LinkDirection::Symmetric,
-                            mode: drop_mode,
-                            port_filter,
-                        }],
-                    };
-                    FaultAction::NetworkPartition {
-                        links,
-                        duration_ms: rng_range_u64(&mut rng, 450, 1200),
-                    }
+                        },
+                        direction: LinkDirection::Symmetric,
+                        mode: drop_mode,
+                        port_filter,
+                    }],
+                };
+                FaultAction::NetworkPartition {
+                    links,
+                    duration_ms: rng_range_u64(&mut rng, 450, 1200),
                 }
             }
             FaultClass::PartitionAsym => {
@@ -2665,102 +2418,54 @@ fn build_phase2_fault_plan(
                 } else {
                     PartitionDropMode::RejectEconnreset
                 };
-                if is_cluster {
-                    let (src, dst, port_filter) = if rng_pct(&mut rng, 75) {
-                        let a = rng_usize(&mut rng, node_count as usize) as u32;
-                        let mut b = rng_usize(&mut rng, (node_count - 1) as usize) as u32;
-                        if b >= a {
-                            b += 1;
-                        }
-                        let pf = match rng_below(&mut rng, 100) {
-                            0..=39 => PortFilter::ClusterBusPort,
-                            40..=74 => PortFilter::DataPort,
-                            _ => PortFilter::All,
-                        };
-                        (
-                            PartitionEndpoint::Node {
-                                node_id: node_id_for_index(a),
-                            },
-                            PartitionEndpoint::Node {
-                                node_id: node_id_for_index(b),
-                            },
-                            pf,
-                        )
-                    } else {
-                        let n_idx = rng_usize(&mut rng, node_count as usize) as u32;
-                        let pf = if rng_pct(&mut rng, 70) {
-                            PortFilter::DataPort
-                        } else {
-                            PortFilter::All
-                        };
-                        (
-                            PartitionEndpoint::ClientHost,
-                            PartitionEndpoint::Node {
-                                node_id: node_id_for_index(n_idx),
-                            },
-                            pf,
-                        )
-                    };
-                    FaultAction::NetworkPartition {
-                        links: vec![PartitionLinkRule {
-                            src,
-                            dst,
-                            direction: LinkDirection::OutboundOnly,
-                            mode: drop_mode,
-                            port_filter,
-                        }],
-                        duration_ms: rng_range_u64(&mut rng, 600, 1500),
-                    }
-                } else {
-                    let replica_idx = 1 + (rng_usize(&mut rng, (node_count - 1) as usize) as u32);
-                    let replica_id = node_id_for_index(replica_idx);
-                    let upstream_idx = topo.layout.upstream_of(replica_idx).unwrap_or(0);
-                    let upstream_id = node_id_for_index(upstream_idx);
-                    let port_filter = if topo.tls_replication {
-                        if rng_pct(&mut rng, 70) {
-                            PortFilter::ExactPort { port: repl_port }
-                        } else {
-                            PortFilter::All
-                        }
-                    } else if rng_pct(&mut rng, 70) {
-                        PortFilter::DataPort
+                let replica_idx = 1 + (rng_usize(&mut rng, (node_count - 1) as usize) as u32);
+                let replica_id = node_id_for_index(replica_idx);
+                let upstream_idx = topo.layout.upstream_of(replica_idx).unwrap_or(0);
+                let upstream_id = node_id_for_index(upstream_idx);
+                let port_filter = if topo.tls_replication {
+                    if rng_pct(&mut rng, 70) {
+                        PortFilter::ExactPort { port: repl_port }
                     } else {
                         PortFilter::All
-                    };
-                    let (src, dst) = match rng_below(&mut rng, 3) {
-                        0 => (
-                            PartitionEndpoint::Node {
-                                node_id: upstream_id,
-                            },
-                            PartitionEndpoint::Node {
-                                node_id: replica_id,
-                            },
-                        ),
-                        1 => (
-                            PartitionEndpoint::Node {
-                                node_id: replica_id,
-                            },
-                            PartitionEndpoint::Node {
-                                node_id: upstream_id,
-                            },
-                        ),
-                        _ => (
-                            PartitionEndpoint::ClientHost,
-                            PartitionEndpoint::Node {
-                                node_id: replica_id,
-                            },
-                        ),
-                    };
-                    FaultAction::NetworkPartition {
-                        links: vec![PartitionLinkRule {
-                            src,
-                            dst,
-                            direction: LinkDirection::OutboundOnly,
-                            mode: drop_mode,
-                            port_filter,
-                        }],
-                        duration_ms: rng_range_u64(&mut rng, 400, 1000),
                     }
+                } else if rng_pct(&mut rng, 70) {
+                    PortFilter::DataPort
+                } else {
+                    PortFilter::All
+                };
+                let (src, dst) = match rng_below(&mut rng, 3) {
+                    0 => (
+                        PartitionEndpoint::Node {
+                            node_id: upstream_id,
+                        },
+                        PartitionEndpoint::Node {
+                            node_id: replica_id,
+                        },
+                    ),
+                    1 => (
+                        PartitionEndpoint::Node {
+                            node_id: replica_id,
+                        },
+                        PartitionEndpoint::Node {
+                            node_id: upstream_id,
+                        },
+                    ),
+                    _ => (
+                        PartitionEndpoint::ClientHost,
+                        PartitionEndpoint::Node {
+                            node_id: replica_id,
+                        },
+                    ),
+                };
+                FaultAction::NetworkPartition {
+                    links: vec![PartitionLinkRule {
+                        src,
+                        dst,
+                        direction: LinkDirection::OutboundOnly,
+                        mode: drop_mode,
+                        port_filter,
+                    }],
+                    duration_ms: rng_range_u64(&mut rng, 400, 1000),
                 }
             }
             FaultClass::ForceFullresync => {
@@ -2780,64 +2485,24 @@ fn build_phase2_fault_plan(
                 }
             }
             FaultClass::RolePromotion => {
-                if is_cluster {
-                    let cmd = if rng_pct(&mut rng, 40) {
-                        vec![
-                            "CLUSTER".to_owned(),
-                            "FAILOVER".to_owned(),
-                            "TAKEOVER".to_owned(),
-                        ]
-                    } else {
-                        vec!["CLUSTER".to_owned(), "FAILOVER".to_owned()]
-                    };
-                    FaultAction::ValkeyAdmin {
-                        target: target_ref,
-                        settle_sensitive: true,
-                        bind_to_current_run_id: false,
-                        pipeline: vec![cmd],
-                        undo_after_ms: None,
-                        quiesce_undo: None,
-                    }
+                let direct = topo.layout.direct_replica_indices();
+                let promote_idx = if !direct.is_empty() {
+                    *rng_choose(&mut rng, &direct)
                 } else {
-                    let direct = topo.layout.direct_replica_indices();
-                    let promote_idx = if !direct.is_empty() {
-                        *rng_choose(&mut rng, &direct)
-                    } else {
-                        1
-                    };
-                    let promote_ip = node_ip_for_index(promote_idx);
-                    FaultAction::ValkeyAdmin {
-                        target: target_ref,
-                        settle_sensitive: true,
-                        bind_to_current_run_id: false,
-                        pipeline: vec![vec![
-                            "FAILOVER".to_owned(),
-                            "TO".to_owned(),
-                            promote_ip,
-                            repl_port.to_string(),
-                            "TIMEOUT".to_owned(),
-                            "600".to_owned(),
-                        ]],
-                        undo_after_ms: None,
-                        quiesce_undo: None,
-                    }
-                }
-            }
-            FaultClass::SlotMigration => {
-                let (_, dst, lo, hi) = slot_migration_choice
-                    .expect("SlotMigration trigger must populate slot_migration_choice");
+                    1
+                };
+                let promote_ip = node_ip_for_index(promote_idx);
                 FaultAction::ValkeyAdmin {
                     target: target_ref,
-                    settle_sensitive: false,
+                    settle_sensitive: true,
                     bind_to_current_run_id: false,
                     pipeline: vec![vec![
-                        "CLUSTER".to_owned(),
-                        "MIGRATESLOTS".to_owned(),
-                        "SLOTSRANGE".to_owned(),
-                        lo.to_string(),
-                        hi.to_string(),
-                        "NODE".to_owned(),
-                        format!("@cluster_id:{dst}"),
+                        "FAILOVER".to_owned(),
+                        "TO".to_owned(),
+                        promote_ip,
+                        repl_port.to_string(),
+                        "TIMEOUT".to_owned(),
+                        "600".to_owned(),
                     ]],
                     undo_after_ms: None,
                     quiesce_undo: None,
@@ -3073,39 +2738,6 @@ fn collect_arg_refs(
     }
 }
 
-fn strip_same_slot_arg(expr: &mut ArgExpr) {
-    match expr {
-        ArgExpr::Key { same_slot_as, .. } => {
-            *same_slot_as = None;
-        }
-        ArgExpr::KeyList { same_slot, .. } => {
-            *same_slot = false;
-        }
-        ArgExpr::PairList { first, second, .. } => {
-            strip_same_slot_arg(first);
-            strip_same_slot_arg(second);
-        }
-        _ => {}
-    }
-}
-
-fn normalize_template_for_topology(tpl: &mut CommandTemplate, is_cluster: bool) {
-    if is_cluster {
-        return;
-    }
-    for arg in &mut tpl.argv {
-        strip_same_slot_arg(arg);
-    }
-    for arg in &mut tpl.watch_keys {
-        strip_same_slot_arg(arg);
-    }
-    for sub in &mut tpl.sub_commands {
-        for arg in sub {
-            strip_same_slot_arg(arg);
-        }
-    }
-}
-
 fn resolve_endpoint(sel: &SymbolicEndpoint, is_multi: bool) -> EndpointSelector {
     match sel {
         SymbolicEndpoint::Primary => EndpointSelector::Node {
@@ -3134,15 +2766,8 @@ fn resolve_worker_target(
     layout: &TopologyLayout,
 ) -> WorkerTargetPolicy {
     let mode = layout.topology_mode();
-    let cluster_seed_nodes = || {
-        let shards = layout.cluster_shards().map(|(s, _)| s).unwrap_or(3);
-        (0..shards).map(node_id_for_index).collect::<Vec<String>>()
-    };
     match target {
         SymbolicWorkerTarget::Primary => match mode {
-            TopologyMode::Cluster => WorkerTargetPolicy::ClusterSlotMap {
-                seed_nodes: cluster_seed_nodes(),
-            },
             TopologyMode::Replication => WorkerTargetPolicy::Role {
                 role: NodeRoleHint::Primary,
             },
@@ -3152,9 +2777,6 @@ fn resolve_worker_target(
         },
         SymbolicWorkerTarget::Replica => WorkerTargetPolicy::Role {
             role: NodeRoleHint::Replica,
-        },
-        SymbolicWorkerTarget::ClusterSlotMap => WorkerTargetPolicy::ClusterSlotMap {
-            seed_nodes: cluster_seed_nodes(),
         },
         SymbolicWorkerTarget::Node { node_id } => WorkerTargetPolicy::FixedNode {
             node_id: node_id.clone(),
@@ -3204,8 +2826,7 @@ fn build_phase3_4_workload(
     let node_count = topo.layout.node_count();
     let mode = topo.layout.topology_mode();
     let is_repl = mode == TopologyMode::Replication && node_count >= 2;
-    let is_cluster = mode == TopologyMode::Cluster && node_count >= 3;
-    let is_multi = is_repl || is_cluster;
+    let is_multi = is_repl;
     let is_smoke = profile.effective_timing_preset() == TimingPreset::Smoke;
 
     let preload_allowed =
@@ -3213,14 +2834,6 @@ fn build_phase3_4_workload(
     ctx.preload_allowed = Some(preload_allowed);
 
     // Phase 3: Keyspaces
-    let default_slot_spec = if is_cluster {
-        let shards = topo.layout.cluster_shards().map(|(s, _)| s).unwrap_or(3);
-        KeySlotSpec::HashTaggedSlots {
-            slots: cluster_active_slots(shards),
-        }
-    } else {
-        KeySlotSpec::Untagged
-    };
 
     // Determine effective activation + sizing overrides per declared keyspace.
     let mut required_ids: Vec<String> = Vec::new();
@@ -3301,10 +2914,6 @@ fn build_phase3_4_workload(
             prefix: ks.prefix.clone(),
             count,
             hot_key_bias_pct,
-            slot_spec: ks
-                .slot_spec
-                .clone()
-                .unwrap_or_else(|| default_slot_spec.clone()),
         };
         ks_by_id.insert(spec.id.clone(), spec.clone());
         keyspaces.push(spec);
@@ -3344,8 +2953,7 @@ fn build_phase3_4_workload(
             continue;
         }
 
-        let mut concrete = ptpl.template.clone();
-        normalize_template_for_topology(&mut concrete, is_cluster);
+        let concrete = ptpl.template.clone();
         let tid = concrete.id.clone();
         tpl_order.push(tid.clone());
         active_tpl_tags.insert(tid.clone(), ptpl.tags.clone());
@@ -3399,7 +3007,7 @@ fn build_phase3_4_workload(
     let churn_active = faults
         .active_fault_classes
         .contains(&FaultClass::ClientChurn);
-    let default_dbs = if is_cluster { vec![0] } else { vec![0, 1] };
+    let default_dbs = vec![0, 1];
     let churn_role = profile
         .faults
         .churn_target_role
@@ -3444,18 +3052,13 @@ fn build_phase3_4_workload(
         } else {
             ClientTrackingMode::Off
         };
-        let dbs = if is_cluster {
-            vec![0]
-        } else if ppool.dbs.is_empty() {
+        let dbs = if ppool.dbs.is_empty() {
             default_dbs.clone()
         } else {
             ppool.dbs.clone()
         };
-        let db_switch_prob_pct = if is_cluster {
-            0
-        } else {
-            sample_u8(&mut prng, &ppool.db_switch_prob_pct, node_count).min(100)
-        };
+        let db_switch_prob_pct =
+            sample_u8(&mut prng, &ppool.db_switch_prob_pct, node_count).min(100);
         let pipeline = sample_pipeline(&mut prng, &ppool.pipeline, node_count);
         let mut abrupt_disconnect = sample_disconnect(
             &mut prng,
@@ -3679,9 +3282,7 @@ fn build_phase3_4_workload(
                 if *prob_pct < 100 && !rng_pct(&mut orng, *prob_pct) {
                     continue;
                 }
-                let eff_dbs = if is_cluster {
-                    vec![0]
-                } else if dbs.is_empty() {
+                let eff_dbs = if dbs.is_empty() {
                     default_dbs.clone()
                 } else {
                     dbs.clone()
@@ -3706,9 +3307,6 @@ fn build_phase3_4_workload(
                     continue;
                 }
                 let mut merged_sections = sections.clone();
-                if is_cluster && !merged_sections.iter().any(|s| s == "cluster_info") {
-                    merged_sections.push("cluster_info".to_owned());
-                }
                 for extra_sec in &profile.extra_info_sections {
                     if !extra_sec.trim().is_empty()
                         && !merged_sections.iter().any(|s| s == extra_sec)
@@ -3743,19 +3341,10 @@ fn build_phase3_4_workload(
         };
         PreloadSpec {
             enabled: true,
-            target_node: if is_cluster {
-                "by_slot".to_owned()
-            } else {
-                NODE_ID.to_owned()
-            },
+            target_node: NODE_ID.to_owned(),
             db: 0,
             key_prefix: "p:".to_owned(),
             key_count,
-            hash_tag_mode: if is_cluster {
-                PreloadHashTagMode::UniformSlots { slot_buckets: 12 }
-            } else {
-                PreloadHashTagMode::None
-            },
             value_bytes: rng_range_u64(&mut pre_rng, 24, 64) as u32,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: topo.eviction_mode != "none",
@@ -3763,35 +3352,23 @@ fn build_phase3_4_workload(
     } else {
         PreloadSpec {
             enabled: false,
-            target_node: if is_cluster {
-                "by_slot".to_owned()
-            } else {
-                NODE_ID.to_owned()
-            },
+            target_node: NODE_ID.to_owned(),
             db: 0,
             key_prefix: "p:".to_owned(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 32,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: true,
         }
     };
 
-    let cluster_shards = topo.layout.cluster_shards().map(|(s, _)| s).unwrap_or(3);
     let client_nodes: Vec<ClientNodeEndpoint> = (0..node_count)
         .map(|idx| ClientNodeEndpoint {
             node_id: node_id_for_index(idx),
             ip: node_ip_for_index(idx),
             port: NODE_PORT,
             tls_port: topo.tls_port,
-            role_hint: if is_cluster {
-                if idx < cluster_shards {
-                    NodeRoleHint::Primary
-                } else {
-                    NodeRoleHint::Replica
-                }
-            } else if idx == 0 {
+            role_hint: if idx == 0 {
                 NodeRoleHint::Primary
             } else {
                 NodeRoleHint::Replica
@@ -3799,7 +3376,7 @@ fn build_phase3_4_workload(
         })
         .collect();
 
-    // Bootstrap commands (PreSave -> SAVE -> Cluster mesh -> PostSave)
+    // Bootstrap commands (PreSave -> SAVE -> PostSave)
     let direct_replicas = topo.layout.direct_replica_indices().len();
     let expand_bootstrap_arg = |raw: &str, key: Option<&str>, idx: Option<u32>| -> String {
         let mut s = raw
@@ -3873,71 +3450,6 @@ fn build_phase3_4_workload(
         reapply_on_run_id_change: false,
     });
 
-    if is_cluster {
-        let initial_slots = cluster_initial_slots(cluster_shards);
-        // Mesh all primaries directly so cluster bus handshakes converge immediately.
-        for src_idx in 1..cluster_shards {
-            for peer_idx in 0..src_idx {
-                init_commands.push(InitCmdSpec {
-                    target: EndpointSelector::Node {
-                        node_id: node_id_for_index(src_idx),
-                    },
-                    argv: vec![
-                        "CLUSTER".to_owned(),
-                        "MEET".to_owned(),
-                        node_ip_for_index(peer_idx),
-                        NODE_PORT.to_string(),
-                    ],
-                    reapply_on_run_id_change: false,
-                });
-            }
-        }
-        // Pair every replica (0, 1, or 2 per shard) directly with its primary.
-        for r_idx in cluster_shards..node_count {
-            let p_idx = r_idx % cluster_shards;
-            init_commands.push(InitCmdSpec {
-                target: EndpointSelector::Node {
-                    node_id: node_id_for_index(r_idx),
-                },
-                argv: vec![
-                    "CLUSTER".to_owned(),
-                    "MEET".to_owned(),
-                    node_ip_for_index(p_idx),
-                    NODE_PORT.to_string(),
-                ],
-                reapply_on_run_id_change: false,
-            });
-        }
-        for (p_idx, &[lo, hi]) in initial_slots.iter().enumerate() {
-            init_commands.push(InitCmdSpec {
-                target: EndpointSelector::Node {
-                    node_id: node_id_for_index(p_idx as u32),
-                },
-                argv: vec![
-                    "CLUSTER".to_owned(),
-                    "ADDSLOTSRANGE".to_owned(),
-                    lo.to_string(),
-                    hi.to_string(),
-                ],
-                reapply_on_run_id_change: false,
-            });
-        }
-        for r_idx in cluster_shards..node_count {
-            let primary_id = node_id_for_index(r_idx % cluster_shards);
-            init_commands.push(InitCmdSpec {
-                target: EndpointSelector::Node {
-                    node_id: node_id_for_index(r_idx),
-                },
-                argv: vec![
-                    "CLUSTER".to_owned(),
-                    "REPLICATE".to_owned(),
-                    format!("@cluster_id:{primary_id}"),
-                ],
-                reapply_on_run_id_change: false,
-            });
-        }
-    }
-
     emit_bootstrap_phase(BootstrapPhase::PostSave, &mut init_commands);
 
     // TLS client & adversarial TLS fault pools
@@ -3967,10 +3479,7 @@ fn build_phase3_4_workload(
         (None, Vec::new())
     };
 
-    let cluster_has_replicas = topo.layout.cluster_shards().is_some_and(|(_, rps)| rps > 0);
-    let ready_timeout_ms = if is_cluster {
-        8000
-    } else if topo.layout.is_chained_replication() {
+    let ready_timeout_ms = if topo.layout.is_chained_replication() {
         6500
     } else if is_repl {
         5000
@@ -3994,26 +3503,10 @@ fn build_phase3_4_workload(
         nodes: client_nodes,
         bootstrap: BootstrapSpec {
             ready_timeout_ms,
-            wait_repl_connected: is_repl || (is_cluster && cluster_has_replicas),
-            wait_cluster_ok: is_cluster,
+            wait_repl_connected: is_repl,
             init_commands,
         },
         preload,
-        redirect_policy: if is_cluster {
-            RedirectPolicy {
-                mode: RedirectMode::FollowMovedAsk,
-                max_hops: 6,
-                update_slot_table_on_moved: true,
-                send_readonly_on_replica: false,
-            }
-        } else {
-            RedirectPolicy {
-                mode: RedirectMode::None,
-                max_hops: 0,
-                update_slot_table_on_moved: false,
-                send_readonly_on_replica: false,
-            }
-        },
         preexec_error_rules: profile
             .preexec_error_rules
             .clone()
@@ -4092,13 +3585,6 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
     let node_count = topo.layout.node_count();
     let mode = topo.layout.topology_mode();
     let is_repl = mode == TopologyMode::Replication && node_count >= 2;
-    let is_cluster = mode == TopologyMode::Cluster && node_count >= 3;
-    let cluster_shards = topo.layout.cluster_shards().map(|(s, _)| s).unwrap_or(3);
-    let cluster_slots = if is_cluster {
-        cluster_initial_slots(cluster_shards)
-    } else {
-        Vec::new()
-    };
     let has_replicaof_override = has_conf_override(&opts.profile, "replicaof")
         || has_conf_override(&opts.profile, "slaveof");
     let repl_port = if topo.tls_replication {
@@ -4109,24 +3595,10 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
 
     let server_nodes: Vec<ServerNodeSpec> = (0..node_count)
         .map(|idx| {
-            let (initial_role, initial_primary_node, initial_slots) = if is_cluster {
-                if idx < cluster_shards {
-                    (
-                        InitialRole::Primary,
-                        None,
-                        Some(vec![cluster_slots[idx as usize]]),
-                    )
-                } else {
-                    (
-                        InitialRole::Replica,
-                        Some(node_id_for_index(idx % cluster_shards)),
-                        None,
-                    )
-                }
-            } else if idx == 0 {
-                (InitialRole::Primary, None, None)
+            let (initial_role, initial_primary_node) = if idx == 0 {
+                (InitialRole::Primary, None)
             } else {
-                (InitialRole::Replica, Some(NODE_ID.to_owned()), None)
+                (InitialRole::Replica, Some(NODE_ID.to_owned()))
             };
 
             let mut valkey_config = topo.valkey_config.clone();
@@ -4149,11 +3621,9 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
                 node_id: node_id_for_index(idx),
                 ip: node_ip_for_index(idx),
                 port: NODE_PORT,
-                cluster_bus_port: is_cluster.then_some(CLUSTER_BUS_PORT),
                 bandwidth_mbps: 1000,
                 initial_role,
                 initial_primary_node,
-                initial_slots,
                 simdisk_enabled: true,
                 auto_restart_ms: Some(AUTO_RESTART_MS),
                 valkey_config,
@@ -4184,22 +3654,6 @@ pub fn generate_run(opts: &GenOptions) -> Result<GeneratedRun, String> {
             id: "fullresync_executed".to_owned(),
             min_hits_per_100_seeds: 50,
         });
-    }
-    if is_cluster {
-        sometimes_assertions.push(SometimesAssertion {
-            id: "partition_applied".to_owned(),
-            min_hits_per_100_seeds: 20,
-        });
-        sometimes_assertions.push(SometimesAssertion {
-            id: "cluster_config_saved".to_owned(),
-            min_hits_per_100_seeds: 90,
-        });
-        if effective_fault_classes(&opts.profile, mode).contains(&FaultClass::SlotMigration) {
-            sometimes_assertions.push(SometimesAssertion {
-                id: "slot_migration_executed".to_owned(),
-                min_hits_per_100_seeds: 40,
-            });
-        }
     }
 
     let schedule = FaultSchedule {

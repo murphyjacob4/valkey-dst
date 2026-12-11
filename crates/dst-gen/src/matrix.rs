@@ -52,7 +52,6 @@ fn fault_class_label(fc: FaultClass) -> &'static str {
         FaultClass::PartitionAsym => "partition_asym",
         FaultClass::ForceFullresync => "force_fullresync",
         FaultClass::RolePromotion => "role_promotion",
-        FaultClass::SlotMigration => "slot_migration",
         FaultClass::SocketIoFault => "socket_io_fault",
     }
 }
@@ -305,9 +304,6 @@ pub fn compute_pairwise_matrix(
     let layout_labels: BTreeSet<String> = layouts.iter().map(|l| l.layout.label()).collect();
     let modes: Vec<TopologyMode> = layouts.iter().map(|l| l.layout.topology_mode()).collect();
     let primary_mode = profile.primary_topology_mode();
-    let has_cluster_replicas = layouts
-        .iter()
-        .any(|l| l.layout.cluster_shards().is_some_and(|(_, rps)| rps > 0));
 
     let pmodes: BTreeSet<PersistenceMode> =
         effective_persistence_modes(profile).into_iter().collect();
@@ -342,13 +338,6 @@ pub fn compute_pairwise_matrix(
     }
     if !modes.contains(&TopologyMode::Replication) {
         fclasses.remove(&FaultClass::ForceFullresync);
-    }
-    if !modes.contains(&TopologyMode::Cluster) {
-        fclasses.remove(&FaultClass::SlotMigration);
-    }
-    let has_repl_or_cluster_repl = modes.contains(&TopologyMode::Replication)
-        || (modes.contains(&TopologyMode::Cluster) && has_cluster_replicas);
-    if !has_repl_or_cluster_repl {
         fclasses.remove(&FaultClass::RolePromotion);
     }
 
@@ -525,7 +514,7 @@ pub fn compute_pairwise_matrix(
         }
     }
 
-    // 12. Multi-layout topology_layout pairs (e.g., star vs chained, cluster 3x0/3x1/3x2).
+    // 12. Multi-layout topology_layout pairs (e.g., star vs chained vs tree).
     let track_layout = layout_labels.len() > 1;
     if track_layout {
         for l in &layout_labels {

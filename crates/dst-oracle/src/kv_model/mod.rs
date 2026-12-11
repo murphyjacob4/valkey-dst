@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-//! Multi-DB + hash-slot 6-type Valkey state machine (`KvState`), propagated command
+//! Multi-DB 6-type Valkey state machine (`KvState`), propagated command
 //! replay, exact numeric TTL/reply verification, and key-access extraction.
 
 pub mod bitmap;
@@ -30,7 +30,6 @@ pub use stream::{ConsumerGroupModel, PelEntry, StreamId, StreamModel};
 pub use zset::ZSetModel;
 
 use dst_schema::{ByteStr, ClientHistoryRecord, RespValue};
-pub use sim_client::crc16::key_hash_slot;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -38,9 +37,6 @@ use std::hash::{Hash, Hasher};
 
 /// Logical Valkey database index (`0..dbnum`).
 pub type DbId = u32;
-
-/// Valkey Cluster hash slot (`0..16384`).
-pub type SlotId = u16;
 
 /// Default number of databases matching Valkey's `databases 16`.
 pub const DEFAULT_DBNUM: u32 = 16;
@@ -163,19 +159,17 @@ impl KvValue {
     }
 }
 
-/// Single keyspace entry storing hash slot, typed value, and optional absolute millisecond TTL.
+/// Single keyspace entry storing typed value and optional absolute millisecond TTL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvEntry {
-    pub slot: SlotId,
     pub value: KvValue,
     pub expire_at_ms: Option<i64>,
 }
 
-/// Single Valkey database table with deterministic `BTreeMap` storage and `by_slot` index.
+/// Single Valkey database table with deterministic `BTreeMap` storage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DbTable {
     entries: BTreeMap<Vec<u8>, KvEntry>,
-    by_slot: BTreeMap<SlotId, BTreeSet<Vec<u8>>>,
 }
 
 impl DbTable {
@@ -207,35 +201,19 @@ impl DbTable {
         self.entries.get_mut(key)
     }
 
-    /// Inserts or replaces `key`, maintaining `by_slot` via `sim_client::crc16::key_hash_slot`.
-    pub fn insert(&mut self, key: Vec<u8>, mut entry: KvEntry) -> Option<KvEntry> {
-        let slot = key_hash_slot(&key);
-        entry.slot = slot;
-        self.by_slot.entry(slot).or_default().insert(key.clone());
+    /// Inserts or replaces `key`.
+    pub fn insert(&mut self, key: Vec<u8>, entry: KvEntry) -> Option<KvEntry> {
         self.entries.insert(key, entry)
     }
 
-    /// Removes `key`, updating `by_slot` and pruning empty slot buckets.
+    /// Removes `key`.
     pub fn remove(&mut self, key: &[u8]) -> Option<KvEntry> {
-        let removed = self.entries.remove(key)?;
-        if let Some(bucket) = self.by_slot.get_mut(&removed.slot) {
-            bucket.remove(key);
-            if bucket.is_empty() {
-                self.by_slot.remove(&removed.slot);
-            }
-        }
-        Some(removed)
+        self.entries.remove(key)
     }
 
-    /// Removes all entries and slot index buckets in this DB.
+    /// Removes all entries in this DB.
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.by_slot.clear();
-    }
-
-    /// Returns the sorted key set mapped to `slot`, if any.
-    pub fn keys_in_slot(&self, slot: SlotId) -> Option<&BTreeSet<Vec<u8>>> {
-        self.by_slot.get(&slot)
     }
 
     /// Deletes all entries whose `expire_at_ms < wall_ms` (matching `rdb.c:4154` and
@@ -375,12 +353,10 @@ impl KvState {
         value: KvValue,
         expire_at_ms: Option<i64>,
     ) -> Option<KvEntry> {
-        let slot = key_hash_slot(&key);
         self.set_entry(
             db,
             key,
             KvEntry {
-                slot,
                 value,
                 expire_at_ms,
             },
@@ -389,10 +365,6 @@ impl KvState {
 
     pub fn remove_entry(&mut self, db: DbId, key: &[u8]) -> Option<KvEntry> {
         self.db_mut(db)?.remove(key)
-    }
-
-    pub fn keys_in_slot(&self, db: DbId, slot: SlotId) -> Option<&BTreeSet<Vec<u8>>> {
-        self.db(db)?.keys_in_slot(slot)
     }
 
     /// Removes all keys across every DB with `expire_at_ms < wall_ms`.
@@ -944,45 +916,12 @@ pub fn apply_propagated_argv(
         "SORT" => sort::apply_propagated(state, db, args),
         "RESTORE" => dump_restore::apply_propagated(state, db, args, wall_ms),
 
-        // Cluster administrative commands (handle `CLUSTER FLUSHSLOT <slot> [ASYNC|SYNC]`).
-        "CLUSTER" => {
-            if args
-                .first()
-                .and_then(|a| cmd_to_upper(a.as_bytes()))
-                .as_deref()
-                == Some("FLUSHSLOT")
-            {
-                if let Some(slot_raw) = args.get(1).and_then(|a| parse_valkey_i64(a.as_bytes())) {
-                    if (0..16384).contains(&slot_raw) {
-                        let target_slot = slot_raw as SlotId;
-                        let to_del: Vec<Vec<u8>> = state
-                            .db(db)
-                            .map(|t| {
-                                t.entries()
-                                    .keys()
-                                    .filter(|k| key_hash_slot(k) == target_slot)
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if let Some(tbl) = state.db_mut(db) {
-                            for k in &to_del {
-                                tbl.remove(k);
-                            }
-                        }
-                        return Ok(to_del);
-                    }
-                }
-            }
-            Ok(Vec::new())
-        }
-
         "FUNCTION" => script::apply_function_cmd(state, args),
 
         // Non-data / administrative commands that may appear in traces/AOF safely as no-ops.
         "PING" | "PUBLISH" | "SPUBLISH" | "CONFIG" | "CLIENT" | "WAIT" | "WAITAOF" | "BGSAVE"
         | "BGREWRITEAOF" | "SAVE" | "MULTI" | "EXEC" | "DISCARD" | "REPLCONF" | "SCRIPT"
-        | "DEBUG" | "READONLY" | "READWRITE" | "AUTH" | "HELLO" => Ok(Vec::new()),
+        | "DEBUG" | "AUTH" | "HELLO" => Ok(Vec::new()),
 
         _ => Err(ModelError::UnknownCommand(cmd_upper)),
     }
@@ -2335,16 +2274,14 @@ mod tests {
     }
 
     #[test]
-    fn multi_db_slot_indexing_and_keyspace_ops() {
+    fn multi_db_and_keyspace_ops() {
         let mut st = KvState::new(16);
-        let k1 = "{user1}:a";
-        let k2 = "{user1}:b";
-        let slot = key_hash_slot(k1.as_bytes());
-        assert_eq!(slot, key_hash_slot(k2.as_bytes()));
+        let k1 = "user1:a";
+        let k2 = "user1:b";
 
         apply(&mut st, 0, &["SET", k1, "v1", "PXAT", "10500"], 10_000);
         apply(&mut st, 0, &["SET", k2, "v2"], 10_000);
-        assert_eq!(st.keys_in_slot(0, slot).unwrap().len(), 2);
+        assert_eq!(st.db(0).unwrap().len(), 2);
 
         // COPY to DB 2 preserves value and TTL.
         apply(&mut st, 0, &["COPY", k1, "copied", "DB", "2"], 10_000);
@@ -2357,19 +2294,16 @@ mod tests {
         assert!(st.get(0, b"copied").is_some());
         assert!(st.get(2, k1.as_bytes()).is_some());
 
-        // RENAME updates slot index cleanly.
-        apply(&mut st, 2, &["RENAME", k1, "other_slot_key"], 10_000);
-        assert_eq!(st.keys_in_slot(2, slot).unwrap().len(), 1);
-        assert!(st
-            .keys_in_slot(2, key_hash_slot(b"other_slot_key"))
-            .unwrap()
-            .contains(b"other_slot_key".as_slice()));
+        // RENAME updates DB entries cleanly.
+        apply(&mut st, 2, &["RENAME", k1, "renamed_key"], 10_000);
+        assert!(st.get(2, k1.as_bytes()).is_none());
+        assert!(st.get(2, b"renamed_key").is_some());
 
         // purge_expired_before removes keys with exp < wall_ms only.
         assert_eq!(st.purge_expired_before(10_500), 0); // 10_500 not strictly < 10_500
-        assert_eq!(st.purge_expired_before(10_501), 2); // copied in db0 & other_slot_key in db2
+        assert_eq!(st.purge_expired_before(10_501), 2); // copied in db0 & renamed_key in db2
         assert!(st.get(0, b"copied").is_none());
-        assert!(st.get(2, b"other_slot_key").is_none());
+        assert!(st.get(2, b"renamed_key").is_none());
         assert!(st.get(2, k2.as_bytes()).is_some());
 
         // FLUSHDB clears only targeted DB.
@@ -3285,20 +3219,6 @@ mod tests {
         assert!(
             check_write_reply(&prev_spop, &st, 0, b"SPOP", &bs(&["su"]), &bulk("b"), wr).is_match()
         );
-
-        // CLUSTER FLUSHSLOT deletes only keys belonging to the requested hash slot.
-        let mut cst = KvState::new(1);
-        apply(&mut cst, 0, &["SET", "{a}:k1", "v1"], 100);
-        apply(&mut cst, 0, &["SET", "{a}:k2", "v2"], 100);
-        apply(&mut cst, 0, &["SET", "{b}:k3", "v3"], 100);
-        let slot_a = key_hash_slot(b"{a}:k1");
-        assert_eq!(slot_a, key_hash_slot(b"{a}:k2"));
-        assert_ne!(slot_a, key_hash_slot(b"{b}:k3"));
-        let slot_a_str = slot_a.to_string();
-        apply(&mut cst, 0, &["CLUSTER", "FLUSHSLOT", &slot_a_str], 110);
-        assert!(cst.get(0, b"{a}:k1").is_none());
-        assert!(cst.get(0, b"{a}:k2").is_none());
-        assert!(cst.get(0, b"{b}:k3").is_some());
 
         // MOVE key dst_db [REPLACE]: overwrites existing destination when REPLACE is set,
         // rejects overwrite without REPLACE, and validates no-op / arity / option errors.

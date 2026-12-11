@@ -15,10 +15,9 @@ use dst_schema::{
     ClientTrackingMode, ExplicitOpStep, ExplicitWorkerScript, FaultAction, FaultAtom, FaultNodeRef,
     FaultSchedule, ForkPurpose, ForklessTarget, InitialRole, LifecycleEvent, MutateCause,
     MutateRecord, NodeRole, NodeRoleHint, NodeSampleRecord, NodeTracePayload, NodeTraceRecord,
-    PreExecErrorRules, PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RedirectMode,
-    RedirectPolicy, ReplAnchor, RespProtocolVersion, RespValue, ServerNodeSpec, SideEffectKind,
-    SideEffectRecord, SimDiskEndpointSpec, SubOpRecord, TopologyMode, TopologySpec, TraceAofState,
-    WorkloadSpec, WorkloadTiming,
+    PreExecErrorRules, PreloadSpec, QuiesceEnvelope, ReplAnchor, RespProtocolVersion, RespValue,
+    ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SubOpRecord,
+    TopologyMode, TopologySpec, TraceAofState, WorkloadSpec, WorkloadTiming,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -120,11 +119,9 @@ fn build_repl_skeleton(
             node_id: nid.to_owned(),
             ip,
             port: 6379,
-            cluster_bus_port: None,
             bandwidth_mbps: 1000,
             initial_role: role,
             initial_primary_node: init_primary.map(ToOwned::to_owned),
-            initial_slots: None,
             simdisk_enabled: false,
             auto_restart_ms: Some(200),
             valkey_config: cfg,
@@ -148,7 +145,6 @@ fn build_repl_skeleton(
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 1000,
             wait_repl_connected: true,
-            wait_cluster_ok: false,
             init_commands: vec![],
         },
         preload: PreloadSpec {
@@ -157,16 +153,9 @@ fn build_repl_skeleton(
             db: 0,
             key_prefix: "p:".to_owned(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 8,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: false,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![],
@@ -388,7 +377,6 @@ fn ok_op(
         pipe_id: None,
         conn_id: conn_id.to_owned(),
         wire_seq: Some(wire_seq),
-        slot: None,
         target_node: node_id.to_owned(),
         db,
         cmd: ByteStr::from(argv[0]),
@@ -433,13 +421,11 @@ fn info_sample(
 }
 
 #[test]
-fn stock_invariants_include_replication_and_cluster_invariants() {
+fn stock_invariants_include_replication_invariants() {
     let names: Vec<&str> = stock_invariants().into_iter().map(|i| i.name()).collect();
     for expected in [
         "ReplicationReadMonotonicity",
         "ReplicationReplicaConvergence",
-        "ClusterReadMonotonicity",
-        "ClusterReplicaConvergence",
     ] {
         assert!(
             names.contains(&expected),
@@ -2606,7 +2592,6 @@ fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
         wire_seq: 1,
         cmd: ByteStr::from("SET"),
         args: vec![ByteStr::from("k:oom"), ByteStr::from("v")],
-        slot: None,
         queue_reply: Some(RespValue::Status {
             val: ByteStr::from("QUEUED"),
         }),
@@ -2691,7 +2676,6 @@ fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
                     pipe_id: None,
                     conn_id: "c1".to_owned(),
                     wire_seq: Some(2),
-                    slot: None,
                     target_node: "n1".to_owned(),
                     db: 0,
                     cmd: ByteStr::from("SET"),
@@ -2712,7 +2696,6 @@ fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
                     pipe_id: None,
                     conn_id: "c1".to_owned(),
                     wire_seq: Some(3),
-                    slot: None,
                     target_node: "n1".to_owned(),
                     db: 0,
                     cmd: ByteStr::from("SET"),
@@ -2736,7 +2719,6 @@ fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
                     pipe_id: None,
                     conn_id: "c1".to_owned(),
                     wire_seq: Some(4),
-                    slot: None,
                     target_node: "n1".to_owned(),
                     db: 0,
                     cmd: ByteStr::from("MULTI"),
@@ -2760,7 +2742,6 @@ fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
                     pipe_id: None,
                     conn_id: "c2".to_owned(),
                     wire_seq: Some(1),
-                    slot: None,
                     target_node: "n1".to_owned(),
                     db: 0,
                     cmd: ByteStr::from("MULTI"),
@@ -2781,7 +2762,6 @@ fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
                     pipe_id: None,
                     conn_id: "c3".to_owned(),
                     wire_seq: Some(1),
-                    slot: None,
                     target_node: "n1".to_owned(),
                     db: 0,
                     cmd: ByteStr::from("MULTI"),
@@ -2921,7 +2901,6 @@ fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
                 pipe_id: None,
                 conn_id: "c1".to_owned(),
                 wire_seq: Some(1),
-                slot: None,
                 target_node: "n1".to_owned(),
                 db: 0,
                 cmd: ByteStr::from("SET"),
@@ -3046,7 +3025,6 @@ fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
                 pipe_id: None,
                 conn_id: "c2".to_owned(),
                 wire_seq: Some(1),
-                slot: None,
                 target_node: "n1".to_owned(),
                 db: 0,
                 cmd: ByteStr::from("MULTI"),
@@ -3055,7 +3033,6 @@ fn oom_and_noreplicas_preexec_rules_and_monitor_corroboration() {
                     wire_seq: 1,
                     cmd: ByteStr::from("SET"),
                     args: vec![ByteStr::from("k:nr"), ByteStr::from("v")],
-                    slot: None,
                     queue_reply: None,
                 }]),
                 invoke_us: 2_700_000,
@@ -6254,7 +6231,6 @@ fn acked_durable_preload_reanchors_cur_db_across_full_sync_swapdb() {
         db: 0,
         key_prefix: "p:".to_owned(),
         key_count: 1,
-        hash_tag_mode: PreloadHashTagMode::None,
         value_bytes: 12,
         stop_on_oom: false,
         trigger_bgrewriteaof_min_bytes: None,

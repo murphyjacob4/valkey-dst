@@ -6,13 +6,10 @@
 
 //! Deterministic per-worker `xorshift64*` PRNG and generic [`ArgExpr`] evaluator.
 
-use crate::crc16::{
-    classify_cmd_slot, compute_cmd_slot, extract_cmd_key_indices, key_hash_slot, CmdSlotKind,
-    HashTagTable,
-};
+use crate::cmd_keys::extract_cmd_key_indices;
 use dst_schema::{
-    ArgExpr, ByteStr, CommandTemplate, DynamicEvalSpec, DynamicMultiSpec, KeySlotSpec,
-    KeyspaceSpec, PreloadHashTagMode, PreloadSpec, TemplateMode, ValueGenSpec, WorkloadSpec,
+    ArgExpr, ByteStr, CommandTemplate, DynamicEvalSpec, DynamicMultiSpec, KeyspaceSpec,
+    PreloadSpec, TemplateMode, ValueGenSpec, WorkloadSpec,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -120,7 +117,6 @@ pub fn format_fixed_decimal(scaled: i64, scale: u32) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundKey {
     pub key: ByteStr,
-    pub slot: u16,
 }
 
 /// Read-only evaluation context for one command or transaction sub-command.
@@ -132,7 +128,6 @@ pub struct EvalContext<'a> {
     pub cur_db: u32,
     pub allowed_dbs: &'a [u32],
     pub hot_keys: &'a BTreeMap<String, ByteStr>,
-    pub hash_tags: &'a HashTagTable,
     /// Recently observed `XADD` entry IDs per `(db, stream_key)` for `ArgExpr::RecentStreamId`.
     pub recent_stream_ids: Option<&'a BTreeMap<(u32, ByteStr), Vec<ByteStr>>>,
 }
@@ -141,16 +136,14 @@ pub struct EvalContext<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluatedMultiExec {
     pub watch_keys: Vec<ByteStr>,
-    pub sub_commands: Vec<(Vec<ByteStr>, Option<u16>)>,
+    pub sub_commands: Vec<Vec<ByteStr>>,
 }
 
 /// Result of evaluating a `TemplateMode::DumpRestore` template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluatedDumpRestore {
     pub dump_argv: Vec<ByteStr>,
-    pub dump_slot: Option<u16>,
     pub restore_argv: Vec<ByteStr>,
-    pub restore_slot: Option<u16>,
 }
 
 /// Execution mode for dynamically composed `--dst_dyn:` Lua scripts.
@@ -169,44 +162,20 @@ pub enum DynamicEvalMode {
 pub struct EvaluatedDynamicEval {
     pub mode: DynamicEvalMode,
     pub argv: Vec<ByteStr>,
-    pub slot: Option<u16>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SlotTracker {
-    Empty,
-    Single(u16),
-    CrossSlot,
-}
-
-impl SlotTracker {
-    fn record(&mut self, slot: u16) {
-        match *self {
-            Self::Empty => *self = Self::Single(slot),
-            Self::Single(prev) if prev == slot => {}
-            Self::Single(_) | Self::CrossSlot => *self = Self::CrossSlot,
-        }
-    }
-}
-
-/// Evaluates an `ArgExpr` list into `(argv, single_slot)`.
+/// Evaluates an `ArgExpr` list into command arguments.
 pub fn eval_argv(
     exprs: &[ArgExpr],
     ctx: &EvalContext<'_>,
     rng: &mut WorkerRng,
     bindings: &mut BTreeMap<String, BoundKey>,
-) -> Result<(Vec<ByteStr>, Option<u16>), String> {
+) -> Result<Vec<ByteStr>, String> {
     let mut argv = Vec::with_capacity(exprs.len());
-    let mut slots = SlotTracker::Empty;
     for expr in exprs {
-        eval_one(expr, ctx, rng, bindings, &mut argv, &mut slots)?;
+        eval_one(expr, ctx, rng, bindings, &mut argv)?;
     }
-    let slot = match slots {
-        SlotTracker::Single(s) => Some(s),
-        SlotTracker::CrossSlot => None,
-        SlotTracker::Empty => compute_cmd_slot(&argv),
-    };
-    Ok((argv, slot))
+    Ok(argv)
 }
 
 /// Evaluates a `TemplateMode::MultiExec` template, sharing key bindings across
@@ -220,7 +189,7 @@ pub fn eval_multi_exec(
         return Err(format!("template `{}` is not MultiExec", tpl.id));
     }
     let mut bindings = BTreeMap::new();
-    let (watch_keys, _) = eval_argv(&tpl.watch_keys, ctx, rng, &mut bindings)?;
+    let watch_keys = eval_argv(&tpl.watch_keys, ctx, rng, &mut bindings)?;
     let mut sub_commands = Vec::with_capacity(tpl.sub_commands.len());
     for (sub_i, sub_exprs) in tpl.sub_commands.iter().enumerate() {
         let sub_ctx = EvalContext {
@@ -254,15 +223,12 @@ pub fn eval_dump_restore(
     }
     let mut bindings = BTreeMap::new();
     let dump_ctx = EvalContext { sub_idx: 0, ..*ctx };
-    let (dump_argv, dump_slot) = eval_argv(&tpl.sub_commands[0], &dump_ctx, rng, &mut bindings)?;
+    let dump_argv = eval_argv(&tpl.sub_commands[0], &dump_ctx, rng, &mut bindings)?;
     let restore_ctx = EvalContext { sub_idx: 1, ..*ctx };
-    let (restore_argv, restore_slot) =
-        eval_argv(&tpl.sub_commands[1], &restore_ctx, rng, &mut bindings)?;
+    let restore_argv = eval_argv(&tpl.sub_commands[1], &restore_ctx, rng, &mut bindings)?;
     Ok(EvaluatedDumpRestore {
         dump_argv,
-        dump_slot,
         restore_argv,
-        restore_slot,
     })
 }
 
@@ -344,7 +310,6 @@ fn is_disallowed_tx_or_script_cmd(cmd: &str) -> bool {
             | "RESET"
             | "QUIT"
             | "DEBUG"
-            | "CLUSTER"
             | "MODULE"
             | "LATENCY"
             | "SYNC"
@@ -444,7 +409,7 @@ pub fn is_dynamic_eval_eligible(
 pub fn build_dynamic_eval_argv(
     mode: DynamicEvalMode,
     commands: &[Vec<ByteStr>],
-) -> Result<(Vec<ByteStr>, Option<u16>), String> {
+) -> Result<Vec<ByteStr>, String> {
     if commands.is_empty() {
         return Err("dynamic eval requires at least one inner command".into());
     }
@@ -499,19 +464,14 @@ pub fn build_dynamic_eval_argv(
     out_argv.push(ByteStr::from(keys.len().to_string()));
     out_argv.extend(keys);
     out_argv.extend(args);
-    let slot = compute_cmd_slot(&out_argv);
-    Ok((out_argv, slot))
+    Ok(out_argv)
 }
 
 /// Dynamically composes `N` in `[spec.min_cmds..=spec.max_cmds]` weighted eligible
 /// `Single` templates into an ad-hoc `MULTI/EXEC` batch (with optional single-key `WATCH`).
-///
-/// When `enforce_single_slot` is `true` (Cluster mode), rejects cross-slot candidates and
-/// enforces that all selected sub-commands (and the watched key) share one hash slot.
 pub fn eval_dynamic_multi(
     spec: &DynamicMultiSpec,
     eligible_weights: &[(usize, u32)],
-    enforce_single_slot: bool,
     ctx: &EvalContext<'_>,
     rng: &mut WorkerRng,
 ) -> Result<Option<EvaluatedMultiExec>, String> {
@@ -521,19 +481,10 @@ pub fn eval_dynamic_multi(
     let min_n = spec.min_cmds as usize;
     let max_n = spec.max_cmds.max(spec.min_cmds) as usize;
     let target_n = rng.range_u64(min_n as u64, max_n as u64) as usize;
-    let max_attempts = if enforce_single_slot {
-        target_n.saturating_mul(24).max(32)
-    } else {
-        target_n
-    };
 
-    let mut sub_commands: Vec<(Vec<ByteStr>, Option<u16>)> = Vec::with_capacity(target_n);
-    let mut cluster_slot: Option<u16> = None;
+    let mut sub_commands: Vec<Vec<ByteStr>> = Vec::with_capacity(target_n);
 
-    for _ in 0..max_attempts {
-        if sub_commands.len() >= target_n {
-            break;
-        }
+    for _ in 0..target_n {
         let Some(t_idx) = pick_weighted_idx(eligible_weights, rng) else {
             break;
         };
@@ -541,24 +492,13 @@ pub fn eval_dynamic_multi(
             sub_idx: sub_commands.len() as u32,
             ..*ctx
         };
-        let (argv, slot) = eval_argv(
+        let argv = eval_argv(
             &ctx.workload.command_templates[t_idx].argv,
             &sub_ctx,
             rng,
             &mut BTreeMap::new(),
         )?;
-        if enforce_single_slot {
-            match classify_cmd_slot(&argv) {
-                CmdSlotKind::CrossSlot => continue,
-                CmdSlotKind::Keyless => {}
-                CmdSlotKind::SingleSlot(s) => match cluster_slot {
-                    None => cluster_slot = Some(s),
-                    Some(prev) if prev == s => {}
-                    Some(_) => continue,
-                },
-            }
-        }
-        sub_commands.push((argv, slot));
+        sub_commands.push(argv);
     }
 
     if sub_commands.len() < min_n {
@@ -568,7 +508,7 @@ pub fn eval_dynamic_multi(
     let mut watch_keys = Vec::new();
     if spec.watch_prob_pct > 0 && rng.range_u64(0, 99) < spec.watch_prob_pct as u64 {
         let mut candidates: Vec<ByteStr> = Vec::new();
-        for (argv, _) in &sub_commands {
+        for argv in &sub_commands {
             if argv
                 .first()
                 .is_some_and(|c| c.as_bytes().eq_ignore_ascii_case(b"SPUBLISH"))
@@ -596,14 +536,10 @@ pub fn eval_dynamic_multi(
 
 /// Dynamically composes `N` in `[spec.min_cmds..=spec.max_cmds]` weighted eligible
 /// `Single` templates into an ad-hoc `--dst_dyn:{pcall|call|ro}` `EVAL` / `EVAL_RO` command.
-///
-/// When `enforce_single_slot` is `true` (Cluster mode), enforces that all keys across all
-/// selected sub-commands hash to one slot.
 pub fn eval_dynamic_eval(
     spec: &DynamicEvalSpec,
     rw_weights: &[(usize, u32)],
     ro_weights: &[(usize, u32)],
-    enforce_single_slot: bool,
     ctx: &EvalContext<'_>,
     rng: &mut WorkerRng,
 ) -> Result<Option<EvaluatedDynamicEval>, String> {
@@ -629,19 +565,10 @@ pub fn eval_dynamic_eval(
     let min_n = spec.min_cmds as usize;
     let max_n = spec.max_cmds.max(spec.min_cmds) as usize;
     let target_n = rng.range_u64(min_n as u64, max_n as u64) as usize;
-    let max_attempts = if enforce_single_slot {
-        target_n.saturating_mul(24).max(32)
-    } else {
-        target_n
-    };
 
     let mut commands: Vec<Vec<ByteStr>> = Vec::with_capacity(target_n);
-    let mut cluster_slot: Option<u16> = None;
 
-    for _ in 0..max_attempts {
-        if commands.len() >= target_n {
-            break;
-        }
+    for _ in 0..target_n {
         let Some(t_idx) = pick_weighted_idx(weights, rng) else {
             break;
         };
@@ -649,23 +576,12 @@ pub fn eval_dynamic_eval(
             sub_idx: commands.len() as u32,
             ..*ctx
         };
-        let (argv, _) = eval_argv(
+        let argv = eval_argv(
             &ctx.workload.command_templates[t_idx].argv,
             &sub_ctx,
             rng,
             &mut BTreeMap::new(),
         )?;
-        if enforce_single_slot {
-            match classify_cmd_slot(&argv) {
-                CmdSlotKind::CrossSlot => continue,
-                CmdSlotKind::Keyless => {}
-                CmdSlotKind::SingleSlot(s) => match cluster_slot {
-                    None => cluster_slot = Some(s),
-                    Some(prev) if prev == s => {}
-                    Some(_) => continue,
-                },
-            }
-        }
         commands.push(argv);
     }
 
@@ -673,22 +589,13 @@ pub fn eval_dynamic_eval(
         return Ok(None);
     }
 
-    let (argv, slot) = build_dynamic_eval_argv(mode, &commands)?;
-    Ok(Some(EvaluatedDynamicEval { mode, argv, slot }))
+    let argv = build_dynamic_eval_argv(mode, &commands)?;
+    Ok(Some(EvaluatedDynamicEval { mode, argv }))
 }
 
-/// Formats preload key `idx` according to `PreloadSpec::hash_tag_mode`.
-pub fn format_preload_key(spec: &PreloadSpec, idx: u32, hash_tags: &HashTagTable) -> ByteStr {
-    match spec.hash_tag_mode {
-        PreloadHashTagMode::None => ByteStr::from(format!("{}{idx}", spec.key_prefix)),
-        PreloadHashTagMode::UniformSlots { slot_buckets } => {
-            let buckets = slot_buckets.max(1) as u32;
-            let bucket = idx % buckets;
-            let slot = ((bucket * 16384) / buckets) as u16;
-            let tag = hash_tags.tag_for_slot(slot);
-            ByteStr::from(format!("{{{tag}}}:{}{idx}", spec.key_prefix))
-        }
-    }
+/// Formats preload key `idx`.
+pub fn format_preload_key(spec: &PreloadSpec, idx: u32) -> ByteStr {
+    ByteStr::from(format!("{}{idx}", spec.key_prefix))
 }
 
 fn find_keyspace<'a>(workload: &'a WorkloadSpec, id: &str) -> Result<&'a KeyspaceSpec, String> {
@@ -699,34 +606,12 @@ fn find_keyspace<'a>(workload: &'a WorkloadSpec, id: &str) -> Result<&'a Keyspac
         .ok_or_else(|| format!("unknown keyspace `{id}`"))
 }
 
-fn format_key(
-    ks: &KeyspaceSpec,
-    idx: u32,
-    forced_slot: Option<u16>,
-    rng: &mut WorkerRng,
-    hash_tags: &HashTagTable,
-) -> ByteStr {
-    if let Some(slot) = forced_slot {
-        let tag = hash_tags.tag_for_slot(slot);
-        return ByteStr::from(format!("{{{tag}}}:{}{idx}", ks.prefix));
-    }
-    match &ks.slot_spec {
-        KeySlotSpec::Untagged => ByteStr::from(format!("{}{idx}", ks.prefix)),
-        KeySlotSpec::HashTaggedSlots { slots } => {
-            let slot = if slots.is_empty() {
-                0
-            } else {
-                slots[(rng.next_u64() as usize) % slots.len()]
-            };
-            let tag = hash_tags.tag_for_slot(slot);
-            ByteStr::from(format!("{{{tag}}}:{}{idx}", ks.prefix))
-        }
-    }
+fn format_key(ks: &KeyspaceSpec, idx: u32) -> ByteStr {
+    ByteStr::from(format!("{}{idx}", ks.prefix))
 }
 
 fn draw_key(
     ks: &KeyspaceSpec,
-    forced_slot: Option<u16>,
     excluded: Option<&ByteStr>,
     ctx: &EvalContext<'_>,
     rng: &mut WorkerRng,
@@ -737,19 +622,18 @@ fn draw_key(
 
     if ks.hot_key_bias_pct > 0 {
         if let Some(hk) = ctx.hot_keys.get(&ks.id) {
-            let slot_ok = forced_slot.is_none_or(|s| key_hash_slot(hk.as_bytes()) == s);
             let distinct_ok = excluded != Some(hk);
-            if slot_ok && distinct_ok && rng.range_u64(0, 99) < ks.hot_key_bias_pct as u64 {
+            if distinct_ok && rng.range_u64(0, 99) < ks.hot_key_bias_pct as u64 {
                 return Ok(hk.clone());
             }
         }
     }
 
     let mut idx = rng.range_u64(0, (ks.count - 1) as u64) as u32;
-    let mut key = format_key(ks, idx, forced_slot, rng, ctx.hash_tags);
+    let mut key = format_key(ks, idx);
     if excluded == Some(&key) && ks.count > 1 {
         idx = (idx + 1) % ks.count;
-        key = format_key(ks, idx, forced_slot, rng, ctx.hash_tags);
+        key = format_key(ks, idx);
     }
     Ok(key)
 }
@@ -865,7 +749,6 @@ fn eval_one(
     rng: &mut WorkerRng,
     bindings: &mut BTreeMap<String, BoundKey>,
     argv: &mut Vec<ByteStr>,
-    slots: &mut SlotTracker,
 ) -> Result<(), String> {
     match expr {
         ArgExpr::Lit { val } => {
@@ -874,19 +757,9 @@ fn eval_one(
         ArgExpr::Key {
             keyspace,
             bind,
-            same_slot_as,
             distinct_from,
         } => {
             let ks = find_keyspace(ctx.workload, keyspace)?;
-            let forced_slot = match same_slot_as {
-                Some(name) => Some(
-                    bindings
-                        .get(name)
-                        .ok_or_else(|| format!("same_slot_as references unbound key `{name}`"))?
-                        .slot,
-                ),
-                None => None,
-            };
             let excluded = match distinct_from {
                 Some(name) => Some(
                     &bindings
@@ -896,41 +769,21 @@ fn eval_one(
                 ),
                 None => None,
             };
-            let key = draw_key(ks, forced_slot, excluded, ctx, rng)?;
-            let slot = key_hash_slot(key.as_bytes());
+            let key = draw_key(ks, excluded, ctx, rng)?;
             if let Some(name) = bind {
-                bindings.insert(
-                    name.clone(),
-                    BoundKey {
-                        key: key.clone(),
-                        slot,
-                    },
-                );
+                bindings.insert(name.clone(), BoundKey { key: key.clone() });
             }
-            slots.record(slot);
             argv.push(key);
         }
         ArgExpr::KeyList {
             keyspace,
             min_count,
             max_count,
-            same_slot,
         } => {
             let ks = find_keyspace(ctx.workload, keyspace)?;
             let count = rng.range_u64(*min_count as u64, *max_count as u64) as usize;
-            let shared_slot = if *same_slot {
-                match &ks.slot_spec {
-                    KeySlotSpec::HashTaggedSlots { slots: ks_slots } if !ks_slots.is_empty() => {
-                        Some(ks_slots[(rng.next_u64() as usize) % ks_slots.len()])
-                    }
-                    _ => Some((rng.next_u64() % 16384) as u16),
-                }
-            } else {
-                None
-            };
             for _ in 0..count {
-                let key = draw_key(ks, shared_slot, None, ctx, rng)?;
-                slots.record(key_hash_slot(key.as_bytes()));
+                let key = draw_key(ks, None, ctx, rng)?;
                 argv.push(key);
             }
         }
@@ -950,8 +803,8 @@ fn eval_one(
         } => {
             let pairs = rng.range_u64(*min_pairs as u64, *max_pairs as u64) as usize;
             for _ in 0..pairs {
-                eval_one(first, ctx, rng, bindings, argv, slots)?;
-                eval_one(second, ctx, rng, bindings, argv, slots)?;
+                eval_one(first, ctx, rng, bindings, argv)?;
+                eval_one(second, ctx, rng, bindings, argv)?;
             }
         }
         ArgExpr::Int { min, max } => {
@@ -1013,7 +866,7 @@ mod tests {
     use super::*;
     use dst_schema::{
         BootstrapSpec, ClientNodeEndpoint, KeyDataType, NodeRoleHint, PreExecErrorRules,
-        RedirectMode, RedirectPolicy, WorkloadTiming, SCHEMA_VERSION_V1,
+        WorkloadTiming, SCHEMA_VERSION_V1,
     };
 
     fn sample_workload() -> WorkloadSpec {
@@ -1071,7 +924,6 @@ mod tests {
             bootstrap: BootstrapSpec {
                 ready_timeout_ms: 1000,
                 wait_repl_connected: false,
-                wait_cluster_ok: false,
                 init_commands: vec![],
             },
             preload: PreloadSpec {
@@ -1080,28 +932,18 @@ mod tests {
                 db: 0,
                 key_prefix: "p:".into(),
                 key_count: 0,
-                hash_tag_mode: PreloadHashTagMode::None,
                 value_bytes: 32,
                 trigger_bgrewriteaof_min_bytes: None,
                 stop_on_oom: false,
             },
-            redirect_policy: RedirectPolicy {
-                mode: RedirectMode::None,
-                max_hops: 0,
-                update_slot_table_on_moved: false,
-                send_readonly_on_replica: false,
-            },
             preexec_error_rules: PreExecErrorRules::default_v1(),
             keyspaces: vec![
                 KeyspaceSpec {
-                    id: "str_tagged".into(),
+                    id: "str_hot".into(),
                     data_type: KeyDataType::String,
                     prefix: "k:".into(),
                     count: 2,
                     hot_key_bias_pct: 50,
-                    slot_spec: KeySlotSpec::HashTaggedSlots {
-                        slots: vec![10, 200, 4096],
-                    },
                 },
                 KeyspaceSpec {
                     id: "plain".into(),
@@ -1109,7 +951,6 @@ mod tests {
                     prefix: "u:".into(),
                     count: 4,
                     hot_key_bias_pct: 0,
-                    slot_spec: KeySlotSpec::Untagged,
                 },
             ],
             value_generators,
@@ -1146,7 +987,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_same_slot_distinct_from_tagged_ascii_pairlist_and_other_db() {
+    fn eval_distinct_from_tagged_ascii_pairlist_and_other_db() {
         let wl = sample_workload();
         let hot = BTreeMap::new();
         let dbs = [0u32, 1, 2];
@@ -1158,46 +999,38 @@ mod tests {
             cur_db: 1,
             allowed_dbs: &dbs,
             hot_keys: &hot,
-            hash_tags: HashTagTable::global(),
             recent_stream_ids: None,
         };
 
         let copy_expr = vec![
             ArgExpr::Lit { val: "COPY".into() },
             ArgExpr::Key {
-                keyspace: "str_tagged".into(),
+                keyspace: "str_hot".into(),
                 bind: Some("k1".into()),
-                same_slot_as: None,
                 distinct_from: None,
             },
             ArgExpr::Key {
-                keyspace: "str_tagged".into(),
+                keyspace: "str_hot".into(),
                 bind: None,
-                same_slot_as: Some("k1".into()),
                 distinct_from: Some("k1".into()),
             },
             ArgExpr::Lit { val: "DB".into() },
             ArgExpr::OtherDb,
         ];
 
-        // Determinism + same_slot_as + distinct_from across 50 draws.
+        // Determinism + distinct_from across 50 draws.
         let mut rng_a = WorkerRng::new(1234, 3);
         let mut rng_b = WorkerRng::new(1234, 3);
         for _ in 0..50 {
             let mut b_a = BTreeMap::new();
             let mut b_b = BTreeMap::new();
-            let (argv_a, slot_a) = eval_argv(&copy_expr, &ctx, &mut rng_a, &mut b_a).unwrap();
-            let (argv_b, slot_b) = eval_argv(&copy_expr, &ctx, &mut rng_b, &mut b_b).unwrap();
+            let argv_a = eval_argv(&copy_expr, &ctx, &mut rng_a, &mut b_a).unwrap();
+            let argv_b = eval_argv(&copy_expr, &ctx, &mut rng_b, &mut b_b).unwrap();
             assert_eq!(argv_a, argv_b);
-            assert_eq!(slot_a, slot_b);
             assert_ne!(
                 argv_a[1], argv_a[2],
                 "distinct_from must prevent src == dst"
             );
-            let s1 = key_hash_slot(argv_a[1].as_bytes());
-            let s2 = key_hash_slot(argv_a[2].as_bytes());
-            assert_eq!(s1, s2, "same_slot_as must match bound key slot");
-            assert_eq!(slot_a, Some(s1));
             assert_ne!(argv_a[4].as_str().unwrap(), "1");
         }
 
@@ -1212,8 +1045,8 @@ mod tests {
             },
         ];
         let ctx2 = EvalContext { op_id: 101, ..ctx };
-        let (seq_a, _) = eval_argv(&seq_expr, &ctx, &mut rng_a, &mut BTreeMap::new()).unwrap();
-        let (seq_b, _) = eval_argv(&seq_expr, &ctx2, &mut rng_a, &mut BTreeMap::new()).unwrap();
+        let seq_a = eval_argv(&seq_expr, &ctx, &mut rng_a, &mut BTreeMap::new()).unwrap();
+        let seq_b = eval_argv(&seq_expr, &ctx2, &mut rng_a, &mut BTreeMap::new()).unwrap();
         assert_eq!(seq_a[2].as_str().unwrap(), "ps:3:77");
         assert_eq!(seq_b[2].as_str().unwrap(), "ps:3:101");
 
@@ -1223,7 +1056,6 @@ mod tests {
             ArgExpr::Key {
                 keyspace: "plain".into(),
                 bind: None,
-                same_slot_as: None,
                 distinct_from: None,
             },
             ArgExpr::Val {
@@ -1235,37 +1067,30 @@ mod tests {
         ];
         let mut rng = WorkerRng::new(55, 3);
         for _ in 0..20 {
-            let (argv, slot) = eval_argv(&val_expr, &ctx, &mut rng, &mut BTreeMap::new()).unwrap();
+            let argv = eval_argv(&val_expr, &ctx, &mut rng, &mut BTreeMap::new()).unwrap();
             let long_val = argv[2].as_str().unwrap();
             assert!(long_val.starts_with("v:77:3:2:"));
             assert!((24..=48).contains(&long_val.len()));
             assert_eq!(argv[3].len(), 6);
-            assert_eq!(slot, Some(key_hash_slot(argv[1].as_bytes())));
         }
 
-        // KeyList with same_slot == true + PairList recursion.
+        // KeyList + PairList recursion.
         let list_expr = vec![
             ArgExpr::Lit { val: "MGET".into() },
             ArgExpr::KeyList {
                 keyspace: "plain".into(),
                 min_count: 3,
                 max_count: 5,
-                same_slot: true,
             },
         ];
-        let (argv, slot) = eval_argv(&list_expr, &ctx, &mut rng, &mut BTreeMap::new()).unwrap();
+        let argv = eval_argv(&list_expr, &ctx, &mut rng, &mut BTreeMap::new()).unwrap();
         assert!((4..=6).contains(&argv.len()));
-        assert!(slot.is_some());
-        for k in &argv[1..] {
-            assert_eq!(Some(key_hash_slot(k.as_bytes())), slot);
-        }
 
         let zadd_expr = vec![
             ArgExpr::Lit { val: "ZADD".into() },
             ArgExpr::Key {
                 keyspace: "plain".into(),
                 bind: None,
-                same_slot_as: None,
                 distinct_from: None,
             },
             ArgExpr::PairList {
@@ -1282,9 +1107,8 @@ mod tests {
             },
             ArgExpr::Int { min: -5, max: 5 },
         ];
-        let (zargv, zslot) = eval_argv(&zadd_expr, &ctx, &mut rng, &mut BTreeMap::new()).unwrap();
+        let zargv = eval_argv(&zadd_expr, &ctx, &mut rng, &mut BTreeMap::new()).unwrap();
         assert!(zargv.len() == 8 || zargv.len() == 10);
-        assert!(zslot.is_some());
         assert!(zargv[zargv.len() - 2].as_str().unwrap().starts_with('f'));
 
         // MultiExec shares bindings across watch_keys and sub_commands.
@@ -1295,17 +1119,15 @@ mod tests {
             pipeline_eligible: false,
             argv: vec![],
             watch_keys: vec![ArgExpr::Key {
-                keyspace: "str_tagged".into(),
+                keyspace: "str_hot".into(),
                 bind: Some("wk".into()),
-                same_slot_as: None,
                 distinct_from: None,
             }],
             sub_commands: vec![vec![
                 ArgExpr::Lit { val: "SET".into() },
                 ArgExpr::Key {
-                    keyspace: "str_tagged".into(),
+                    keyspace: "str_hot".into(),
                     bind: None,
-                    same_slot_as: Some("wk".into()),
                     distinct_from: Some("wk".into()),
                 },
                 ArgExpr::Val {
@@ -1315,11 +1137,7 @@ mod tests {
         };
         let evaluated = eval_multi_exec(&tx, &ctx, &mut rng).unwrap();
         assert_eq!(evaluated.watch_keys.len(), 1);
-        let (sub_argv, sub_slot) = &evaluated.sub_commands[0];
-        assert_eq!(
-            Some(key_hash_slot(evaluated.watch_keys[0].as_bytes())),
-            *sub_slot
-        );
+        let sub_argv = &evaluated.sub_commands[0];
         assert_ne!(evaluated.watch_keys[0], sub_argv[1]);
         assert!(sub_argv[2].as_str().unwrap().starts_with("v:77:3:0:"));
     }
@@ -1473,7 +1291,7 @@ mod tests {
             vec![ByteStr::from("PING")],
         ];
 
-        let (pcall_argv, _) = build_dynamic_eval_argv(DynamicEvalMode::Pcall, &cmds).unwrap();
+        let pcall_argv = build_dynamic_eval_argv(DynamicEvalMode::Pcall, &cmds).unwrap();
         assert_eq!(pcall_argv[0].as_str().unwrap(), "EVAL");
         assert_eq!(
             pcall_argv[1].as_str().unwrap(),
@@ -1491,7 +1309,7 @@ mod tests {
         assert_eq!(pcall_argv[6].as_str().unwrap(), "EX");
         assert_eq!(pcall_argv[11].as_str().unwrap(), "v0");
 
-        let (call_argv, _) = build_dynamic_eval_argv(DynamicEvalMode::Call, &cmds[..1]).unwrap();
+        let call_argv = build_dynamic_eval_argv(DynamicEvalMode::Call, &cmds[..1]).unwrap();
         assert_eq!(call_argv[0].as_str().unwrap(), "EVAL");
         assert_eq!(
             call_argv[1].as_str().unwrap(),
@@ -1511,7 +1329,7 @@ mod tests {
                 ByteStr::from("km"),
             ],
         ];
-        let (ro_argv, _) = build_dynamic_eval_argv(DynamicEvalMode::Ro, &ro_cmds).unwrap();
+        let ro_argv = build_dynamic_eval_argv(DynamicEvalMode::Ro, &ro_cmds).unwrap();
         assert_eq!(ro_argv[0].as_str().unwrap(), "EVAL_RO");
         assert_eq!(
             ro_argv[1].as_str().unwrap(),
@@ -1528,20 +1346,19 @@ mod tests {
     }
 
     #[test]
-    fn eval_dynamic_multi_and_eval_enforce_single_slot_in_cluster_mode() {
+    fn eval_dynamic_multi_and_eval_assemble_valid_batches() {
         let mut wl = sample_workload();
         wl.command_templates = vec![
             CommandTemplate {
-                id: "set_tagged".into(),
+                id: "set_hot".into(),
                 mode: TemplateMode::Single,
                 mutates_state_hint: true,
                 pipeline_eligible: true,
                 argv: vec![
                     ArgExpr::Lit { val: "SET".into() },
                     ArgExpr::Key {
-                        keyspace: "str_tagged".into(),
+                        keyspace: "str_hot".into(),
                         bind: None,
-                        same_slot_as: None,
                         distinct_from: None,
                     },
                     ArgExpr::Val {
@@ -1552,16 +1369,15 @@ mod tests {
                 sub_commands: vec![],
             },
             CommandTemplate {
-                id: "get_tagged".into(),
+                id: "get_hot".into(),
                 mode: TemplateMode::Single,
                 mutates_state_hint: false,
                 pipeline_eligible: true,
                 argv: vec![
                     ArgExpr::Lit { val: "GET".into() },
                     ArgExpr::Key {
-                        keyspace: "str_tagged".into(),
+                        keyspace: "str_hot".into(),
                         bind: None,
-                        same_slot_as: None,
                         distinct_from: None,
                     },
                 ],
@@ -1579,7 +1395,6 @@ mod tests {
             cur_db: 0,
             allowed_dbs: &dbs,
             hot_keys: &hot,
-            hash_tags: HashTagTable::global(),
             recent_stream_ids: None,
         };
         let mut rng = WorkerRng::new(777, 1);
@@ -1593,16 +1408,11 @@ mod tests {
         };
         let weights = vec![(0, 10), (1, 10)];
         for _ in 0..20 {
-            let ev = eval_dynamic_multi(&dm, &weights, true, &ctx, &mut rng)
+            let ev = eval_dynamic_multi(&dm, &weights, &ctx, &mut rng)
                 .unwrap()
-                .expect("must assemble single-slot dynamic multi");
+                .expect("must assemble dynamic multi");
             assert!((3..=4).contains(&ev.sub_commands.len()));
             assert_eq!(ev.watch_keys.len(), 1);
-            let slot = key_hash_slot(ev.watch_keys[0].as_bytes());
-            for (sub, sub_slot) in &ev.sub_commands {
-                assert_eq!(*sub_slot, Some(slot));
-                assert_eq!(compute_cmd_slot(sub), Some(slot));
-            }
         }
 
         let de = DynamicEvalSpec {
@@ -1615,11 +1425,13 @@ mod tests {
         };
         let ro_weights = vec![(1, 10)];
         for _ in 0..20 {
-            let ev = eval_dynamic_eval(&de, &weights, &ro_weights, true, &ctx, &mut rng)
+            let ev = eval_dynamic_eval(&de, &weights, &ro_weights, &ctx, &mut rng)
                 .unwrap()
-                .expect("must assemble single-slot dynamic eval");
-            assert!(ev.slot.is_some());
-            assert_eq!(compute_cmd_slot(&ev.argv), ev.slot);
+                .expect("must assemble dynamic eval");
+            assert!(matches!(
+                ev.argv[0].as_str(),
+                Some("EVAL") | Some("EVAL_RO")
+            ));
         }
     }
 
@@ -1650,7 +1462,6 @@ mod tests {
             cur_db: 0,
             allowed_dbs: &dbs,
             hot_keys: &hot,
-            hash_tags: HashTagTable::global(),
             recent_stream_ids: None,
         };
 
@@ -1669,8 +1480,8 @@ mod tests {
         let mut saw_high = false;
         let mut saw_resp_sigil = false;
         for _ in 0..80 {
-            let (a, _) = eval_argv(&bin_expr, &ctx, &mut rng_a, &mut BTreeMap::new()).unwrap();
-            let (b, _) = eval_argv(&bin_expr, &ctx, &mut rng_b, &mut BTreeMap::new()).unwrap();
+            let a = eval_argv(&bin_expr, &ctx, &mut rng_a, &mut BTreeMap::new()).unwrap();
+            let b = eval_argv(&bin_expr, &ctx, &mut rng_b, &mut BTreeMap::new()).unwrap();
             assert_eq!(a, b);
             let bytes = a[2].as_bytes();
             assert!(bytes.len() <= 64);
@@ -1705,8 +1516,8 @@ mod tests {
                 gen: "v_huge".into(),
             },
         ];
-        let (h1, _) = eval_argv(&huge_expr, &ctx, &mut rng_a, &mut BTreeMap::new()).unwrap();
-        let (h2, _) = eval_argv(&huge_expr, &ctx, &mut rng_b, &mut BTreeMap::new()).unwrap();
+        let h1 = eval_argv(&huge_expr, &ctx, &mut rng_a, &mut BTreeMap::new()).unwrap();
+        let h2 = eval_argv(&huge_expr, &ctx, &mut rng_b, &mut BTreeMap::new()).unwrap();
         assert_eq!(h1, h2);
         let hb = h1[2].as_bytes();
         assert!((65_536..=131_072).contains(&hb.len()));
@@ -1736,7 +1547,6 @@ mod tests {
             ArgExpr::Key {
                 keyspace: "plain".into(),
                 bind: Some("st".into()),
-                same_slot_as: None,
                 distinct_from: None,
             },
             ArgExpr::RecentStreamId {
@@ -1754,12 +1564,10 @@ mod tests {
             cur_db: 0,
             allowed_dbs: &dbs,
             hot_keys: &hot,
-            hash_tags: HashTagTable::global(),
             recent_stream_ids: None,
         };
         let mut rng = WorkerRng::new(99, 1);
-        let (argv_fb, _) =
-            eval_argv(&xdel_expr, &ctx_empty, &mut rng, &mut BTreeMap::new()).unwrap();
+        let argv_fb = eval_argv(&xdel_expr, &ctx_empty, &mut rng, &mut BTreeMap::new()).unwrap();
         assert_eq!(argv_fb[2].as_str(), Some("1-0"));
 
         // With recorded IDs matching bound key -> returns one of the recorded IDs.
@@ -1769,8 +1577,7 @@ mod tests {
         };
         let mut saw_recorded = false;
         for _ in 0..32 {
-            let (argv, _) =
-                eval_argv(&xdel_expr, &ctx_hit, &mut rng, &mut BTreeMap::new()).unwrap();
+            let argv = eval_argv(&xdel_expr, &ctx_hit, &mut rng, &mut BTreeMap::new()).unwrap();
             if argv[1].as_str() == Some("u:0") {
                 assert!(matches!(argv[2].as_str(), Some("1000-0" | "2000-0")));
                 saw_recorded = true;

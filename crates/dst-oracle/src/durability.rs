@@ -14,8 +14,8 @@
 
 use crate::clock::ClockModel;
 use crate::kv_model::{
-    apply_propagated_argv, extract_op_keys, key_hash_slot, parse_valkey_i64, CustomCommandModel,
-    DbId, ExecutionUnitId, KeyAccess, KvState, KvValue, SlotId, DEFAULT_DBNUM,
+    apply_propagated_argv, extract_op_keys, parse_valkey_i64, CustomCommandModel, DbId,
+    ExecutionUnitId, KeyAccess, KvState, KvValue, DEFAULT_DBNUM,
 };
 use crate::loader::LoadedRun;
 use crate::snapshot_verifier::{parse_aof_manifest, scan_aof_bytes};
@@ -53,11 +53,9 @@ pub struct MutateSubOp {
     pub tx_index: u32,
     pub cause: MutateCause,
     pub db: DbId,
-    pub slot: i32,
     pub argv: Vec<ByteStr>,
     pub aof: Option<AofAnchor>,
     pub repl: Option<ReplAnchor>,
-    pub migration_job: Option<String>,
 }
 
 /// Atomic state-transition unit (single command or `MULTI..EXEC` transaction) on a node.
@@ -173,28 +171,6 @@ pub struct ReplSyncRecord {
     pub durable_us: Option<u64>,
 }
 
-/// Recorded `cluster_config` lifecycle event from `node_trace.jsonl` (`nodes.conf` save or boot load).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClusterConfigRecord {
-    pub boot_id: u32,
-    pub seq: u64,
-    pub t_us: u64,
-    pub wall_ms: i64,
-    pub current_epoch: u64,
-    pub config_epoch: u64,
-    pub myself_id: String,
-    pub role: NodeRole,
-    pub primary_id: Option<String>,
-    pub owned_slots: Vec<(u16, u16)>,
-    pub importing_slots: Vec<(u16, String)>,
-    pub exporting_slots: Vec<(u16, String)>,
-    pub use_bio: bool,
-    pub do_fsync: bool,
-    /// Earliest simulated microsecond at which `nodes.conf` for this save became crash-durable
-    /// on `simdisk` (file `fsync` + parent dir `fsync_dir`), if any.
-    pub durable_us: Option<u64>,
-}
-
 /// Recorded `eventloop_state` lifecycle sample from `node_trace.jsonl`
 /// (`DST_TRACE_EVENTLOOP_STATE`, emitted at boot and periodically in `serverCron`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +226,6 @@ pub struct NodeTimeline {
     pub boots: Vec<BootRecord>,
     pub role_changes: Vec<RoleChangeRecord>,
     pub repl_syncs: Vec<ReplSyncRecord>,
-    pub cluster_configs: Vec<ClusterConfigRecord>,
     pub eventloop_states: Vec<EventLoopStateSample>,
     pub units: Vec<ExecutionUnit>,
     pub eu_by_id: BTreeMap<ExecutionUnitId, usize>,
@@ -429,7 +404,6 @@ struct PreparedNode {
     raw_boots: Vec<RawBoot>,
     role_changes: Vec<RoleChangeRecord>,
     repl_syncs: Vec<ReplSyncRecord>,
-    cluster_configs: Vec<ClusterConfigRecord>,
     eventloop_states: Vec<EventLoopStateSample>,
     disk: DiskReplayState,
 }
@@ -525,7 +499,6 @@ pub fn reconstruct_nodes(
             boots: raw_boots,
             role_changes,
             repl_syncs,
-            cluster_configs,
             eventloop_states,
         } = parse_node_trace(trace_recs, &cfg);
 
@@ -557,7 +530,6 @@ pub fn reconstruct_nodes(
             &raw_boots,
             &role_changes,
             &repl_syncs,
-            &cluster_configs,
             &eventloop_states,
             &empty_syncs,
             &empty_crashed_rdbs,
@@ -577,7 +549,6 @@ pub fn reconstruct_nodes(
                 raw_boots,
                 role_changes,
                 repl_syncs,
-                cluster_configs,
                 eventloop_states,
                 disk,
             },
@@ -679,7 +650,6 @@ pub fn reconstruct_nodes(
                         &p.raw_boots,
                         &p.role_changes,
                         &p.repl_syncs,
-                        &p.cluster_configs,
                         &p.eventloop_states,
                         &next_pair.0,
                         &next_pair.1,
@@ -1691,7 +1661,6 @@ struct ParsedNodeTrace {
     boots: Vec<RawBoot>,
     role_changes: Vec<RoleChangeRecord>,
     repl_syncs: Vec<ReplSyncRecord>,
-    cluster_configs: Vec<ClusterConfigRecord>,
     eventloop_states: Vec<EventLoopStateSample>,
 }
 
@@ -1707,7 +1676,6 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
     let mut boots = Vec::new();
     let mut role_changes = Vec::new();
     let mut repl_syncs = Vec::new();
-    let mut cluster_configs = Vec::new();
     let mut eventloop_states = Vec::new();
 
     for (boot_id, recs) in by_boot {
@@ -1785,7 +1753,7 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                         ForkPurpose::Rdb => {
                             cands.push(format!("temp-{child_pid}.rdb"));
                         }
-                        ForkPurpose::SlotMigration | ForkPurpose::Module => {}
+                        ForkPurpose::Module => {}
                     }
                     if !cands.is_empty() {
                         let prev_ms = last_wall_ms.unwrap_or(rec.wall_ms);
@@ -1899,36 +1867,6 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                         durable_us: None,
                     });
                 }
-                NodeTracePayload::Lifecycle(LifecycleEvent::ClusterConfig {
-                    current_epoch,
-                    config_epoch,
-                    myself_id,
-                    role,
-                    primary_id,
-                    owned_slots,
-                    importing_slots,
-                    exporting_slots,
-                    use_bio,
-                    do_fsync,
-                }) => {
-                    cluster_configs.push(ClusterConfigRecord {
-                        boot_id,
-                        seq: rec.seq,
-                        t_us: rec.t_us,
-                        wall_ms: rec.wall_ms,
-                        current_epoch: *current_epoch,
-                        config_epoch: *config_epoch,
-                        myself_id: myself_id.clone(),
-                        role: *role,
-                        primary_id: primary_id.clone(),
-                        owned_slots: owned_slots.clone(),
-                        importing_slots: importing_slots.clone(),
-                        exporting_slots: exporting_slots.clone(),
-                        use_bio: *use_bio,
-                        do_fsync: *do_fsync,
-                        durable_us: None,
-                    });
-                }
                 NodeTracePayload::Lifecycle(LifecycleEvent::EventLoopState {
                     ae_registered_fds,
                     ae_high_priority_fds,
@@ -1965,11 +1903,9 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
                         tx_index: m.tx_index,
                         cause: m.cause,
                         db: m.db.max(0) as DbId,
-                        slot: m.slot,
                         argv: m.argv.clone(),
                         aof: m.aof.clone(),
                         repl: m.repl.clone(),
-                        migration_job: m.migration_job.clone(),
                     };
 
                     let attach_to_prev = m.tx_index > 0
@@ -2056,7 +1992,6 @@ fn parse_node_trace(records: &[NodeTraceRecord], cfg: &NodeConfig) -> ParsedNode
         boots,
         role_changes,
         repl_syncs,
-        cluster_configs,
         eventloop_states,
     }
 }
@@ -3222,7 +3157,6 @@ fn build_node_timeline(
     raw_boots: &[RawBoot],
     role_changes: &[RoleChangeRecord],
     repl_syncs: &[ReplSyncRecord],
-    cluster_configs: &[ClusterConfigRecord],
     eventloop_states: &[EventLoopStateSample],
     full_sync_states: &BTreeMap<(u32, u64), KvState>,
     crashed_full_sync_rdb_states: &BTreeMap<(u32, u64), KvState>,
@@ -3901,24 +3835,6 @@ fn build_node_timeline(
         snapshots.push(dur_snap);
     }
 
-    let nodes_conf_name = run
-        .schedule
-        .topology
-        .nodes
-        .iter()
-        .find(|n| n.node_id == node_id)
-        .and_then(|n| {
-            n.valkey_config
-                .iter()
-                .find(|(k, v)| k.eq_ignore_ascii_case("cluster-config-file") && !v.is_empty())
-                .and_then(|(_, v)| v.last())
-                .map(|s| normalize_rel_path(s))
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "nodes.conf".to_owned());
-    let resolved_cluster_configs =
-        resolve_cluster_config_durability(cluster_configs, &nodes_conf_name, disk);
-
     NodeTimeline {
         node_id: node_id.to_owned(),
         dbnum: cfg.dbnum,
@@ -3929,7 +3845,6 @@ fn build_node_timeline(
         boots,
         role_changes: role_changes.to_vec(),
         repl_syncs: node_repl_syncs,
-        cluster_configs: resolved_cluster_configs,
         eventloop_states: eventloop_states.to_vec(),
         units,
         eu_by_id,
@@ -3939,83 +3854,6 @@ fn build_node_timeline(
         snapshots,
         disk_errors,
     }
-}
-
-fn resolve_cluster_config_durability(
-    cluster_configs: &[ClusterConfigRecord],
-    nodes_conf_name: &str,
-    disk: &DiskReplayState,
-) -> Vec<ClusterConfigRecord> {
-    let mut out = cluster_configs.to_vec();
-    if !disk.has_events || out.is_empty() {
-        return out;
-    }
-    let path_hist = disk.path_timeline.get(nodes_conf_name);
-    for idx in 0..out.len() {
-        let boot_id = out[idx].boot_id;
-        let t_us = out[idx].t_us;
-        let use_bio = out[idx].use_bio;
-        let do_fsync = out[idx].do_fsync;
-        let crash_epoch = boot_id.saturating_sub(1);
-
-        // Next cluster_config timestamp in the same boot bounds BIO saves.
-        let next_t = out
-            .get(idx + 1)
-            .filter(|n| n.boot_id == boot_id)
-            .map(|n| n.t_us);
-
-        let staged_ino = path_hist.and_then(|entries| {
-            if use_bio {
-                entries
-                    .iter()
-                    .find(|(ev_t, ep, ino)| {
-                        *ep == crash_epoch
-                            && *ev_t >= t_us
-                            && next_t.is_none_or(|nt| *ev_t <= nt)
-                            && ino.is_some()
-                    })
-                    .and_then(|(_, _, ino)| *ino)
-            } else {
-                entries
-                    .iter()
-                    .rev()
-                    .find(|(ev_t, ep, ino)| *ep == crash_epoch && *ev_t <= t_us && ino.is_some())
-                    .and_then(|(_, _, ino)| *ino)
-            }
-        });
-
-        let mut durable_us: Option<u64> = None;
-        if let Some(ino) = staged_ino {
-            let file_fsync_t = disk.inodes.get(&ino).and_then(|ri| {
-                ri.fsync_milestones
-                    .iter()
-                    .find(|(sz, _, ep)| *ep == crash_epoch && *sz > 0)
-                    .map(|(_, ft, _)| *ft)
-            });
-            let dir_pub_t = disk
-                .pub_snapshots
-                .iter()
-                .find(|ps| {
-                    ps.crash_epoch == crash_epoch
-                        && ps.root_durable_entries.get(nodes_conf_name) == Some(&ino)
-                })
-                .map(|ps| ps.t_us);
-            if let (Some(ft), Some(pt)) = (file_fsync_t, dir_pub_t) {
-                durable_us = Some(ft.max(pt));
-            }
-        } else if !use_bio && !do_fsync && crash_epoch > 0 {
-            // Boot-time observation of an already-durable `nodes.conf` loaded from disk.
-            let prev_had_nodes_conf = disk.checkpoints.iter().any(|cp| {
-                cp.crash_epoch_before + 1 == crash_epoch
-                    && cp.durable_files.contains_key(nodes_conf_name)
-            });
-            if prev_had_nodes_conf {
-                durable_us = Some(t_us);
-            }
-        }
-        out[idx].durable_us = durable_us;
-    }
-    out
 }
 
 fn parse_copy_dst(src_db: DbId, args: &[ByteStr]) -> Option<(DbId, Vec<u8>)> {
@@ -4964,7 +4802,6 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
     let mut touched_non_internal_whole_keys: BTreeSet<(DbId, Vec<u8>)> = BTreeSet::new();
     let mut touched_non_internal_fields: BTreeSet<(DbId, Vec<u8>, Vec<u8>)> = BTreeSet::new();
     let mut flushed_dbs = BTreeSet::new();
-    let mut flushed_slots: BTreeSet<(DbId, SlotId)> = BTreeSet::new();
     let mut flushed_all = false;
     for eu in eus {
         for sub in &eu.records {
@@ -4979,7 +4816,6 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                         let key = k.as_bytes().to_vec();
                         if !flushed_all
                             && !flushed_dbs.contains(&sub.db)
-                            && !flushed_slots.contains(&(sub.db, key_hash_slot(&key)))
                             && !touched_non_internal_keys.contains(&(sub.db, key.clone()))
                         {
                             keep_keys.insert((sub.db, key));
@@ -4989,7 +4825,6 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                     let key = sub.argv[1].as_bytes().to_vec();
                     if !flushed_all
                         && !flushed_dbs.contains(&sub.db)
-                        && !flushed_slots.contains(&(sub.db, key_hash_slot(&key)))
                         && !touched_non_internal_whole_keys.contains(&(sub.db, key.clone()))
                     {
                         for f in &sub.argv[2..] {
@@ -5008,21 +4843,6 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
                 flushed_all = true;
             } else if cmd.eq_ignore_ascii_case("FLUSHDB") {
                 flushed_dbs.insert(sub.db);
-            } else if cmd.eq_ignore_ascii_case("CLUSTER") {
-                if sub
-                    .argv
-                    .get(1)
-                    .and_then(ByteStr::as_str)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("FLUSHSLOT"))
-                {
-                    if let Some(slot_raw) =
-                        sub.argv.get(2).and_then(|a| parse_valkey_i64(a.as_bytes()))
-                    {
-                        if (0..16384).contains(&slot_raw) {
-                            flushed_slots.insert((sub.db, slot_raw as SlotId));
-                        }
-                    }
-                }
             } else if sub.argv.len() >= 2 {
                 let key = sub.argv[1].as_bytes().to_vec();
                 let upper = cmd.to_ascii_uppercase();
@@ -5310,9 +5130,8 @@ mod tests {
     use crate::loader::DiscoveredSnapshot;
     use dst_schema::{
         BootstrapSpec, ClientNodeEndpoint, DurableFileEntry, FaultSchedule, InitialRole,
-        MutateRecord, NodeRoleHint, PreExecErrorRules, PreloadHashTagMode, PreloadSpec,
-        QuiesceEnvelope, RedirectMode, RedirectPolicy, SimDiskEndpointSpec, TopologyMode,
-        TopologySpec, WorkloadSpec, WorkloadTiming,
+        MutateRecord, NodeRoleHint, PreExecErrorRules, PreloadSpec, QuiesceEnvelope,
+        SimDiskEndpointSpec, TopologyMode, TopologySpec, WorkloadSpec, WorkloadTiming,
     };
     use tempfile::TempDir;
 
@@ -5358,7 +5177,6 @@ mod tests {
             bootstrap: BootstrapSpec {
                 ready_timeout_ms: 5000,
                 wait_repl_connected: false,
-                wait_cluster_ok: false,
                 init_commands: vec![],
             },
             preload: PreloadSpec {
@@ -5367,16 +5185,9 @@ mod tests {
                 db: 0,
                 key_prefix: "p:".into(),
                 key_count: 0,
-                hash_tag_mode: PreloadHashTagMode::None,
                 value_bytes: 16,
                 trigger_bgrewriteaof_min_bytes: None,
                 stop_on_oom: false,
-            },
-            redirect_policy: RedirectPolicy {
-                mode: RedirectMode::None,
-                max_hops: 0,
-                update_slot_table_on_moved: false,
-                send_readonly_on_replica: false,
             },
             preexec_error_rules: PreExecErrorRules::default_v1(),
             keyspaces: vec![],
@@ -5406,11 +5217,9 @@ mod tests {
                     node_id: "n1".into(),
                     ip: "11.0.0.1".into(),
                     port: 6379,
-                    cluster_bus_port: None,
                     bandwidth_mbps: 1000,
                     initial_role: InitialRole::Primary,
                     initial_primary_node: None,
-                    initial_slots: None,
                     simdisk_enabled: true,
                     auto_restart_ms: Some(100),
                     valkey_config,
@@ -7382,7 +7191,6 @@ mod tests {
             target_node: "n1".into(),
             conn_id: "cfg".into(),
             wire_seq: Some(1),
-            slot: None,
             db: 0,
             cmd: ByteStr::from("CONFIG"),
             args: vec![
@@ -9016,21 +8824,10 @@ mod tests {
                 tx_index: 0,
                 cause,
                 db,
-                slot: 0,
                 argv: argv.iter().map(|&s| ByteStr::from(s)).collect(),
                 aof: None,
                 repl: None,
-                migration_job: None,
             }],
-        };
-
-        let slot_a = key_hash_slot(b"slot_a_key");
-        let slot_a_str = slot_a.to_string();
-        // Find a key that definitely hashes to a different slot than `slot_a`.
-        let other_slot_key = if key_hash_slot(b"other_slot_1") != slot_a {
-            "other_slot_1"
-        } else {
-            "other_slot_2"
         };
 
         let eus = vec![
@@ -9085,15 +8882,6 @@ mod tests {
             // Negative #2: HSET touches only f1; sibling field f2's internal HDEL MUST be kept.
             mk_eu(16, MutateCause::Client, 0, &["HSET", "h_keep", "f1", "v1"]),
             mk_eu(17, MutateCause::Internal, 0, &["HDEL", "h_keep", "f2"]),
-            // Positive #7 + Negative #4: CLUSTER FLUSHSLOT suppresses only that slot.
-            mk_eu(
-                18,
-                MutateCause::Client,
-                0,
-                &["CLUSTER", "FLUSHSLOT", slot_a_str.as_str()],
-            ),
-            mk_eu(19, MutateCause::Internal, 0, &["DEL", "slot_a_key"]),
-            mk_eu(20, MutateCause::Internal, 0, &["DEL", other_slot_key]),
         ];
 
         let keep = collect_boot_pre_write_internal_deletes(&eus);
@@ -9109,7 +8897,6 @@ mod tests {
         assert!(!keep
             .hash_fields
             .contains(&(0, b"h_last".to_vec(), b"f1".to_vec())));
-        assert!(!keep.keys.contains(&(0, b"slot_a_key".to_vec())));
 
         // Negatives: genuine pre-write internal deletes MUST still be retained.
         assert!(keep.keys.contains(&(1, b"untouched".to_vec())));
@@ -9119,7 +8906,6 @@ mod tests {
         assert!(keep
             .hash_fields
             .contains(&(0, b"h_src".to_vec(), b"f_exp".to_vec())));
-        assert!(keep.keys.contains(&(0, other_slot_key.as_bytes().to_vec())));
     }
 
     #[test]

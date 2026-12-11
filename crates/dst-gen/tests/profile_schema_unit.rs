@@ -9,8 +9,8 @@ use dst_gen::{
     load_profile_from_file, load_profile_from_file_with_suites_dir, ConfigAxisSpec,
     ConfigAxisVariant, GenOptions, ProfileResolver, TopologyLayout, WeightedTopologyLayout,
 };
-use dst_schema::{validate_pair, FaultAction, InitialRole, TopologyMode};
-use std::collections::{BTreeMap, BTreeSet};
+use dst_schema::{validate_pair, FaultAction};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -25,7 +25,7 @@ fn unique_tmp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn all_28_profiles_load_and_validate_across_30_seeds_each() {
+fn all_27_profiles_load_and_validate_across_30_seeds_each() {
     let suites = default_suites_dir();
     let mut paths: Vec<PathBuf> = fs::read_dir(suites.join("profiles"))
         .expect("read suites/profiles")
@@ -34,13 +34,8 @@ fn all_28_profiles_load_and_validate_across_30_seeds_each() {
             p.extension().is_some_and(|ext| ext == "json").then_some(p)
         })
         .collect();
-    paths.push(suites.join("cluster/profiles/cluster.json"));
     paths.sort();
-    assert_eq!(
-        paths.len(),
-        28,
-        "expected 27 profiles + 1 cluster profile = 28 total"
-    );
+    assert_eq!(paths.len(), 27, "expected 27 profiles total");
 
     for path in &paths {
         let profile = load_profile_from_file_with_suites_dir(path, &suites)
@@ -155,82 +150,6 @@ fn byte_identical_determinism_and_keyed_rng_perturbation_isolation() {
     }
     assert_eq!(run_a.workload.keyspaces, run_ext.workload.keyspaces);
     assert_eq!(run_a.schedule.atoms, run_ext.schedule.atoms);
-}
-
-#[test]
-fn cluster_supports_zero_one_and_two_replicas_per_shard() {
-    let cluster = builtin_profile("cluster").expect("load cluster");
-    let mut seen_layouts: BTreeSet<String> = BTreeSet::new();
-    let mut seen_node_counts: BTreeSet<usize> = BTreeSet::new();
-
-    for seed in 1..=120u64 {
-        let run = generate_run(&GenOptions {
-            seed,
-            profile: cluster.clone(),
-            io_threads_override: None,
-            duration_ms_override: None,
-        })
-        .expect("cluster run");
-        validate_pair(&run.workload, &run.schedule).expect("valid cluster pair");
-        assert_eq!(run.schedule.topology.mode, TopologyMode::Cluster);
-
-        let n = run.schedule.topology.nodes.len();
-        seen_node_counts.insert(n);
-        seen_layouts.insert(run.coverage.topology_layout.clone());
-
-        if n == 9 {
-            // 3 primaries (n1..n3) + 6 replicas (n4..n9, 2 per shard)
-            let primaries: Vec<_> = run
-                .schedule
-                .topology
-                .nodes
-                .iter()
-                .filter(|nd| nd.initial_role == InitialRole::Primary)
-                .collect();
-            let replicas: Vec<_> = run
-                .schedule
-                .topology
-                .nodes
-                .iter()
-                .filter(|nd| nd.initial_role == InitialRole::Replica)
-                .collect();
-            assert_eq!(primaries.len(), 3);
-            assert_eq!(replicas.len(), 6);
-            // Each primary must have exactly 2 replicas assigned.
-            let mut per_primary: BTreeMap<&str, usize> = BTreeMap::new();
-            for r in &replicas {
-                let p = r.initial_primary_node.as_deref().expect("replica primary");
-                *per_primary.entry(p).or_default() += 1;
-            }
-            assert_eq!(per_primary.get("n1"), Some(&2));
-            assert_eq!(per_primary.get("n2"), Some(&2));
-            assert_eq!(per_primary.get("n3"), Some(&2));
-            // Bootstrap must issue CLUSTER REPLICATE for all 6 replicas.
-            let replicate_cmds = run
-                .workload
-                .bootstrap
-                .init_commands
-                .iter()
-                .filter(|c| c.argv.len() >= 2 && c.argv[0] == "CLUSTER" && c.argv[1] == "REPLICATE")
-                .count();
-            assert_eq!(replicate_cmds, 6);
-            assert!(run.workload.bootstrap.wait_repl_connected);
-        }
-    }
-
-    assert_eq!(
-        seen_node_counts,
-        BTreeSet::from([3, 6, 9]),
-        "cluster profile must cover 0, 1, and 2 replicas per shard (3, 6, 9 nodes)"
-    );
-    assert_eq!(
-        seen_layouts,
-        BTreeSet::from([
-            "cluster_3x0".to_owned(),
-            "cluster_3x1".to_owned(),
-            "cluster_3x2".to_owned(),
-        ])
-    );
 }
 
 #[test]
@@ -446,7 +365,6 @@ fn dynamic_matrix_achieves_100_pct_coverage_across_core_profiles() {
         ("hash_expiry", 250),
         ("adversarial_load", 250),
         ("replication_waitaof", 450),
-        ("cluster", 450),
     ] {
         let seeds: Vec<u64> = (0..n_seeds).collect();
         let prof = builtin_profile(name).unwrap_or_else(|e| panic!("load {name}: {e}"));

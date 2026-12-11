@@ -15,11 +15,10 @@ use dst_schema::{
     ChainPoint, ClientDirectiveSpec, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
     ClientTrackingMode, ClockTarget, CommandTemplate, CrashPolicy, DisconnectMechanism,
     DiskEventPhase, DiskOpKind, EndpointSelector, ErrorDirtyBehavior, ExplicitOpStep, FaultAction,
-    FaultAtom, FaultNodeRef, FaultSchedule, InitialRole, InjectedErrno, KeyDataType, KeySlotSpec,
-    KeyspaceSpec, LinkDirection, NodeRoleHint, ObserverPoolSpec, PartitionDropMode,
-    PartitionEndpoint, PartitionLinkRule, PipelineSpec, PortFilter, PreExecErrorRules,
-    PreloadHashTagMode, PreloadSpec, QuiesceEnvelope, RangeU64, RedirectMode, RedirectPolicy,
-    ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec, SubOpRecord,
+    FaultAtom, FaultNodeRef, FaultSchedule, InitialRole, InjectedErrno, KeyDataType, KeyspaceSpec,
+    LinkDirection, NodeRoleHint, ObserverPoolSpec, PartitionDropMode, PartitionEndpoint,
+    PartitionLinkRule, PipelineSpec, PortFilter, PreExecErrorRules, PreloadSpec, QuiesceEnvelope,
+    RangeU64, ReleaseOrder, RespProtocolVersion, ServerNodeSpec, SimDiskEndpointSpec, SubOpRecord,
     TemplateMode, TemplateWeight, TopologyMode, TopologySpec, ValueGenSpec, WorkerPoolSpec,
     WorkerTargetPolicy, WorkloadSpec, WorkloadTiming, SCHEMA_VERSION_V1,
 };
@@ -63,7 +62,6 @@ fn make_base_workload(fault_stop_ms: u64, stop_time_ms: u64) -> WorkloadSpec {
         bootstrap: BootstrapSpec {
             ready_timeout_ms: 5_000,
             wait_repl_connected: false,
-            wait_cluster_ok: false,
             init_commands: Vec::new(),
         },
         preload: PreloadSpec {
@@ -72,16 +70,9 @@ fn make_base_workload(fault_stop_ms: u64, stop_time_ms: u64) -> WorkloadSpec {
             db: 0,
             key_prefix: "pre:".to_owned(),
             key_count: 0,
-            hash_tag_mode: PreloadHashTagMode::None,
             value_bytes: 32,
             trigger_bgrewriteaof_min_bytes: None,
             stop_on_oom: true,
-        },
-        redirect_policy: RedirectPolicy {
-            mode: RedirectMode::None,
-            max_hops: 0,
-            update_slot_table_on_moved: false,
-            send_readonly_on_replica: false,
         },
         preexec_error_rules: PreExecErrorRules::default_v1(),
         keyspaces: vec![KeyspaceSpec {
@@ -90,7 +81,6 @@ fn make_base_workload(fault_stop_ms: u64, stop_time_ms: u64) -> WorkloadSpec {
             prefix: "k:".to_owned(),
             count: 64,
             hot_key_bias_pct: 20,
-            slot_spec: KeySlotSpec::Untagged,
         }],
         value_generators,
         command_templates: vec![CommandTemplate {
@@ -105,7 +95,6 @@ fn make_base_workload(fault_stop_ms: u64, stop_time_ms: u64) -> WorkloadSpec {
                 ArgExpr::Key {
                     keyspace: "ks".to_owned(),
                     bind: None,
-                    same_slot_as: None,
                     distinct_from: None,
                 },
                 ArgExpr::Val {
@@ -186,11 +175,9 @@ fn make_base_schedule(
                 node_id: "n1".to_owned(),
                 ip: "11.0.0.1".to_owned(),
                 port: 6379,
-                cluster_bus_port: None,
                 bandwidth_mbps: 1_000,
                 initial_role: InitialRole::Primary,
                 initial_primary_node: None,
-                initial_slots: None,
                 simdisk_enabled: true,
                 auto_restart_ms: None,
                 valkey_config: BTreeMap::new(),
@@ -286,7 +273,6 @@ fn make_history_single(
         target_node: "n1".to_owned(),
         conn_id: format!("c{worker_id}"),
         wire_seq: Some(op_id),
-        slot: None,
         db,
         cmd: ByteStr::from(cmd),
         args: args.iter().map(|s| ByteStr::from(*s)).collect(),
@@ -332,7 +318,6 @@ fn make_sub_op(wire_seq: u64, cmd: &str, args: &[&str]) -> SubOpRecord {
         wire_seq,
         cmd: ByteStr::from(cmd),
         args: args.iter().map(|s| ByteStr::from(*s)).collect(),
-        slot: None,
         queue_reply: None,
     }
 }

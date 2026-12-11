@@ -880,11 +880,9 @@ mod tests {
             tx_index: 0,
             cause,
             db: 0,
-            slot: 0,
             argv: argv.iter().map(|s| ByteStr::from(*s)).collect(),
             aof: None,
             repl: None,
-            migration_job: None,
         }
     }
 

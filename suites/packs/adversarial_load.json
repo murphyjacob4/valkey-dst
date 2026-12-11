@@ -373,8 +373,7 @@
           "kind": "key_list",
           "keyspace": "ks_huge",
           "min_count": 4,
-          "max_count": 4,
-          "same_slot": true
+          "max_count": 4
         }
       ],
       "weights": {

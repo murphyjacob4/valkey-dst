@@ -40,7 +40,6 @@ pub struct HandshakeConfig {
     pub tracking_prefixes: Vec<String>,
     pub tracking_noloop: bool,
     pub tracking_optin: bool,
-    pub send_readonly_on_replica: bool,
     pub auth: Option<WorkerAuthSpec>,
 }
 
@@ -52,7 +51,6 @@ impl Default for HandshakeConfig {
             tracking_prefixes: Vec::new(),
             tracking_noloop: false,
             tracking_optin: false,
-            send_readonly_on_replica: false,
             auth: None,
         }
     }
@@ -533,11 +531,6 @@ impl RespConn {
                 self.queue_command(&cmd);
                 count += 1;
             }
-        }
-        if self.handshake.send_readonly_on_replica {
-            let cmd = [ByteStr::from("READONLY")];
-            self.queue_command(&cmd);
-            count += 1;
         }
 
         if count == 0 {

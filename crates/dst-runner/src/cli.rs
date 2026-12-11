@@ -66,9 +66,6 @@ Subcommands (flag aliases shown in parentheses):
       (alias: --neg-controls ...)
   regressions [--regression <name>] [--expect-violation <inv>]*
       (aliases: --regressions, --regression <name> ...)
-  cluster-suite [--mode conformance|neg-controls|all] [--neg-controls] [--only <id>] [--out-dir <dir>]
-      Run the optional safe-cluster conformance suite under `suites/cluster/`
-      (alias: --cluster-suite ...)
   minimise (--run-dir <dir> | --bundle <path.json>) --out-dir <dir>
       [--jobs <J>] [--no-shrink-ops] [--max-evals <N>]
   matrix-report [--profile <name>] [--seeds <N | A..B>] [--json]
@@ -127,11 +124,6 @@ pub enum CliCommand {
         only: Option<String>,
         expect_violations: Vec<String>,
     },
-    ClusterSuite {
-        mode: ClusterSuiteMode,
-        only: Option<String>,
-        out_dir: Option<PathBuf>,
-    },
     Minimise {
         source: MinimiseSource,
         out_dir: PathBuf,
@@ -144,15 +136,6 @@ pub enum CliCommand {
         seeds: Vec<u64>,
         json: bool,
     },
-}
-
-/// Selection mode for the optional `cluster-suite` subcommand.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ClusterSuiteMode {
-    #[default]
-    Conformance,
-    NegControls,
-    All,
 }
 
 /// Input specification for `run`.
@@ -402,7 +385,6 @@ pub fn parse_args(args: &[OsString]) -> Result<ParsedCli, String> {
         "verify-determinism" => parse_verify_determinism_args(&rest[1..])?,
         "neg-controls" => parse_neg_controls_args(&rest[1..])?,
         "regressions" => parse_regressions_args(&rest[1..])?,
-        "cluster-suite" => parse_cluster_suite_args(&rest[1..])?,
         "minimise" | "minimize" => parse_minimise_args(&rest[1..])?,
         "matrix-report" => parse_matrix_report_args(&rest[1..])?,
         other if !other.starts_with('-') => {
@@ -430,10 +412,6 @@ fn parse_flag_alias_invocation(args: &[OsString]) -> Result<CliCommand, String> 
     if has_flag(args, "--regressions") || has_flag_or_eq(args, "--regression") {
         let filtered = strip_bool_flag(args, "--regressions");
         return parse_regressions_args(&filtered);
-    }
-    if has_flag(args, "--cluster-suite") {
-        let filtered = strip_bool_flag(args, "--cluster-suite");
-        return parse_cluster_suite_args(&filtered);
     }
     if has_flag_or_eq(args, "--replay") {
         let rewritten = rewrite_replay_alias(args);
@@ -927,63 +905,6 @@ fn parse_regressions_args(args: &[OsString]) -> Result<CliCommand, String> {
     })
 }
 
-fn parse_cluster_suite_mode(raw: &str) -> Result<ClusterSuiteMode, String> {
-    match raw {
-        "conformance" => Ok(ClusterSuiteMode::Conformance),
-        "neg-controls" | "neg_controls" => Ok(ClusterSuiteMode::NegControls),
-        "all" => Ok(ClusterSuiteMode::All),
-        _ => Err(format!(
-            "invalid `--mode` value `{raw}` for `cluster-suite` (expected `conformance`, `neg-controls`, or `all`)"
-        )),
-    }
-}
-
-fn parse_cluster_suite_args(args: &[OsString]) -> Result<CliCommand, String> {
-    let mut mode = ClusterSuiteMode::Conformance;
-    let mut only = None;
-    let mut out_dir = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].to_str() {
-            Some("--mode") => {
-                mode = parse_cluster_suite_mode(&take_str(args, &mut i, "--mode")?)?;
-            }
-            Some(s) if s.starts_with("--mode=") => {
-                mode = parse_cluster_suite_mode(&s["--mode=".len()..])?;
-            }
-            Some("--neg-controls") => {
-                mode = ClusterSuiteMode::NegControls;
-            }
-            Some("--only") => {
-                only = Some(take_str(args, &mut i, "--only")?);
-            }
-            Some(s) if s.starts_with("--only=") => {
-                only = Some(s["--only=".len()..].to_owned());
-            }
-            Some("--out-dir") => {
-                out_dir = Some(PathBuf::from(take_val(args, &mut i, "--out-dir")?));
-            }
-            Some(s) if s.starts_with("--out-dir=") => {
-                out_dir = Some(PathBuf::from(&s["--out-dir=".len()..]));
-            }
-            _ => {
-                return Err(format!(
-                    "unexpected argument `{}` for `cluster-suite`",
-                    args[i].to_string_lossy()
-                ));
-            }
-        }
-        i += 1;
-    }
-
-    Ok(CliCommand::ClusterSuite {
-        mode,
-        only,
-        out_dir,
-    })
-}
-
 fn parse_minimise_args(args: &[OsString]) -> Result<CliCommand, String> {
     let defaults = MinimiseConfig::default();
     let mut run_dir: Option<PathBuf> = None;
@@ -1216,11 +1137,6 @@ pub fn run_cli(args: &[OsString]) -> ExitCode {
             only,
             expect_violations,
         } => cmd_regressions(&paths, only.as_deref(), &expect_violations, timeout),
-        CliCommand::ClusterSuite {
-            mode,
-            only,
-            out_dir,
-        } => cmd_cluster_suite(&paths, mode, only.as_deref(), out_dir.as_deref(), timeout),
         CliCommand::Minimise {
             source,
             out_dir,
@@ -2066,159 +1982,6 @@ fn cmd_regressions(
     })
 }
 
-fn cmd_cluster_suite(
-    paths: &RunnerPaths,
-    mode: ClusterSuiteMode,
-    only: Option<&str>,
-    out_dir: Option<&Path>,
-    timeout: Duration,
-) -> Result<ExitCode, String> {
-    let bins = paths.validate_for_shadow()?;
-
-    let mut total = 0usize;
-    let mut passed_count = 0usize;
-    let mut failed_count = 0usize;
-
-    let mut run_section = |label: &str,
-                           files: Vec<PathBuf>,
-                           enforce_allowed_set: bool,
-                           conformance_mode: bool|
-     -> Result<(), String> {
-        let selected = if mode == ClusterSuiteMode::All && only.is_some() {
-            match resolve_suite_bundles(files, only) {
-                Ok(v) => v,
-                Err(_) => return Ok(()),
-            }
-        } else {
-            resolve_suite_bundles(files, only)?
-        };
-
-        for path in selected {
-            let bundle = load_scenario_bundle(&path)?;
-            let run_out = out_dir.map(|base| base.join(&bundle.id));
-            let req = RunRequest {
-                workload: bundle.workload.clone(),
-                schedule: bundle.schedule.clone(),
-                plugins: bundle.plugins.clone(),
-                planted_bug: bundle.planted_bug.clone(),
-                timeout,
-                out_dir: run_out,
-                only_persist_on_failure: false,
-                compute_digest: false,
-            };
-            let out = execute_shadow_run(paths, &bins, &req)?;
-            let fired = collect_fired_invariants(&out);
-            let verdict = if conformance_mode {
-                evaluate_bundle_verdict(&fired, &[], &[], true)
-            } else {
-                evaluate_bundle_verdict(
-                    &fired,
-                    &bundle.required_violations,
-                    &bundle.allowed_extra_violations,
-                    enforce_allowed_set,
-                )
-            };
-            let passed = if conformance_mode {
-                is_clean_pass(&out) && verdict.passed
-            } else {
-                !out.meta.timed_out && verdict.passed
-            };
-            total += 1;
-            if passed {
-                passed_count += 1;
-            } else {
-                failed_count += 1;
-            }
-            let status = if passed { "PASS" } else { "FAIL" };
-            if conformance_mode {
-                println!(
-                    "{status} {label} `{}`: fired={:?} violations={} timed_out={} shadow_exit={:?} wall_ms={}",
-                    bundle.id,
-                    verdict.fired,
-                    out.report.violations.len(),
-                    out.meta.timed_out,
-                    out.meta.shadow_exit_code,
-                    out.meta.wall_ms
-                );
-                if !passed {
-                    for v in out.report.violations.iter().take(6) {
-                        println!("  - [{}] {}", v.invariant, v.message);
-                    }
-                    if out.report.violations.len() > 6 {
-                        println!(
-                            "  - ... and {} more violation(s)",
-                            out.report.violations.len() - 6
-                        );
-                    }
-                }
-            } else {
-                println!(
-                    "{status} {label} `{}`: fired={:?} missing={:?} unexpected={:?} wall_ms={}",
-                    bundle.id,
-                    verdict.fired,
-                    verdict.missing_required,
-                    verdict.unexpected,
-                    out.meta.wall_ms
-                );
-            }
-        }
-        Ok(())
-    };
-
-    match mode {
-        ClusterSuiteMode::Conformance => {
-            run_section(
-                "cluster-conformance",
-                paths.list_cluster_conformance_bundles()?,
-                true,
-                true,
-            )?;
-        }
-        ClusterSuiteMode::NegControls => {
-            run_section(
-                "cluster-neg-control",
-                paths.list_cluster_negative_control_bundles()?,
-                true,
-                false,
-            )?;
-        }
-        ClusterSuiteMode::All => {
-            run_section(
-                "cluster-conformance",
-                paths.list_cluster_conformance_bundles()?,
-                true,
-                true,
-            )?;
-            run_section(
-                "cluster-neg-control",
-                paths.list_cluster_negative_control_bundles()?,
-                true,
-                false,
-            )?;
-            if total == 0 {
-                if let Some(filter) = only {
-                    return Err(format!(
-                        "no cluster suite bundle matched `{filter}` across conformance/neg-controls"
-                    ));
-                }
-            }
-        }
-    }
-
-    let mode_name = match mode {
-        ClusterSuiteMode::Conformance => "conformance",
-        ClusterSuiteMode::NegControls => "neg-controls",
-        ClusterSuiteMode::All => "all",
-    };
-    println!("cluster-suite ({mode_name}): {passed_count}/{total} passed, {failed_count} failed");
-
-    Ok(if failed_count == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(1)
-    })
-}
-
 fn cmd_minimise(
     paths: &RunnerPaths,
     source: &MinimiseSource,
@@ -2655,44 +2418,6 @@ mod tests {
             CliCommand::Replay {
                 source: ReplaySource::ResultsFile(PathBuf::from("/tmp/sweep/results.jsonl")),
                 verify_byte_identical: false,
-                out_dir: None,
-            }
-        );
-
-        let cs_default = parse_args(&os_args(&["cluster-suite"])).unwrap();
-        assert_eq!(
-            cs_default.command,
-            CliCommand::ClusterSuite {
-                mode: ClusterSuiteMode::Conformance,
-                only: None,
-                out_dir: None,
-            }
-        );
-
-        let cs_alias = parse_args(&os_args(&[
-            "--cluster-suite",
-            "--mode=all",
-            "--only",
-            "cluster_no_partitioned_reboot_writes",
-            "--out-dir",
-            "/tmp/cluster-out",
-        ]))
-        .unwrap();
-        assert_eq!(
-            cs_alias.command,
-            CliCommand::ClusterSuite {
-                mode: ClusterSuiteMode::All,
-                only: Some("cluster_no_partitioned_reboot_writes".to_owned()),
-                out_dir: Some(PathBuf::from("/tmp/cluster-out")),
-            }
-        );
-
-        let cs_neg = parse_args(&os_args(&["cluster-suite", "--neg-controls"])).unwrap();
-        assert_eq!(
-            cs_neg.command,
-            CliCommand::ClusterSuite {
-                mode: ClusterSuiteMode::NegControls,
-                only: None,
                 out_dir: None,
             }
         );

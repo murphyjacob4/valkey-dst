@@ -138,7 +138,6 @@ fn cmd_mutates_hint(cmd: &str) -> bool {
         "CLIENT",
         "WAIT",
         "WAITAOF",
-        "CLUSTER",
         "ROLE",
         "TIME",
     ];

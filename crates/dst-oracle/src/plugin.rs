@@ -97,8 +97,6 @@ pub struct SnapshotCheckOutcome {
     pub issues: Vec<SnapshotIssue>,
     pub diffs: Vec<SnapshotStateDiff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nodes_conf: Option<crate::snapshot_verifier::ObservedNodesConf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acl_users: Option<BTreeMap<String, String>>,
 }
 

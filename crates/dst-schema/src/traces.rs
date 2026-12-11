@@ -49,7 +49,6 @@ pub struct ClientHistoryRecord {
     pub target_node: String,
     pub conn_id: String,
     pub wire_seq: Option<u64>,
-    pub slot: Option<u16>,
     pub db: u32,
     pub cmd: ByteStr,
     pub args: Vec<ByteStr>,
@@ -68,7 +67,6 @@ pub struct SubOpRecord {
     pub wire_seq: u64,
     pub cmd: ByteStr,
     pub args: Vec<ByteStr>,
-    pub slot: Option<u16>,
     pub queue_reply: Option<RespValue>,
 }
 
@@ -109,10 +107,12 @@ pub struct MutateRecord {
     pub tx_index: u32,
     pub cause: MutateCause,
     pub db: i32,
+    /// Wire-compatibility field emitted by `valkey/src/dst_trace.c` (`-1` outside Cluster mode).
     pub slot: i32,
     pub argv: Vec<ByteStr>,
     pub aof: Option<AofAnchor>,
     pub repl: Option<ReplAnchor>,
+    /// Wire-compatibility field emitted by `valkey/src/dst_trace.c` (`null` outside Cluster mode).
     pub migration_job: Option<String>,
 }
 
@@ -122,7 +122,6 @@ pub enum MutateCause {
     Client,
     Internal,
     Repl,
-    SlotImport,
     Module,
 }
 
@@ -168,7 +167,6 @@ pub enum TraceAofState {
 pub enum ForkPurpose {
     Rdb,
     Aof,
-    SlotMigration,
     Module,
 }
 
@@ -234,18 +232,6 @@ pub enum LifecycleEvent {
         second_replid_offset: i64,
         primary_host: Option<String>,
         primary_port: Option<u16>,
-    },
-    ClusterConfig {
-        current_epoch: u64,
-        config_epoch: u64,
-        myself_id: String,
-        role: NodeRole,
-        primary_id: Option<String>,
-        owned_slots: Vec<(u16, u16)>,
-        importing_slots: Vec<(u16, String)>,
-        exporting_slots: Vec<(u16, String)>,
-        use_bio: bool,
-        do_fsync: bool,
     },
     #[serde(rename = "eventloop_state")]
     EventLoopState {
@@ -397,30 +383,6 @@ impl Serialize for NodeTraceRecord {
                         map.serialize_entry("second_replid_offset", second_replid_offset)?;
                         map.serialize_entry("primary_host", primary_host)?;
                         map.serialize_entry("primary_port", primary_port)?;
-                    }
-                    LifecycleEvent::ClusterConfig {
-                        current_epoch,
-                        config_epoch,
-                        myself_id,
-                        role,
-                        primary_id,
-                        owned_slots,
-                        importing_slots,
-                        exporting_slots,
-                        use_bio,
-                        do_fsync,
-                    } => {
-                        map.serialize_entry("event", "cluster_config")?;
-                        map.serialize_entry("current_epoch", current_epoch)?;
-                        map.serialize_entry("config_epoch", config_epoch)?;
-                        map.serialize_entry("myself_id", myself_id)?;
-                        map.serialize_entry("role", role)?;
-                        map.serialize_entry("primary_id", primary_id)?;
-                        map.serialize_entry("owned_slots", owned_slots)?;
-                        map.serialize_entry("importing_slots", importing_slots)?;
-                        map.serialize_entry("exporting_slots", exporting_slots)?;
-                        map.serialize_entry("use_bio", use_bio)?;
-                        map.serialize_entry("do_fsync", do_fsync)?;
                     }
                     LifecycleEvent::EventLoopState {
                         ae_registered_fds,

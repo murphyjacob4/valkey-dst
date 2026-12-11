@@ -16,7 +16,6 @@ pub struct WorkloadSpec {
     pub nodes: Vec<ClientNodeEndpoint>,
     pub bootstrap: BootstrapSpec,
     pub preload: PreloadSpec,
-    pub redirect_policy: RedirectPolicy,
     pub preexec_error_rules: PreExecErrorRules,
     pub keyspaces: Vec<KeyspaceSpec>,
     pub value_generators: BTreeMap<String, ValueGenSpec>,
@@ -103,7 +102,6 @@ pub struct TlsFaultPoolSpec {
 pub enum NodeRoleHint {
     Primary,
     Replica,
-    ClusterMember,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +109,6 @@ pub enum NodeRoleHint {
 pub struct BootstrapSpec {
     pub ready_timeout_ms: u64,
     pub wait_repl_connected: bool,
-    pub wait_cluster_ok: bool,
     pub init_commands: Vec<InitCmdSpec>,
 }
 
@@ -139,34 +136,10 @@ pub struct PreloadSpec {
     pub db: u32,
     pub key_prefix: String,
     pub key_count: u32,
-    pub hash_tag_mode: PreloadHashTagMode,
     pub value_bytes: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_bgrewriteaof_min_bytes: Option<u64>,
     pub stop_on_oom: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PreloadHashTagMode {
-    None,
-    UniformSlots { slot_buckets: u16 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RedirectPolicy {
-    pub mode: RedirectMode,
-    pub max_hops: u8,
-    pub update_slot_table_on_moved: bool,
-    pub send_readonly_on_replica: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RedirectMode {
-    None,
-    FollowMovedAsk,
 }
 
 /// Declarative rules classifying operational/admission RESP error prefixes as pre-execution
@@ -199,11 +172,6 @@ impl PreExecErrorRules {
                 "LOADING".into(),
                 "READONLY".into(),
                 "MASTERDOWN".into(),
-                "MOVED".into(),
-                "ASK".into(),
-                "TRYAGAIN".into(),
-                "CROSSSLOT".into(),
-                "CLUSTERDOWN".into(),
                 "NOREPLICAS".into(),
                 "MISCONF".into(),
                 "BUSY".into(),
@@ -245,7 +213,6 @@ pub struct KeyspaceSpec {
     pub prefix: String,
     pub count: u32,
     pub hot_key_bias_pct: u8,
-    pub slot_spec: KeySlotSpec,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,13 +226,6 @@ pub enum KeyDataType {
     ZSet,
     Stream,
     Any,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum KeySlotSpec {
-    Untagged,
-    HashTaggedSlots { slots: Vec<u16> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,15 +300,12 @@ pub enum ArgExpr {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        same_slot_as: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         distinct_from: Option<String>,
     },
     KeyList {
         keyspace: String,
         min_count: u8,
         max_count: u8,
-        same_slot: bool,
     },
     Val {
         gen: String,
@@ -438,7 +395,6 @@ pub struct WorkerPoolSpec {
 pub enum WorkerTargetPolicy {
     FixedNode { node_id: String },
     Role { role: NodeRoleHint },
-    ClusterSlotMap { seed_nodes: Vec<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
