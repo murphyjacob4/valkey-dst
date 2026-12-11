@@ -21,7 +21,7 @@ use crate::kv_model::command_meta::cmd_to_upper;
 use crate::kv_model::script::{
     parse_lua_error_sub_idx, DynamicScriptMode, DynamicScriptPlan, DynamicSubCmd,
 };
-use crate::kv_model::stream::parse_xread;
+use crate::kv_model::stream::{extract_xread_reply_streams, parse_xread};
 use crate::kv_model::{
     apply_propagated_argv, check_read_reply, check_semantic_error, check_write_reply,
     extract_geoadd_members, extract_hash_fields, extract_op_keys, extract_zadd_members,
@@ -526,7 +526,24 @@ pub(super) fn verify_mutating_batch_reply(
                             g.as_bytes(),
                             c.as_bytes(),
                         )
-                    }));
+                    }))
+            && !(sub_cmd == "XREADGROUP"
+                && (sub_reply.is_nil()
+                    || extract_xread_reply_streams(sub_reply)
+                        .is_some_and(|st| st.iter().all(|(_, items)| items.is_empty())))
+                && parse_xread("XREADGROUP", &sub.args).is_ok_and(|parsed| {
+                    parsed.group_consumer.is_some_and(|(g, c)| {
+                        !parsed.streams.iter().any(|(k, _)| {
+                            record_is_xgroup_createconsumer(
+                                &eu.records[next_non_internal],
+                                cur_db,
+                                k,
+                                g,
+                                c,
+                            )
+                        })
+                    })
+                }));
 
         if !has_matching_trace
             && is_valid_noop_write_reply(
@@ -1636,26 +1653,29 @@ fn sub_matches_trace_record(
             match rec_cmd.as_str() {
                 "XCLAIM" => {
                     !parsed.noack
-                        && rec
-                            .argv
-                            .get(1)
-                            .map(ByteStr::as_bytes)
-                            .is_some_and(|k| parsed.streams.iter().any(|(sk, _)| *sk == k))
+                        && rec.argv.get(1).map(ByteStr::as_bytes).is_some_and(|k| {
+                            parsed
+                                .streams
+                                .iter()
+                                .any(|(sk, id)| *sk == k && *id == b">")
+                        })
                         && rec.argv.get(2).map(ByteStr::as_bytes) == Some(group)
                         && rec.argv.get(3).map(ByteStr::as_bytes) == Some(consumer)
                 }
                 "XGROUP" => {
                     let sub_op = rec.argv.get(1).and_then(ByteStr::as_str).unwrap_or("");
-                    let k_ok = rec
-                        .argv
-                        .get(2)
-                        .map(ByteStr::as_bytes)
-                        .is_some_and(|k| parsed.streams.iter().any(|(sk, _)| *sk == k));
+                    let Some(rec_k) = rec.argv.get(2).map(ByteStr::as_bytes) else {
+                        return false;
+                    };
                     let g_ok = rec.argv.get(3).map(ByteStr::as_bytes) == Some(group);
-                    k_ok && g_ok
-                        && (sub_op.eq_ignore_ascii_case("SETID")
-                            || (sub_op.eq_ignore_ascii_case("CREATECONSUMER")
-                                && rec.argv.get(4).map(ByteStr::as_bytes) == Some(consumer)))
+                    g_ok && ((sub_op.eq_ignore_ascii_case("SETID")
+                        && parsed
+                            .streams
+                            .iter()
+                            .any(|(sk, id)| *sk == rec_k && *id == b">"))
+                        || (sub_op.eq_ignore_ascii_case("CREATECONSUMER")
+                            && parsed.streams.iter().any(|(sk, _)| *sk == rec_k)
+                            && rec.argv.get(4).map(ByteStr::as_bytes) == Some(consumer)))
                 }
                 "XREADGROUP" => true,
                 _ => false,

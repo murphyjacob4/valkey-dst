@@ -5414,3 +5414,479 @@ fn monitor_conn_id_change_resets_stale_addr_binding_and_preserves_same_segment_p
         );
     }
 }
+
+#[test]
+fn lua_monitor_xreadgroup_nil_does_not_steal_later_xautoclaim_xclaim() {
+    // Regression for `replication_adversarial_load/seed_10128` (`op_id=2732` on `n1`):
+    // inside an `Ok` dynamic `EVAL`, `out[1]` (`XREADGROUP ... c2 ... STREAMS st:0 >`) returned
+    // `Nil` (emitting zero EU records) while `out[4]` (`XAUTOCLAIM st:0 g0 c0 ...`) emitted
+    // `XCLAIM st:0 g0 c0 ...`. `XREADGROUP` must NOT consume `XAUTOCLAIM`'s `XCLAIM` record:
+    // 1. Positive (different consumer, exact seed_10128 shape): `XREADGROUP(c2)->Nil`, `XADD`,
+    //    `MGET`, `XAUTOCLAIM(c0)->claimed` -> 0 `NoLostVisibility` violations.
+    // 2. Positive (same consumer): `XREADGROUP(c0)->Nil`, `XAUTOCLAIM(c0)->claimed` -> 0
+    //    `NoLostVisibility` violations because `Nil` reply cannot match `XCLAIM`.
+    // 3. Negative control: `XREADGROUP(c2)` returns 1 delivered entry while the EU omits `c2`'s
+    //    `XCLAIM` (containing only `c0`'s `XCLAIM`) -> MUST emit a `NoLostVisibility` violation.
+    let run_case = |xrg_consumer: &str, xrg_reply: RespValue, include_xadd: bool| {
+        let dir = TempDir::new().unwrap();
+        build_skeleton(
+            dir.path(),
+            TopologyMode::Standalone,
+            &[("n1", InitialRole::Primary, None)],
+        );
+
+        let mut trace_recs = vec![
+            boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
+            mutate_rec(
+                "n1",
+                1,
+                2,
+                200_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(1),
+                0,
+                &["XADD", "st:0", "1-0", "f", "v1"],
+                None,
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                3,
+                300_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(2),
+                0,
+                &["XGROUP", "CREATE", "st:0", "g0", "0-0"],
+                None,
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                4,
+                400_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(3),
+                0,
+                &[
+                    "XCLAIM",
+                    "st:0",
+                    "g0",
+                    "c1",
+                    "0",
+                    "1-0",
+                    "TIME",
+                    "946684800400",
+                    "RETRYCOUNT",
+                    "1",
+                    "FORCE",
+                    "JUSTID",
+                    "LASTID",
+                    "1-0",
+                ],
+                None,
+            ),
+            mutate_rec(
+                "n1",
+                1,
+                5,
+                450_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(4),
+                0,
+                &["XGROUP", "CREATECONSUMER", "st:0", "g0", xrg_consumer],
+                None,
+            ),
+        ];
+
+        // Multi-record EU for the dynamic EVAL (`wire_seq = 5`).
+        let mut tx_idx = 0u32;
+        let mut seq = 6u64;
+        if include_xadd {
+            trace_recs.push(NodeTraceRecord {
+                node_id: "n1".to_owned(),
+                boot_id: 1,
+                seq,
+                t_us: 600_000,
+                wall_ms: wall_ms(600_000),
+                payload: NodeTracePayload::Mutate(MutateRecord {
+                    conn_id: Some("c1".to_owned()),
+                    wire_seq: Some(5),
+                    tx_index: tx_idx,
+                    cause: MutateCause::Client,
+                    db: 0,
+                    slot: -1,
+                    argv: vec![bs("XADD"), bs("st:0"), bs("2-0"), bs("f"), bs("v2")],
+                    aof: None,
+                    repl: None,
+                    migration_job: None,
+                }),
+            });
+            tx_idx += 1;
+            seq += 1;
+        }
+        trace_recs.push(NodeTraceRecord {
+            node_id: "n1".to_owned(),
+            boot_id: 1,
+            seq,
+            t_us: 600_000,
+            wall_ms: wall_ms(600_000),
+            payload: NodeTracePayload::Mutate(MutateRecord {
+                conn_id: Some("c1".to_owned()),
+                wire_seq: Some(5),
+                tx_index: tx_idx,
+                cause: MutateCause::Client,
+                db: 0,
+                slot: -1,
+                argv: vec![
+                    bs("XCLAIM"),
+                    bs("st:0"),
+                    bs("g0"),
+                    bs("c0"),
+                    bs("0"),
+                    bs("1-0"),
+                    bs("TIME"),
+                    bs("946684800600"),
+                    bs("RETRYCOUNT"),
+                    bs("2"),
+                    bs("FORCE"),
+                    bs("JUSTID"),
+                    bs("LASTID"),
+                    bs("1-0"),
+                ],
+                aof: None,
+                repl: None,
+                migration_job: None,
+            }),
+        });
+        write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &trace_recs);
+
+        let (script, eval_argv_owned): (String, Vec<String>) = if include_xadd {
+            let s = "--dst_dyn:pcall\n\
+                     local out = {}\n\
+                     out[1] = server.pcall('XREADGROUP', ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], KEYS[1], ARGV[7])\n\
+                     out[2] = server.pcall('XADD', KEYS[1], ARGV[8], ARGV[9], ARGV[10])\n\
+                     out[3] = server.pcall('MGET', KEYS[2])\n\
+                     out[4] = server.pcall('XAUTOCLAIM', KEYS[1], ARGV[2], ARGV[11], ARGV[12], ARGV[13], ARGV[4], ARGV[5], ARGV[14])\n\
+                     return out"
+                .to_owned();
+            let argv = vec![
+                "EVAL".to_owned(),
+                s.clone(),
+                "2".to_owned(),
+                "st:0".to_owned(),
+                "k:0".to_owned(),
+                "GROUP".to_owned(),
+                "g0".to_owned(),
+                xrg_consumer.to_owned(),
+                "COUNT".to_owned(),
+                "1".to_owned(),
+                "STREAMS".to_owned(),
+                ">".to_owned(),
+                "*".to_owned(),
+                "f".to_owned(),
+                "v2".to_owned(),
+                "c0".to_owned(),
+                "0".to_owned(),
+                "0-0".to_owned(),
+                "JUSTID".to_owned(),
+            ];
+            (s, argv)
+        } else {
+            let s = "--dst_dyn:pcall\n\
+                     local out = {}\n\
+                     out[1] = server.pcall('XREADGROUP', ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], KEYS[1], ARGV[7])\n\
+                     out[2] = server.pcall('XAUTOCLAIM', KEYS[1], ARGV[2], ARGV[8], ARGV[9], ARGV[10], ARGV[4], ARGV[5], ARGV[11])\n\
+                     return out"
+                .to_owned();
+            let argv = vec![
+                "EVAL".to_owned(),
+                s.clone(),
+                "1".to_owned(),
+                "st:0".to_owned(),
+                "GROUP".to_owned(),
+                "g0".to_owned(),
+                xrg_consumer.to_owned(),
+                "COUNT".to_owned(),
+                "1".to_owned(),
+                "STREAMS".to_owned(),
+                ">".to_owned(),
+                "c0".to_owned(),
+                "0".to_owned(),
+                "0-0".to_owned(),
+                "JUSTID".to_owned(),
+            ];
+            (s, argv)
+        };
+        let eval_argv_refs: Vec<&str> = eval_argv_owned.iter().map(String::as_str).collect();
+        let eval_argv_bs: Vec<ByteStr> = eval_argv_refs.iter().map(|s| bs(s)).collect();
+        let _ = script;
+        let xac_reply = RespValue::Array {
+            elements: vec![
+                RespValue::Bulk { val: bs("0-0") },
+                RespValue::Array {
+                    elements: vec![RespValue::Bulk { val: bs("1-0") }],
+                },
+                RespValue::Array { elements: vec![] },
+            ],
+        };
+        let eval_reply = if include_xadd {
+            RespValue::Array {
+                elements: vec![
+                    xrg_reply,
+                    RespValue::Bulk { val: bs("2-0") },
+                    RespValue::Array {
+                        elements: vec![RespValue::Nil],
+                    },
+                    xac_reply,
+                ],
+            }
+        } else {
+            RespValue::Array {
+                elements: vec![xrg_reply, xac_reply],
+            }
+        };
+
+        write_jsonl(
+            &dir.path().join("client_history.jsonl"),
+            &[
+                ok_op(
+                    1,
+                    "n1",
+                    "c1",
+                    1,
+                    0,
+                    190_000,
+                    210_000,
+                    &["XADD", "st:0", "1-0", "f", "v1"],
+                    RespValue::Bulk { val: bs("1-0") },
+                ),
+                ok_op(
+                    2,
+                    "n1",
+                    "c1",
+                    2,
+                    0,
+                    290_000,
+                    310_000,
+                    &["XGROUP", "CREATE", "st:0", "g0", "0-0"],
+                    RespValue::Status { val: bs("OK") },
+                ),
+                ok_op(
+                    3,
+                    "n1",
+                    "c1",
+                    3,
+                    0,
+                    390_000,
+                    410_000,
+                    &["XREADGROUP", "GROUP", "g0", "c1", "STREAMS", "st:0", ">"],
+                    RespValue::Array {
+                        elements: vec![RespValue::Array {
+                            elements: vec![
+                                RespValue::Bulk { val: bs("st:0") },
+                                RespValue::Array {
+                                    elements: vec![RespValue::Array {
+                                        elements: vec![
+                                            RespValue::Bulk { val: bs("1-0") },
+                                            RespValue::Array {
+                                                elements: vec![
+                                                    RespValue::Bulk { val: bs("f") },
+                                                    RespValue::Bulk { val: bs("v1") },
+                                                ],
+                                            },
+                                        ],
+                                    }],
+                                },
+                            ],
+                        }],
+                    },
+                ),
+                ok_op(
+                    4,
+                    "n1",
+                    "c1",
+                    4,
+                    0,
+                    440_000,
+                    460_000,
+                    &["XGROUP", "CREATECONSUMER", "st:0", "g0", xrg_consumer],
+                    RespValue::Int { val: 1 },
+                ),
+                ok_op(
+                    5,
+                    "n1",
+                    "c1",
+                    5,
+                    0,
+                    590_000,
+                    610_000,
+                    &eval_argv_refs,
+                    eval_reply,
+                ),
+            ],
+        );
+
+        let mut se_recs = vec![
+            se_rec(
+                1,
+                550_000,
+                "obs_mon",
+                "n1",
+                "m1",
+                SideEffectKind::Monitor {
+                    server_ts_raw: "946684800.550000".to_owned(),
+                    db: 0,
+                    client_addr: "127.0.0.1:41000".to_owned(),
+                    argv: vec![bs("CLIENT"), bs("SETNAME"), bs("dst:c1")],
+                },
+            ),
+            se_rec(
+                2,
+                600_000,
+                "obs_mon",
+                "n1",
+                "m1",
+                SideEffectKind::Monitor {
+                    server_ts_raw: "946684800.600000".to_owned(),
+                    db: 0,
+                    client_addr: "127.0.0.1:41000".to_owned(),
+                    argv: eval_argv_bs,
+                },
+            ),
+            se_rec(
+                3,
+                600_100,
+                "obs_mon",
+                "n1",
+                "m1",
+                SideEffectKind::Monitor {
+                    server_ts_raw: "946684800.600100".to_owned(),
+                    db: 0,
+                    client_addr: "lua".to_owned(),
+                    argv: vec![
+                        bs("XREADGROUP"),
+                        bs("GROUP"),
+                        bs("g0"),
+                        bs(xrg_consumer),
+                        bs("COUNT"),
+                        bs("1"),
+                        bs("STREAMS"),
+                        bs("st:0"),
+                        bs(">"),
+                    ],
+                },
+            ),
+        ];
+        let mut se_seq = 4u64;
+        if include_xadd {
+            se_recs.push(se_rec(
+                se_seq,
+                600_200,
+                "obs_mon",
+                "n1",
+                "m1",
+                SideEffectKind::Monitor {
+                    server_ts_raw: "946684800.600200".to_owned(),
+                    db: 0,
+                    client_addr: "lua".to_owned(),
+                    argv: vec![bs("XADD"), bs("st:0"), bs("*"), bs("f"), bs("v2")],
+                },
+            ));
+            se_seq += 1;
+            se_recs.push(se_rec(
+                se_seq,
+                600_300,
+                "obs_mon",
+                "n1",
+                "m1",
+                SideEffectKind::Monitor {
+                    server_ts_raw: "946684800.600300".to_owned(),
+                    db: 0,
+                    client_addr: "lua".to_owned(),
+                    argv: vec![bs("MGET"), bs("k:0")],
+                },
+            ));
+            se_seq += 1;
+        }
+        se_recs.push(se_rec(
+            se_seq,
+            600_400,
+            "obs_mon",
+            "n1",
+            "m1",
+            SideEffectKind::Monitor {
+                server_ts_raw: "946684800.600400".to_owned(),
+                db: 0,
+                client_addr: "lua".to_owned(),
+                argv: vec![
+                    bs("XAUTOCLAIM"),
+                    bs("st:0"),
+                    bs("g0"),
+                    bs("c0"),
+                    bs("0"),
+                    bs("0-0"),
+                    bs("COUNT"),
+                    bs("1"),
+                    bs("JUSTID"),
+                ],
+            },
+        ));
+        write_jsonl(&dir.path().join("side_effects.jsonl"), &se_recs);
+
+        check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
+    };
+
+    // 1. Positive (exact seed_10128 shape): XREADGROUP(c2)->Nil must not steal XAUTOCLAIM(c0)'s XCLAIM.
+    let rep1 = run_case("c2", RespValue::Nil, true);
+    assert!(
+        rep1.violations.is_empty(),
+        "seed_10128 XREADGROUP(c2)->Nil + XAUTOCLAIM(c0) must produce 0 violations: {:?}",
+        rep1.violations
+    );
+
+    // 2. Positive (same consumer): XREADGROUP(c0)->Nil must not steal XAUTOCLAIM(c0)'s XCLAIM.
+    let rep2 = run_case("c0", RespValue::Nil, false);
+    assert!(
+        rep2.violations.is_empty(),
+        "same-consumer XREADGROUP(c0)->Nil + XAUTOCLAIM(c0) must produce 0 violations: {:?}",
+        rep2.violations
+    );
+
+    // 3. Negative control: XREADGROUP(c2) claimed a stream entry without a matching XCLAIM(c2) in the EU.
+    let non_empty_xrg_reply = RespValue::Array {
+        elements: vec![RespValue::Array {
+            elements: vec![
+                RespValue::Bulk { val: bs("st:0") },
+                RespValue::Array {
+                    elements: vec![RespValue::Array {
+                        elements: vec![
+                            RespValue::Bulk { val: bs("2-0") },
+                            RespValue::Array {
+                                elements: vec![
+                                    RespValue::Bulk { val: bs("f") },
+                                    RespValue::Bulk { val: bs("v2") },
+                                ],
+                            },
+                        ],
+                    }],
+                },
+            ],
+        }],
+    };
+    let rep3 = run_case("c2", non_empty_xrg_reply, false);
+    let nlv3: Vec<_> = rep3
+        .violations
+        .iter()
+        .filter(|v| v.invariant == "NoLostVisibility")
+        .collect();
+    assert!(
+        nlv3.iter().any(|v| v
+            .message
+            .contains("uncommitted/phantom [lua] command `XREADGROUP`")),
+        "missing XCLAIM(c2) for non-empty XREADGROUP(c2) must trip NoLostVisibility: {nlv3:?}"
+    );
+}

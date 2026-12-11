@@ -24,6 +24,7 @@ use crate::kv_model::hash::{
     is_plausible_unknown_noop as hash_is_plausible_unknown_noop,
 };
 use crate::kv_model::script::{parse_dynamic_script, DynamicScriptPlan, DynamicSubCmd};
+use crate::kv_model::stream::{extract_xread_reply_streams, parse_xread};
 use crate::kv_model::{
     extract_geoadd_members, extract_hash_fields, extract_op_keys, extract_zadd_members,
     is_blocking_cmd, is_pure_read_cmd, is_script_cmd, is_valid_noop_write_reply,
@@ -1598,6 +1599,16 @@ impl<'a> MonitorNodeContext<'a> {
                 None => None,
             };
 
+        let matched_sub_reply = matched_dynamic_plan_idx.and_then(|p_idx| {
+            if lua_ctx.outer_outcome != ClientOutcome::Ok {
+                return None;
+            }
+            match &lua_ctx.outer_reply {
+                Some(RespValue::Array { elements }) => elements.get(p_idx),
+                _ => None,
+            }
+        });
+
         if let (Some(tl), Some(ref eu_id)) = (self.timeline, &lua_ctx.outer_eu_id) {
             if let Some(eu) = tl.unit(eu_id) {
                 if let Some((sub_idx, _)) = eu.records.iter().enumerate().find(|(idx, sub)| {
@@ -1605,7 +1616,7 @@ impl<'a> MonitorNodeContext<'a> {
                         && sub.cause != MutateCause::Internal
                         && sub.db == frame.db
                         && (argv_eq(&sub.argv, frame.argv)
-                            || lua_rewritten_argv_matches(frame.argv, &sub.argv))
+                            || lua_rewritten_argv_matches(frame.argv, &sub.argv, matched_sub_reply))
                 }) {
                     lua_ctx.used_sub_indices.insert(sub_idx);
                     if let Some(p_idx) = matched_dynamic_plan_idx {
@@ -1829,7 +1840,11 @@ fn is_script_preexec_monitor_error(op: &ClientHistoryRecord) -> bool {
 /// `ExecutionUnit.records` across all Valkey 9.2 command families (TTL rewrites, hash field
 /// expiry rewrites, `INCRBYFLOAT` -> `SET`, `GEOADD` -> `ZADD`, `SPOP` -> `SREM`/`DEL`,
 /// blocking pop rewrites, `XADD`/`XTRIM`/`XCLAIM`/`XAUTOCLAIM`/`XREADGROUP`, etc.).
-fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool {
+fn lua_rewritten_argv_matches(
+    mon_argv: &[ByteStr],
+    eu_argv: &[ByteStr],
+    sub_reply: Option<&RespValue>,
+) -> bool {
     let (Some(m_cmd_raw), Some(e_cmd_raw)) = (
         mon_argv.first().and_then(ByteStr::as_str),
         eu_argv.first().and_then(ByteStr::as_str),
@@ -1865,14 +1880,73 @@ fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool
     }
 
     if m_cmd == "XREADGROUP" {
+        let Ok(parsed) = parse_xread("XREADGROUP", &mon_argv[1..]) else {
+            return false;
+        };
+        let Some((group, consumer)) = parsed.group_consumer else {
+            return false;
+        };
+        let delivered_for_key = |key: &[u8]| -> Option<usize> {
+            let reply = sub_reply?;
+            if reply.is_nil() {
+                return Some(0);
+            }
+            let streams = extract_xread_reply_streams(reply)?;
+            Some(
+                streams
+                    .into_iter()
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, items)| items.len())
+                    .sum(),
+            )
+        };
         return match e_cmd.as_str() {
-            "XCLAIM" => eu_argv
-                .get(1)
-                .is_some_and(|k| xreadgroup_args_touch_key(&mon_argv[1..], k.as_bytes())),
-            "XGROUP" => eu_argv
-                .get(2)
-                .is_some_and(|k| xreadgroup_args_touch_key(&mon_argv[1..], k.as_bytes())),
-            "XREADGROUP" => true,
+            // `XREADGROUP GROUP <g> <c> ... STREAMS <k> >` (without NOACK) propagates
+            // `XCLAIM <k> <g> <c> ...` strictly when it delivers >= 1 new entry on `<k>`
+            // (`src/t_stream.c:1857`).
+            "XCLAIM" => {
+                !parsed.noack
+                    && eu_argv.get(2).map(ByteStr::as_bytes) == Some(group)
+                    && eu_argv.get(3).map(ByteStr::as_bytes) == Some(consumer)
+                    && eu_argv.get(1).map(ByteStr::as_bytes).is_some_and(|k| {
+                        parsed
+                            .streams
+                            .iter()
+                            .any(|(sk, id)| *sk == k && *id == b">")
+                            && delivered_for_key(k) != Some(0)
+                    })
+            }
+            // `XREADGROUP` propagates either:
+            // - `XGROUP CREATECONSUMER <k> <g> <c>` when consumer is newly created and
+            //   `(noack || delivered == 0)` (`src/t_stream.c:2562-2564`), or
+            // - `XGROUP SETID <k> <g> ...` when it delivers >= 1 new entry on `>`
+            //   (`src/t_stream.c:1792,1866`).
+            "XGROUP" => {
+                let sub_op = eu_argv.get(1).and_then(ByteStr::as_str).unwrap_or("");
+                let Some(k) = eu_argv.get(2).map(ByteStr::as_bytes) else {
+                    return false;
+                };
+                if eu_argv.get(3).map(ByteStr::as_bytes) != Some(group) {
+                    return false;
+                }
+                if sub_op.eq_ignore_ascii_case("CREATECONSUMER") {
+                    parsed.streams.iter().any(|(sk, _)| *sk == k)
+                        && eu_argv.get(4).map(ByteStr::as_bytes) == Some(consumer)
+                        && (parsed.noack || delivered_for_key(k).is_none_or(|n| n == 0))
+                } else if sub_op.eq_ignore_ascii_case("SETID") {
+                    parsed
+                        .streams
+                        .iter()
+                        .any(|(sk, id)| *sk == k && *id == b">")
+                        && delivered_for_key(k) != Some(0)
+                } else {
+                    false
+                }
+            }
+            "XREADGROUP" => parse_xread("XREADGROUP", &eu_argv[1..]).is_ok_and(|eu_parsed| {
+                eu_parsed.group_consumer == Some((group, consumer))
+                    && eu_parsed.streams == parsed.streams
+            }),
             _ => false,
         };
     }
@@ -2022,7 +2096,35 @@ fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool
                         .is_some_and(|id| mon_argv.get(5..).is_some_and(|rest| rest.contains(id))))
         }
         // Dangling PEL deletions in `XAUTOCLAIM` propagate `XCLAIM` with the old owner consumer (`t_stream.c:3618`).
-        "XAUTOCLAIM" => e_cmd == "XCLAIM" && mon_argv.get(2) == eu_argv.get(2),
+        "XAUTOCLAIM" => {
+            if e_cmd != "XCLAIM" || mon_argv.get(2) != eu_argv.get(2) {
+                return false;
+            }
+            if let Some(RespValue::Array { elements }) = sub_reply {
+                if elements.len() == 3 {
+                    let claimed_empty =
+                        matches!(&elements[1], RespValue::Array { elements: e } if e.is_empty());
+                    if let RespValue::Array { elements: del_ids } = &elements[2] {
+                        if claimed_empty && del_ids.is_empty() {
+                            return false;
+                        }
+                        if del_ids.is_empty() {
+                            return mon_argv.get(3) == eu_argv.get(3);
+                        }
+                        if claimed_empty {
+                            return eu_argv
+                                .get(5)
+                                .is_some_and(|id| del_ids.iter().any(|d| d.as_bulk() == Some(id)));
+                        }
+                        return mon_argv.get(3) == eu_argv.get(3)
+                            || eu_argv
+                                .get(5)
+                                .is_some_and(|id| del_ids.iter().any(|d| d.as_bulk() == Some(id)));
+                    }
+                }
+            }
+            true
+        }
         "PFADD" => e_cmd == "PFADD",
         _ => false,
     }
@@ -2706,21 +2808,6 @@ impl<'a> MonitorNodeContext<'a> {
             }
         }
     }
-}
-
-fn xreadgroup_args_touch_key(args: &[ByteStr], key: &[u8]) -> bool {
-    let Some(streams_idx) = args
-        .iter()
-        .position(|a| a.as_bytes().eq_ignore_ascii_case(b"STREAMS"))
-    else {
-        return false;
-    };
-    let tail = &args[streams_idx + 1..];
-    if tail.len() < 2 || !tail.len().is_multiple_of(2) {
-        return false;
-    }
-    let key_count = tail.len() / 2;
-    tail[..key_count].iter().any(|k| k.as_bytes() == key)
 }
 
 fn xreadgroup_args_history_only(args: &[ByteStr]) -> bool {
@@ -4007,5 +4094,252 @@ mod tests {
         assert!(exec_ctx.had_watch_for_exec);
         assert_eq!(exec_ctx.preferred_multi_op_idx, Some(42));
         assert!(!session.has_active_watch("10.0.0.1:5000", Some(0)));
+    }
+
+    #[test]
+    fn lua_rewritten_xreadgroup_matches_group_consumer_and_reply() {
+        let delivered_reply = RespValue::Array {
+            elements: vec![RespValue::Array {
+                elements: vec![
+                    RespValue::Bulk {
+                        val: ByteStr::from("st:0"),
+                    },
+                    RespValue::Array {
+                        elements: vec![RespValue::Array {
+                            elements: vec![
+                                RespValue::Bulk {
+                                    val: ByteStr::from("1-0"),
+                                },
+                                RespValue::Array {
+                                    elements: vec![
+                                        RespValue::Bulk {
+                                            val: ByteStr::from("f"),
+                                        },
+                                        RespValue::Bulk {
+                                            val: ByteStr::from("v"),
+                                        },
+                                    ],
+                                },
+                            ],
+                        }],
+                    },
+                ],
+            }],
+        };
+        let empty_arr = RespValue::Array { elements: vec![] };
+
+        let xrg_c2 = bs(&["XREADGROUP", "GROUP", "g0", "c2", "STREAMS", "st:0", ">"]);
+        let xrg_c0 = bs(&["XREADGROUP", "GROUP", "g0", "c0", "STREAMS", "st:0", ">"]);
+        let xrg_noack = bs(&[
+            "XREADGROUP",
+            "GROUP",
+            "g0",
+            "c2",
+            "NOACK",
+            "STREAMS",
+            "st:0",
+            ">",
+        ]);
+        let xrg_hist = bs(&["XREADGROUP", "GROUP", "g0", "c2", "STREAMS", "st:0", "0-0"]);
+
+        let xclaim_c2 = bs(&[
+            "XCLAIM",
+            "st:0",
+            "g0",
+            "c2",
+            "0",
+            "1-0",
+            "TIME",
+            "1000",
+            "RETRYCOUNT",
+            "1",
+            "FORCE",
+            "JUSTID",
+            "LASTID",
+            "1-0",
+        ]);
+        let xclaim_c0 = bs(&[
+            "XCLAIM",
+            "st:0",
+            "g0",
+            "c0",
+            "0",
+            "1-0",
+            "TIME",
+            "1000",
+            "RETRYCOUNT",
+            "1",
+            "FORCE",
+            "JUSTID",
+            "LASTID",
+            "1-0",
+        ]);
+        let xclaim_other_grp = bs(&[
+            "XCLAIM",
+            "st:0",
+            "g1",
+            "c2",
+            "0",
+            "1-0",
+            "TIME",
+            "1000",
+            "RETRYCOUNT",
+            "1",
+            "FORCE",
+            "JUSTID",
+            "LASTID",
+            "1-0",
+        ]);
+        let create_c2 = bs(&["XGROUP", "CREATECONSUMER", "st:0", "g0", "c2"]);
+        let create_c0 = bs(&["XGROUP", "CREATECONSUMER", "st:0", "g0", "c0"]);
+        let setid_g0 = bs(&["XGROUP", "SETID", "st:0", "g0", "1-0", "ENTRIESREAD", "1"]);
+        let destroy_g0 = bs(&["XGROUP", "DESTROY", "st:0", "g0"]);
+
+        // Positive: matching (key, group, consumer) with delivered reply matches XCLAIM + SETID.
+        assert!(lua_rewritten_argv_matches(
+            &xrg_c2,
+            &xclaim_c2,
+            Some(&delivered_reply)
+        ));
+        assert!(lua_rewritten_argv_matches(&xrg_c2, &xclaim_c2, None));
+        assert!(lua_rewritten_argv_matches(
+            &xrg_c2,
+            &setid_g0,
+            Some(&delivered_reply)
+        ));
+
+        // Negative: consumer or group mismatch never matches XCLAIM (regression for seed_10128).
+        assert!(!lua_rewritten_argv_matches(
+            &xrg_c2,
+            &xclaim_c0,
+            Some(&RespValue::Nil)
+        ));
+        assert!(!lua_rewritten_argv_matches(
+            &xrg_c2,
+            &xclaim_c0,
+            Some(&delivered_reply)
+        ));
+        assert!(!lua_rewritten_argv_matches(&xrg_c2, &xclaim_c0, None));
+        assert!(!lua_rewritten_argv_matches(
+            &xrg_c2,
+            &xclaim_other_grp,
+            Some(&delivered_reply)
+        ));
+
+        // Negative: Nil or empty-array XREADGROUP reply never matches XCLAIM or XGROUP SETID
+        // even when (key, group, consumer) are identical, while still matching CREATECONSUMER.
+        assert!(!lua_rewritten_argv_matches(
+            &xrg_c0,
+            &xclaim_c0,
+            Some(&RespValue::Nil)
+        ));
+        assert!(!lua_rewritten_argv_matches(
+            &xrg_c0,
+            &xclaim_c0,
+            Some(&empty_arr)
+        ));
+        assert!(!lua_rewritten_argv_matches(
+            &xrg_c0,
+            &setid_g0,
+            Some(&RespValue::Nil)
+        ));
+        assert!(lua_rewritten_argv_matches(
+            &xrg_c0,
+            &create_c0,
+            Some(&RespValue::Nil)
+        ));
+        assert!(!lua_rewritten_argv_matches(
+            &xrg_c0,
+            &create_c2,
+            Some(&RespValue::Nil)
+        ));
+
+        // Non-NOACK delivery > 0 creates consumer via XCLAIM, not XGROUP CREATECONSUMER.
+        assert!(!lua_rewritten_argv_matches(
+            &xrg_c2,
+            &create_c2,
+            Some(&delivered_reply)
+        ));
+        // NOACK never emits XCLAIM, but may emit XGROUP SETID + XGROUP CREATECONSUMER.
+        assert!(!lua_rewritten_argv_matches(
+            &xrg_noack,
+            &xclaim_c2,
+            Some(&delivered_reply)
+        ));
+        assert!(lua_rewritten_argv_matches(
+            &xrg_noack,
+            &setid_g0,
+            Some(&delivered_reply)
+        ));
+        assert!(lua_rewritten_argv_matches(
+            &xrg_noack,
+            &create_c2,
+            Some(&delivered_reply)
+        ));
+        // History-only reads (`0-0`) never emit XCLAIM or XGROUP SETID, only CREATECONSUMER.
+        assert!(!lua_rewritten_argv_matches(&xrg_hist, &xclaim_c2, None));
+        assert!(!lua_rewritten_argv_matches(&xrg_hist, &setid_g0, None));
+        assert!(lua_rewritten_argv_matches(&xrg_hist, &create_c2, None));
+        // Unrelated XGROUP subcommands never match XREADGROUP.
+        assert!(!lua_rewritten_argv_matches(&xrg_c2, &destroy_g0, None));
+
+        // XAUTOCLAIM reply-aware matching: empty reply never matches XCLAIM; claimed-only requires
+        // matching consumer; dangling PEL deletions match old owner consumer by deleted ID.
+        let xac_c0 = bs(&["XAUTOCLAIM", "st:0", "g0", "c0", "0", "0-0"]);
+        let xac_empty = RespValue::Array {
+            elements: vec![
+                RespValue::Bulk {
+                    val: ByteStr::from("0-0"),
+                },
+                RespValue::Array { elements: vec![] },
+                RespValue::Array { elements: vec![] },
+            ],
+        };
+        let xac_claimed = RespValue::Array {
+            elements: vec![
+                RespValue::Bulk {
+                    val: ByteStr::from("0-0"),
+                },
+                RespValue::Array {
+                    elements: vec![RespValue::Bulk {
+                        val: ByteStr::from("1-0"),
+                    }],
+                },
+                RespValue::Array { elements: vec![] },
+            ],
+        };
+        let xac_deleted = RespValue::Array {
+            elements: vec![
+                RespValue::Bulk {
+                    val: ByteStr::from("0-0"),
+                },
+                RespValue::Array { elements: vec![] },
+                RespValue::Array {
+                    elements: vec![RespValue::Bulk {
+                        val: ByteStr::from("1-0"),
+                    }],
+                },
+            ],
+        };
+        assert!(!lua_rewritten_argv_matches(
+            &xac_c0,
+            &xclaim_c0,
+            Some(&xac_empty)
+        ));
+        assert!(lua_rewritten_argv_matches(
+            &xac_c0,
+            &xclaim_c0,
+            Some(&xac_claimed)
+        ));
+        assert!(!lua_rewritten_argv_matches(
+            &xac_c0,
+            &xclaim_c2,
+            Some(&xac_claimed)
+        ));
+        assert!(lua_rewritten_argv_matches(
+            &xac_c0,
+            &xclaim_c2,
+            Some(&xac_deleted)
+        ));
     }
 }
