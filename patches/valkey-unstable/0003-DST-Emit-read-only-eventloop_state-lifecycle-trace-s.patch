@@ -1,7 +1,7 @@
-From 5e29c896c66a07658d2da89b08f39847141c0e59 Mon Sep 17 00:00:00 2001
+From 9b60dea082bf0a33c923205fefc7d0d58f313f22 Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Mon, 30 Nov 2026 12:23:44 +0000
-Subject: [PATCH 4/5] DST: Emit read-only eventloop_state lifecycle trace
+Subject: [PATCH 3/5] DST: Emit read-only eventloop_state lifecycle trace
  snapshots
 
 Add read-only VALKEY_DST tracing for event-loop, client-table, and TLS
@@ -20,28 +20,28 @@ Signed-off-by: Jacob Murphy <jkmurphy@google.com>
  5 files changed, 186 insertions(+)
 
 diff --git a/src/dst_trace.c b/src/dst_trace.c
-index 6def314b6..c8f8a2d61 100644
+index 92ee3a87f..fb25dcd4c 100644
 --- a/src/dst_trace.c
 +++ b/src/dst_trace.c
-@@ -96,6 +96,9 @@ static struct dstTraceState {
-     long long *si_wall_ms_buf;
-     int si_len;
-     int si_cap;
+@@ -83,6 +83,9 @@ static struct dstTraceState {
+     dstStagedMutate *tx_buf;
+     int tx_len;
+     int tx_cap;
 +
 +    /* Main-thread event-loop poll wakeup counter (incremented in afterSleep). */
 +    uint64_t ae_poll_wakeups;
  } dst_trace = {
      .init_done = 0,
      .fd = -1,
-@@ -128,6 +131,7 @@ static struct dstTraceState {
-     .si_wall_ms_buf = NULL,
-     .si_len = 0,
-     .si_cap = 0,
+@@ -108,6 +111,7 @@ static struct dstTraceState {
+     .tx_buf = NULL,
+     .tx_len = 0,
+     .tx_cap = 0,
 +    .ae_poll_wakeups = 0,
  };
  
  static void dstFreeStagedMutate(dstStagedMutate *sm) {
-@@ -273,6 +277,7 @@ void dstTraceReset(void) {
+@@ -229,6 +233,7 @@ void dstTraceReset(void) {
      dst_trace.forkless_has_socket_cut = false;
      dst_trace.forkless_socket_cut_seq = 0;
      dst_trace.forkless_socket_repl_offset = 0;
@@ -49,7 +49,7 @@ index 6def314b6..c8f8a2d61 100644
  }
  
  static uint64_t dstNowMonotonicUs(void) {
-@@ -1203,6 +1208,62 @@ void dstTraceClusterConfig(bool use_bio, bool do_fsync) {
+@@ -976,6 +981,62 @@ void dstTraceRoleChange(void) {
      sdsfree(line);
  }
  
@@ -113,32 +113,32 @@ index 6def314b6..c8f8a2d61 100644
  
  typedef int valkey_dst_unused_tu_t;
 diff --git a/src/dst_trace.h b/src/dst_trace.h
-index 0c78db5f3..1cc744cc3 100644
+index 318394d4d..36bc7b7af 100644
 --- a/src/dst_trace.h
 +++ b/src/dst_trace.h
-@@ -50,6 +50,9 @@ void dstTraceReplSync(bool full_sync);
+@@ -48,6 +48,9 @@ void dstTraceForklessStart(int write_target);
+ void dstTraceForklessComplete(int write_target, bool ok, const char *temp_file, const char *final_file);
+ void dstTraceReplSync(bool full_sync);
  void dstTraceRoleChange(void);
- void dstTraceClusterConfig(bool use_bio, bool do_fsync);
- void dstTraceFlushSlotImport(bool proxied_to_repl);
 +unsigned long dstTlsPendingListLen(void);
 +void dstTraceAeWakeup(void);
 +void dstTraceEventLoopState(void);
  
  #ifdef __cplusplus
  }
-@@ -80,6 +83,8 @@ void dstTraceFlushSlotImport(bool proxied_to_repl);
+@@ -76,6 +79,8 @@ void dstTraceRoleChange(void);
+ #define DST_TRACE_FORKLESS_COMPLETE(target, ok, tmp, fin) dstTraceForklessComplete((target), (ok), (tmp), (fin))
+ #define DST_TRACE_REPL_SYNC(full_sync) dstTraceReplSync(full_sync)
  #define DST_TRACE_ROLE_CHANGE() dstTraceRoleChange()
- #define DST_TRACE_CLUSTER_CONFIG(use_bio, do_fsync) dstTraceClusterConfig((use_bio), (do_fsync))
- #define DST_TRACE_FLUSH_SLOT_IMPORT(proxied) dstTraceFlushSlotImport(proxied)
 +#define DST_TRACE_AE_WAKEUP() dstTraceAeWakeup()
 +#define DST_TRACE_EVENTLOOP_STATE() dstTraceEventLoopState()
  #define DST_SPIN_YIELD() ((void)sched_yield())
  
  #else /* !VALKEY_DST */
-@@ -103,6 +108,8 @@ void dstTraceFlushSlotImport(bool proxied_to_repl);
+@@ -97,6 +102,8 @@ void dstTraceRoleChange(void);
+ #define DST_TRACE_FORKLESS_COMPLETE(target, ok, tmp, fin) ((void)0)
+ #define DST_TRACE_REPL_SYNC(full_sync) ((void)0)
  #define DST_TRACE_ROLE_CHANGE() ((void)0)
- #define DST_TRACE_CLUSTER_CONFIG(use_bio, do_fsync) ((void)0)
- #define DST_TRACE_FLUSH_SLOT_IMPORT(proxied) ((void)(proxied))
 +#define DST_TRACE_AE_WAKEUP() ((void)0)
 +#define DST_TRACE_EVENTLOOP_STATE() ((void)0)
  #define DST_SPIN_YIELD() ((void)0)
@@ -206,10 +206,10 @@ index cad58ff41..6e415d8ad 100644
  
  static void tlsClearCertInfo(long long *expiry, sds *serial) {
 diff --git a/src/unit/test_dst_trace.cpp b/src/unit/test_dst_trace.cpp
-index 319ed3c1f..748755849 100644
+index 1634056be..8e631dd37 100644
 --- a/src/unit/test_dst_trace.cpp
 +++ b/src/unit/test_dst_trace.cpp
-@@ -1144,6 +1144,104 @@ TEST_F(DstTraceTest, NestedModuleCallPreservesOuterClientAttribution) {
+@@ -1066,6 +1066,104 @@ TEST_F(DstTraceTest, NestedModuleCallPreservesOuterClientAttribution) {
      sdsfree(content);
  }
  
@@ -314,10 +314,10 @@ index 319ed3c1f..748755849 100644
  #else /* !VALKEY_DST */
  
  TEST(DstTraceTest, DisabledMacrosAreNoOps) {
-@@ -1169,6 +1267,8 @@ TEST(DstTraceTest, DisabledMacrosAreNoOps) {
+@@ -1089,6 +1187,8 @@ TEST(DstTraceTest, DisabledMacrosAreNoOps) {
+     DST_TRACE_FORKLESS_COMPLETE(0, false, NULL, NULL);
+     DST_TRACE_REPL_SYNC(false);
      DST_TRACE_ROLE_CHANGE();
-     DST_TRACE_CLUSTER_CONFIG(false, false);
-     DST_TRACE_FLUSH_SLOT_IMPORT(false);
 +    DST_TRACE_AE_WAKEUP();
 +    DST_TRACE_EVENTLOOP_STATE();
      DST_SPIN_YIELD();

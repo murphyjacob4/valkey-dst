@@ -103,14 +103,14 @@ fn check_node_lineage(
                 events.push((rc.seq, 0, BootEvent::RoleChange(i)));
             }
         }
-        for (i, eu) in timeline.units.iter().enumerate() {
-            if eu.id.boot_id == boot.boot_id {
-                events.push((eu.first_seq, 1, BootEvent::Eu(i)));
-            }
-        }
         for (i, rs) in timeline.repl_syncs.iter().enumerate() {
             if rs.boot_id == boot.boot_id {
-                events.push((rs.seq, 2, BootEvent::ReplSync(i)));
+                events.push((rs.seq, 1, BootEvent::ReplSync(i)));
+            }
+        }
+        for (i, eu) in timeline.units.iter().enumerate() {
+            if eu.id.boot_id == boot.boot_id {
+                events.push((eu.first_seq, 2, BootEvent::Eu(i)));
             }
         }
         events.sort_by_key(|&(seq, ord, _)| (seq, ord));

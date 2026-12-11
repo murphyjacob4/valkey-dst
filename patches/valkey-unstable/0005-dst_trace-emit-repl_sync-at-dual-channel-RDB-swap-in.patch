@@ -1,0 +1,182 @@
+From a005b1821e76f1d8cab2566d726b110d94b7421c Mon Sep 17 00:00:00 2001
+From: Jacob Murphy <jkmurphy@google.com>
+Date: Fri, 11 Dec 2026 05:31:24 +0000
+Subject: [PATCH 5/5] dst_trace: emit repl_sync at dual-channel RDB swap in
+ replicaAfterLoadPrimaryRDB
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Under dual-channel replication (dual-channel-replication-enabled yes),
+replicaAfterLoadPrimaryRDB() completes loading/swapping the primary RDB
+into server.db before main-channel PSYNC finishes (or even if main-channel
+PSYNC later aborts with PSYNC_TRY_LATER). Previously, DST_TRACE_REPL_SYNC(true)
+was deferred to establishPrimaryConnection(), which ran after post-load
+restartAOFAfterSYNC() forks and post-swap client reads — or never ran at all
+when the main channel aborted.
+
+Emit DST_TRACE_REPL_SYNC(true) at the start of the dual-channel branch in
+replicaAfterLoadPrimaryRDB() (reading server.repl_provisional_primary when
+server.primary is NULL), avoid emitting a second repl_sync in
+establishPrimaryConnection() when dual-channel state is active, and guard
+the single-channel trace point with a saved dst_is_dual_channel flag so a
+mid-streamReplDataBufToDb() abort cannot trigger a duplicate record.
+
+Add DstTraceTest.DualChannelRdbSwapReplSyncAndNoDuplicateOnEstablish unit
+test coverage. Zero behavioral changes.
+
+Signed-off-by: Jacob Murphy <jkmurphy@google.com>
+---
+ src/dst_trace.c             |  4 +++
+ src/replication.c           | 19 ++++++++--
+ src/unit/test_dst_trace.cpp | 69 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 90 insertions(+), 2 deletions(-)
+
+diff --git a/src/dst_trace.c b/src/dst_trace.c
+index f868ec15a..919219887 100644
+--- a/src/dst_trace.c
++++ b/src/dst_trace.c
+@@ -1034,6 +1034,10 @@ void dstTraceReplSync(bool full_sync) {
+             primary_replid = server.primary->repl_data->replid;
+         }
+         primary_initial_offset = (long long)server.primary->repl_data->reploff;
++    } else if (server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE &&
++               server.repl_provisional_primary.replid[0] != '\0') {
++        primary_replid = server.repl_provisional_primary.replid;
++        primary_initial_offset = (long long)server.repl_provisional_primary.reploff;
+     } else if (server.primary_replid[0] != '\0') {
+         primary_replid = server.primary_replid;
+     }
+diff --git a/src/replication.c b/src/replication.c
+index a8a9a65c9..cabed7322 100644
+--- a/src/replication.c
++++ b/src/replication.c
+@@ -2860,8 +2860,16 @@ static int replicaCheckFullSyncOffsetFromRdb(rdbSaveInfo *rsi) {
+ }
+ 
+ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_based_sync) {
++#ifdef VALKEY_DST
++    bool dst_is_dual_channel = (conn == server.repl_rdb_transfer_s);
++#endif
+     /* Final setup of the connected replica <- primary link */
+     if (conn == server.repl_rdb_transfer_s) {
++        /* Emit repl_sync(full_sync=true) right when the RDB has been loaded/swapped
++         * into server.db, before dualChannelSyncHandleRdbLoadCompletion() can stream
++         * buffered incremental mutations, restart AOF, or return to the event loop
++         * while waiting on (or aborting) the main PSYNC channel. */
++        DST_TRACE_REPL_SYNC(true);
+         dualChannelSyncHandleRdbLoadCompletion();
+     } else {
+         /* A forkless (socket) full sync signalled its offset as -1 in
+@@ -2891,7 +2899,9 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
+         server.primary_repl_offset = server.primary->repl_data->reploff;
+     }
+     clearReplicationId2();
+-    if (conn != server.repl_rdb_transfer_s) DST_TRACE_REPL_SYNC(true);
++#ifdef VALKEY_DST
++    if (!dst_is_dual_channel) DST_TRACE_REPL_SYNC(true);
++#endif
+ 
+     /* Let's create the replication backlog if needed. Replicas need to
+      * accumulate the backlog regardless of the fact they have sub-replicas
+@@ -5581,7 +5591,12 @@ void establishPrimaryConnection(void) {
+ 
+     /* Fire the primary link modules event. */
+     moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
+-    DST_TRACE_REPL_SYNC(server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE);
++    /* Dual-channel full syncs already emitted repl_sync(full_sync=true) at the RDB
++     * swap point in replicaAfterLoadPrimaryRDB(); only single-channel +CONTINUE
++     * partial resyncs emit repl_sync(full_sync=false) here. */
++    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_STATE_NONE) {
++        DST_TRACE_REPL_SYNC(false);
++    }
+ }
+ 
+ /* Replication: Replica side.
+diff --git a/src/unit/test_dst_trace.cpp b/src/unit/test_dst_trace.cpp
+index 0eeff09c8..6225f3fb4 100644
+--- a/src/unit/test_dst_trace.cpp
++++ b/src/unit/test_dst_trace.cpp
+@@ -18,6 +18,7 @@ extern "C" {
+ void createSharedObjects(void);
+ void moduleInitModulesSystem(void);
+ void initClientReplicationData(client *c);
++void establishPrimaryConnection(void);
+ }
+ 
+ #ifdef VALKEY_DST
+@@ -1232,6 +1233,74 @@ TEST_F(DstTraceTest, BootReplFeedEmitsPreOffsetAndInternalMutates) {
+     sdsfree(content);
+ }
+ 
++TEST_F(DstTraceTest, DualChannelRdbSwapReplSyncAndNoDuplicateOnEstablish) {
++    enableTraceEnv("n2", "1");
++    ASSERT_TRUE(dstTraceEnabled());
++
++    serverDb db;
++    memset(&db, 0, sizeof(db));
++    db.id = 0;
++
++    /* Stale pre-swap server.replid / primary_repl_offset and server.primary == NULL,
++     * mirroring replicaAfterLoadPrimaryRDB() right when the dual-channel RDB swap
++     * completes before dualChannelSyncHandleRdbLoadCompletion(). */
++    snprintf(server.replid, sizeof(server.replid), "1111111111111111111111111111111111111111");
++    server.primary_repl_offset = 50;
++    server.primary = NULL;
++    server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_RDB_LOAD;
++    snprintf(server.repl_provisional_primary.replid, sizeof(server.repl_provisional_primary.replid),
++             "2222222222222222222222222222222222222222");
++    server.repl_provisional_primary.reploff = 420;
++
++    /* 1. RDB swap emits repl_sync(full_sync=true) using provisional primary coordinates. */
++    DST_TRACE_REPL_SYNC(true);
++
++    /* 2. Subsequent establishPrimaryConnection() while dual-channel state is active
++     * (either REPL_DUAL_CHANNEL_RDB_LOAD or REPL_DUAL_CHANNEL_RDB_LOADED) must NOT
++     * emit a duplicate repl_sync record. */
++    client *primary = makeSocketClient(NULL, &db);
++    primary->flag.primary = 1;
++    initClientReplicationData(primary);
++    snprintf(primary->repl_data->replid, sizeof(primary->repl_data->replid),
++             "2222222222222222222222222222222222222222");
++    primary->repl_data->reploff = 420;
++    server.primary = primary;
++
++    establishPrimaryConnection();
++    server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_RDB_LOADED;
++    establishPrimaryConnection();
++
++    /* 3. Single-channel +CONTINUE partial resync (REPL_DUAL_CHANNEL_STATE_NONE) still
++     * emits repl_sync(full_sync=false) from establishPrimaryConnection(). */
++    server.repl_rdb_channel_state = REPL_DUAL_CHANNEL_STATE_NONE;
++    primary->repl_data->reploff = 610;
++    establishPrimaryConnection();
++
++    server.primary = NULL;
++    freeClientHelper(primary);
++
++    sds content = readTraceFile(trace_path);
++    ASSERT_NE(content, nullptr);
++    int nlines = 0;
++    sds *lines = splitTraceLines(content, &nlines);
++    ASSERT_EQ(nlines, 2);
++
++    EXPECT_NE(strstr(lines[0], "\"seq\":1"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"event\":\"repl_sync\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"primary_replid\":\"2222222222222222222222222222222222222222\""), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"primary_initial_offset\":420"), nullptr);
++    EXPECT_NE(strstr(lines[0], "\"full_sync\":true"), nullptr);
++
++    EXPECT_NE(strstr(lines[1], "\"seq\":2"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"event\":\"repl_sync\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"primary_replid\":\"2222222222222222222222222222222222222222\""), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"primary_initial_offset\":610"), nullptr);
++    EXPECT_NE(strstr(lines[1], "\"full_sync\":false"), nullptr);
++
++    sdsfreesplitres(lines, nlines);
++    sdsfree(content);
++}
++
+ #else /* !VALKEY_DST */
+ 
+ TEST(DstTraceTest, DisabledMacrosAreNoOps) {

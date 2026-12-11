@@ -1,7 +1,7 @@
-From deed24fd7c1f3644f71a1c3ddee00f29a6fa374b Mon Sep 17 00:00:00 2001
+From 8fad4c7e684ab91f98fd8e8621f7844de340d342 Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Tue, 1 Dec 2026 15:03:27 +0000
-Subject: [PATCH 5/5] dst_trace: buffer and rebase RDBFLAGS_FEED_REPL boot-time
+Subject: [PATCH 4/5] dst_trace: buffer and rebase RDBFLAGS_FEED_REPL boot-time
  feeds
 
 During loadDataFromDisk(), rdbLoadObject() and rdbLoadRioInternal() call
@@ -24,10 +24,10 @@ Signed-off-by: Jacob Murphy <jkmurphy@google.com>
  4 files changed, 192 insertions(+), 2 deletions(-)
 
 diff --git a/src/dst_trace.c b/src/dst_trace.c
-index c8f8a2d61..77060d08e 100644
+index fb25dcd4c..f868ec15a 100644
 --- a/src/dst_trace.c
 +++ b/src/dst_trace.c
-@@ -46,6 +46,12 @@ typedef struct dstRecordedOpMeta {
+@@ -43,6 +43,12 @@ typedef struct dstRecordedOpMeta {
      uint64_t wire_seq;
  } dstRecordedOpMeta;
  
@@ -40,9 +40,9 @@ index c8f8a2d61..77060d08e 100644
  static struct dstTraceState {
      int init_done;
      int fd;
-@@ -97,6 +103,13 @@ static struct dstTraceState {
-     int si_len;
-     int si_cap;
+@@ -84,6 +90,13 @@ static struct dstTraceState {
+     int tx_len;
+     int tx_cap;
  
 +    /* Boot-time RDBFLAGS_FEED_REPL deletions emitted to repl_backlog during
 +     * loadDataFromDisk() before DST_TRACE_BOOT() runs. */
@@ -54,10 +54,10 @@ index c8f8a2d61..77060d08e 100644
      /* Main-thread event-loop poll wakeup counter (incremented in afterSleep). */
      uint64_t ae_poll_wakeups;
  } dst_trace = {
-@@ -131,6 +144,10 @@ static struct dstTraceState {
-     .si_wall_ms_buf = NULL,
-     .si_len = 0,
-     .si_cap = 0,
+@@ -111,6 +124,10 @@ static struct dstTraceState {
+     .tx_buf = NULL,
+     .tx_len = 0,
+     .tx_cap = 0,
 +    .boot_repl_buf = NULL,
 +    .boot_repl_len = 0,
 +    .boot_repl_cap = 0,
@@ -65,7 +65,7 @@ index c8f8a2d61..77060d08e 100644
      .ae_poll_wakeups = 0,
  };
  
-@@ -187,6 +204,18 @@ static void dstClearOpMeta(void) {
+@@ -156,6 +173,18 @@ static void dstClearOpMeta(void) {
      dst_trace.pending_internal_mark = false;
  }
  
@@ -84,7 +84,7 @@ index c8f8a2d61..77060d08e 100644
  static void dstTraceEnsureInit(void) {
      if (dst_trace.init_done) return;
      if (server.in_fork_child != CHILD_TYPE_NONE) return;
-@@ -263,6 +292,11 @@ void dstTraceReset(void) {
+@@ -219,6 +248,11 @@ void dstTraceReset(void) {
      dst_trace.op_meta = NULL;
      dst_trace.op_meta_cap = 0;
  
@@ -96,7 +96,7 @@ index c8f8a2d61..77060d08e 100644
      dst_trace.init_done = 0;
      dst_trace.owner_pid = 0;
      dst_trace.seq = 0;
-@@ -398,8 +432,67 @@ void dstTraceSetBootMode(const char *mode) {
+@@ -354,8 +388,67 @@ void dstTraceSetBootMode(const char *mode) {
      snprintf(dst_trace.boot_mode, sizeof(dst_trace.boot_mode), "%s", mode);
  }
  
@@ -165,7 +165,7 @@ index c8f8a2d61..77060d08e 100644
  
      uint64_t seq = ++dst_trace.seq;
      uint64_t t_us = dstNowMonotonicUs();
-@@ -425,7 +518,7 @@ void dstTraceBoot(void) {
+@@ -381,7 +474,7 @@ void dstTraceBoot(void) {
      line = dstAppendJsonCStr(line, aof_state);
      line = sdscatlen(line, ",\"replid\":", 10);
      line = dstAppendJsonCStr(line, server.replid);
@@ -174,10 +174,11 @@ index c8f8a2d61..77060d08e 100644
      line = dstAppendJsonCStr(line, server.replid2);
      line = sdscatprintf(line, ",\"second_replid_offset\":%lld,\"aof_base_file\":",
                          (long long)server.second_replid_offset);
-@@ -455,6 +548,18 @@ void dstTraceBoot(void) {
+@@ -410,6 +503,18 @@ void dstTraceBoot(void) {
+ 
      dstWriteLine(line, sdslen(line));
      sdsfree(line);
- 
++
 +    for (int i = 0; i < dst_trace.boot_repl_len; i++) {
 +        dstBootReplFeed *f = &dst_trace.boot_repl_buf[i];
 +        sds repl_json = sdsempty();
@@ -189,12 +190,11 @@ index c8f8a2d61..77060d08e 100644
 +        sdsfree(repl_json);
 +    }
 +    dstClearBootReplBuf();
-+
-     if (server.cluster_enabled && server.cluster != NULL && server.cluster->myself != NULL) {
-         dstTraceClusterConfig(false, false);
-     }
+ }
+ 
+ void dstTraceMarkInternalPropagate(void) {
 diff --git a/src/dst_trace.h b/src/dst_trace.h
-index 1cc744cc3..8bdb6145e 100644
+index 36bc7b7af..c2161977e 100644
 --- a/src/dst_trace.h
 +++ b/src/dst_trace.h
 @@ -28,6 +28,7 @@ struct serverObject;
@@ -205,7 +205,7 @@ index 1cc744cc3..8bdb6145e 100644
  void dstTraceBoot(void);
  void dstTraceMarkInternalPropagate(void);
  bool dstTraceConsumeInternalMark(void);
-@@ -71,6 +72,8 @@ void dstTraceEventLoopState(void);
+@@ -69,6 +70,8 @@ void dstTraceEventLoopState(void);
  #define DST_SET_CUR_OP_INDEX(idx) dstTraceSetCurOpIndex(idx)
  #define DST_CLEAR_OP_INTERNAL() dstTraceClearOpInternal()
  #define DST_SET_BOOT_MODE(mode) dstTraceSetBootMode(mode)
@@ -214,7 +214,7 @@ index 1cc744cc3..8bdb6145e 100644
  #define DST_TRACE_BOOT() dstTraceBoot()
  #define DST_TRACE_MUTATE(dbid, argv, argc, target, slot, paof, prepl) \
      dstTraceMutate((dbid), (argv), (argc), (target), (slot), (paof), (prepl))
-@@ -97,6 +100,13 @@ void dstTraceEventLoopState(void);
+@@ -93,6 +96,13 @@ void dstTraceEventLoopState(void);
  #define DST_SET_CUR_OP_INDEX(idx) ((void)0)
  #define DST_CLEAR_OP_INTERNAL() ((void)0)
  #define DST_SET_BOOT_MODE(mode) ((void)0)
@@ -263,10 +263,10 @@ index 730915dca..fc2fe11d9 100644
              sdsfree(key);
              decrRefCount(val);
 diff --git a/src/unit/test_dst_trace.cpp b/src/unit/test_dst_trace.cpp
-index 748755849..3d3432718 100644
+index 8e631dd37..0eeff09c8 100644
 --- a/src/unit/test_dst_trace.cpp
 +++ b/src/unit/test_dst_trace.cpp
-@@ -1242,6 +1242,74 @@ TEST_F(DstTraceTest, EventLoopStateSnapshotAndForkSilence) {
+@@ -1164,6 +1164,74 @@ TEST_F(DstTraceTest, EventLoopStateSnapshotAndForkSilence) {
      sdsfree(content);
  }
  
@@ -341,7 +341,7 @@ index 748755849..3d3432718 100644
  #else /* !VALKEY_DST */
  
  TEST(DstTraceTest, DisabledMacrosAreNoOps) {
-@@ -1256,6 +1324,7 @@ TEST(DstTraceTest, DisabledMacrosAreNoOps) {
+@@ -1178,6 +1246,7 @@ TEST(DstTraceTest, DisabledMacrosAreNoOps) {
      DST_SET_CUR_OP_INDEX(0);
      DST_CLEAR_OP_INTERNAL();
      DST_SET_BOOT_MODE("empty");

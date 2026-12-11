@@ -13,11 +13,11 @@ use dst_oracle::{check_run_dir, OracleConfig, PluginRegistry};
 use dst_schema::{
     BootMode, BootstrapSpec, ByteStr, ClientHistoryRecord, ClientNodeEndpoint, ClientOutcome,
     ClientTrackingMode, ExplicitOpStep, ExplicitWorkerScript, FaultAction, FaultAtom, FaultNodeRef,
-    FaultSchedule, ForkPurpose, ForklessTarget, InitialRole, LifecycleEvent, MutateCause,
-    MutateRecord, NodeRole, NodeRoleHint, NodeSampleRecord, NodeTracePayload, NodeTraceRecord,
-    PreExecErrorRules, PreloadSpec, QuiesceEnvelope, ReplAnchor, RespProtocolVersion, RespValue,
-    ServerNodeSpec, SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SubOpRecord,
-    TopologyMode, TopologySpec, TraceAofState, WorkloadSpec, WorkloadTiming,
+    FaultSchedule, ForklessTarget, InitialRole, LifecycleEvent, MutateCause, MutateRecord,
+    NodeRole, NodeRoleHint, NodeSampleRecord, NodeTracePayload, NodeTraceRecord, PreExecErrorRules,
+    PreloadSpec, QuiesceEnvelope, ReplAnchor, RespProtocolVersion, RespValue, ServerNodeSpec,
+    SideEffectKind, SideEffectRecord, SimDiskEndpointSpec, SubOpRecord, TopologyMode, TopologySpec,
+    TraceAofState, WorkloadSpec, WorkloadTiming,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -5949,13 +5949,12 @@ fn replica_lineage_allows_quiet_primary_backlog_init_replid_change_full_sync() {
 }
 
 #[test]
-fn dual_channel_early_post_swap_read_classifies_into_post_sync_epoch() {
-    // Regression for Stage A replication_side_effects_completeness seed=6:
-    // Under dual-channel replication with `repl-diskless-load swapdb`, `n2` finishes loading/swapping
-    // the new primary lineage (`REPLID_2`) and serves `op_id=2` (`v_new`) BEFORE `DST_TRACE_REPL_SYNC`
-    // fires on the main PSYNC channel (~6ms later). `ReplicationReadMonotonicity` must classify
-    // `op_id=2` into the post-sync sub-epoch instead of flagging it as regressing behind pre-sync
-    // `op_id=1` (`v_old`).
+fn dual_channel_post_swap_read_classifies_into_post_sync_epoch() {
+    // Under dual-channel replication (`repl-diskless-load swapdb`), `replicaAfterLoadPrimaryRDB()`
+    // emits `DST_TRACE_REPL_SYNC(true)` right at the atomic RDB swap (`2_470_000us`), before
+    // post-swap read `op_id=2` (`v_new`) executes at `2_480_000..2_490_000us`.
+    // `ReplicationReadMonotonicity` must classify `op_id=2` into the post-sync sub-epoch instead
+    // of flagging it as regressing behind pre-sync `op_id=1` (`v_old`).
     let dir = TempDir::new().unwrap();
     build_repl_skeleton(
         dir.path(),
@@ -6016,8 +6015,8 @@ fn dual_channel_early_post_swap_read_classifies_into_post_sync_epoch() {
                 &["SET", "s:0", "v_old"],
                 Some((REPLID_1, 40)),
             ),
-            // Divergent full sync lands in trace at 2_500_000us, 10ms after RDB swap served op_id=2.
-            repl_sync_rec("n2", 1, 4, 2_500_000, REPLID_2, 40, true),
+            // Divergent full sync lands in trace at the exact RDB swap point (2_470_000us).
+            repl_sync_rec("n2", 1, 4, 2_470_000, REPLID_2, 40, true),
         ],
     );
     write_jsonl(
@@ -6037,7 +6036,7 @@ fn dual_channel_early_post_swap_read_classifies_into_post_sync_epoch() {
                     val: ByteStr::from("v_old"),
                 },
             ),
-            // Early post-swap dual-channel read completes at 2_490_000us (< 2_500_000us) observing v_new.
+            // Post-swap dual-channel read runs at 2_480_000..2_490_000us observing v_new.
             ok_op(
                 2,
                 "n2",
@@ -6051,7 +6050,7 @@ fn dual_channel_early_post_swap_read_classifies_into_post_sync_epoch() {
                     val: ByteStr::from("v_new"),
                 },
             ),
-            // Post-sync read confirms v_new.
+            // Later post-sync read confirms v_new.
             ok_op(
                 3,
                 "n2",
@@ -6076,7 +6075,7 @@ fn dual_channel_early_post_swap_read_classifies_into_post_sync_epoch() {
         .collect();
     assert!(
         mono_viols.is_empty(),
-        "dual-channel early post-swap read must classify into post-sync sub-epoch without false positive: {mono_viols:?}"
+        "dual-channel post-swap read must classify into post-sync sub-epoch without false positive: {mono_viols:?}"
     );
 }
 
@@ -6424,19 +6423,21 @@ fn acked_durable_preload_reanchors_cur_db_across_full_sync_swapdb() {
 }
 
 #[test]
-fn dual_channel_aba_early_post_swap_read_passes_and_pre_lineage_rollback_fails() {
+fn dual_channel_aba_post_swap_read_passes_and_pre_swap_rollbacks_fail() {
     // Regression for Series 5 Batch 1 `replication_async` seed=10015:
     // Under dual-channel replication (`repl-diskless-load swapdb`), primary `n1` crashes and
     // loses a trailing `SET s:0 v_b`, reverting `s:0` to `nil` (an ABA state that previously
-    // existed after `UNLINK s:0` in `n2`'s pre-sync timeline). When `n2` serves `op_id=2`
-    // (`MGET s:2 s:0 -> ["v_keep", nil]`) after `swapMainDbWithTempDb` and before
-    // `DST_TRACE_REPL_SYNC` lands on the main PSYNC channel, `min_match_idx` points to the
-    // pre-sync ABA state while `lin_idx` advances to the post-sync state.
-    // - Positive: `op_id=2` completes after `n1`'s divergent lineage origin -> classified into
-    //   post-sync sub-epoch (`0` violations).
-    // - Negative: `op_id=2` completes BEFORE `n1` even produced the divergent lineage -> real
-    //   pre-sync rollback must still fail `ReplicationReadMonotonicity`.
-    let run_case = |read_after_primary_origin: bool| {
+    // existed after `UNLINK s:0` in `n2`'s pre-sync timeline). `replicaAfterLoadPrimaryRDB()`
+    // emits `DST_TRACE_REPL_SYNC(true)` right at the RDB swap (`2_470_000us`):
+    // - Positive: `op_id=2` (`MGET s:2 s:0 -> ["v_keep", nil]`) runs after the swap (`2_480_000us`)
+    //   -> classified into post-sync sub-epoch (`0` violations).
+    // - Negative 1: `op_id=2` completes strictly BEFORE the swap (`2_400_000us`, even though
+    //   after `n1`'s boot-2 origin `2_000_000us`) -> real pre-swap rollback fails
+    //   `ReplicationReadMonotonicity`.
+    // - Negative 2: post-swap ABA read `op_id=2` (`nil`) followed by a later read `op_id=3`
+    //   illegally reverting to pre-sync `v_b` -> clamped epoch lower bound catches
+    //   `replica_non_monotonic_read`.
+    let run_case = |r2_window: (u64, u64), add_post_swap_revert: bool| {
         let dir = TempDir::new().unwrap();
         build_repl_skeleton(
             dir.path(),
@@ -6569,51 +6570,59 @@ fn dual_channel_aba_early_post_swap_read_passes_and_pre_lineage_rollback_fails()
                     &["SET", "s:0", "v_b"],
                     Some((REPLID_1, 150)),
                 ),
-                // Divergent dual-channel full sync lands in trace at 2_500_000us.
-                repl_sync_rec("n2", 1, 7, 2_500_000, REPLID_2, 40, true),
+                // Divergent dual-channel full sync emitted at exact RDB swap point (2_470_000us).
+                repl_sync_rec("n2", 1, 7, 2_470_000, REPLID_2, 40, true),
             ],
         );
-        let (r2_inv, r2_comp) = if read_after_primary_origin {
-            (2_480_000, 2_490_000)
-        } else {
-            (1_500_000, 1_510_000)
-        };
-        write_jsonl(
-            &dir.path().join("client_history.jsonl"),
-            &[
-                ok_op(
-                    1,
-                    "n2",
-                    "c_r",
-                    1,
-                    0,
-                    1_000_000,
-                    1_010_000,
-                    &["GET", "s:0"],
-                    RespValue::Bulk {
-                        val: ByteStr::from("v_b"),
-                    },
-                ),
-                ok_op(
-                    2,
-                    "n2",
-                    "c_r",
-                    2,
-                    0,
-                    r2_inv,
-                    r2_comp,
-                    &["MGET", "s:2", "s:0"],
-                    RespValue::Array {
-                        elements: vec![
-                            RespValue::Bulk {
-                                val: ByteStr::from("v_keep"),
-                            },
-                            RespValue::Nil,
-                        ],
-                    },
-                ),
-            ],
-        );
+        let mut ops = vec![
+            ok_op(
+                1,
+                "n2",
+                "c_r",
+                1,
+                0,
+                1_000_000,
+                1_010_000,
+                &["GET", "s:0"],
+                RespValue::Bulk {
+                    val: ByteStr::from("v_b"),
+                },
+            ),
+            ok_op(
+                2,
+                "n2",
+                "c_r",
+                2,
+                0,
+                r2_window.0,
+                r2_window.1,
+                &["MGET", "s:2", "s:0"],
+                RespValue::Array {
+                    elements: vec![
+                        RespValue::Bulk {
+                            val: ByteStr::from("v_keep"),
+                        },
+                        RespValue::Nil,
+                    ],
+                },
+            ),
+        ];
+        if add_post_swap_revert {
+            ops.push(ok_op(
+                3,
+                "n2",
+                "c_r",
+                3,
+                0,
+                2_600_000,
+                2_610_000,
+                &["GET", "s:0"],
+                RespValue::Bulk {
+                    val: ByteStr::from("v_b"),
+                },
+            ));
+        }
+        write_jsonl(&dir.path().join("client_history.jsonl"), &ops);
 
         let report = check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap();
         report
@@ -6623,18 +6632,26 @@ fn dual_channel_aba_early_post_swap_read_passes_and_pre_lineage_rollback_fails()
             .collect::<Vec<_>>()
     };
 
-    let pos_viols = run_case(true);
+    let pos_viols = run_case((2_480_000, 2_490_000), false);
     assert!(
         pos_viols.is_empty(),
-        "post-swap ABA dual-channel read after primary lineage origin must classify into post-sync sub-epoch: {pos_viols:?}"
+        "post-swap ABA dual-channel read must classify into post-sync sub-epoch: {pos_viols:?}"
     );
 
-    let neg_viols = run_case(false);
+    let pre_swap_viols = run_case((2_400_000, 2_410_000), false);
     assert!(
-        neg_viols
+        pre_swap_viols
             .iter()
             .any(|v| v.evidence["kind"] == "replica_non_monotonic_read"),
-        "pre-lineage ABA rollback strictly before divergent primary existed must still trip ReplicationReadMonotonicity: {neg_viols:?}"
+        "pre-swap ABA rollback strictly before RDB swap must trip ReplicationReadMonotonicity: {pre_swap_viols:?}"
+    );
+
+    let post_swap_revert_viols = run_case((2_480_000, 2_490_000), true);
+    assert!(
+        post_swap_revert_viols
+            .iter()
+            .any(|v| v.evidence["kind"] == "replica_non_monotonic_read"),
+        "post-swap read reverting to pre-sync v_b after ABA read must trip ReplicationReadMonotonicity: {post_swap_revert_viols:?}"
     );
 }
 
@@ -6643,33 +6660,24 @@ fn dual_channel_wait_synced_post_swap_aba_read_passes_and_negatives_fail() {
     // Regression for Series 5 Batch 6 `replication_acl_durability` seed=10015:
     // Under dual-channel replication (`dual-channel-replication-enabled yes` +
     // `repl-diskless-load swapdb`), primary `n1` writes `v0 -> DEL (nil) -> v2`, acks `WAIT 1`,
-    // then crashes losing `v2` and reboots on divergent `REPLID_2` with `s:6 = nil` (ABA, without
-    // any new write to `s:6` in boot 2). Replica `n2` swaps its active DB to `n1`'s RDB before
-    // `DST_TRACE_REPL_SYNC` lands on the main PSYNC channel and serves `GET s:6 -> nil` in that
-    // post-swap window (`r.complete_us < rs.t_us`).
-    // - Positive: dual-channel enabled, read completes after `n1`'s divergent lineage origin and
-    //   matches `tl.states[s_idx]` (`nil`) -> `0` `ReplicationReadMonotonicity` violations.
-    // - Negative 1 (pre-lineage): dual-channel enabled, read completes BEFORE `n1` boot 2 origin
-    //   -> must fail `wait_synced_stale_replica_read`.
-    // - Negative 2 (single-channel): `dual-channel-replication-enabled` off, same post-lineage
-    //   timing before `DST_TRACE_REPL_SYNC` -> must fail `wait_synced_stale_replica_read`.
-    // - Negative 3 (non-s_idx stale value): dual-channel enabled, post-lineage read before
-    //   `DST_TRACE_REPL_SYNC` returns `v0` (not in `tl.states[s_idx]`, only re-written later
-    //   after `rs.t_us`) -> must fail `wait_synced_stale_replica_read`.
-    let run_case = |dual_channel: bool, read_inv: u64, read_comp: u64, read_reply: RespValue| {
+    // then crashes losing `v2` and reboots on divergent `REPLID_2` with `s:6 = nil`.
+    // `replicaAfterLoadPrimaryRDB()` emits `DST_TRACE_REPL_SYNC(true)` right at the RDB swap
+    // (`2_470_000us`):
+    // - Positive: post-swap read (`2_480_000..2_490_000us`) observes `nil` after `rs.t_us`
+    //   -> `0` `ReplicationReadMonotonicity` violations.
+    // - Negative 1 (pre-lineage): read completes at `1_510_000us < rs.t_us` -> fails
+    //   `wait_synced_stale_replica_read`.
+    // - Negative 2 (post-lineage but strictly pre-swap): read completes at `2_410_000us < rs.t_us`
+    //   -> fails `wait_synced_stale_replica_read`.
+    let run_case = |read_inv: u64, read_comp: u64, read_reply: RespValue| {
         let dir = TempDir::new().unwrap();
-        let extra_conf: Vec<(&str, &str, &str)> = if dual_channel {
-            vec![("*", "dual-channel-replication-enabled", "yes")]
-        } else {
-            vec![]
-        };
         build_repl_skeleton(
             dir.path(),
             &[
                 ("n1", InitialRole::Primary, None, None),
                 ("n2", InitialRole::Replica, Some("n1"), None),
             ],
-            &extra_conf,
+            &[("*", "dual-channel-replication-enabled", "yes")],
             vec![],
             true,
         );
@@ -6715,7 +6723,6 @@ fn dual_channel_wait_synced_post_swap_aba_read_passes_and_negatives_fail() {
                 ),
                 // n1 crashes losing v2, reboots empty on divergent REPLID_2 (s:6 = nil).
                 boot_rec("n1", 2, 1, 2_000_000, NodeRole::Primary, REPLID_2, 0),
-                // Post-sync write later re-introduces v0 at 3_000_000us (after rs.t_us=2_500_000).
                 mutate_rec(
                     "n1",
                     2,
@@ -6771,8 +6778,8 @@ fn dual_channel_wait_synced_post_swap_aba_read_passes_and_negatives_fail() {
                     &["SET", "s:6", "v2"],
                     Some((REPLID_1, 120)),
                 ),
-                // Divergent FULLRESYNC lands on main PSYNC channel at 2_500_000us with s:6 = nil.
-                repl_sync_rec("n2", 1, 6, 2_500_000, REPLID_2, 0, true),
+                // Divergent FULLRESYNC emitted at exact RDB swap point (2_470_000us) with s:6 = nil.
+                repl_sync_rec("n2", 1, 6, 2_470_000, REPLID_2, 0, true),
                 mutate_rec(
                     "n2",
                     1,
@@ -6856,15 +6863,15 @@ fn dual_channel_wait_synced_post_swap_aba_read_passes_and_negatives_fail() {
             .collect::<Vec<_>>()
     };
 
-    // Positive: dual-channel post-swap ABA read matching `s_idx` after `min_swap_t_us` passes.
-    let pos_viols = run_case(true, 2_480_000, 2_490_000, RespValue::Nil);
+    // Positive: post-swap ABA read at 2_480_000..2_490_000us (after rs.t_us=2_470_000us) passes.
+    let pos_viols = run_case(2_480_000, 2_490_000, RespValue::Nil);
     assert!(
         pos_viols.is_empty(),
         "dual-channel post-swap ABA read after WAIT must pass: {pos_viols:?}"
     );
 
     // Negative 1: pre-lineage stale read strictly before divergent primary origin must fail.
-    let pre_lineage_viols = run_case(true, 1_500_000, 1_510_000, RespValue::Nil);
+    let pre_lineage_viols = run_case(1_500_000, 1_510_000, RespValue::Nil);
     assert!(
         pre_lineage_viols
             .iter()
@@ -6872,59 +6879,35 @@ fn dual_channel_wait_synced_post_swap_aba_read_passes_and_negatives_fail() {
         "pre-lineage stale read before divergent primary existed must trip wait_synced_stale_replica_read: {pre_lineage_viols:?}"
     );
 
-    // Negative 2: single-channel stale read before DST_TRACE_REPL_SYNC must fail.
-    let single_channel_viols = run_case(false, 2_480_000, 2_490_000, RespValue::Nil);
+    // Negative 2: stale read strictly before RDB swap (even after primary boot 2 origin) must fail.
+    let pre_swap_viols = run_case(2_400_000, 2_410_000, RespValue::Nil);
     assert!(
-        single_channel_viols
+        pre_swap_viols
             .iter()
             .any(|v| v.evidence["kind"] == "wait_synced_stale_replica_read"),
-        "non-dual-channel stale read before DST_TRACE_REPL_SYNC must trip wait_synced_stale_replica_read: {single_channel_viols:?}"
-    );
-
-    // Negative 3: dual-channel stale read returning `v0` (not in `tl.states[s_idx]`) must fail.
-    let wrong_val_viols = run_case(
-        true,
-        2_480_000,
-        2_490_000,
-        RespValue::Bulk {
-            val: ByteStr::from("v0"),
-        },
-    );
-    assert!(
-        wrong_val_viols
-            .iter()
-            .any(|v| v.evidence["kind"] == "wait_synced_stale_replica_read"),
-        "dual-channel read before DST_TRACE_REPL_SYNC whose value does not match s_idx must trip wait_synced_stale_replica_read: {wrong_val_viols:?}"
+        "stale read before RDB swap must trip wait_synced_stale_replica_read: {pre_swap_viols:?}"
     );
 }
 
 #[test]
-fn dual_channel_aborted_post_swap_rdb_reconstructs_atomic_eval_ro_state() {
+fn dual_channel_aborted_main_channel_post_swap_eval_ro_passes_and_negatives_fail() {
     // Regression for Series 5 Batch 11 replication_adversarial_load/seed_10128:
     // Under `dual-channel-replication-enabled yes`, replica `n2` finishes loading & swapping the
-    // primary's RDB at `(REPLID_2, 100)` (`replicaLoadPrimaryRDBFromSocket` +
-    // `replicaSetupAfterRdbLoad`), forks `BGREWRITEAOF` (`SnapshotFork { purpose: Aof,
-    // repl_offset: 100 }`), and then aborts main-channel `PSYNC` (`PSYNC_TRY_LATER`) WITHOUT
-    // emitting `DST_TRACE_REPL_SYNC(true)`. While disconnected, `n2` serves atomic read-only
-    // `EVAL_RO` queries from `(REPLID_2, 100)` until a later dual-channel sync completes at
-    // `(REPLID_2, 200)`.
+    // primary's RDB at `(REPLID_2, 100)` (`replicaAfterLoadPrimaryRDB()` emits ground-truth
+    // `ReplSync { full_sync: true }` at `1_540_000us`), and then main-channel `PSYNC` aborts
+    // (`PSYNC_TRY_LATER`). While disconnected, `n2` serves atomic read-only `EVAL_RO` queries
+    // from `(REPLID_2, 100)` until a later dual-channel sync completes at `(REPLID_2, 200)`.
     //
-    // Positive cases:
-    //  1. AOF-on (`SnapshotFork(Aof)` + `node_samples`): passes with 0 violations.
-    //  2. AOF-off (`node_samples` only): passes with 0 violations.
-    //  3. Short window missed by `node_samples` (`SnapshotFork(Aof)` only): passes with 0 violations.
-    // Negative controls:
-    //  4. Torn `EVAL_RO` mixing pre-swap (`old`) and post-swap (`mid`) keys MUST fail `MultiAtomic`.
-    //  5. Non-dual-channel replica (`dual-channel-replication-enabled no`) MUST NOT synthesize.
-    //  6. Missing peer RDB sync (`SnapshotFork(Rdb, 100)`) MUST NOT synthesize.
+    // Positive: atomic `EVAL_RO` returning `["mid", "mid"]` passes with 0 violations (with no
+    //   `SnapshotFork(Aof)` or `node_samples` heuristic required).
+    // Negative 1: torn `EVAL_RO` mixing pre-swap (`old`) and post-swap (`mid`) keys fails `MultiAtomic`.
+    // Negative 2: phantom `["mid", "mid"]` read without a logged `ReplSync` swap fails
+    //   `Linearizable` / `MultiAtomic` (oracle no longer synthesizes unlogged swaps).
     #[derive(Clone, Copy)]
     enum Mode {
-        AofAndSamples,
-        SamplesOnlyAofOff,
-        AofOnlyNoSamples,
+        PositiveAtomicPostSwap,
         NegativeTornEvalRo,
-        NegativeSingleChannel,
-        NegativeNoPeerRdbFork,
+        NegativeUnloggedPhantomSwap,
     }
 
     let run_case = |mode: Mode| {
@@ -6935,28 +6918,12 @@ fn dual_channel_aborted_post_swap_rdb_reconstructs_atomic_eval_ro_state() {
                 ("n1", InitialRole::Primary, None, None),
                 ("n2", InitialRole::Replica, Some("n1"), None),
             ],
-            &[],
+            &[("*", "dual-channel-replication-enabled", "yes")],
             vec![],
             true,
         );
-        if !matches!(mode, Mode::NegativeSingleChannel) {
-            let fs_path = dir.path().join("fault_schedule.json");
-            let mut fs_spec: FaultSchedule =
-                serde_json::from_str(&fs::read_to_string(&fs_path).unwrap()).unwrap();
-            for node in &mut fs_spec.topology.nodes {
-                node.valkey_config.insert(
-                    "dual-channel-replication-enabled".to_owned(),
-                    vec!["yes".to_owned()],
-                );
-            }
-            fs::write(&fs_path, serde_json::to_string_pretty(&fs_spec).unwrap()).unwrap();
-        }
 
-        // Primary `n1`:
-        //  - boot 1 (REPLID_1): sets a="old", b="old" (off=40), then crashes.
-        //  - boot 2 (REPLID_2): sets a="mid", b="mid" (off=100), forks RDB at off=100,
-        //    then sets a="late", b="late" (off=200) and forks RDB at off=200.
-        let mut n1_recs = vec![
+        let n1_recs = vec![
             boot_rec("n1", 1, 1, 100_000, NodeRole::Primary, REPLID_1, 0),
             mutate_rec(
                 "n1",
@@ -6983,55 +6950,21 @@ fn dual_channel_aborted_post_swap_rdb_reconstructs_atomic_eval_ro_state() {
                 &["MSET", "a", "mid", "b", "mid"],
                 Some((REPLID_2, 100)),
             ),
+            mutate_rec(
+                "n1",
+                2,
+                3,
+                1_800_000,
+                MutateCause::Client,
+                Some("c1"),
+                Some(3),
+                1,
+                &["MSET", "a", "late", "b", "late"],
+                Some((REPLID_2, 200)),
+            ),
         ];
-        if !matches!(mode, Mode::NegativeNoPeerRdbFork) {
-            n1_recs.push(NodeTraceRecord {
-                node_id: "n1".to_owned(),
-                boot_id: 2,
-                seq: 3,
-                t_us: 1_500_000,
-                wall_ms: 946_684_801_500,
-                payload: NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
-                    purpose: ForkPurpose::Rdb,
-                    child_pid: 1025,
-                    cut_seq: 2,
-                    repl_offset: 100,
-                    temp_file: Some("temp-1025.rdb".to_owned()),
-                    final_file: None,
-                }),
-            });
-        }
-        n1_recs.push(mutate_rec(
-            "n1",
-            2,
-            4,
-            1_800_000,
-            MutateCause::Client,
-            Some("c1"),
-            Some(3),
-            1,
-            &["MSET", "a", "late", "b", "late"],
-            Some((REPLID_2, 200)),
-        ));
-        n1_recs.push(NodeTraceRecord {
-            node_id: "n1".to_owned(),
-            boot_id: 2,
-            seq: 5,
-            t_us: 1_900_000,
-            wall_ms: 946_684_801_900,
-            payload: NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
-                purpose: ForkPurpose::Rdb,
-                child_pid: 1027,
-                cut_seq: 4,
-                repl_offset: 200,
-                temp_file: Some("temp-1027.rdb".to_owned()),
-                final_file: None,
-            }),
-        });
         write_jsonl(&dir.path().join("traces/n1/node_trace.jsonl"), &n1_recs);
 
-        // Replica `n2`: synced to boot 1 (a="old", b="old"), then swapped DB to boot 2 off=100
-        // without `ReplSync`, then later completed full sync at boot 2 off=200.
         let mut n2_recs = vec![
             boot_rec("n2", 1, 1, 100_000, NodeRole::Replica, ZERO_REPLID, 0),
             repl_sync_rec("n2", 1, 2, 150_000, REPLID_1, 0, true),
@@ -7048,47 +6981,14 @@ fn dual_channel_aborted_post_swap_rdb_reconstructs_atomic_eval_ro_state() {
                 Some((REPLID_1, 40)),
             ),
         ];
-        if !matches!(mode, Mode::SamplesOnlyAofOff) {
-            n2_recs.push(NodeTraceRecord {
-                node_id: "n2".to_owned(),
-                boot_id: 1,
-                seq: 5,
-                t_us: 1_550_000,
-                wall_ms: 946_684_801_550,
-                payload: NodeTracePayload::Lifecycle(LifecycleEvent::SnapshotFork {
-                    purpose: ForkPurpose::Aof,
-                    child_pid: 1011,
-                    cut_seq: 4,
-                    repl_offset: 100,
-                    temp_file: Some("temp-rewriteaof-1011.aof".to_owned()),
-                    final_file: None,
-                }),
-            });
+        if !matches!(mode, Mode::NegativeUnloggedPhantomSwap) {
+            // Ground-truth RDB swap trace emitted in replicaAfterLoadPrimaryRDB() even though
+            // main-channel PSYNC subsequently aborts.
+            n2_recs.push(repl_sync_rec("n2", 1, 4, 1_540_000, REPLID_2, 100, true));
         }
-        n2_recs.push(repl_sync_rec("n2", 1, 8, 2_000_000, REPLID_2, 200, true));
+        n2_recs.push(repl_sync_rec("n2", 1, 5, 2_000_000, REPLID_2, 200, true));
         write_jsonl(&dir.path().join("traces/n2/node_trace.jsonl"), &n2_recs);
 
-        if !matches!(mode, Mode::AofOnlyNoSamples) {
-            let mut fields = BTreeMap::new();
-            fields.insert("role".to_owned(), "slave".to_owned());
-            fields.insert("master_replid".to_owned(), REPLID_2.to_owned());
-            fields.insert("master_repl_offset".to_owned(), "100".to_owned());
-            fields.insert("master_link_status".to_owned(), "down".to_owned());
-            write_jsonl(
-                &dir.path().join("node_samples.jsonl"),
-                &[NodeSampleRecord {
-                    seq: 1,
-                    node_id: "n2".to_owned(),
-                    invoke_us: 1_600_000,
-                    t_us: 1_605_000,
-                    reachable: true,
-                    error: None,
-                    fields,
-                }],
-            );
-        }
-
-        // Dynamic read-only `EVAL_RO` reading both `a` and `b` in DB 1 during the aborted-sync window.
         let eval_reply = if matches!(mode, Mode::NegativeTornEvalRo) {
             RespValue::Array {
                 elements: vec![
@@ -7166,18 +7066,12 @@ fn dual_channel_aborted_post_swap_rdb_reconstructs_atomic_eval_ro_state() {
         check_run_dir(dir.path(), &stock_cfg(), &PluginRegistry::new()).unwrap()
     };
 
-    for (label, mode) in [
-        ("AOF fork + node_samples", Mode::AofAndSamples),
-        ("AOF off (node_samples only)", Mode::SamplesOnlyAofOff),
-        ("short window (AOF fork only)", Mode::AofOnlyNoSamples),
-    ] {
-        let rep = run_case(mode);
-        assert!(
-            rep.violations.is_empty(),
-            "{label} aborted dual-channel post-swap EVAL_RO must pass with 0 violations: {:?}",
-            rep.violations
-        );
-    }
+    let pos = run_case(Mode::PositiveAtomicPostSwap);
+    assert!(
+        pos.violations.is_empty(),
+        "aborted dual-channel post-swap EVAL_RO with explicit ReplSync must pass with 0 violations: {:?}",
+        pos.violations
+    );
 
     let torn = run_case(Mode::NegativeTornEvalRo);
     assert!(
@@ -7186,23 +7080,13 @@ fn dual_channel_aborted_post_swap_rdb_reconstructs_atomic_eval_ro_state() {
         torn.violations
     );
 
-    let single_ch = run_case(Mode::NegativeSingleChannel);
+    let unlogged = run_case(Mode::NegativeUnloggedPhantomSwap);
     assert!(
-        single_ch
+        unlogged
             .violations
             .iter()
             .any(|v| matches!(v.invariant, "Linearizable" | "MultiAtomic")),
-        "single-channel replica must not synthesize unlogged dual-channel swap: {:?}",
-        single_ch.violations
-    );
-
-    let no_peer_fork = run_case(Mode::NegativeNoPeerRdbFork);
-    assert!(
-        no_peer_fork
-            .violations
-            .iter()
-            .any(|v| matches!(v.invariant, "Linearizable" | "MultiAtomic")),
-        "uncorroborated swap without peer RDB SnapshotFork must not synthesize: {:?}",
-        no_peer_fork.violations
+        "unlogged phantom swap without ReplSync must fail Linearizable/MultiAtomic: {:?}",
+        unlogged.violations
     );
 }

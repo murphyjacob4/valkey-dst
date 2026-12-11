@@ -1,7 +1,7 @@
-From 12d57c3f60a3786756c1ac922bbfb1e6d3c622bd Mon Sep 17 00:00:00 2001
+From 5097795ef1b31d184fb93a73b506f852146022d1 Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Mon, 30 Nov 2026 05:11:30 +0000
-Subject: [PATCH 3/5] dst: capture per-op client attribution at alsoPropagate()
+Subject: [PATCH 2/5] dst: capture per-op client attribution at alsoPropagate()
  for unblocked commands
 
 When unblockClientOnKey() re-executes a blocked command (BLPOP, BRPOP, BLMOVE,
@@ -18,15 +18,15 @@ outer-client preservation.
 
 Signed-off-by: Jacob Murphy <jkmurphy@google.com>
 ---
- src/dst_trace.c             | 163 ++++++++++++++++++++++++++----------
- src/unit/test_dst_trace.cpp | 146 ++++++++++++++++++++++++++++++++
- 2 files changed, 265 insertions(+), 44 deletions(-)
+ src/dst_trace.c             | 165 ++++++++++++++++++++++++++----------
+ src/unit/test_dst_trace.cpp | 146 +++++++++++++++++++++++++++++++
+ 2 files changed, 266 insertions(+), 45 deletions(-)
 
 diff --git a/src/dst_trace.c b/src/dst_trace.c
-index 0bef9ce33..6def314b6 100644
+index 676309cfd..92ee3a87f 100644
 --- a/src/dst_trace.c
 +++ b/src/dst_trace.c
-@@ -37,6 +37,15 @@ typedef struct dstStagedMutate {
+@@ -34,6 +34,15 @@ typedef struct dstStagedMutate {
      bool had_repl;
  } dstStagedMutate;
  
@@ -42,7 +42,7 @@ index 0bef9ce33..6def314b6 100644
  static struct dstTraceState {
      int init_done;
      int fd;
-@@ -60,14 +69,17 @@ static struct dstTraceState {
+@@ -57,14 +66,17 @@ static struct dstTraceState {
      uint64_t forkless_socket_cut_seq;
      long long forkless_socket_repl_offset;
  
@@ -66,7 +66,7 @@ index 0bef9ce33..6def314b6 100644
  
      /* Atomic MULTI..EXEC staging buffer flushed on shared.exec. */
      bool in_tx;
-@@ -102,9 +114,9 @@ static struct dstTraceState {
+@@ -89,9 +101,9 @@ static struct dstTraceState {
      .forkless_socket_repl_offset = 0,
      .pending_internal_mark = false,
      .cur_op_idx = -1,
@@ -79,8 +79,8 @@ index 0bef9ce33..6def314b6 100644
      .in_tx = false,
      .tx_buf = NULL,
      .tx_len = 0,
-@@ -152,6 +164,25 @@ static void dstClearSiBuf(void) {
-     dst_trace.si_len = 0;
+@@ -121,6 +133,25 @@ static void dstClearTxBuf(void) {
+     dst_trace.in_tx = false;
  }
  
 +static void dstClearOpMeta(void) {
@@ -105,9 +105,9 @@ index 0bef9ce33..6def314b6 100644
  static void dstTraceEnsureInit(void) {
      if (dst_trace.init_done) return;
      if (server.in_fork_child != CHILD_TYPE_NONE) return;
-@@ -223,12 +254,10 @@ void dstTraceReset(void) {
-     dst_trace.si_wall_ms_buf = NULL;
-     dst_trace.si_cap = 0;
+@@ -179,12 +210,10 @@ void dstTraceReset(void) {
+     dst_trace.tx_buf = NULL;
+     dst_trace.tx_cap = 0;
  
 -    zfree(dst_trace.internal_ops);
 -    dst_trace.internal_ops = NULL;
@@ -122,7 +122,7 @@ index 0bef9ce33..6def314b6 100644
  
      dst_trace.init_done = 0;
      dst_trace.owner_pid = 0;
-@@ -436,18 +465,34 @@ bool dstTraceConsumeInternalMark(void) {
+@@ -388,18 +417,34 @@ bool dstTraceConsumeInternalMark(void) {
      return v;
  }
  
@@ -148,14 +148,14 @@ index 0bef9ce33..6def314b6 100644
 +        memset(dst_trace.op_meta + dst_trace.op_meta_cap, 0,
 +               (size_t)(new_cap - dst_trace.op_meta_cap) * sizeof(dstRecordedOpMeta));
 +        dst_trace.op_meta_cap = new_cap;
-+    }
+     }
+-    dst_trace.internal_ops[op_idx] = is_internal ? 1 : 0;
+-    if (op_idx >= dst_trace.internal_ops_len) dst_trace.internal_ops_len = op_idx + 1;
 +    dstRecordedOpMeta *m = &dst_trace.op_meta[op_idx];
 +    if (m->conn_id) {
 +        sdsfree(m->conn_id);
 +        m->conn_id = NULL;
-     }
--    dst_trace.internal_ops[op_idx] = is_internal ? 1 : 0;
--    if (op_idx >= dst_trace.internal_ops_len) dst_trace.internal_ops_len = op_idx + 1;
++    }
 +    m->valid = true;
 +    m->is_internal = is_internal;
 +    m->cause = NULL;
@@ -166,7 +166,7 @@ index 0bef9ce33..6def314b6 100644
  }
  
  void dstTraceSetCurOpIndex(int op_idx) {
-@@ -455,26 +500,40 @@ void dstTraceSetCurOpIndex(int op_idx) {
+@@ -407,26 +452,40 @@ void dstTraceSetCurOpIndex(int op_idx) {
  }
  
  void dstTraceClearOpInternal(void) {
@@ -176,11 +176,10 @@ index 0bef9ce33..6def314b6 100644
 -    dst_trace.internal_ops_len = 0;
 -    dst_trace.cur_op_idx = -1;
 -    dst_trace.pending_internal_mark = false;
+-}
 +    dstClearOpMeta();
- }
- 
--static bool dstTakeMarkedInternal(void) {
--    bool marked = false;
++}
++
 +static void dstTakeOpAttribution(bool *has_recorded_out,
 +                                 bool *marked_internal_out,
 +                                 const char **cause_out,
@@ -193,7 +192,9 @@ index 0bef9ce33..6def314b6 100644
 +    *conn_id_out = NULL;
 +    *has_wire_seq_out = false;
 +    *wire_seq_out = 0;
-+
+ 
+-static bool dstTakeMarkedInternal(void) {
+-    bool marked = false;
      if (dst_trace.cur_op_idx >= 0) {
 -        if (dst_trace.cur_op_idx < dst_trace.internal_ops_len && dst_trace.internal_ops[dst_trace.cur_op_idx] != 0) {
 -            marked = true;
@@ -220,7 +221,7 @@ index 0bef9ce33..6def314b6 100644
  }
  
  static sds dstFormatArgvJson(robj **argv, int argc) {
-@@ -717,12 +776,22 @@ void dstTraceMutate(int dbid,
+@@ -611,18 +670,29 @@ void dstTraceMutate(int dbid,
                      int slot,
                      int prop_to_aof,
                      int prop_to_repl) {
@@ -245,15 +246,14 @@ index 0bef9ce33..6def314b6 100644
          dstClearTxBuf();
          dst_trace.in_tx = true;
          return;
-@@ -734,6 +803,7 @@ void dstTraceMutate(int dbid,
-          isImportSlotMigrationJob(server.current_client->slot_migration_job));
+     }
  
      if (dbid == -1 && argc == 1 && shared.exec != NULL && argv[0] == shared.exec) {
 +        if (conn_id) sdsfree(conn_id);
          if (!dst_trace.in_tx) return;
          uint64_t t_us = dstNowMonotonicUs();
          long long wall_ms = (long long)(ustime() / 1000);
-@@ -772,11 +842,16 @@ void dstTraceMutate(int dbid,
+@@ -644,11 +714,16 @@ void dstTraceMutate(int dbid,
          return;
      }
  
@@ -274,12 +274,12 @@ index 0bef9ce33..6def314b6 100644
 +    }
  
      sds argv_json = dstFormatArgvJson(argv, argc);
-     sds migration_job = NULL;
+     bool is_replica_apply = (server.current_client != NULL && server.current_client == server.primary &&
 diff --git a/src/unit/test_dst_trace.cpp b/src/unit/test_dst_trace.cpp
-index 566ca27e3..319ed3c1f 100644
+index 120ed8724..1634056be 100644
 --- a/src/unit/test_dst_trace.cpp
 +++ b/src/unit/test_dst_trace.cpp
-@@ -998,6 +998,152 @@ TEST_F(DstTraceTest, ClusterConfigLifecycleAndSlotRanges) {
+@@ -920,6 +920,152 @@ TEST_F(DstTraceTest, ReplSyncFullPartialAndRoleChange) {
      sdsfree(content);
  }
  

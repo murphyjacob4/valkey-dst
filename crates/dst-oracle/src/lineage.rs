@@ -176,14 +176,14 @@ impl ReplicationLineageDag {
                         events.push((rc.seq, 0, BootEventRef::RoleChange(i)));
                     }
                 }
-                for (i, eu) in timeline.units.iter().enumerate() {
-                    if eu.id.boot_id == boot.boot_id {
-                        events.push((eu.first_seq, 1, BootEventRef::Eu(i)));
-                    }
-                }
                 for (i, rs) in timeline.repl_syncs.iter().enumerate() {
                     if rs.boot_id == boot.boot_id {
-                        events.push((rs.seq, 2, BootEventRef::ReplSync(i)));
+                        events.push((rs.seq, 1, BootEventRef::ReplSync(i)));
+                    }
+                }
+                for (i, eu) in timeline.units.iter().enumerate() {
+                    if eu.id.boot_id == boot.boot_id {
+                        events.push((eu.first_seq, 2, BootEventRef::Eu(i)));
                     }
                 }
                 events.sort_by_key(|(seq, ord, _)| (*seq, *ord));

@@ -39,7 +39,7 @@ make -j4 all-with-unit-tests USE_SYSTEMD=no BUILD_TLS=yes VALKEY_DST=yes
 ## Patch Series
 
 1. `0001-dst-add-VALKEY_DST-yes-read-only-server-trace-seam.patch` — Core `VALKEY_DST=yes` trace seam, Makefile/CMake/CI wiring, and unit tests.
-2. `0002-dst-add-read-only-cluster-config-and-slot-import-tra.patch` — Read-only `cluster_config` and `slot_import` trace hooks.
-3. `0003-dst-capture-per-op-client-attribution-at-alsoPropaga.patch` — Per-op client attribution at `alsoPropagate()` for unblocked commands.
-4. `0004-DST-Emit-read-only-eventloop_state-lifecycle-trace-s.patch` — Read-only `eventloop_state` lifecycle trace snapshots.
-5. `0005-dst_trace-buffer-and-rebase-RDBFLAGS_FEED_REPL-boot-.patch` — Boot-time `RDBFLAGS_FEED_REPL` buffering and offset rebasing.
+2. `0002-dst-capture-per-op-client-attribution-at-alsoPropaga.patch` — Per-op client attribution at `alsoPropagate()` for unblocked commands.
+3. `0003-DST-Emit-read-only-eventloop_state-lifecycle-trace-s.patch` — Read-only `eventloop_state` lifecycle trace snapshots.
+4. `0004-dst_trace-buffer-and-rebase-RDBFLAGS_FEED_REPL-boot-.patch` — Boot-time `RDBFLAGS_FEED_REPL` buffering and offset rebasing.
+5. `0005-dst_trace-emit-repl_sync-at-dual-channel-RDB-swap-in.patch` — Emit read-only `repl_sync` (`full_sync=true`) at the dual-channel RDB swap point in `replicaAfterLoadPrimaryRDB()`.
