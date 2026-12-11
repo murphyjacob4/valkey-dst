@@ -18,20 +18,20 @@ use crate::durability::{
     is_aof_wait_rewrite_eu, is_pubsub_only_eu, is_readonly_pfcount_eu, ExecutionUnit, NodeTimeline,
     ReplSyncRecord,
 };
-use crate::kv_model::bitmap::{bitfield_is_plausible_unknown_noop, bitfield_is_pure_read};
+use crate::kv_model::bitmap::bitfield_is_plausible_unknown_noop;
 use crate::kv_model::hash::{
-    hgetex_has_persist, hgetex_is_pure_read, hsetex_has_expiry,
+    hgetex_has_persist, hsetex_has_expiry,
     is_plausible_unknown_noop as hash_is_plausible_unknown_noop,
 };
 use crate::kv_model::script::{parse_dynamic_script, DynamicScriptPlan};
-use crate::kv_model::sort::sort_is_pure_read;
 use crate::kv_model::{
-    extract_op_keys, is_valid_noop_write_reply, parse_valkey_i64, DbId, ExecutionUnitId, KeyAccess,
-    KvState,
+    extract_geoadd_members, extract_hash_fields, extract_op_keys, extract_zadd_members,
+    is_blocking_cmd, is_pure_read_cmd, is_script_cmd, is_valid_noop_write_reply,
+    msetex_pairs_prefix, parse_valkey_i64, DbId, ExecutionUnitId, KeyAccess, KvState,
 };
 use crate::linearizability::{
-    extract_geoadd_members, extract_hash_fields, extract_zadd_members, getex_allows_rec_cmd,
-    hgetex_allows_rec_cmd, hsetex_allows_rec_cmd, is_definitely_noop_write_reply, set_allows_del,
+    getex_allows_rec_cmd, hgetex_allows_rec_cmd, hsetex_allows_rec_cmd,
+    is_definitely_noop_write_reply, set_allows_del,
 };
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
@@ -320,7 +320,7 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                     if let Some(first) = argv.first() {
                         let c = first.to_lossy_string().to_ascii_uppercase();
                         if IGNORED_MONITOR_CMDS.binary_search(&c.as_str()).is_err()
-                            && !is_pure_read_command(&c, &argv[1..])
+                            && !is_pure_read_cmd(&c, &argv[1..])
                         {
                             trailing_lua_has_mutate = true;
                         }
@@ -331,10 +331,7 @@ fn check_side_effect_corroboration(ctx: &CheckContext<'_>, out: &mut ViolationSi
                 } if !client_addr.is_empty() => {
                     if let Some(first) = argv.first() {
                         let c = first.to_lossy_string().to_ascii_uppercase();
-                        if is_script_monitor_cmd(&c)
-                            && trailing_lua_count > 0
-                            && !trailing_lua_has_mutate
-                        {
+                        if is_script_cmd(&c) && trailing_lua_count > 0 && !trailing_lua_has_mutate {
                             script_has_only_read_lua[i] = true;
                         }
                     }
@@ -720,7 +717,7 @@ fn check_monitor_frame(
     // 0. For pure read commands (e.g. `GET`, `MGET`, `PTTL`), prefer matching a standalone
     //    unconsumed pure-read `ClientHistoryRecord` in the active boot before checking `MULTI`
     //    sub-ops, so a standalone `GET` never steals an unrelated `MULTI`'s `GET` sub-op.
-    if !in_active_multi && is_pure_read_command(&cmd_upper, &argv[1..]) {
+    if !in_active_multi && is_pure_read_cmd(&cmd_upper, &argv[1..]) {
         for &(op_idx, op) in node_ops {
             if op.outcome == ClientOutcome::Failed
                 || op.invoke_us > se.recv_us
@@ -934,7 +931,7 @@ fn check_monitor_frame(
         }
 
         // Pure read commands (including arbitrary-arity MGET, GET, HGET, LRANGE, PTTL, etc.).
-        if is_pure_read_command(&cmd_upper, &argv[1..]) {
+        if is_pure_read_cmd(&cmd_upper, &argv[1..]) {
             used_op_slots.insert((op_idx, sub_slot));
             record_active_multi(op_idx, sub_slot);
             maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, op, None);
@@ -953,10 +950,7 @@ fn check_monitor_frame(
 
         // `Unknown` script/function (`EVAL*`/`FCALL*`) that errored before mutating (e.g.
         // `-ERR Function not found`, `-WRONGTYPE`, `-OOM`) or disconnected before reply.
-        if op.outcome == ClientOutcome::Unknown
-            && sub_slot.is_none()
-            && is_script_monitor_cmd(&cmd_upper)
-        {
+        if op.outcome == ClientOutcome::Unknown && sub_slot.is_none() && is_script_cmd(&cmd_upper) {
             used_op_slots.insert((op_idx, sub_slot));
             maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, op, None);
             return;
@@ -1058,7 +1052,7 @@ fn check_monitor_frame(
                 return;
             }
         }
-        if is_script_monitor_cmd(&cmd_upper)
+        if is_script_cmd(&cmd_upper)
             && sub_slot.is_none()
             && is_script_preexec_monitor_error(failed_op)
         {
@@ -1071,7 +1065,7 @@ fn check_monitor_frame(
             maybe_arm_lua_ctx(active_lua_ctx, active_boot_id, &cmd_upper, failed_op, None);
             return;
         }
-        if is_blocking_monitor_cmd(&cmd_upper, &argv[1..])
+        if is_blocking_cmd(&cmd_upper, &argv[1..])
             && sub_slot.is_none()
             && is_blocking_post_monitor_error(failed_op)
         {
@@ -1162,33 +1156,6 @@ fn check_monitor_frame(
     });
 }
 
-fn is_script_monitor_cmd(cmd_upper: &str) -> bool {
-    matches!(
-        cmd_upper,
-        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
-    )
-}
-
-fn is_blocking_monitor_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
-    match cmd_upper {
-        "BLPOP" | "BRPOP" | "BLMOVE" | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" => true,
-        "XREAD" | "XREADGROUP" => {
-            for arg in args {
-                if let Some(tok) = arg.as_str() {
-                    if tok.eq_ignore_ascii_case("STREAMS") {
-                        return false;
-                    }
-                    if tok.eq_ignore_ascii_case("BLOCK") {
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
 fn is_blocking_post_monitor_error(op: &ClientHistoryRecord) -> bool {
     let code_ok = |c: &str| {
         matches!(
@@ -1257,7 +1224,7 @@ fn maybe_arm_lua_ctx(
     op: &ClientHistoryRecord,
     eu_id: Option<ExecutionUnitId>,
 ) {
-    if is_script_monitor_cmd(cmd_upper) {
+    if is_script_cmd(cmd_upper) {
         *active_lua_ctx = Some(ActiveLuaMonitorCtx {
             boot_id,
             outer_op_id: op.op_id,
@@ -1312,7 +1279,7 @@ fn check_lua_monitor_frame(
     };
 
     if IGNORED_MONITOR_CMDS.binary_search(&cmd_upper).is_ok()
-        || is_pure_read_command(cmd_upper, &argv[1..])
+        || is_pure_read_cmd(cmd_upper, &argv[1..])
     {
         return;
     }
@@ -1526,19 +1493,13 @@ fn lua_rewritten_argv_matches(mon_argv: &[ByteStr], eu_argv: &[ByteStr]) -> bool
 
     if m_cmd == "MSETEX" {
         return match e_cmd.as_str() {
-            "MSETEX" => {
-                let prefix_len = mon_argv
-                    .get(1)
-                    .and_then(|a| crate::kv_model::parse_valkey_i64(a.as_bytes()))
-                    .filter(|&n| n >= 1)
-                    .and_then(|n| (n as usize).checked_mul(2)?.checked_add(1));
-                match prefix_len {
-                    Some(plen) if mon_argv.len() > plen && eu_argv.len() > plen => {
-                        mon_argv.get(1..1 + plen) == eu_argv.get(1..1 + plen)
-                    }
-                    _ => mon_argv.get(1) == eu_argv.get(1) && mon_argv.get(2) == eu_argv.get(2),
-                }
-            }
+            "MSETEX" => match (
+                msetex_pairs_prefix(&mon_argv[1..]),
+                msetex_pairs_prefix(&eu_argv[1..]),
+            ) {
+                (Some(mp), Some(ep)) => mp == ep,
+                _ => mon_argv.get(1) == eu_argv.get(1) && mon_argv.get(2) == eu_argv.get(2),
+            },
             "MSET" | "DEL" | "UNLINK" => {
                 mon_argv.get(2).is_some() && mon_argv.get(2) == eu_argv.get(1)
             }
@@ -1742,7 +1703,7 @@ fn find_matching_executed_client_op<'a>(
         .and_then(|tl| active_boot_at(tl, recv_us))
         .map(|(bid, _)| bid);
     const MAX_MONITOR_PRE_MUTATE_LEAD_US: u64 = 5_000;
-    let is_blocking = is_blocking_monitor_cmd(cmd_upper, &argv[1..]);
+    let is_blocking = is_blocking_cmd(cmd_upper, &argv[1..]);
 
     // Helper returning the eligible `ExecutionUnitId` for `op`, enforcing boot, conn, and time bounds.
     let eligible_eu = |op: &ClientHistoryRecord| -> Option<ExecutionUnitId> {
@@ -2052,8 +2013,9 @@ fn check_monitor_eu_survived(
     out: &mut ViolationSink,
 ) {
     // `PUBLISH` / `SPUBLISH` propagate strictly with `PROPAGATE_REPL` (never `PROPAGATE_AOF`,
-    // `src/pubsub.c:680,774`), so they are never persisted in AOF or RDB snapshots.
-    if is_pubsub_only_eu(eu) {
+    // `src/pubsub.c:680,774`), and read-only `PFCOUNT` cache-warming EUs only update the cached
+    // cardinality header without modifying HLL registers, so neither requires crash survival.
+    if is_pubsub_only_eu(eu) || is_readonly_pfcount_eu(eu) {
         return;
     }
     // For a blocking command whose `MONITOR` frame was flushed on the initial block tick strictly
@@ -2066,7 +2028,7 @@ fn check_monitor_eu_survived(
         && argv
             .first()
             .map(|c| c.to_lossy_string().to_ascii_uppercase())
-            .is_some_and(|cmd_upper| is_blocking_monitor_cmd(&cmd_upper, &argv[1..]));
+            .is_some_and(|cmd_upper| is_blocking_cmd(&cmd_upper, &argv[1..]));
     let must_survive = (!is_pre_wakeup_blocking_monitor
         && eu.appendonly_on
         && eu.appendfsync_mode == "always"
@@ -2713,31 +2675,6 @@ fn argv_eq(a: &[ByteStr], b: &[ByteStr]) -> bool {
         && a[1..].iter().zip(&b[1..]).all(|(x, y)| x == y)
 }
 
-fn is_pure_read_command(cmd_upper: &str, args: &[ByteStr]) -> bool {
-    match cmd_upper {
-        "GET" | "MGET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "GETBIT" | "BITCOUNT" | "BITPOS"
-        | "BITFIELD_RO" | "EXISTS" | "TYPE" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME"
-        | "DUMP" | "SORT_RO" | "PFCOUNT" | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "HGET"
-        | "HMGET" | "HGETALL" | "HLEN" | "HEXISTS" | "HSTRLEN" | "HKEYS" | "HVALS"
-        | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" | "SCARD"
-        | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS" | "SUNION" | "SINTER" | "SDIFF"
-        | "SRANDMEMBER" | "SSCAN" | "ZCARD" | "ZSCORE" | "ZMSCORE" | "ZCOUNT" | "ZLEXCOUNT"
-        | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE"
-        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZSCAN" | "GEODIST" | "GEOPOS" | "GEOHASH"
-        | "GEOSEARCH" | "XLEN" | "XRANGE" | "XREVRANGE" | "XREAD" | "XPENDING" | "XINFO"
-        | "KEYS" | "SCAN" | "RANDOMKEY" | "DBSIZE" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => true,
-        "GETEX" => args.len() == 1,
-        "HGETEX" => hgetex_is_pure_read(args),
-        "BITFIELD" => bitfield_is_pure_read(args),
-        "SORT" => sort_is_pure_read(args),
-        "EVAL" | "EVALSHA" | "FCALL" => {
-            crate::kv_model::script::identify_catalog_script(cmd_upper, args)
-                .is_some_and(crate::kv_model::script::CatalogScript::is_read_only)
-        }
-        _ => false,
-    }
-}
-
 fn is_ok_status_noop_cmd(cmd_upper: &str, reply: &RespValue) -> bool {
     matches!(
         cmd_upper,
@@ -2795,7 +2732,7 @@ fn is_non_mutating_hash_expiry_reply(cmd_upper: &str, args: &[ByteStr], reply: &
 }
 
 fn is_valid_non_mutating_sub_reply(sub_cmd: &str, sub_args: &[ByteStr], r: &RespValue) -> bool {
-    if is_pure_read_command(sub_cmd, sub_args)
+    if is_pure_read_cmd(sub_cmd, sub_args)
         || IGNORED_MONITOR_CMDS.binary_search(&sub_cmd).is_ok()
         || matches!(
             r,
@@ -2931,7 +2868,7 @@ fn multi_all_subs_plausibly_noop(
         if IGNORED_MONITOR_CMDS
             .binary_search(&sub_cmd.as_str())
             .is_ok()
-            || is_pure_read_command(&sub_cmd, &sub.args)
+            || is_pure_read_cmd(&sub_cmd, &sub.args)
         {
             continue;
         }
@@ -3159,7 +3096,7 @@ fn is_plausible_unknown_noop_cmd(
         }
     }
 
-    if cmd_upper == "PUBLISH" || cmd_upper == "SPUBLISH" {
+    if matches!(cmd_upper, "PUBLISH" | "SPUBLISH" | "PFCOUNT") {
         return true;
     }
 
@@ -3433,4 +3370,61 @@ fn is_declared_bootstrap_or_admin_argv(
             false
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bs(items: &[&str]) -> Vec<ByteStr> {
+        items.iter().map(|s| ByteStr::from(*s)).collect()
+    }
+
+    #[test]
+    fn pfcount_uses_canonical_pure_read_and_non_mutating_reply_rules() {
+        // Single-key PFCOUNT is NOT pure-read (may update HLL cardinality cache and propagate),
+        // whereas multi-key PFCOUNT is strictly pure-read.
+        assert!(!is_pure_read_cmd("PFCOUNT", &bs(&["hll:1"])));
+        assert!(is_pure_read_cmd("PFCOUNT", &bs(&["hll:1", "hll:2"])));
+
+        // When single-key PFCOUNT does NOT emit an EU (warm cache or absent key), its integer
+        // reply is accepted as a valid non-mutating Ok reply (standalone and inside MULTI).
+        assert!(is_valid_non_mutating_sub_reply(
+            "PFCOUNT",
+            &bs(&["hll:1"]),
+            &RespValue::Int { val: 42 },
+        ));
+        assert!(is_valid_non_mutating_sub_reply(
+            "PFCOUNT",
+            &bs(&["hll:1"]),
+            &RespValue::Int { val: 0 },
+        ));
+        let ok_pfcount_op = ClientHistoryRecord {
+            op_id: 1,
+            attempt: 0,
+            worker_id: 1,
+            conn_id: "c1".into(),
+            target_node: "n1".into(),
+            db: 0,
+            wire_seq: Some(1),
+            pipe_id: None,
+            invoke_us: 100,
+            complete_us: Some(200),
+            disconnect_us: None,
+            cmd: ByteStr::from("PFCOUNT"),
+            args: bs(&["hll:1"]),
+            outcome: ClientOutcome::Ok,
+            reply: Some(RespValue::Int { val: 5 }),
+            error: None,
+            sub_ops: None,
+        };
+        assert!(is_valid_non_mutating_ok_op(&ok_pfcount_op, "PFCOUNT", None));
+
+        // Additional pure reads unified from canonical `command_meta`:
+        assert!(is_pure_read_cmd("SINTERCARD", &bs(&["2", "s1", "s2"])));
+        assert!(is_pure_read_cmd("ZRANDMEMBER", &bs(&["z1"])));
+        assert!(is_pure_read_cmd("ZUNION", &bs(&["2", "z1", "z2"])));
+        assert!(is_pure_read_cmd("ZINTER", &bs(&["2", "z1", "z2"])));
+        assert!(is_pure_read_cmd("ZDIFF", &bs(&["2", "z1", "z2"])));
+    }
 }

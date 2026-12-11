@@ -17,7 +17,7 @@
 
 use crate::durability::{BootRecord, ExecutionUnit, NodeTimeline};
 use crate::kv_model::script::parse_dynamic_script;
-use crate::kv_model::{glob_match, parse_valkey_i64, KvState, KvValue};
+use crate::kv_model::{extract_written_db_keys, glob_match, KvState, KvValue, WrittenDbKeys};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
     ByteStr, ClientOutcome, FaultAction, MutateCause, PubSubSubKind, RespValue, SideEffectKind,
@@ -292,23 +292,6 @@ fn extract_eu_tracking_effects(
         let state_before = rolling_opt.as_ref().or(prev_state);
 
         match cmd.as_str() {
-            "FLUSHDB" | "FLUSHALL" => {
-                eff.is_flush_or_swapdb = true;
-            }
-            "SWAPDB" => {
-                // `SWAPDB id1 id2` is a no-op when `id1 == id2` (`src/db.c:1830`); otherwise
-                // swapping databases changes key bindings across DBs and requires invalidation.
-                let db1 = args.first().and_then(|a| parse_valkey_i64(a.as_bytes()));
-                let db2 = args.get(1).and_then(|a| parse_valkey_i64(a.as_bytes()));
-                if db1.is_some() && db2.is_some() && db1 != db2 {
-                    eff.is_flush_or_swapdb = true;
-                    eff.is_swapdb = true;
-                }
-            }
-            // Non-keyspace commands: never call `signalModifiedKey`.
-            "PUBLISH" | "SPUBLISH" | "FUNCTION" | "PING" | "SELECT" | "CONFIG" | "CLIENT"
-            | "WAIT" | "WAITAOF" | "BGSAVE" | "BGREWRITEAOF" | "SAVE" | "MULTI" | "EXEC"
-            | "DISCARD" | "REPLCONF" | "SCRIPT" | "DEBUG" | "AUTH" | "HELLO" => {}
             // Replicated `PFCOUNT` on a replica skips `signalModifiedKey` if the replica already
             // warmed the HLL cardinality cache (`src/hyperloglog.c:1775`). Primary/standalone
             // `PFCOUNT` only emits an EU when cache was invalid and `signalModifiedKey` ran.
@@ -328,37 +311,6 @@ fn extract_eu_tracking_effects(
                     if existed {
                         eff.modified_keys.insert(k.as_bytes().to_vec());
                     }
-                }
-            }
-            // Multi-key commands that mutate ONLY the destination key (sources are read-only).
-            "COPY" | "BITOP" => {
-                if let Some(dst) = args.get(1) {
-                    eff.modified_keys.insert(dst.as_bytes().to_vec());
-                }
-            }
-            "GEOSEARCHSTORE" | "PFMERGE" | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE"
-            | "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE" | "ZRANGESTORE" => {
-                if let Some(dst) = args.first() {
-                    eff.modified_keys.insert(dst.as_bytes().to_vec());
-                }
-            }
-            "SORT" => {
-                for w in args.windows(2) {
-                    if w[0]
-                        .as_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("STORE"))
-                    {
-                        eff.modified_keys.insert(w[1].as_bytes().to_vec());
-                    }
-                }
-            }
-            // Two-key commands that unconditionally mutate BOTH `src` and `dst`.
-            "RENAME" | "RENAMENX" | "LMOVE" | "RPOPLPUSH" => {
-                if let Some(src) = args.first() {
-                    eff.modified_keys.insert(src.as_bytes().to_vec());
-                }
-                if let Some(dst) = args.get(1) {
-                    eff.modified_keys.insert(dst.as_bytes().to_vec());
                 }
             }
             // `SMOVE src dst ele` (`src/t_set.c:691-699`) always calls `signalModifiedKey` on
@@ -383,33 +335,6 @@ fn extract_eu_tracking_effects(
                     }
                 }
             }
-            // `MSET` / `MSETNX`: even indices are keys.
-            "MSET" | "MSETNX" => {
-                for pair in args.chunks(2) {
-                    eff.modified_keys.insert(pair[0].as_bytes().to_vec());
-                }
-            }
-            // `MSETEX numkeys k1 v1 ... [NX|XX] [EX|PX|EXAT|PXAT|KEEPTTL]`.
-            "MSETEX" => {
-                if let Some(n) = args
-                    .first()
-                    .and_then(|a| crate::kv_model::parse_valkey_i64(a.as_bytes()))
-                    .filter(|&n| n >= 1)
-                {
-                    let n = n as usize;
-                    for i in 0..n {
-                        if let Some(k) = args.get(1 + i * 2) {
-                            eff.modified_keys.insert(k.as_bytes().to_vec());
-                        }
-                    }
-                }
-            }
-            // `XGROUP <subcmd> <key> ...` (`src/t_stream.c:2834-2879`).
-            "XGROUP" => {
-                if let Some(k) = args.get(1) {
-                    eff.modified_keys.insert(k.as_bytes().to_vec());
-                }
-            }
             // `XREADGROUP`: only require invalidation if single-stream (`modified_stream` guard).
             "XREADGROUP" => {
                 if let Some(pos) = args
@@ -422,29 +347,33 @@ fn extract_eu_tracking_effects(
                     }
                 }
             }
-            // Standard single-key mutating commands (`key` at `args[0]`).
-            "SET" | "SETEX" | "PSETEX" | "SETNX" | "GETSET" | "GETDEL" | "GETEX" | "APPEND"
-            | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" | "SETRANGE" | "EXPIRE"
-            | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "MOVE" | "SETBIT" | "BITFIELD"
-            | "GEOADD" | "PFADD" | "RESTORE" | "LPUSH" | "LPUSHX" | "RPUSH" | "RPUSHX" | "LPOP"
-            | "RPOP" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "HSET" | "HMSET" | "HSETNX"
-            | "HSETEX" | "HDEL" | "HGETDEL" | "HGETEX" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT"
-            | "HPEXPIREAT" | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "SADD" | "SREM" | "SPOP"
-            | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZREMRANGEBYRANK"
-            | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "XADD" | "XDEL" | "XTRIM" | "XACK"
-            | "XCLAIM" | "XAUTOCLAIM" | "XSETID" => {
-                if let Some(k) = args.first() {
-                    eff.modified_keys.insert(k.as_bytes().to_vec());
+            _ => match extract_written_db_keys(sub.db, &cmd, args) {
+                WrittenDbKeys::AllKeysInDb(_) | WrittenDbKeys::AllDbs => {
+                    eff.is_flush_or_swapdb = true;
                 }
-            }
-            // Unknown / custom command: fall back to `eu.touched_keys` when single-sub-op.
-            _ => {
-                if eu.records.len() == 1 {
-                    for (_, k) in &eu.touched_keys {
-                        eff.modified_keys.insert(k.clone());
+                WrittenDbKeys::SwapDb(db1, db2) => {
+                    // `SWAPDB id1 id2` is a no-op when `id1 == id2` (`src/db.c:1830`); otherwise
+                    // swapping databases changes key bindings across DBs and requires invalidation.
+                    if db1 != db2 {
+                        eff.is_flush_or_swapdb = true;
+                        eff.is_swapdb = true;
                     }
                 }
-            }
+                WrittenDbKeys::Keys(targets) => {
+                    for (_, k) in targets {
+                        eff.modified_keys.insert(k);
+                    }
+                }
+                WrittenDbKeys::None => {}
+                // Unknown / custom command: fall back to `eu.touched_keys` when single-sub-op.
+                WrittenDbKeys::Unknown => {
+                    if eu.records.len() == 1 {
+                        for (_, k) in &eu.touched_keys {
+                            eff.modified_keys.insert(k.clone());
+                        }
+                    }
+                }
+            },
         }
 
         if let Some(ref mut st) = rolling_opt {

@@ -14,8 +14,10 @@
 
 use crate::clock::ClockModel;
 use crate::kv_model::{
-    apply_propagated_argv, extract_op_keys, parse_valkey_i64, CustomCommandModel, DbId,
-    ExecutionUnitId, KeyAccess, KvState, KvValue, DEFAULT_DBNUM,
+    apply_propagated_argv, extract_hash_fields, extract_touched_db_keys, extract_written_db_keys,
+    is_hash_field_write_cmd, parse_copy_dst, parse_move_dst, parse_sort_store_dst,
+    CustomCommandModel, DbId, ExecutionUnitId, KvState, KvValue, TouchedDbKeys, WrittenDbKeys,
+    DEFAULT_DBNUM,
 };
 use crate::loader::LoadedRun;
 use crate::snapshot_verifier::{parse_aof_manifest, scan_aof_bytes};
@@ -3856,47 +3858,6 @@ fn build_node_timeline(
     }
 }
 
-fn parse_copy_dst(src_db: DbId, args: &[ByteStr]) -> Option<(DbId, Vec<u8>)> {
-    if args.len() < 2 {
-        return None;
-    }
-    let dst = args[1].as_bytes().to_vec();
-    let mut dst_db = src_db;
-    let mut i = 2;
-    while i < args.len() {
-        if args[i]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("DB"))
-        {
-            if let Some(d) = args
-                .get(i + 1)
-                .and_then(|a| parse_valkey_i64(a.as_bytes()))
-                .and_then(|v| u32::try_from(v).ok())
-            {
-                dst_db = d;
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    Some((dst_db, dst))
-}
-
-fn parse_move_dst(args: &[ByteStr]) -> Option<(DbId, Vec<u8>)> {
-    if args.len() < 2 || args.len() > 3 {
-        return None;
-    }
-    if args
-        .get(2)
-        .is_some_and(|t| !t.as_bytes().eq_ignore_ascii_case(b"REPLACE"))
-    {
-        return None;
-    }
-    let dst_db = parse_valkey_i64(args[1].as_bytes()).and_then(|v| u32::try_from(v).ok())?;
-    Some((dst_db, args[0].as_bytes().to_vec()))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn state_and_eus_at(
     boot_id: u32,
@@ -4846,120 +4807,53 @@ fn collect_boot_pre_write_internal_deletes(eus: &[RawEu]) -> PreWriteInternalDel
             } else if sub.argv.len() >= 2 {
                 let key = sub.argv[1].as_bytes().to_vec();
                 let upper = cmd.to_ascii_uppercase();
-                match upper.as_str() {
-                    "HSET" | "HMSET" => {
-                        touched_non_internal_keys.insert((sub.db, key.clone()));
-                        for pair in sub.argv[2..].chunks_exact(2) {
-                            touched_non_internal_fields.insert((
-                                sub.db,
-                                key.clone(),
-                                pair[0].as_bytes().to_vec(),
-                            ));
-                        }
+                let args = &sub.argv[1..];
+                if is_hash_field_write_cmd(&upper) {
+                    touched_non_internal_keys.insert((sub.db, key.clone()));
+                    for f in extract_hash_fields(&upper, args) {
+                        touched_non_internal_fields.insert((sub.db, key.clone(), f.to_vec()));
                     }
-                    "HSETNX" | "HINCRBY" | "HINCRBYFLOAT" => {
-                        touched_non_internal_keys.insert((sub.db, key.clone()));
-                        if let Some(f) = sub.argv.get(2) {
-                            touched_non_internal_fields.insert((
-                                sub.db,
-                                key.clone(),
-                                f.as_bytes().to_vec(),
-                            ));
-                        }
+                } else if upper == "SORT" {
+                    touched_non_internal_keys.insert((sub.db, key));
+                    if let Some(dst_key) = parse_sort_store_dst(args) {
+                        touched_non_internal_keys.insert((sub.db, dst_key.clone()));
+                        touched_non_internal_whole_keys.insert((sub.db, dst_key));
                     }
-                    "HDEL" => {
-                        touched_non_internal_keys.insert((sub.db, key.clone()));
-                        for f in &sub.argv[2..] {
-                            touched_non_internal_fields.insert((
-                                sub.db,
-                                key.clone(),
-                                f.as_bytes().to_vec(),
-                            ));
-                        }
-                    }
-                    "HSETEX" => {
-                        touched_non_internal_keys.insert((sub.db, key.clone()));
-                        if let Some(pos) = sub.argv[2..]
-                            .iter()
-                            .position(|a| a.as_bytes().eq_ignore_ascii_case(b"FIELDS"))
-                        {
-                            let fields_start = 2 + pos + 2;
-                            if fields_start <= sub.argv.len() {
-                                for pair in sub.argv[fields_start..].chunks_exact(2) {
-                                    touched_non_internal_fields.insert((
-                                        sub.db,
-                                        key.clone(),
-                                        pair[0].as_bytes().to_vec(),
-                                    ));
-                                }
+                } else {
+                    match extract_touched_db_keys(sub.db, &upper, args) {
+                        TouchedDbKeys::Keys(keys) => {
+                            for dk in keys {
+                                touched_non_internal_keys.insert(dk);
                             }
                         }
-                    }
-                    "HGETDEL" | "HPERSIST" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT"
-                    | "HPEXPIREAT" => {
-                        touched_non_internal_keys.insert((sub.db, key.clone()));
-                        if let Some(pos) = sub.argv[2..]
-                            .iter()
-                            .position(|a| a.as_bytes().eq_ignore_ascii_case(b"FIELDS"))
-                        {
-                            let fields_start = 2 + pos + 2;
-                            if fields_start <= sub.argv.len() {
-                                for f in &sub.argv[fields_start..] {
-                                    touched_non_internal_fields.insert((
-                                        sub.db,
-                                        key.clone(),
-                                        f.as_bytes().to_vec(),
-                                    ));
-                                }
-                            }
+                        TouchedDbKeys::AllKeysInDb(d) => {
+                            flushed_dbs.insert(d);
                         }
-                    }
-                    "COPY" => {
-                        touched_non_internal_keys.insert((sub.db, key));
-                        if let Some((dst_db, dst_key)) = parse_copy_dst(sub.db, &sub.argv[1..]) {
-                            touched_non_internal_keys.insert((dst_db, dst_key.clone()));
-                            touched_non_internal_whole_keys.insert((dst_db, dst_key));
-                        }
-                    }
-                    "MOVE" => {
-                        touched_non_internal_keys.insert((sub.db, key.clone()));
-                        touched_non_internal_whole_keys.insert((sub.db, key));
-                        if let Some((dst_db, dst_key)) = parse_move_dst(&sub.argv[1..]) {
-                            touched_non_internal_keys.insert((dst_db, dst_key.clone()));
-                            touched_non_internal_whole_keys.insert((dst_db, dst_key));
-                        }
-                    }
-                    "SORT" => {
-                        touched_non_internal_keys.insert((sub.db, key));
-                        if let Some(pos) = sub.argv[2..]
-                            .iter()
-                            .rposition(|a| a.as_bytes().eq_ignore_ascii_case(b"STORE"))
-                        {
-                            if let Some(dst) = sub.argv.get(2 + pos + 1) {
-                                let dst_key = dst.as_bytes().to_vec();
-                                touched_non_internal_keys.insert((sub.db, dst_key.clone()));
-                                touched_non_internal_whole_keys.insert((sub.db, dst_key));
-                            }
-                        }
-                    }
-                    _ => match extract_op_keys(upper.as_bytes(), &sub.argv[1..]) {
-                        KeyAccess::WriteKeys(keys) | KeyAccess::ReadKeys(keys) => {
-                            for k in keys {
-                                touched_non_internal_keys.insert((sub.db, k.clone()));
-                                touched_non_internal_whole_keys.insert((sub.db, k));
-                            }
-                        }
-                        KeyAccess::AllKeysInDb => {
-                            flushed_dbs.insert(sub.db);
-                        }
-                        KeyAccess::AllDbs => {
+                        TouchedDbKeys::AllDbs => {
                             flushed_all = true;
                         }
-                        KeyAccess::Keyless => {
+                        TouchedDbKeys::Unknown => {
                             touched_non_internal_keys.insert((sub.db, key.clone()));
+                        }
+                        TouchedDbKeys::None => {}
+                    }
+                    match extract_written_db_keys(sub.db, &upper, args) {
+                        WrittenDbKeys::Keys(keys) => {
+                            for dk in keys {
+                                touched_non_internal_whole_keys.insert(dk);
+                            }
+                        }
+                        WrittenDbKeys::AllKeysInDb(d) => {
+                            flushed_dbs.insert(d);
+                        }
+                        WrittenDbKeys::AllDbs | WrittenDbKeys::SwapDb(_, _) => {
+                            flushed_all = true;
+                        }
+                        WrittenDbKeys::Unknown => {
                             touched_non_internal_whole_keys.insert((sub.db, key));
                         }
-                    },
+                        WrittenDbKeys::None => {}
+                    }
                 }
             }
         }

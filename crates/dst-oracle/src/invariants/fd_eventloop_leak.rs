@@ -16,10 +16,12 @@
 //!   from `DST_TRACE_EVENTLOOP_STATE()` inside `valkey-server`.
 
 use crate::durability::{EventLoopStateSample, NodeTimeline};
+use crate::kv_model::command_meta::cmd_to_upper;
+use crate::kv_model::is_blocking_cmd;
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{
-    ByteStr, EndpointSelector, LifecycleEvent, NodeTracePayload, SimFaultsEventKind,
-    SimFaultsTraceRecord, SupervisorEventKind, TopologyMode, WorkerTargetPolicy,
+    EndpointSelector, LifecycleEvent, NodeTracePayload, SimFaultsEventKind, SimFaultsTraceRecord,
+    SupervisorEventKind, TopologyMode, WorkerTargetPolicy,
 };
 use std::collections::BTreeSet;
 
@@ -778,29 +780,6 @@ fn has_overlapping_blocking_op(ctx: &CheckContext<'_>, node_id: &str, sample_t_u
         let op_end = op.complete_us.or(op.disconnect_us).unwrap_or(u64::MAX);
         op.invoke_us <= sample_t_us
             && op_end >= sample_t_us
-            && is_blocking_command(&op.cmd, &op.args)
+            && cmd_to_upper(op.cmd.as_bytes()).is_some_and(|u| is_blocking_cmd(&u, &op.args))
     })
-}
-
-fn is_blocking_command(cmd: &ByteStr, args: &[ByteStr]) -> bool {
-    let b = cmd.as_bytes();
-    if b.eq_ignore_ascii_case(b"BLPOP")
-        || b.eq_ignore_ascii_case(b"BRPOP")
-        || b.eq_ignore_ascii_case(b"BRPOPLPUSH")
-        || b.eq_ignore_ascii_case(b"BLMOVE")
-        || b.eq_ignore_ascii_case(b"BLMPOP")
-        || b.eq_ignore_ascii_case(b"BZPOPMIN")
-        || b.eq_ignore_ascii_case(b"BZPOPMAX")
-        || b.eq_ignore_ascii_case(b"BZMPOP")
-        || b.eq_ignore_ascii_case(b"WAIT")
-        || b.eq_ignore_ascii_case(b"WAITAOF")
-    {
-        return true;
-    }
-    if b.eq_ignore_ascii_case(b"XREAD") || b.eq_ignore_ascii_case(b"XREADGROUP") {
-        return args
-            .iter()
-            .any(|a| a.as_bytes().eq_ignore_ascii_case(b"BLOCK"));
-    }
-    false
 }

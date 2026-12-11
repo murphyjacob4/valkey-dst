@@ -9,23 +9,24 @@
 
 use crate::clock::ClockModel;
 use crate::durability::{is_aof_wait_rewrite_eu, ExecutionUnit, NodeTimeline};
-use crate::kv_model::bitmap::bitfield_is_pure_read;
-use crate::kv_model::hash::{hgetex_has_persist, hgetex_is_pure_read, hsetex_has_expiry};
+use crate::kv_model::command_meta::cmd_to_upper;
+use crate::kv_model::hash::{hgetex_has_persist, hsetex_has_expiry};
 use crate::kv_model::script::{
     check_function_write_reply, check_mutating_script_reply, check_script_cmd_reply,
     identify_catalog_script, is_dynamic_script, is_mutating_function_subcmd, parse_dynamic_script,
     parse_lua_error_sub_idx, CatalogScript, DynamicScriptMode, DynamicScriptPlan, DynamicSubCmd,
 };
-use crate::kv_model::sort::sort_is_pure_read;
 use crate::kv_model::stream::{
     check_xread_blocking_dollar_reply, extract_xread_keys, extract_xread_reply_streams,
     parse_xread, xread_is_blocking_dollar, xread_reply_entries_present,
 };
 use crate::kv_model::{
     apply_propagated_argv, check_read_reply, check_semantic_error, check_write_reply,
-    extract_op_keys, is_plausibly_expired, is_valid_noop_write_reply, parse_valkey_i64,
-    CustomCommandModel, CustomOpBehavior, DbId, ExecutionUnitId, KeyAccess, KvEntry, KvState,
-    KvValue, ReplyMatch,
+    extract_geoadd_members, extract_hash_fields, extract_op_keys, extract_touched_db_keys,
+    extract_zadd_members, is_plausibly_expired, is_pure_read_cmd, is_script_cmd,
+    is_valid_noop_write_reply, msetex_pairs_prefix, parse_copy_dst, parse_hash_fields_tail,
+    parse_valkey_i64, CustomCommandModel, CustomOpBehavior, DbId, ExecutionUnitId, KeyAccess,
+    KvEntry, KvState, KvValue, ReplyMatch, TouchedDbKeys,
 };
 use crate::loader::LoadedRun;
 use dst_schema::{ByteStr, ClientHistoryRecord, ClientOutcome, MutateCause, RespValue};
@@ -289,25 +290,8 @@ fn eu_explicitly_mutates_key(eu: &ExecutionUnit, key_id: &(DbId, Vec<u8>)) -> bo
         if cmd.as_bytes().eq_ignore_ascii_case(b"COPY") {
             // `COPY src dst [DB dst_db] [REPLACE]` reads `src` without mutating it;
             // only `(dst_db, dst)` is mutated.
-            let Some(dst) = sub.argv.get(2) else {
-                return false;
-            };
-            let mut dst_db = sub.db;
-            let mut i = 3;
-            while i + 1 < sub.argv.len() {
-                if sub.argv[i].as_bytes().eq_ignore_ascii_case(b"DB") {
-                    if let Ok(d) = std::str::from_utf8(sub.argv[i + 1].as_bytes())
-                        .ok()
-                        .and_then(|s| s.parse::<DbId>().ok())
-                        .ok_or(())
-                    {
-                        dst_db = d;
-                    }
-                    break;
-                }
-                i += 1;
-            }
-            return dst_db == key_id.0 && dst.as_bytes() == key_id.1.as_slice();
+            return parse_copy_dst(sub.db, &sub.argv[1..])
+                .is_some_and(|(dst_db, dst)| dst_db == key_id.0 && dst == key_id.1);
         }
         true
     })
@@ -3062,35 +3046,13 @@ fn internal_rec_touches_sub(
     let Some(rec_key) = rec.argv.get(1).map(ByteStr::as_bytes) else {
         return false;
     };
-    if sub_cmd == "MOVE" {
-        let dst_db = sub_args
-            .get(1)
-            .and_then(|a| parse_valkey_i64(a.as_bytes()))
-            .and_then(|v| u32::try_from(v).ok());
-        return sub_args.first().map(ByteStr::as_bytes) == Some(rec_key)
-            && (rec.db == cur_db || dst_db == Some(rec.db));
-    }
-    if sub_cmd == "COPY" {
-        let dst_db = sub_args
-            .windows(2)
-            .find_map(|w| {
-                w[0].as_str()
-                    .filter(|s| s.eq_ignore_ascii_case("DB"))
-                    .and_then(|_| parse_valkey_i64(w[1].as_bytes()))
-                    .and_then(|v| u32::try_from(v).ok())
-            })
-            .unwrap_or(cur_db);
-        let src_hit = rec.db == cur_db && sub_args.first().map(ByteStr::as_bytes) == Some(rec_key);
-        let dst_hit = rec.db == dst_db && sub_args.get(1).map(ByteStr::as_bytes) == Some(rec_key);
-        return src_hit || dst_hit;
-    }
-    match extract_op_keys(sub_cmd.as_bytes(), sub_args) {
-        KeyAccess::ReadKeys(ks) | KeyAccess::WriteKeys(ks) => {
-            rec.db == cur_db && ks.iter().any(|k| k.as_slice() == rec_key)
-        }
-        KeyAccess::AllKeysInDb => rec.db == cur_db,
-        KeyAccess::AllDbs => true,
-        KeyAccess::Keyless => false,
+    match extract_touched_db_keys(cur_db, sub_cmd, sub_args) {
+        TouchedDbKeys::Keys(ks) => ks
+            .iter()
+            .any(|(db, k)| *db == rec.db && k.as_slice() == rec_key),
+        TouchedDbKeys::AllKeysInDb(db) => rec.db == db,
+        TouchedDbKeys::AllDbs => true,
+        TouchedDbKeys::None | TouchedDbKeys::Unknown => false,
     }
 }
 
@@ -3150,109 +3112,6 @@ fn zadd_or_geoadd_has_ch_or_nx(cmd_upper: &str, args: &[ByteStr]) -> bool {
         }
     }
     found
-}
-
-/// Extracts member names from `GEOADD key [NX|XX] [CH] lon lat member [...]`.
-pub(crate) fn extract_geoadd_members(args: &[ByteStr]) -> BTreeSet<&[u8]> {
-    let mut i = 1usize;
-    while i < args.len() {
-        let Some(s) = args[i].as_str() else {
-            break;
-        };
-        if s.eq_ignore_ascii_case("NX")
-            || s.eq_ignore_ascii_case("XX")
-            || s.eq_ignore_ascii_case("CH")
-        {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let mut members = BTreeSet::new();
-    for chunk in args[i..].chunks(3) {
-        if chunk.len() == 3 {
-            members.insert(chunk[2].as_bytes());
-        }
-    }
-    members
-}
-
-/// Extracts member names from `ZADD key [NX|XX] [GT|LT] [CH] [INCR] score member [...]`.
-pub(crate) fn extract_zadd_members(args: &[ByteStr]) -> BTreeSet<&[u8]> {
-    let mut i = 1usize;
-    while i < args.len() {
-        let Some(s) = args[i].as_str() else {
-            break;
-        };
-        if s.eq_ignore_ascii_case("NX")
-            || s.eq_ignore_ascii_case("XX")
-            || s.eq_ignore_ascii_case("GT")
-            || s.eq_ignore_ascii_case("LT")
-            || s.eq_ignore_ascii_case("CH")
-            || s.eq_ignore_ascii_case("INCR")
-        {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let mut members = BTreeSet::new();
-    for chunk in args[i..].chunks(2) {
-        if chunk.len() == 2 {
-            members.insert(chunk[1].as_bytes());
-        }
-    }
-    members
-}
-
-/// Extracts target hash field names from Hash / Hash-field-expiration command arguments (`args[0]` is key).
-pub(crate) fn extract_hash_fields<'a>(cmd_upper: &str, args: &'a [ByteStr]) -> BTreeSet<&'a [u8]> {
-    let mut fields = BTreeSet::new();
-    match cmd_upper {
-        "HDEL" => {
-            for f in args.get(1..).unwrap_or(&[]) {
-                fields.insert(f.as_bytes());
-            }
-        }
-        "HSET" | "HMSET" | "HSETNX" => {
-            for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
-                if !pair.is_empty() {
-                    fields.insert(pair[0].as_bytes());
-                }
-            }
-        }
-        "HINCRBY" | "HINCRBYFLOAT" => {
-            if let Some(f) = args.get(1) {
-                fields.insert(f.as_bytes());
-            }
-        }
-        "HSETEX" => {
-            if let Some(pos) =
-                args.iter().enumerate().skip(1).find_map(|(idx, a)| {
-                    a.as_bytes().eq_ignore_ascii_case(b"FIELDS").then_some(idx)
-                })
-            {
-                for pair in args.get(pos + 2..).unwrap_or(&[]).chunks(2) {
-                    if !pair.is_empty() {
-                        fields.insert(pair[0].as_bytes());
-                    }
-                }
-            }
-        }
-        "HGETEX" | "HGETDEL" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" => {
-            if let Some(pos) =
-                args.iter().enumerate().skip(1).find_map(|(idx, a)| {
-                    a.as_bytes().eq_ignore_ascii_case(b"FIELDS").then_some(idx)
-                })
-            {
-                for f in args.get(pos + 2..).unwrap_or(&[]) {
-                    fields.insert(f.as_bytes());
-                }
-            }
-        }
-        _ => {}
-    }
-    fields
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3369,18 +3228,6 @@ pub(crate) fn hsetex_allows_rec_cmd(
                     && hsetex_ttl_mode(rec_args) == HSetExTtlMode::ExplicitExpire)
         }
     }
-}
-
-/// Returns the slice immediately following the `FIELDS` keyword (`[numfields, f1, v1, ...]`)
-/// in `HSETEX` args (`args[0]` is key).
-fn hsetex_fields_tail(args: &[ByteStr]) -> Option<&[ByteStr]> {
-    let idx = args
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, a)| a.as_bytes().eq_ignore_ascii_case(b"FIELDS"))
-        .map(|(i, _)| i)?;
-    args.get(idx + 1..)
 }
 
 /// Extracts the effective absolute millisecond expiry from `HSETEX` pre-`FIELDS` options
@@ -5265,10 +5112,10 @@ fn sub_matches_trace_record(
                 return false;
             }
             if rec_cmd == "HSETEX" {
-                let Some(sub_tail) = hsetex_fields_tail(sub_args) else {
+                let Some(sub_tail) = parse_hash_fields_tail(sub_args) else {
                     return false;
                 };
-                let Some(rec_tail) = hsetex_fields_tail(&rec.argv[1..]) else {
+                let Some(rec_tail) = parse_hash_fields_tail(&rec.argv[1..]) else {
                     return false;
                 };
                 if sub_tail != rec_tail {
@@ -5282,7 +5129,7 @@ fn sub_matches_trace_record(
                 return true;
             }
             if rec_cmd == "HSET" {
-                let Some(sub_tail) = hsetex_fields_tail(sub_args) else {
+                let Some(sub_tail) = parse_hash_fields_tail(sub_args) else {
                     return false;
                 };
                 // `sub_tail` is `[count, f1, v1, ...]`, whereas `HSET` has `[key, f1, v1, ...]`.
@@ -5415,19 +5262,13 @@ fn sub_matches_trace_record(
                 && rec.argv.get(2..) == sub_args.get(1..)
         }
         "MSETEX" => match rec_cmd.as_str() {
-            "MSETEX" => {
-                let prefix_len = sub_args
-                    .first()
-                    .and_then(|a| crate::kv_model::parse_valkey_i64(a.as_bytes()))
-                    .filter(|&n| n >= 1)
-                    .and_then(|n| (n as usize).checked_mul(2)?.checked_add(1));
-                match prefix_len {
-                    Some(plen) if sub_args.len() >= plen && rec.argv.len() > plen => {
-                        rec.argv.get(1..1 + plen) == sub_args.get(..plen)
-                    }
-                    _ => rec.argv.get(1) == sub_args.first() && rec.argv.get(2) == sub_args.get(1),
-                }
-            }
+            "MSETEX" => match (
+                msetex_pairs_prefix(sub_args),
+                msetex_pairs_prefix(&rec.argv[1..]),
+            ) {
+                (Some(sp), Some(rp)) => sp == rp,
+                _ => rec.argv.get(1) == sub_args.first() && rec.argv.get(2) == sub_args.get(1),
+            },
             "MSET" => rec.argv.get(1) == sub_args.get(1),
             "DEL" | "UNLINK" => rec.argv.get(1) == sub_args.get(1),
             _ => false,
@@ -5806,13 +5647,6 @@ fn classify_custom_op(
     None
 }
 
-fn cmd_to_upper(cmd: &[u8]) -> Option<String> {
-    if cmd.is_empty() || cmd.len() > 64 {
-        return None;
-    }
-    Some(std::str::from_utf8(cmd).ok()?.to_ascii_uppercase())
-}
-
 fn is_control_or_admin_cmd(cmd_upper: &str) -> bool {
     matches!(
         cmd_upper,
@@ -5860,121 +5694,6 @@ fn is_control_or_admin_cmd(cmd_upper: &str) -> bool {
             | "OBJECT"
             | "MODULE"
             | "REPLCONF"
-    )
-}
-
-fn is_script_cmd(cmd_upper: &str) -> bool {
-    matches!(
-        cmd_upper,
-        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
-    )
-}
-
-fn is_pure_read_cmd(cmd_upper: &str, args: &[ByteStr]) -> bool {
-    if cmd_upper == "GETEX" {
-        return args.len() == 1;
-    }
-    if cmd_upper == "HGETEX" {
-        return hgetex_is_pure_read(args);
-    }
-    if cmd_upper == "BITFIELD" {
-        return bitfield_is_pure_read(args);
-    }
-    if cmd_upper == "SORT" {
-        return sort_is_pure_read(args);
-    }
-    if cmd_upper == "PFCOUNT" {
-        // Multi-key `PFCOUNT` never propagates; single-key `PFCOUNT` may propagate a cache-update
-        // EU (`src/hyperloglog.c:1805`) and is handled via `is_potentially_noop_write_reply`.
-        return args.len() > 1;
-    }
-    if matches!(cmd_upper, "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO") {
-        return true;
-    }
-    if is_script_cmd(cmd_upper)
-        && identify_catalog_script(cmd_upper, args).is_some_and(CatalogScript::is_read_only)
-    {
-        return true;
-    }
-    matches!(
-        cmd_upper,
-        "GET"
-            | "MGET"
-            | "STRLEN"
-            | "GETRANGE"
-            | "SUBSTR"
-            | "GETBIT"
-            | "BITCOUNT"
-            | "BITPOS"
-            | "BITFIELD_RO"
-            | "TYPE"
-            | "TTL"
-            | "PTTL"
-            | "EXPIRETIME"
-            | "PEXPIRETIME"
-            | "EXISTS"
-            | "DBSIZE"
-            | "RANDOMKEY"
-            | "KEYS"
-            | "SCAN"
-            | "DUMP"
-            | "SORT_RO"
-            | "LLEN"
-            | "LRANGE"
-            | "LINDEX"
-            | "LPOS"
-            | "HGET"
-            | "HMGET"
-            | "HGETALL"
-            | "HLEN"
-            | "HEXISTS"
-            | "HKEYS"
-            | "HVALS"
-            | "HSTRLEN"
-            | "HRANDFIELD"
-            | "HSCAN"
-            | "HTTL"
-            | "HPTTL"
-            | "HEXPIRETIME"
-            | "HPEXPIRETIME"
-            | "SISMEMBER"
-            | "SMISMEMBER"
-            | "SCARD"
-            | "SMEMBERS"
-            | "SRANDMEMBER"
-            | "SUNION"
-            | "SINTER"
-            | "SDIFF"
-            | "SINTERCARD"
-            | "SSCAN"
-            | "ZSCORE"
-            | "ZMSCORE"
-            | "ZCARD"
-            | "ZCOUNT"
-            | "ZLEXCOUNT"
-            | "ZRANK"
-            | "ZREVRANK"
-            | "ZRANGE"
-            | "ZREVRANGE"
-            | "ZRANGEBYSCORE"
-            | "ZREVRANGEBYSCORE"
-            | "ZRANGEBYLEX"
-            | "ZREVRANGEBYLEX"
-            | "ZRANDMEMBER"
-            | "ZUNION"
-            | "ZINTER"
-            | "ZDIFF"
-            | "ZSCAN"
-            | "GEODIST"
-            | "GEOPOS"
-            | "GEOHASH"
-            | "GEOSEARCH"
-            | "XLEN"
-            | "XRANGE"
-            | "XREVRANGE"
-            | "XREAD"
-            | "XPENDING"
-            | "XINFO"
     )
 }
 

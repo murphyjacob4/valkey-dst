@@ -23,11 +23,8 @@
 
 use crate::clock::ClockModel;
 use crate::invariants::replication_safety::boot_id_at;
-use crate::kv_model::bitmap::bitfield_is_pure_read;
-use crate::kv_model::hash::hgetex_is_pure_read;
-use crate::kv_model::script::{identify_catalog_script, is_dynamic_script, CatalogScript};
-use crate::kv_model::sort::sort_is_pure_read;
-use crate::kv_model::{parse_blocking_timeout_secs, parse_valkey_i64};
+use crate::kv_model::script::is_dynamic_script;
+use crate::kv_model::{is_pure_read_cmd, parse_blocking_timeout_secs, parse_valkey_i64};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{ByteStr, ClientOutcome, DirectorEventKind, FaultAction, MutateCause, RespValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -498,112 +495,10 @@ fn is_checked_pause_all_read_op(
     if cmd_upper == "MULTI" {
         return ctx.matched_eu_for_attempt(op.op_id, op.attempt).is_none();
     }
-    if cmd_upper == "GETEX" {
-        return op.args.len() == 1;
+    if matches!(cmd_upper, "EVAL" | "EVALSHA" | "FCALL") && is_dynamic_script(cmd_upper, &op.args) {
+        return ctx.matched_eu_for_attempt(op.op_id, op.attempt).is_none();
     }
-    if cmd_upper == "HGETEX" {
-        return hgetex_is_pure_read(&op.args);
-    }
-    if cmd_upper == "BITFIELD" {
-        return bitfield_is_pure_read(&op.args);
-    }
-    if cmd_upper == "SORT" {
-        return sort_is_pure_read(&op.args);
-    }
-    if matches!(cmd_upper, "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO") {
-        return true;
-    }
-    if matches!(cmd_upper, "EVAL" | "EVALSHA" | "FCALL") {
-        if identify_catalog_script(cmd_upper, &op.args).is_some_and(CatalogScript::is_read_only) {
-            return true;
-        }
-        if is_dynamic_script(cmd_upper, &op.args) {
-            return ctx.matched_eu_for_attempt(op.op_id, op.attempt).is_none();
-        }
-    }
-    matches!(
-        cmd_upper,
-        "GET"
-            | "MGET"
-            | "STRLEN"
-            | "GETRANGE"
-            | "SUBSTR"
-            | "GETBIT"
-            | "BITCOUNT"
-            | "BITPOS"
-            | "BITFIELD_RO"
-            | "TYPE"
-            | "TTL"
-            | "PTTL"
-            | "EXPIRETIME"
-            | "PEXPIRETIME"
-            | "EXISTS"
-            | "DBSIZE"
-            | "RANDOMKEY"
-            | "KEYS"
-            | "SCAN"
-            | "DUMP"
-            | "SORT_RO"
-            | "PFCOUNT"
-            | "LLEN"
-            | "LRANGE"
-            | "LINDEX"
-            | "LPOS"
-            | "HGET"
-            | "HMGET"
-            | "HGETALL"
-            | "HLEN"
-            | "HEXISTS"
-            | "HKEYS"
-            | "HVALS"
-            | "HSTRLEN"
-            | "HRANDFIELD"
-            | "HSCAN"
-            | "HTTL"
-            | "HPTTL"
-            | "HEXPIRETIME"
-            | "HPEXPIRETIME"
-            | "SISMEMBER"
-            | "SMISMEMBER"
-            | "SCARD"
-            | "SMEMBERS"
-            | "SRANDMEMBER"
-            | "SUNION"
-            | "SINTER"
-            | "SDIFF"
-            | "SINTERCARD"
-            | "SSCAN"
-            | "ZSCORE"
-            | "ZMSCORE"
-            | "ZCARD"
-            | "ZCOUNT"
-            | "ZLEXCOUNT"
-            | "ZRANK"
-            | "ZREVRANK"
-            | "ZRANGE"
-            | "ZREVRANGE"
-            | "ZRANGEBYSCORE"
-            | "ZREVRANGEBYSCORE"
-            | "ZRANGEBYLEX"
-            | "ZREVRANGEBYLEX"
-            | "ZRANDMEMBER"
-            | "ZUNION"
-            | "ZINTER"
-            | "ZDIFF"
-            | "ZSCAN"
-            | "GEODIST"
-            | "GEOPOS"
-            | "GEOHASH"
-            | "GEOSEARCH"
-            | "XLEN"
-            | "XRANGE"
-            | "XREVRANGE"
-            | "XREAD"
-            | "XPENDING"
-            | "XINFO"
-            | "PING"
-            | "ECHO"
-    )
+    is_pure_read_cmd(cmd_upper, &op.args) || matches!(cmd_upper, "PFCOUNT" | "PING" | "ECHO")
 }
 
 fn check_pause_all_read_enforcement(

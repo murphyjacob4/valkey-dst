@@ -99,6 +99,11 @@ pub fn sort_is_pure_read(args: &[ByteStr]) -> bool {
     parse_sort_args(args, false).is_ok_and(|p| p.store_key.is_none())
 }
 
+/// Returns the destination key of `SORT key ... STORE dst`, if a `STORE` clause is present.
+pub(crate) fn parse_sort_store_dst(args: &[ByteStr]) -> Option<&[u8]> {
+    parse_sort_args(args, false).ok().and_then(|p| p.store_key)
+}
+
 /// Extracts accessed keys for `SORT` / `SORT_RO`.
 pub fn extract_sort_keys(cmd_upper: &str, args: &[ByteStr]) -> KeyAccess {
     let readonly = cmd_upper == "SORT_RO";

@@ -8,6 +8,7 @@
 //! replay, exact numeric TTL/reply verification, and key-access extraction.
 
 pub mod bitmap;
+pub mod command_meta;
 pub mod dump_restore;
 pub mod expiry;
 pub mod geo;
@@ -21,6 +22,13 @@ pub mod stream;
 pub mod string;
 pub mod zset;
 
+pub use command_meta::{
+    extract_geoadd_members, extract_hash_fields, extract_msetex_keys, extract_op_keys,
+    extract_touched_db_keys, extract_written_db_keys, extract_zadd_members, is_blocking_cmd,
+    is_hash_field_write_cmd, is_pure_read_cmd, is_script_cmd, msetex_pairs_prefix, parse_copy_dst,
+    parse_hash_fields_tail, parse_move_dst, parse_sort_store_dst, parse_swapdb_args, KeyAccess,
+    TouchedDbKeys, WrittenDbKeys,
+};
 pub use expiry::{
     check_ttl_reply, is_definitely_alive, is_definitely_expired, is_plausibly_alive,
     is_plausibly_expired,
@@ -28,6 +36,8 @@ pub use expiry::{
 pub use hash::{HashFieldEntry, HashModel};
 pub use stream::{ConsumerGroupModel, PelEntry, StreamId, StreamModel};
 pub use zset::ZSetModel;
+
+use command_meta::{cmd_to_upper, wrongtype_target_keys};
 
 use dst_schema::{ByteStr, ClientHistoryRecord, RespValue};
 use std::cmp::Ordering;
@@ -469,16 +479,6 @@ impl ReplyMatch {
     }
 }
 
-/// Key-access classification used by `linearizability.rs` for per-key dependency tracking.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeyAccess {
-    ReadKeys(Vec<Vec<u8>>),
-    WriteKeys(Vec<Vec<u8>>),
-    AllKeysInDb,
-    AllDbs,
-    Keyless,
-}
-
 /// Parses a strict Valkey base-10 signed 64-bit integer matching `src/util.c:string2ll`.
 pub fn parse_valkey_i64(bytes: &[u8]) -> Option<i64> {
     if bytes.is_empty() {
@@ -599,14 +599,6 @@ pub(crate) fn floats_approx_eq(a: f64, b: f64) -> bool {
     }
     let scale = a.abs().max(b.abs()).max(1.0);
     (a - b).abs() <= 1e-12 * scale
-}
-
-fn cmd_to_upper(cmd: &[u8]) -> Option<String> {
-    if cmd.is_empty() || cmd.len() > 64 {
-        return None;
-    }
-    let s = std::str::from_utf8(cmd).ok()?;
-    Some(s.to_ascii_uppercase())
 }
 
 /// Valkey-compatible glob matcher (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, `\x`) matching
@@ -924,409 +916,6 @@ pub fn apply_propagated_argv(
         | "DEBUG" | "AUTH" | "HELLO" => Ok(Vec::new()),
 
         _ => Err(ModelError::UnknownCommand(cmd_upper)),
-    }
-}
-
-/// Extracts the exact keys read or written by a client command for linearizability analysis.
-pub fn extract_op_keys(cmd: &[u8], args: &[ByteStr]) -> KeyAccess {
-    let Some(cmd_upper) = cmd_to_upper(cmd) else {
-        return KeyAccess::Keyless;
-    };
-
-    match cmd_upper.as_str() {
-        // Single-key reads (key at args[0]).
-        "GET" | "STRLEN" | "GETRANGE" | "SUBSTR" | "GETBIT" | "BITCOUNT" | "BITPOS"
-        | "BITFIELD_RO" | "TYPE" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "DUMP"
-        | "LLEN" | "LRANGE" | "LINDEX" | "LPOS" | "HGET" | "HMGET" | "HGETALL" | "HLEN"
-        | "HEXISTS" | "HKEYS" | "HVALS" | "HSTRLEN" | "HRANDFIELD" | "HSCAN" | "HTTL" | "HPTTL"
-        | "HEXPIRETIME" | "HPEXPIRETIME" | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SMEMBERS"
-        | "SRANDMEMBER" | "SSCAN" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT"
-        | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE"
-        | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZRANDMEMBER" | "ZSCAN" | "GEODIST" | "GEOPOS"
-        | "GEOHASH" | "GEOSEARCH" | "XLEN" | "XRANGE" | "XREVRANGE" | "XPENDING" => args
-            .first()
-            .map(|k| KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()]))
-            .unwrap_or(KeyAccess::Keyless),
-
-        // Multi-key reads (all args are keys).
-        "MGET" | "EXISTS" | "TOUCH" | "SUNION" | "SINTER" | "SDIFF" | "PFCOUNT" => {
-            KeyAccess::ReadKeys(args.iter().map(|k| k.as_bytes().to_vec()).collect())
-        }
-
-        "SINTERCARD" | "ZUNION" | "ZINTER" | "ZDIFF" => {
-            let num = args
-                .first()
-                .and_then(|a| parse_valkey_i64(a.as_bytes()))
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            if num == 0 || args.len() < 1 + num {
-                KeyAccess::Keyless
-            } else {
-                KeyAccess::ReadKeys(
-                    args[1..1 + num]
-                        .iter()
-                        .map(|k| k.as_bytes().to_vec())
-                        .collect(),
-                )
-            }
-        }
-
-        "XREAD" => {
-            let keys = stream::extract_xread_keys("XREAD", args);
-            if keys.is_empty() {
-                KeyAccess::Keyless
-            } else {
-                KeyAccess::ReadKeys(keys)
-            }
-        }
-
-        "XINFO" => args
-            .get(1)
-            .map(|k| KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()]))
-            .unwrap_or(KeyAccess::Keyless),
-
-        // Single-key writes (key at args[0]).
-        "SET" | "SETNX" | "SETEX" | "PSETEX" | "GETSET" | "GETDEL" | "INCR" | "DECR" | "INCRBY"
-        | "DECRBY" | "INCRBYFLOAT" | "APPEND" | "SETRANGE" | "SETBIT" | "PFADD" | "EXPIRE"
-        | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "RESTORE" | "LPUSH" | "RPUSH"
-        | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LSET" | "LREM" | "LTRIM" | "LINSERT"
-        | "HSET" | "HMSET" | "HSETNX" | "HSETEX" | "HDEL" | "HGETDEL" | "HEXPIRE" | "HPEXPIRE"
-        | "HEXPIREAT" | "HPEXPIREAT" | "HPERSIST" | "HINCRBY" | "HINCRBYFLOAT" | "SADD"
-        | "SREM" | "SPOP" | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX"
-        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "GEOADD" | "XADD"
-        | "XDEL" | "XTRIM" | "XACK" | "XCLAIM" | "XAUTOCLAIM" | "XSETID" => args
-            .first()
-            .map(|k| KeyAccess::WriteKeys(vec![k.as_bytes().to_vec()]))
-            .unwrap_or(KeyAccess::Keyless),
-
-        "BITFIELD" => match args.first() {
-            Some(k) if bitmap::bitfield_is_pure_read(args) => {
-                KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()])
-            }
-            Some(k) => KeyAccess::WriteKeys(vec![k.as_bytes().to_vec()]),
-            None => KeyAccess::Keyless,
-        },
-
-        "BITOP" => {
-            if args.len() >= 3 {
-                KeyAccess::WriteKeys(args[1..].iter().map(|k| k.as_bytes().to_vec()).collect())
-            } else {
-                KeyAccess::Keyless
-            }
-        }
-
-        "SORT" | "SORT_RO" => sort::extract_sort_keys(&cmd_upper, args),
-
-        "GETEX" => match args.first() {
-            Some(k) if args.len() == 1 => KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()]),
-            Some(k) => KeyAccess::WriteKeys(vec![k.as_bytes().to_vec()]),
-            None => KeyAccess::Keyless,
-        },
-
-        "HGETEX" => match args.first() {
-            Some(k) if hash::hgetex_is_pure_read(args) => {
-                KeyAccess::ReadKeys(vec![k.as_bytes().to_vec()])
-            }
-            Some(k) => KeyAccess::WriteKeys(vec![k.as_bytes().to_vec()]),
-            None => KeyAccess::Keyless,
-        },
-
-        // Two-key writes (args[0], args[1]).
-        "RENAME" | "RENAMENX" | "LMOVE" | "BLMOVE" | "RPOPLPUSH" | "SMOVE" | "GEOSEARCHSTORE" => {
-            if args.len() >= 2 {
-                KeyAccess::WriteKeys(vec![
-                    args[0].as_bytes().to_vec(),
-                    args[1].as_bytes().to_vec(),
-                ])
-            } else {
-                KeyAccess::Keyless
-            }
-        }
-
-        // Blocking multi-key pops (`key [key ...] timeout`).
-        "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" => {
-            if args.len() >= 2 {
-                KeyAccess::WriteKeys(
-                    args[..args.len() - 1]
-                        .iter()
-                        .map(|k| k.as_bytes().to_vec())
-                        .collect(),
-                )
-            } else {
-                KeyAccess::Keyless
-            }
-        }
-
-        "BZMPOP" => {
-            let keys = zset::extract_bzmpop_keys(args);
-            if keys.is_empty() {
-                KeyAccess::Keyless
-            } else {
-                KeyAccess::WriteKeys(keys.into_iter().map(ToOwned::to_owned).collect())
-            }
-        }
-
-        // COPY with DB option crosses databases; without DB it touches [src, dst].
-        "COPY" => {
-            let has_db = args.get(2..).is_some_and(|rest| {
-                rest.iter()
-                    .any(|a| a.as_str().is_some_and(|s| s.eq_ignore_ascii_case("DB")))
-            });
-            if has_db {
-                KeyAccess::AllDbs
-            } else if args.len() >= 2 {
-                KeyAccess::WriteKeys(vec![
-                    args[0].as_bytes().to_vec(),
-                    args[1].as_bytes().to_vec(),
-                ])
-            } else {
-                KeyAccess::Keyless
-            }
-        }
-
-        // Multi-key writes (all args are keys).
-        "DEL" | "UNLINK" | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" | "PFMERGE" => {
-            KeyAccess::WriteKeys(args.iter().map(|k| k.as_bytes().to_vec()).collect())
-        }
-
-        // Interleaved key-value pairs.
-        "MSET" | "MSETNX" => KeyAccess::WriteKeys(
-            args.iter()
-                .step_by(2)
-                .map(|k| k.as_bytes().to_vec())
-                .collect(),
-        ),
-
-        "MSETEX" => {
-            let num = args
-                .first()
-                .and_then(|a| parse_valkey_i64(a.as_bytes()))
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            if num == 0 || args.len() < 1 + num.saturating_mul(2) {
-                KeyAccess::Keyless
-            } else {
-                KeyAccess::WriteKeys(
-                    (0..num)
-                        .map(|i| args[1 + i * 2].as_bytes().to_vec())
-                        .collect(),
-                )
-            }
-        }
-
-        "XGROUP" => args
-            .get(1)
-            .map(|k| KeyAccess::WriteKeys(vec![k.as_bytes().to_vec()]))
-            .unwrap_or(KeyAccess::Keyless),
-
-        "XREADGROUP" => {
-            let keys = stream::extract_xread_keys("XREADGROUP", args);
-            if keys.is_empty() {
-                KeyAccess::Keyless
-            } else {
-                KeyAccess::WriteKeys(keys)
-            }
-        }
-
-        "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE" => {
-            let num = args
-                .get(1)
-                .and_then(|a| parse_valkey_i64(a.as_bytes()))
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            if args.len() < 2 + num {
-                KeyAccess::Keyless
-            } else {
-                let mut keys = vec![args[0].as_bytes().to_vec()];
-                keys.extend(args[2..2 + num].iter().map(|k| k.as_bytes().to_vec()));
-                KeyAccess::WriteKeys(keys)
-            }
-        }
-
-        "EVAL" | "EVALSHA" | "FCALL" => {
-            let num = args
-                .get(1)
-                .and_then(|a| parse_valkey_i64(a.as_bytes()))
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            if num == 0 || args.len() < 2 + num {
-                KeyAccess::Keyless
-            } else {
-                KeyAccess::WriteKeys(
-                    args[2..2 + num]
-                        .iter()
-                        .map(|k| k.as_bytes().to_vec())
-                        .collect(),
-                )
-            }
-        }
-
-        "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => {
-            let num = args
-                .get(1)
-                .and_then(|a| parse_valkey_i64(a.as_bytes()))
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or(0);
-            if num == 0 || args.len() < 2 + num {
-                KeyAccess::Keyless
-            } else {
-                KeyAccess::ReadKeys(
-                    args[2..2 + num]
-                        .iter()
-                        .map(|k| k.as_bytes().to_vec())
-                        .collect(),
-                )
-            }
-        }
-
-        // DB-wide operations.
-        "KEYS" | "SCAN" | "DBSIZE" | "RANDOMKEY" | "FLUSHDB" => KeyAccess::AllKeysInDb,
-
-        // Cross-DB operations.
-        "FLUSHALL" | "SWAPDB" | "MOVE" => KeyAccess::AllDbs,
-
-        _ => KeyAccess::Keyless,
-    }
-}
-
-/// Returns `(expected_type_name, checked_keys)` for commands that can emit `-WRONGTYPE`.
-fn wrongtype_target_keys<'a>(
-    cmd_upper: &str,
-    args: &'a [ByteStr],
-) -> Option<(&'static str, Vec<&'a [u8]>)> {
-    match cmd_upper {
-        "SET" => {
-            let has_get = args.get(2..).is_some_and(|rest| {
-                rest.iter()
-                    .any(|a| a.as_str().is_some_and(|s| s.eq_ignore_ascii_case("GET")))
-            });
-            if has_get {
-                args.first().map(|k| ("string", vec![k.as_bytes()]))
-            } else {
-                None
-            }
-        }
-        "GET" | "GETDEL" | "GETEX" | "GETSET" | "APPEND" | "STRLEN" | "GETRANGE" | "SUBSTR"
-        | "SETRANGE" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" | "SETBIT"
-        | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITFIELD" | "BITFIELD_RO" => {
-            args.first().map(|k| ("string", vec![k.as_bytes()]))
-        }
-        "BITOP" => args
-            .get(2..)
-            .map(|srcs| ("string", srcs.iter().map(ByteStr::as_bytes).collect())),
-        "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LLEN" | "LRANGE"
-        | "LINDEX" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "LPOS" => {
-            args.first().map(|k| ("list", vec![k.as_bytes()]))
-        }
-        "BLPOP" | "BRPOP" => {
-            if args.len() >= 2 {
-                Some((
-                    "list",
-                    args[..args.len() - 1]
-                        .iter()
-                        .map(ByteStr::as_bytes)
-                        .collect(),
-                ))
-            } else {
-                None
-            }
-        }
-        "LMOVE" | "BLMOVE" | "RPOPLPUSH" => {
-            let mut ks = Vec::new();
-            if let Some(a) = args.first() {
-                ks.push(a.as_bytes());
-            }
-            if let Some(b) = args.get(1) {
-                ks.push(b.as_bytes());
-            }
-            Some(("list", ks))
-        }
-        "HSET" | "HMSET" | "HSETNX" | "HSETEX" | "HGET" | "HMGET" | "HGETEX" | "HGETDEL"
-        | "HDEL" | "HLEN" | "HEXISTS" | "HINCRBY" | "HINCRBYFLOAT" | "HKEYS" | "HVALS"
-        | "HGETALL" | "HSTRLEN" | "HRANDFIELD" | "HSCAN" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT"
-        | "HPEXPIREAT" | "HPERSIST" | "HTTL" | "HPTTL" | "HEXPIRETIME" | "HPEXPIRETIME" => {
-            args.first().map(|k| ("hash", vec![k.as_bytes()]))
-        }
-        "SADD" | "SREM" | "SISMEMBER" | "SMISMEMBER" | "SCARD" | "SMEMBERS" | "SPOP"
-        | "SRANDMEMBER" | "SSCAN" => args.first().map(|k| ("set", vec![k.as_bytes()])),
-        "SMOVE" => {
-            let mut ks = Vec::new();
-            if let Some(a) = args.first() {
-                ks.push(a.as_bytes());
-            }
-            if let Some(b) = args.get(1) {
-                ks.push(b.as_bytes());
-            }
-            Some(("set", ks))
-        }
-        "SUNION" | "SINTER" | "SDIFF" => {
-            Some(("set", args.iter().map(ByteStr::as_bytes).collect()))
-        }
-        "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" => args
-            .get(1..)
-            .map(|srcs| ("set", srcs.iter().map(ByteStr::as_bytes).collect())),
-        "SINTERCARD" => {
-            let num = args
-                .first()
-                .and_then(|a| parse_valkey_i64(a.as_bytes()))
-                .and_then(|n| usize::try_from(n).ok())?;
-            if args.len() < 1 + num {
-                return None;
-            }
-            Some((
-                "set",
-                args[1..1 + num].iter().map(ByteStr::as_bytes).collect(),
-            ))
-        }
-        "ZADD" | "ZREM" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZLEXCOUNT" | "ZRANK"
-        | "ZREVRANK" | "ZINCRBY" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
-        | "ZREVRANGEBYSCORE" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZPOPMIN" | "ZPOPMAX"
-        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZSCAN" | "GEOADD"
-        | "GEODIST" | "GEOPOS" | "GEOHASH" | "GEOSEARCH" => {
-            args.first().map(|k| ("zset", vec![k.as_bytes()]))
-        }
-        "GEOSEARCHSTORE" => args.get(1).map(|k| ("zset", vec![k.as_bytes()])),
-        "BZPOPMIN" | "BZPOPMAX" => {
-            if args.len() >= 2 {
-                Some((
-                    "zset",
-                    args[..args.len() - 1]
-                        .iter()
-                        .map(ByteStr::as_bytes)
-                        .collect(),
-                ))
-            } else {
-                None
-            }
-        }
-        "BZMPOP" => {
-            let ks = zset::extract_bzmpop_keys(args);
-            if ks.is_empty() {
-                None
-            } else {
-                Some(("zset", ks))
-            }
-        }
-        "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XACK" | "XPENDING"
-        | "XCLAIM" | "XAUTOCLAIM" | "XSETID" => {
-            args.first().map(|k| ("stream", vec![k.as_bytes()]))
-        }
-        "XGROUP" => args.get(1).map(|k| ("stream", vec![k.as_bytes()])),
-        "XREAD" | "XREADGROUP" => {
-            let mut ks = Vec::new();
-            if let Some(pos) = args.iter().position(|a| {
-                a.as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("STREAMS"))
-            }) {
-                let rest = &args[pos + 1..];
-                let half = rest.len() / 2;
-                for k in &rest[..half] {
-                    ks.push(k.as_bytes());
-                }
-            }
-            Some(("stream", ks))
-        }
-        _ => None,
     }
 }
 

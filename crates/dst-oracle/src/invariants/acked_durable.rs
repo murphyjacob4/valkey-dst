@@ -18,7 +18,7 @@ use crate::durability::{
     is_aof_wait_rewrite_eu, is_pubsub_only_eu, is_readonly_pfcount_eu, DurableSnapshot,
     ExecutionUnit, MutateSubOp, NodeTimeline,
 };
-use crate::kv_model::{parse_valkey_i64, DbId, ExecutionUnitId, KvValue};
+use crate::kv_model::{extract_written_db_keys, DbId, ExecutionUnitId, KvValue, WrittenDbKeys};
 use crate::plugin::{CheckContext, Invariant, InvariantCategory, Violation, ViolationSink};
 use dst_schema::{ByteStr, ClientHistoryRecord, ClientOutcome, PreloadSpec, RespValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -424,6 +424,7 @@ fn trace_preload_db_in_snapshot(
     Some(cur_db)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreloadTransition {
     Unaffected,
     MovedToDb(DbId),
@@ -437,121 +438,219 @@ fn apply_sub_to_preload_key(sub: &MutateSubOp, cur_db: DbId, key: &[u8]) -> Prel
     let cmd = cmd_raw.to_ascii_uppercase();
     let args = &sub.argv[1..];
 
-    match cmd.as_str() {
-        "SWAPDB" => {
-            if args.len() == 2 {
-                if let (Some(a), Some(b)) = (
-                    parse_valkey_i64(args[0].as_bytes()).and_then(|v| u32::try_from(v).ok()),
-                    parse_valkey_i64(args[1].as_bytes()).and_then(|v| u32::try_from(v).ok()),
-                ) {
-                    if cur_db == a {
-                        return PreloadTransition::MovedToDb(b);
-                    } else if cur_db == b {
-                        return PreloadTransition::MovedToDb(a);
-                    }
-                }
+    match extract_written_db_keys(sub.db, &cmd, args) {
+        WrittenDbKeys::SwapDb(a, b) => {
+            if cur_db == a {
+                PreloadTransition::MovedToDb(b)
+            } else if cur_db == b {
+                PreloadTransition::MovedToDb(a)
+            } else {
+                PreloadTransition::Unaffected
             }
-            PreloadTransition::Unaffected
         }
-        "FLUSHALL" => PreloadTransition::RemovedOrMutated,
-        "FLUSHDB" => {
-            if sub.db == cur_db {
+        WrittenDbKeys::AllDbs => PreloadTransition::RemovedOrMutated,
+        WrittenDbKeys::AllKeysInDb(db) => {
+            if db == cur_db {
                 PreloadTransition::RemovedOrMutated
             } else {
                 PreloadTransition::Unaffected
             }
         }
-        "COPY" => {
-            // Only the destination `(dst_db, dst)` is overwritten; reading `src` does not mutate it.
-            if args.len() >= 2 {
-                let dst = args[1].as_bytes();
-                let mut dst_db = sub.db;
-                let mut i = 2;
-                while i < args.len() {
-                    if args[i]
-                        .as_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("DB"))
-                    {
-                        if let Some(d) = args
-                            .get(i + 1)
-                            .and_then(|a| parse_valkey_i64(a.as_bytes()))
-                            .and_then(|v| u32::try_from(v).ok())
-                        {
-                            dst_db = d;
-                        }
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                if dst_db == cur_db && dst == key {
-                    return PreloadTransition::RemovedOrMutated;
-                }
-            }
-            PreloadTransition::Unaffected
-        }
-        "MOVE" => {
-            if (args.len() == 2 || args.len() == 3) && args[0].as_bytes() == key {
-                let dst_db =
-                    parse_valkey_i64(args[1].as_bytes()).and_then(|v| u32::try_from(v).ok());
-                if sub.db == cur_db || dst_db == Some(cur_db) {
-                    return PreloadTransition::RemovedOrMutated;
-                }
-            }
-            PreloadTransition::Unaffected
-        }
-        "RENAME" | "RENAMENX" => {
-            if sub.db == cur_db
-                && args.len() == 2
-                && (args[0].as_bytes() == key || args[1].as_bytes() == key)
+        WrittenDbKeys::Keys(targets) => {
+            if targets
+                .iter()
+                .any(|(db, k)| *db == cur_db && k.as_slice() == key)
             {
                 PreloadTransition::RemovedOrMutated
             } else {
                 PreloadTransition::Unaffected
             }
         }
-        "DEL" | "UNLINK" => {
-            if sub.db == cur_db && args.iter().any(|a| a.as_bytes() == key) {
-                PreloadTransition::RemovedOrMutated
-            } else {
-                PreloadTransition::Unaffected
-            }
-        }
-        "MSET" | "MSETNX" | "MSETEX" => {
-            if sub.db == cur_db && args.chunks(2).any(|c| c[0].as_bytes() == key) {
-                PreloadTransition::RemovedOrMutated
-            } else {
-                PreloadTransition::Unaffected
-            }
-        }
-        "LMOVE" | "RPOPLPUSH" | "SMOVE" => {
-            if sub.db == cur_db
-                && args.len() >= 2
-                && (args[0].as_bytes() == key || args[1].as_bytes() == key)
-            {
-                PreloadTransition::RemovedOrMutated
-            } else {
-                PreloadTransition::Unaffected
-            }
-        }
-        "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" => {
+        WrittenDbKeys::None => PreloadTransition::Unaffected,
+        WrittenDbKeys::Unknown => {
+            // Custom plugin commands default to `args[0]` on `sub.db` (matching `apply_propagated_argv`).
             if sub.db == cur_db && args.first().is_some_and(|a| a.as_bytes() == key) {
                 PreloadTransition::RemovedOrMutated
             } else {
                 PreloadTransition::Unaffected
             }
         }
-        "SELECT" | "PING" | "PUBLISH" | "SPUBLISH" | "CONFIG" | "CLIENT" | "WAIT" | "WAITAOF"
-        | "BGSAVE" | "BGREWRITEAOF" | "SAVE" | "MULTI" | "EXEC" | "DISCARD" | "REPLCONF"
-        | "SCRIPT" | "FUNCTION" | "DEBUG" | "AUTH" | "HELLO" => PreloadTransition::Unaffected,
-        _ => {
-            // Single-key mutations (SET, EXPIRE, PEXPIREAT, PERSIST, APPEND, INCR, HSET, ...):
-            // key is args[0] on `sub.db`.
-            if sub.db == cur_db && args.first().is_some_and(|a| a.as_bytes() == key) {
-                PreloadTransition::RemovedOrMutated
-            } else {
-                PreloadTransition::Unaffected
-            }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dst_schema::MutateCause;
+
+    fn mk_sub(db: DbId, argv: &[&str]) -> MutateSubOp {
+        MutateSubOp {
+            seq: 1,
+            tx_index: 0,
+            cause: MutateCause::Client,
+            db,
+            argv: argv.iter().map(|s| ByteStr::from(*s)).collect(),
+            aof: None,
+            repl: None,
         }
+    }
+
+    #[test]
+    fn preload_transition_msetex_tracks_real_keys_and_ignores_numkeys() {
+        let sub = mk_sub(
+            0,
+            &[
+                "MSETEX", "2", "k1", "v1", "k2", "v2", "NX", "PXAT", "2000000",
+            ],
+        );
+        // Real keys k1 and k2 MUST be recognized as overwritten/mutated.
+        assert_eq!(
+            apply_sub_to_preload_key(&sub, 0, b"k1"),
+            PreloadTransition::RemovedOrMutated
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&sub, 0, b"k2"),
+            PreloadTransition::RemovedOrMutated
+        );
+        // numkeys ("2"), values ("v1", "v2"), and options MUST NOT be treated as keys.
+        for non_key in [
+            b"2".as_slice(),
+            b"v1",
+            b"v2",
+            b"NX",
+            b"PXAT",
+            b"2000000",
+            b"other",
+        ] {
+            assert_eq!(
+                apply_sub_to_preload_key(&sub, 0, non_key),
+                PreloadTransition::Unaffected,
+                "token {:?} must not be treated as mutated key",
+                String::from_utf8_lossy(non_key)
+            );
+        }
+        // Different DB is unaffected.
+        assert_eq!(
+            apply_sub_to_preload_key(&sub, 1, b"k1"),
+            PreloadTransition::Unaffected
+        );
+    }
+
+    #[test]
+    fn preload_transition_bitop_sort_xgroup_copy_move_swapdb() {
+        // BITOP: op at args[0], dst at args[1], read-only sources at args[2..].
+        let bitop = mk_sub(0, &["BITOP", "OR", "dst", "src1", "src2"]);
+        assert_eq!(
+            apply_sub_to_preload_key(&bitop, 0, b"dst"),
+            PreloadTransition::RemovedOrMutated
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&bitop, 0, b"OR"),
+            PreloadTransition::Unaffected
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&bitop, 0, b"src1"),
+            PreloadTransition::Unaffected
+        );
+
+        // SORT ... STORE: dst is written; read-only src is unaffected.
+        let sort_store = mk_sub(0, &["SORT", "src", "DESC", "ALPHA", "STORE", "dst"]);
+        assert_eq!(
+            apply_sub_to_preload_key(&sort_store, 0, b"dst"),
+            PreloadTransition::RemovedOrMutated
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&sort_store, 0, b"src"),
+            PreloadTransition::Unaffected
+        );
+        let sort_get_store = mk_sub(0, &["SORT", "src", "GET", "STORE"]);
+        assert_eq!(
+            apply_sub_to_preload_key(&sort_get_store, 0, b"STORE"),
+            PreloadTransition::Unaffected
+        );
+
+        // XGROUP: subcommand at args[0], stream key at args[1].
+        let xgroup = mk_sub(0, &["XGROUP", "CREATE", "st:1", "g1", "0"]);
+        assert_eq!(
+            apply_sub_to_preload_key(&xgroup, 0, b"st:1"),
+            PreloadTransition::RemovedOrMutated
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&xgroup, 0, b"CREATE"),
+            PreloadTransition::Unaffected
+        );
+
+        // XREADGROUP: stream keys follow STREAMS.
+        let xreadgroup = mk_sub(
+            0,
+            &[
+                "XREADGROUP",
+                "GROUP",
+                "g1",
+                "c1",
+                "STREAMS",
+                "st:1",
+                "st:2",
+                ">",
+                ">",
+            ],
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&xreadgroup, 0, b"st:1"),
+            PreloadTransition::RemovedOrMutated
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&xreadgroup, 0, b"st:2"),
+            PreloadTransition::RemovedOrMutated
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&xreadgroup, 0, b"GROUP"),
+            PreloadTransition::Unaffected
+        );
+
+        // COPY with DB: only (dst_db, dst) is overwritten; src on cur_db is unaffected.
+        let copy = mk_sub(0, &["COPY", "src", "dst", "DB", "2", "REPLACE"]);
+        assert_eq!(
+            apply_sub_to_preload_key(&copy, 2, b"dst"),
+            PreloadTransition::RemovedOrMutated
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&copy, 0, b"src"),
+            PreloadTransition::Unaffected
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&copy, 0, b"dst"),
+            PreloadTransition::Unaffected
+        );
+
+        // MOVE: both src_db and dst_db are affected; unrelated db is unaffected.
+        let mv = mk_sub(0, &["MOVE", "k1", "2", "REPLACE"]);
+        assert_eq!(
+            apply_sub_to_preload_key(&mv, 0, b"k1"),
+            PreloadTransition::RemovedOrMutated
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&mv, 2, b"k1"),
+            PreloadTransition::RemovedOrMutated
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&mv, 1, b"k1"),
+            PreloadTransition::Unaffected
+        );
+
+        // SWAPDB: permutes matching DBs.
+        let swap = mk_sub(0, &["SWAPDB", "0", "2"]);
+        assert_eq!(
+            apply_sub_to_preload_key(&swap, 0, b"k1"),
+            PreloadTransition::MovedToDb(2)
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&swap, 2, b"k1"),
+            PreloadTransition::MovedToDb(0)
+        );
+        assert_eq!(
+            apply_sub_to_preload_key(&swap, 1, b"k1"),
+            PreloadTransition::Unaffected
+        );
     }
 }
