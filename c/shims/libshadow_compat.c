@@ -28,6 +28,7 @@
 #endif
 
 #define SHADOW_COMPAT_MAX_FDS 65536
+#define SHADOW_COMPAT_USEC_PER_SEC 1000000ULL
 
 /* Deterministic 52-field /proc/self/stat snapshot (field 24 = 4096 RSS pages). */
 static const char shadow_fake_proc_stat_line[] =
@@ -61,9 +62,8 @@ typedef int (*openat2_fn)(int, const char *, int);
 typedef FILE *(*fopen_fn)(const char *, const char *);
 
 struct shadowCompatFd {
-    atomic_flag lock;
-    struct timeval rcv_timeo;
-    struct timeval snd_timeo;
+    _Atomic uint64_t rcv_timeo_us;
+    _Atomic uint64_t snd_timeo_us;
 };
 
 struct shadowCompatSyms {
@@ -119,38 +119,40 @@ __attribute__((constructor)) static void shadow_compat_init(void) {
     shadow_compat_ensure_syms();
 }
 
-static inline void fd_slot_lock(int fd) {
-    while (atomic_flag_test_and_set_explicit(&shadow_compat.fds[fd].lock, memory_order_acquire)) {
-        /* Brief spin on per-FD slot. */
-    }
+static uint64_t timeval_pack_us(struct timeval tv) {
+    if (tv.tv_sec < 0 || tv.tv_usec < 0) return 0;
+    uint64_t sec = (uint64_t)tv.tv_sec;
+    uint64_t usec = (uint64_t)tv.tv_usec;
+    const uint64_t max_sec = UINT64_MAX / SHADOW_COMPAT_USEC_PER_SEC;
+    if (sec > max_sec) return UINT64_MAX;
+    uint64_t sec_us = sec * SHADOW_COMPAT_USEC_PER_SEC;
+    if (usec > UINT64_MAX - sec_us) return UINT64_MAX;
+    return sec_us + usec;
 }
 
-static inline void fd_slot_unlock(int fd) {
-    atomic_flag_clear_explicit(&shadow_compat.fds[fd].lock, memory_order_release);
+static struct timeval timeval_unpack_us(uint64_t us) {
+    struct timeval tv;
+    tv.tv_sec = (time_t)(us / SHADOW_COMPAT_USEC_PER_SEC);
+    tv.tv_usec = (suseconds_t)(us % SHADOW_COMPAT_USEC_PER_SEC);
+    return tv;
 }
 
 static void fd_slot_clear(int fd) {
     if (fd < 0 || fd >= SHADOW_COMPAT_MAX_FDS) return;
-    fd_slot_lock(fd);
-    memset(&shadow_compat.fds[fd].rcv_timeo, 0, sizeof(struct timeval));
-    memset(&shadow_compat.fds[fd].snd_timeo, 0, sizeof(struct timeval));
-    fd_slot_unlock(fd);
+    atomic_store_explicit(&shadow_compat.fds[fd].rcv_timeo_us, 0, memory_order_relaxed);
+    atomic_store_explicit(&shadow_compat.fds[fd].snd_timeo_us, 0, memory_order_relaxed);
 }
 
 static void fd_slot_copy(int oldfd, int newfd) {
     if (newfd < 0 || newfd >= SHADOW_COMPAT_MAX_FDS || oldfd == newfd) return;
-    struct timeval rcv = {0, 0};
-    struct timeval snd = {0, 0};
+    uint64_t rcv = 0;
+    uint64_t snd = 0;
     if (oldfd >= 0 && oldfd < SHADOW_COMPAT_MAX_FDS) {
-        fd_slot_lock(oldfd);
-        rcv = shadow_compat.fds[oldfd].rcv_timeo;
-        snd = shadow_compat.fds[oldfd].snd_timeo;
-        fd_slot_unlock(oldfd);
+        rcv = atomic_load_explicit(&shadow_compat.fds[oldfd].rcv_timeo_us, memory_order_relaxed);
+        snd = atomic_load_explicit(&shadow_compat.fds[oldfd].snd_timeo_us, memory_order_relaxed);
     }
-    fd_slot_lock(newfd);
-    shadow_compat.fds[newfd].rcv_timeo = rcv;
-    shadow_compat.fds[newfd].snd_timeo = snd;
-    fd_slot_unlock(newfd);
+    atomic_store_explicit(&shadow_compat.fds[newfd].rcv_timeo_us, rcv, memory_order_relaxed);
+    atomic_store_explicit(&shadow_compat.fds[newfd].snd_timeo_us, snd, memory_order_relaxed);
 }
 
 static bool shadow_compat_force_fallback(void) {
@@ -290,13 +292,12 @@ int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t
 
         if (use_fallback) {
             if (sockfd >= 0 && sockfd < SHADOW_COMPAT_MAX_FDS) {
-                fd_slot_lock(sockfd);
+                uint64_t packed = timeval_pack_us(tv);
                 if (optname == SO_RCVTIMEO) {
-                    shadow_compat.fds[sockfd].rcv_timeo = tv;
+                    atomic_store_explicit(&shadow_compat.fds[sockfd].rcv_timeo_us, packed, memory_order_relaxed);
                 } else {
-                    shadow_compat.fds[sockfd].snd_timeo = tv;
+                    atomic_store_explicit(&shadow_compat.fds[sockfd].snd_timeo_us, packed, memory_order_relaxed);
                 }
-                fd_slot_unlock(sockfd);
             }
             errno = 0;
             return 0;
@@ -336,12 +337,14 @@ int getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optl
                 errno = EINVAL;
                 return -1;
             }
-            struct timeval tv = {0, 0};
+            uint64_t packed = 0;
             if (sockfd >= 0 && sockfd < SHADOW_COMPAT_MAX_FDS) {
-                fd_slot_lock(sockfd);
-                tv = (optname == SO_RCVTIMEO) ? shadow_compat.fds[sockfd].rcv_timeo : shadow_compat.fds[sockfd].snd_timeo;
-                fd_slot_unlock(sockfd);
+                packed = atomic_load_explicit(
+                    (optname == SO_RCVTIMEO) ? &shadow_compat.fds[sockfd].rcv_timeo_us
+                                             : &shadow_compat.fds[sockfd].snd_timeo_us,
+                    memory_order_relaxed);
             }
+            struct timeval tv = timeval_unpack_us(packed);
             memcpy(optval, &tv, sizeof(tv));
             *optlen = (socklen_t)sizeof(tv);
             errno = 0;

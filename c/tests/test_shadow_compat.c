@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,6 +43,165 @@ static void assert_tv_eq(struct timeval actual, long sec, long usec) {
                 sec, usec, (long)actual.tv_sec, (long)actual.tv_usec);
         exit(1);
     }
+}
+
+struct forkStressCtx {
+    int fd;
+    atomic_bool running;
+    atomic_bool ready;
+};
+
+static void *fork_stress_writer(void *arg) {
+    struct forkStressCtx *ctx = (struct forkStressCtx *)arg;
+    const struct timeval rcv_a = {1, 111111};
+    const struct timeval rcv_b = {9, 500000};
+    const struct timeval snd_a = {2, 222222};
+    const struct timeval snd_b = {8, 500000};
+    bool toggle = false;
+    while (atomic_load_explicit(&ctx->running, memory_order_relaxed)) {
+        const struct timeval *rcv = toggle ? &rcv_a : &rcv_b;
+        const struct timeval *snd = toggle ? &snd_a : &snd_b;
+        (void)setsockopt(ctx->fd, SOL_SOCKET, SO_RCVTIMEO, rcv, (socklen_t)sizeof(*rcv));
+        (void)setsockopt(ctx->fd, SOL_SOCKET, SO_SNDTIMEO, snd, (socklen_t)sizeof(*snd));
+        atomic_store_explicit(&ctx->ready, true, memory_order_release);
+        toggle = !toggle;
+    }
+    return NULL;
+}
+
+static bool tv_matches_pair(struct timeval tv, bool fallback_mode, long sec_a, long usec_a, long sec_b, long usec_b) {
+    if (fallback_mode) {
+        return (tv.tv_sec == sec_a && tv.tv_usec == usec_a) || (tv.tv_sec == sec_b && tv.tv_usec == usec_b);
+    }
+    return (tv.tv_sec == sec_a && tv.tv_usec >= usec_a) || (tv.tv_sec == sec_b && tv.tv_usec >= usec_b);
+}
+
+static void test_sockopt_fork_safety(bool fallback_mode) {
+    /* Deterministic fork: parent sets timeouts, child reads/dups/updates/closes. */
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    int dup2_target = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(dup2_target >= 0);
+
+    struct timeval rcv_set = {3, 120000};
+    struct timeval snd_set = {5, 640000};
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_set, (socklen_t)sizeof(rcv_set)) == 0);
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_set, (socklen_t)sizeof(snd_set)) == 0);
+
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        alarm(10);
+        struct timeval tv = {0, 0};
+        socklen_t len = (socklen_t)sizeof(tv);
+        if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) != 0) _exit(10);
+        if (fallback_mode ? (tv.tv_sec != 3 || tv.tv_usec != 120000) : (tv.tv_sec != 3 || tv.tv_usec < 120000)) {
+            _exit(11);
+        }
+
+        len = (socklen_t)sizeof(tv);
+        if (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) != 0) _exit(12);
+        if (fallback_mode ? (tv.tv_sec != 5 || tv.tv_usec != 640000) : (tv.tv_sec != 5 || tv.tv_usec < 640000)) {
+            _exit(13);
+        }
+
+        int fd_dup = dup(fd);
+        if (fd_dup < 0) _exit(14);
+        len = (socklen_t)sizeof(tv);
+        if (getsockopt(fd_dup, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) != 0) _exit(15);
+        if (fallback_mode ? (tv.tv_sec != 3 || tv.tv_usec != 120000) : (tv.tv_sec != 3 || tv.tv_usec < 120000)) {
+            _exit(16);
+        }
+
+        if (dup2(fd, dup2_target) != dup2_target) _exit(17);
+        len = (socklen_t)sizeof(tv);
+        if (getsockopt(dup2_target, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) != 0) _exit(18);
+        if (fallback_mode ? (tv.tv_sec != 5 || tv.tv_usec != 640000) : (tv.tv_sec != 5 || tv.tv_usec < 640000)) {
+            _exit(19);
+        }
+
+        if (close(fd_dup) != 0 || close(dup2_target) != 0 || close(fd) != 0) _exit(20);
+        _exit(0);
+    }
+
+    int status = 0;
+    CHECK(waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    /* Parent's stored timeouts remain intact after child exits. */
+    struct timeval tv = {0, 0};
+    socklen_t len = (socklen_t)sizeof(tv);
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+    if (fallback_mode) {
+        assert_tv_eq(tv, 3, 120000);
+    } else {
+        CHECK(tv.tv_sec == 3 && tv.tv_usec >= 120000);
+    }
+    len = (socklen_t)sizeof(tv);
+    CHECK(getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) == 0);
+    if (fallback_mode) {
+        assert_tv_eq(tv, 5, 640000);
+    } else {
+        CHECK(tv.tv_sec == 5 && tv.tv_usec >= 640000);
+    }
+
+    CHECK(close(dup2_target) == 0);
+    CHECK(close(fd) == 0);
+
+    /* Concurrent-writer fork stress: lock-free atomics never deadlock or tear across fork(). */
+    int stress_fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(stress_fd >= 0);
+    int stress_target = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(stress_target >= 0);
+
+    struct timeval init_rcv = {1, 111111};
+    struct timeval init_snd = {2, 222222};
+    CHECK(setsockopt(stress_fd, SOL_SOCKET, SO_RCVTIMEO, &init_rcv, (socklen_t)sizeof(init_rcv)) == 0);
+    CHECK(setsockopt(stress_fd, SOL_SOCKET, SO_SNDTIMEO, &init_snd, (socklen_t)sizeof(init_snd)) == 0);
+
+    struct forkStressCtx ctx = {.fd = stress_fd, .running = true, .ready = false};
+    pthread_t writer;
+    CHECK(pthread_create(&writer, NULL, fork_stress_writer, &ctx) == 0);
+    while (!atomic_load_explicit(&ctx.ready, memory_order_acquire)) {
+        /* Wait for writer thread to start hammering the FD slot. */
+    }
+
+    for (int i = 0; i < 16; i++) {
+        pid_t cpid = fork();
+        CHECK(cpid >= 0);
+        if (cpid == 0) {
+            alarm(10);
+            struct timeval ctv = {0, 0};
+            socklen_t clen = (socklen_t)sizeof(ctv);
+            if (getsockopt(stress_fd, SOL_SOCKET, SO_RCVTIMEO, &ctv, &clen) != 0) _exit(30);
+            if (!tv_matches_pair(ctv, fallback_mode, 1, 111111, 9, 500000)) _exit(31);
+
+            clen = (socklen_t)sizeof(ctv);
+            if (getsockopt(stress_fd, SOL_SOCKET, SO_SNDTIMEO, &ctv, &clen) != 0) _exit(32);
+            if (!tv_matches_pair(ctv, fallback_mode, 2, 222222, 8, 500000)) _exit(33);
+
+            int cdup = dup(stress_fd);
+            if (cdup < 0) _exit(34);
+            if (dup2(stress_fd, stress_target) != stress_target) _exit(35);
+            if (fallback_mode) {
+                struct timeval upd = {4, 500000};
+                if (setsockopt(cdup, SOL_SOCKET, SO_RCVTIMEO, &upd, (socklen_t)sizeof(upd)) != 0) _exit(36);
+                clen = (socklen_t)sizeof(ctv);
+                if (getsockopt(cdup, SOL_SOCKET, SO_RCVTIMEO, &ctv, &clen) != 0) _exit(37);
+                if (ctv.tv_sec != 4 || ctv.tv_usec != 500000) _exit(38);
+            }
+            if (close(cdup) != 0 || close(stress_target) != 0 || close(stress_fd) != 0) _exit(39);
+            _exit(0);
+        }
+        int cstatus = 0;
+        CHECK(waitpid(cpid, &cstatus, 0) == cpid);
+        CHECK(WIFEXITED(cstatus) && WEXITSTATUS(cstatus) == 0);
+    }
+
+    atomic_store_explicit(&ctx.running, false, memory_order_relaxed);
+    CHECK(pthread_join(writer, NULL) == 0);
+    CHECK(close(stress_target) == 0);
+    CHECK(close(stress_fd) == 0);
 }
 
 static void test_sockopt_suite(bool fallback_mode) {
@@ -192,7 +353,41 @@ static void test_sockopt_suite(bool fallback_mode) {
     CHECK(getsockopt(reused, SOL_SOCKET, SO_LINGER, &lg_out, &lg_len) == 0);
     CHECK(lg_out.l_onoff != 0 && lg_out.l_linger == 2);
 
+    /* Fallback boundary values & overflow clamping for packed microsecond storage. */
+    if (fallback_mode) {
+        struct timeval small_tv = {0, 1};
+        CHECK(setsockopt(reused, SOL_SOCKET, SO_RCVTIMEO, &small_tv, (socklen_t)sizeof(small_tv)) == 0);
+        len = (socklen_t)sizeof(tv);
+        CHECK(getsockopt(reused, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+        assert_tv_eq(tv, 0, 1);
+
+        struct timeval subsec_max = {0, 999999};
+        CHECK(setsockopt(reused, SOL_SOCKET, SO_SNDTIMEO, &subsec_max, (socklen_t)sizeof(subsec_max)) == 0);
+        len = (socklen_t)sizeof(tv);
+        CHECK(getsockopt(reused, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) == 0);
+        assert_tv_eq(tv, 0, 999999);
+
+        if (sizeof(time_t) >= 8) {
+            const uint64_t max_sec = UINT64_MAX / 1000000ULL;
+            const uint64_t max_rem = UINT64_MAX % 1000000ULL;
+
+            struct timeval huge_sec = {(time_t)INT64_MAX, 500000};
+            CHECK(setsockopt(reused, SOL_SOCKET, SO_RCVTIMEO, &huge_sec, (socklen_t)sizeof(huge_sec)) == 0);
+            len = (socklen_t)sizeof(tv);
+            CHECK(getsockopt(reused, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) == 0);
+            CHECK((uint64_t)tv.tv_sec == max_sec && (uint64_t)tv.tv_usec == max_rem);
+
+            struct timeval near_max = {(time_t)max_sec, 999999};
+            CHECK(setsockopt(reused, SOL_SOCKET, SO_SNDTIMEO, &near_max, (socklen_t)sizeof(near_max)) == 0);
+            len = (socklen_t)sizeof(tv);
+            CHECK(getsockopt(reused, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) == 0);
+            CHECK((uint64_t)tv.tv_sec == max_sec && (uint64_t)tv.tv_usec == max_rem);
+        }
+    }
+
     CHECK(close(reused) == 0);
+
+    test_sockopt_fork_safety(fallback_mode);
 }
 
 static void verify_proc_stat_buf(const char *buf, long long expected_rss) {
