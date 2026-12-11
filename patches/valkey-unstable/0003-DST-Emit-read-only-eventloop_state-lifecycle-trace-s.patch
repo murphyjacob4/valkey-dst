@@ -1,4 +1,4 @@
-From 9b60dea082bf0a33c923205fefc7d0d58f313f22 Mon Sep 17 00:00:00 2001
+From 32a89fb76d446d8192d03eb5559d31bb70ea3523 Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Mon, 30 Nov 2026 12:23:44 +0000
 Subject: [PATCH 3/5] DST: Emit read-only eventloop_state lifecycle trace

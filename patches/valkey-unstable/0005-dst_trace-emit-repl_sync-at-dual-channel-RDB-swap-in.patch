@@ -1,26 +1,27 @@
-From a005b1821e76f1d8cab2566d726b110d94b7421c Mon Sep 17 00:00:00 2001
+From 3af3ad896d7caeddfa43f66529ece7c1bb18746e Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Fri, 11 Dec 2026 05:31:24 +0000
 Subject: [PATCH 5/5] dst_trace: emit repl_sync at dual-channel RDB swap in
- replicaAfterLoadPrimaryRDB
+ replicaSetupAfterRdbLoad
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
 Under dual-channel replication (dual-channel-replication-enabled yes),
 replicaAfterLoadPrimaryRDB() completes loading/swapping the primary RDB
-into server.db before main-channel PSYNC finishes (or even if main-channel
-PSYNC later aborts with PSYNC_TRY_LATER). Previously, DST_TRACE_REPL_SYNC(true)
-was deferred to establishPrimaryConnection(), which ran after post-load
-restartAOFAfterSYNC() forks and post-swap client reads — or never ran at all
-when the main channel aborted.
+into server.db and calls replicaSetupAfterRdbLoad() before streaming
+buffered incremental mutations or restarting the AOF (or before
+main-channel PSYNC completes in REPL_DUAL_CHANNEL_RDB_LOADED).
+Previously, DST_TRACE_REPL_SYNC(true) was deferred to
+establishPrimaryConnection(), which ran after post-load AOF restart
+forks and post-swap client reads — or never ran at all when the main
+channel aborted.
 
-Emit DST_TRACE_REPL_SYNC(true) at the start of the dual-channel branch in
-replicaAfterLoadPrimaryRDB() (reading server.repl_provisional_primary when
-server.primary is NULL), avoid emitting a second repl_sync in
-establishPrimaryConnection() when dual-channel state is active, and guard
-the single-channel trace point with a saved dst_is_dual_channel flag so a
-mid-streamReplDataBufToDb() abort cannot trigger a duplicate record.
+Emit DST_TRACE_REPL_SYNC(true) unconditionally in
+replicaSetupAfterRdbLoad() right after clearReplicationId2() (reading
+server.repl_provisional_primary when server.primary is NULL), and avoid
+emitting a second repl_sync in establishPrimaryConnection() whenever
+dual-channel state is active.
 
 Add DstTraceTest.DualChannelRdbSwapReplSyncAndNoDuplicateOnEstablish unit
 test coverage. Zero behavioral changes.
@@ -28,9 +29,9 @@ test coverage. Zero behavioral changes.
 Signed-off-by: Jacob Murphy <jkmurphy@google.com>
 ---
  src/dst_trace.c             |  4 +++
- src/replication.c           | 19 ++++++++--
+ src/replication.c           | 11 ++++--
  src/unit/test_dst_trace.cpp | 69 +++++++++++++++++++++++++++++++++++++
- 3 files changed, 90 insertions(+), 2 deletions(-)
+ 3 files changed, 82 insertions(+), 2 deletions(-)
 
 diff --git a/src/dst_trace.c b/src/dst_trace.c
 index f868ec15a..919219887 100644
@@ -48,44 +49,27 @@ index f868ec15a..919219887 100644
          primary_replid = server.primary_replid;
      }
 diff --git a/src/replication.c b/src/replication.c
-index a8a9a65c9..cabed7322 100644
+index 1d4bc2b11..74d28e27e 100644
 --- a/src/replication.c
 +++ b/src/replication.c
-@@ -2860,8 +2860,16 @@ static int replicaCheckFullSyncOffsetFromRdb(rdbSaveInfo *rsi) {
- }
- 
- void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_based_sync) {
-+#ifdef VALKEY_DST
-+    bool dst_is_dual_channel = (conn == server.repl_rdb_transfer_s);
-+#endif
-     /* Final setup of the connected replica <- primary link */
-     if (conn == server.repl_rdb_transfer_s) {
-+        /* Emit repl_sync(full_sync=true) right when the RDB has been loaded/swapped
-+         * into server.db, before dualChannelSyncHandleRdbLoadCompletion() can stream
-+         * buffered incremental mutations, restart AOF, or return to the event loop
-+         * while waiting on (or aborting) the main PSYNC channel. */
-+        DST_TRACE_REPL_SYNC(true);
-         dualChannelSyncHandleRdbLoadCompletion();
-     } else {
-         /* A forkless (socket) full sync signalled its offset as -1 in
-@@ -2891,7 +2899,9 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
-         server.primary_repl_offset = server.primary->repl_data->reploff;
+@@ -2873,7 +2873,9 @@ static void replicaSetupAfterRdbLoad(int disk_based_sync) {
+         server.primary_repl_offset = server.repl_provisional_primary.reploff;
      }
      clearReplicationId2();
--    if (conn != server.repl_rdb_transfer_s) DST_TRACE_REPL_SYNC(true);
-+#ifdef VALKEY_DST
-+    if (!dst_is_dual_channel) DST_TRACE_REPL_SYNC(true);
-+#endif
+-    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_STATE_NONE) DST_TRACE_REPL_SYNC(true);
++    /* Emit repl_sync(full_sync=true) right after replication state setup and before
++     * AOF restart or dual-channel streamReplDataBufToDb() replay. */
++    DST_TRACE_REPL_SYNC(true);
  
      /* Let's create the replication backlog if needed. Replicas need to
       * accumulate the backlog regardless of the fact they have sub-replicas
-@@ -5581,7 +5591,12 @@ void establishPrimaryConnection(void) {
+@@ -5624,7 +5626,12 @@ void establishPrimaryConnection(void) {
  
      /* Fire the primary link modules event. */
      moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);
 -    DST_TRACE_REPL_SYNC(server.repl_rdb_channel_state != REPL_DUAL_CHANNEL_STATE_NONE);
 +    /* Dual-channel full syncs already emitted repl_sync(full_sync=true) at the RDB
-+     * swap point in replicaAfterLoadPrimaryRDB(); only single-channel +CONTINUE
++     * swap point in replicaSetupAfterRdbLoad(); only single-channel +CONTINUE
 +     * partial resyncs emit repl_sync(full_sync=false) here. */
 +    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_STATE_NONE) {
 +        DST_TRACE_REPL_SYNC(false);

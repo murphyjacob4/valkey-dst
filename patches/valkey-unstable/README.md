@@ -18,7 +18,7 @@ removed once upstream carries the seam.
 
 - Repository: `https://github.com/valkey-io/valkey`
 - Branch: `unstable`
-- Base commit: `06ac516cb878b657bc866554b7391608e83fc25a`
+- Base commit: `3c9aec18b5462c815c2b14064c5fd218f51fe5c0`
 
 ## Applying & Building
 
@@ -42,4 +42,4 @@ make -j4 all-with-unit-tests USE_SYSTEMD=no BUILD_TLS=yes VALKEY_DST=yes
 2. `0002-dst-capture-per-op-client-attribution-at-alsoPropaga.patch` — Per-op client attribution at `alsoPropagate()` for unblocked commands.
 3. `0003-DST-Emit-read-only-eventloop_state-lifecycle-trace-s.patch` — Read-only `eventloop_state` lifecycle trace snapshots.
 4. `0004-dst_trace-buffer-and-rebase-RDBFLAGS_FEED_REPL-boot-.patch` — Boot-time `RDBFLAGS_FEED_REPL` buffering and offset rebasing.
-5. `0005-dst_trace-emit-repl_sync-at-dual-channel-RDB-swap-in.patch` — Emit read-only `repl_sync` (`full_sync=true`) at the dual-channel RDB swap point in `replicaAfterLoadPrimaryRDB()`.
+5. `0005-dst_trace-emit-repl_sync-at-dual-channel-RDB-swap-in.patch` — Emit read-only `repl_sync` (`full_sync=true`) at the dual-channel RDB swap point in `replicaSetupAfterRdbLoad()`.

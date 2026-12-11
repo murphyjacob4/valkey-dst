@@ -577,10 +577,7 @@ fn validate_all_suite_json_files_under_tests_dst_suites() {
     );
     assert_eq!(
         loaded_regressions.get("stock_bug_dual_channel_aof_rdb_reuse_drops_buffered_writes"),
-        Some(&vec![
-            "NoLostVisibility".to_owned(),
-            "WaitDurability".to_owned(),
-        ])
+        Some(&Vec::<String>::new())
     );
     assert_eq!(
         loaded_regressions.get("stock_bug_dual_channel_chained_wrong_db_divergence"),

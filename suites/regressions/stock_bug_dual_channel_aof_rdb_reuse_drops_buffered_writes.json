@@ -1,12 +1,9 @@
 {
   "schema_version": 1,
   "id": "stock_bug_dual_channel_aof_rdb_reuse_drops_buffered_writes",
-  "description": "Regression for upstream Valkey dual-channel replication AOF data loss & false WAITAOF bug (unfixed on unstable at deed24fd7): when `dual-channel-replication-enabled yes` performs a disk-backed RDB load (`repl-diskless-load disabled` or `on-empty-db` on a non-empty DB) with `appendonly yes` and `aof-use-rdb-preamble yes`, `replicaAfterLoadPrimaryRDB()` (`src/replication.c:2865,2915-2916`) calls `dualChannelSyncHandleRdbLoadCompletion()` -> `dualChannelSyncSuccess()` -> `streamReplDataBufToDb()` BEFORE `restartAOFWithSyncRdb()`. Because `server.aof_state == AOF_OFF` during `streamReplDataBufToDb()`, every command buffered on the main PSYNC channel during the RDB download is applied to memory without being fed to AOF; `restartAOFWithSyncRdb()` (`src/aof.c:1292-1392`) then renames the stale pre-buffer `dump.rdb` as the new AOF base, opens an empty incr AOF, and advances `server.fsynced_reploff = server.primary_repl_offset`, permanently losing all buffered writes from AOF (`NoLostVisibility`) and falsely ACKing `WAITAOF` (`WaitDurability`).",
+  "description": "Regression for upstream Valkey dual-channel replication AOF data loss & false WAITAOF bug (fixed on unstable by valkey-io/valkey#5423, commit 418d7c82e): when `dual-channel-replication-enabled yes` performed a disk-backed RDB load (`repl-diskless-load disabled` or `on-empty-db` on a non-empty DB) with `appendonly yes` and `aof-use-rdb-preamble yes`, `replicaAfterLoadPrimaryRDB()` previously called `dualChannelSyncHandleRdbLoadCompletion()` -> `dualChannelSyncSuccess()` -> `streamReplDataBufToDb()` BEFORE `restartAOFWithSyncRdb()`. Because `server.aof_state == AOF_OFF` during `streamReplDataBufToDb()`, every command buffered on the main PSYNC channel during the RDB download was applied to memory without being fed to AOF; `restartAOFWithSyncRdb()` then renamed the stale pre-buffer `dump.rdb` as the new AOF base, opened an empty incr AOF, and advanced `server.fsynced_reploff = server.primary_repl_offset`, permanently losing all buffered writes from AOF (`NoLostVisibility`) and falsely ACKing `WAITAOF` (`WaitDurability`). Now expects 0 violations on unstable.",
   "plugins": [],
-  "required_violations": [
-    "NoLostVisibility",
-    "WaitDurability"
-  ],
+  "required_violations": [],
   "allowed_extra_violations": [],
   "workload": {
     "schema_version": 1,
@@ -270,10 +267,7 @@
       "stop_time_ms": 7200,
       "no_quiesce": false
     },
-    "expected_violations": [
-      "NoLostVisibility",
-      "WaitDurability"
-    ],
+    "expected_violations": [],
     "sometimes_assertions": [],
     "atoms": [
       {

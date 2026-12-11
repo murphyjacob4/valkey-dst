@@ -1,4 +1,4 @@
-From 5097795ef1b31d184fb93a73b506f852146022d1 Mon Sep 17 00:00:00 2001
+From 0e758477121800dce20871594d033421c5fa989d Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Mon, 30 Nov 2026 05:11:30 +0000
 Subject: [PATCH 2/5] dst: capture per-op client attribution at alsoPropagate()

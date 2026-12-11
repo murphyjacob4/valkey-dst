@@ -1,4 +1,4 @@
-From a287e5cdcd70aee5141290af774af726c3d69a9a Mon Sep 17 00:00:00 2001
+From 65f23df12f46ce4bb92297405d6b52ff403a9a7a Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Tue, 1 Dec 2026 17:31:17 +0000
 Subject: [PATCH 1/5] dst: add VALKEY_DST=yes read-only server trace seam
@@ -38,10 +38,10 @@ Signed-off-by: Jacob Murphy <jkmurphy@google.com>
  create mode 100644 src/unit/test_dst_trace.cpp
 
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index 3af741139..17e5b3ade 100644
+index 566c6f102..25c3784d1 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
-@@ -59,6 +59,18 @@ jobs:
+@@ -61,6 +61,18 @@ jobs:
          run: |
            make test-unit
  
@@ -1289,7 +1289,7 @@ index 807292515..6180dbf22 100644
       * same symbols, does not work with ASAN or TSAN. Therefore, we exclude
       * RTLD_DEEPBIND when doing test builds with sanitizers.
 diff --git a/src/networking.c b/src/networking.c
-index 23c533da2..6be89c2e9 100644
+index af3f9a7bc..05e838bfa 100644
 --- a/src/networking.c
 +++ b/src/networking.c
 @@ -353,6 +353,7 @@ client *createClient(connection *conn) {
@@ -1337,18 +1337,18 @@ index e883a1c5f..730915dca 100644
          /* Child */
          int retval, dummy;
 diff --git a/src/replication.c b/src/replication.c
-index d88582ecd..a8a9a65c9 100644
+index 342ed2c57..1d4bc2b11 100644
 --- a/src/replication.c
 +++ b/src/replication.c
-@@ -2891,6 +2891,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
-         server.primary_repl_offset = server.primary->repl_data->reploff;
+@@ -2873,6 +2873,7 @@ static void replicaSetupAfterRdbLoad(int disk_based_sync) {
+         server.primary_repl_offset = server.repl_provisional_primary.reploff;
      }
      clearReplicationId2();
-+    if (conn != server.repl_rdb_transfer_s) DST_TRACE_REPL_SYNC(true);
++    if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_STATE_NONE) DST_TRACE_REPL_SYNC(true);
  
      /* Let's create the replication backlog if needed. Replicas need to
       * accumulate the backlog regardless of the fact they have sub-replicas
-@@ -5192,6 +5193,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
+@@ -5227,6 +5228,7 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
          moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_DOWN, NULL);
  
      server.repl_state = REPL_STATE_CONNECT;
@@ -1356,7 +1356,7 @@ index d88582ecd..a8a9a65c9 100644
      /* Allow trying dual-channel-replication with the new primary. If new primary doesn't
       * support dual-channel-replication, we will set to 0 afterwards. */
      serverLog(LL_NOTICE, "Connecting to PRIMARY %s:%d", server.primary_host, server.primary_port);
-@@ -5232,6 +5234,7 @@ void replicationUnsetPrimary(void) {
+@@ -5267,6 +5269,7 @@ void replicationUnsetPrimary(void) {
      disconnectReplicas();
      replFreeStreamReader();
      server.repl_state = REPL_STATE_NONE;
@@ -1364,7 +1364,7 @@ index d88582ecd..a8a9a65c9 100644
  
      /* We need to make sure the new primary will start the replication stream
       * with a SELECT statement. This is forced after a full resync, but
-@@ -5578,6 +5581,7 @@ void establishPrimaryConnection(void) {
+@@ -5621,6 +5624,7 @@ void establishPrimaryConnection(void) {
  
      /* Fire the primary link modules event. */
      moduleFireServerEvent(VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE, VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP, NULL);

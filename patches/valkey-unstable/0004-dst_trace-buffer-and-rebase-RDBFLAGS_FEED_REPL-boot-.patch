@@ -1,4 +1,4 @@
-From 8fad4c7e684ab91f98fd8e8621f7844de340d342 Mon Sep 17 00:00:00 2001
+From 19d7dbc15027b014dba3064db2d7dad10afa1d07 Mon Sep 17 00:00:00 2001
 From: Jacob Murphy <jkmurphy@google.com>
 Date: Tue, 1 Dec 2026 15:03:27 +0000
 Subject: [PATCH 4/5] dst_trace: buffer and rebase RDBFLAGS_FEED_REPL boot-time
